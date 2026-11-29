@@ -1716,8 +1716,10 @@ class ToolOutputAndReadbackTests(unittest.TestCase):
         from ni_rua.runtime.tools.builtins import output_schemas
         from ni_rua.runtime.tools.registry import ToolSpec
 
+        from support.paths import short_tmp_dir
+
         repo_root = str(Path(__file__).resolve().parents[3])
-        tmp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="aur-ipc-"))
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="rua-ipc-"))
         root = Path(tmp)
         identity = dict(run_id="e2e-ipc-crash", episode_id="ep-1", env_instance_id="env-1", env_generation=1)
         store = Store(root / "store", identity)

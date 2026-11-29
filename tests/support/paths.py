@@ -2,6 +2,7 @@
 that keep a test process off the state of the machine and account running the suite."""
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -36,3 +37,15 @@ def isolate_home():
     home = unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="home-"))
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"HOME": home}))
     return home
+
+
+def short_tmp_dir() -> str | None:
+    """Return a short writable directory (``/tmp`` or ``/dev/shm``) for AF_UNIX socket tests, avoiding ENOSPC ``/tmp``."""
+    for candidate in ("/tmp", "/dev/shm"):
+        if os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK):
+            try:
+                if shutil.disk_usage(candidate).free >= 16 * 1024 * 1024:
+                    return candidate
+            except OSError:
+                continue
+    return None

@@ -3100,6 +3100,19 @@ def _reap_leaked_children_since(before_children: set[int]) -> None:
         time.sleep(0.005)
 
 
+def _short_worker_tmp_base() -> str | None:
+    """Prefer ``/tmp`` when it has headroom, falling back to ``/dev/shm`` when container ``/`` is full."""
+    for candidate in ("/tmp", "/dev/shm"):
+        p = Path(candidate)
+        if p.is_dir() and os.access(p, os.W_OK | os.X_OK):
+            try:
+                if shutil.disk_usage(p).free >= 16 * 1024 * 1024:
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
 def _spawn_worker(
     worker_id: int,
     start_dir: Path,
@@ -3107,7 +3120,7 @@ def _spawn_worker(
     registry: dict[int, _WorkerHandle] | None = None,
 ) -> _WorkerHandle:
     _ensure_subreaper()
-    base_tmp = "/tmp" if Path("/tmp").is_dir() else None
+    base_tmp = _short_worker_tmp_base()
     tmpdir: Path | None = None
     parent_sock: socket.socket | None = None
     child_sock: socket.socket | None = None

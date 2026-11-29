@@ -616,7 +616,8 @@ class SandboxBoundary:
         self.test, self.root = test, Path(root).resolve()
         self.checkout = Path(ni_rua.__file__).resolve().parents[1]
         # Short and private: Unix socket paths below it must fit in 107 bytes.
-        self.runtime_dir = Path(tempfile.mkdtemp(prefix="ni-rua-c28-", dir="/tmp" if os.path.isdir("/tmp") else None))
+        from support.paths import short_tmp_dir
+        self.runtime_dir = Path(tempfile.mkdtemp(prefix="ni-rua-c28-", dir=short_tmp_dir()))
         test.addCleanup(shutil.rmtree, self.runtime_dir, True)
         os.chmod(self.runtime_dir, 0o700)
         environment = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.runtime_dir)})

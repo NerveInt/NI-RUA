@@ -19,6 +19,7 @@ from ni_rua.cortex.agents.codex.session import UNIX_SOCKET_PATH_MAX
 from support.agent_conformance import SANDBOX_PROBE_MARKER, TOOLS, SandboxBoundary
 from support.fake_model_servers import FakeResponsesServer, Step, ToolCall, text_step
 from support.host_capabilities import bubblewrap_namespaces, require
+from support.paths import short_tmp_dir
 from support.requirements import requires_bwrap, requires_codex_binary
 
 NI_RUA_TEST_TIER = "packaging"
@@ -27,7 +28,7 @@ NI_RUA_TEST_TIER = "packaging"
 def short_temporary_directory():
     """A temporary root under /tmp: these tests bind the stand-in native listener at its host path
     ``<root>/ipc/daemon/<64 hex>``, which must fit in sockaddr_un whatever TMPDIR the suite runs with."""
-    return tempfile.TemporaryDirectory(prefix="r-cs-", dir="/tmp")
+    return tempfile.TemporaryDirectory(prefix="r-cs-", dir=short_tmp_dir())
 
 
 @require(bubblewrap_namespaces, "the native Codex actor sandbox runs real bubblewrap namespaces")

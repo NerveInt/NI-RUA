@@ -27,7 +27,7 @@ from ni_rua.cortex.session.agent_sandbox import (
     _SUPERVISOR_INBOUND_START, _SUPERVISOR_LAUNCH, _SUPERVISOR_PRELUDE, _SUPERVISOR_RELAYS)
 from ni_rua.cortex.agents.codex.sandbox import CodexSandbox
 from support.host_capabilities import bubblewrap_namespaces, require
-from support.paths import REPO_ROOT
+from support.paths import REPO_ROOT, short_tmp_dir
 
 NI_RUA_TEST_TIER = "packaging"
 ROBODOJO_DEFAULT_ROOT = Path("~/code/robodojo").expanduser()
@@ -138,7 +138,7 @@ class AgentSandboxPlanTest(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r45-", dir="/tmp"))
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r45-", dir=short_tmp_dir()))
         self.root = Path(temporary).resolve()
         self.actor, self.ipc, self.private = self.root / "run/actor", self.root / "ipc", self.root / "run/private"
         self.snapshot = self.private / "actor-source"
@@ -328,7 +328,7 @@ class InboundForwardingTest(unittest.TestCase):
             exec(compile("import os,socket,threading\n" + _SUPERVISOR_RELAYS + _SUPERVISOR_INBOUND_DEFINITIONS,
                          "<ni-rua-sandbox-supervisor>", "exec"), namespace)
         self.start_inbound = namespace["start_inbound"]
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r45-", dir="/tmp"))  # short AF_UNIX paths
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r45-", dir=short_tmp_dir()))  # short AF_UNIX paths
         self.directory = Path(temporary)
 
     def _listen(self, ports):

@@ -38,7 +38,7 @@ from ni_rua.cortex.session.usage import (
     mixed_accounting,
     observed_max_request_input_tokens,
 )
-from support.paths import CONFIGS_ROOT
+from support.paths import CONFIGS_ROOT, short_tmp_dir
 
 # ==== tests/test_codex_requests.py ====
 
@@ -1363,7 +1363,7 @@ class IpcPathCheck(unittest.TestCase):
         identity = dict(run_id="synthetic-ipc-env", episode_id="ep", env_instance_id="env", env_generation=1)
         # Short: the runtime directory and the temporary-directory fallback both live here, and their IPC
         # sockets must fit in 107 bytes (the macOS default temporary directory is too long).
-        with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as temporary:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir()) as temporary:
             root = Path(temporary)
             store = Store(root / "archive", identity)
             runtime = root / "runtime"
@@ -1393,7 +1393,7 @@ class IpcPathCheck(unittest.TestCase):
 
     def test_socket_path_limit_is_this_hosts_bind_limit(self):
         # Regression: the guard used the Linux limit (107) everywhere; macOS binds at most 103 bytes.
-        with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as temporary:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir()) as temporary:
             prefix = os.fsencode(os.path.join(temporary, "s"))
             for length, binds in ((UNIX_SOCKET_PATH_MAX, True), (UNIX_SOCKET_PATH_MAX + 1, False)):
                 path = prefix + b"x" * (length - len(prefix))
@@ -1410,7 +1410,7 @@ class IpcPathCheck(unittest.TestCase):
         macos_tmp = "/var/folders/ab/" + "c" * 30 + "/T"           # the macOS per-user layout: 48 bytes
         deep_tmp = macos_tmp + "/" + "d" * 11                         # 60 bytes: too deep on every host
         sandboxed = Config.from_dict({"features": {"sandbox_enabled": True}})
-        with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as temporary:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir()) as temporary:
             store = Store(Path(temporary) / "archive", identity)
             try:
                 def session(tmp, uid, config=None):

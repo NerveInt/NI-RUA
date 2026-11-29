@@ -61,9 +61,10 @@ class ClientBase(unittest.TestCase):
     unix = False
 
     def setUp(self):
+        from support.paths import short_tmp_dir
         self.socket_path = None
         if self.unix:
-            directory = tempfile.TemporaryDirectory(prefix="oc2b-", dir="/tmp")
+            directory = tempfile.TemporaryDirectory(prefix="oc2b-", dir=short_tmp_dir())
             self.addCleanup(directory.cleanup)
             self.socket_path = os.path.join(directory.name, "s.sock")
         self.server = FakeOpenCodeServer(unix_socket=self.socket_path).start()
@@ -749,7 +750,8 @@ class RealServerTest(unittest.TestCase):
 
     def setUp(self):
         from support.fake_model_servers import FakeAnthropicServer, text_step, tool_step
-        root = Path(tempfile.mkdtemp(prefix="oc2b-real-", dir="/tmp"))
+        from support.paths import short_tmp_dir
+        root = Path(tempfile.mkdtemp(prefix="oc2b-real-", dir=short_tmp_dir()))
         self.addCleanup(shutil.rmtree, root, True)
         for sub in ("home", "xdg/config", "xdg/data", "xdg/cache", "xdg/state", "tmp", "cfgdir", "actor"):
             (root / sub).mkdir(parents=True)

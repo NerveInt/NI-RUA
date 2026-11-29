@@ -134,7 +134,8 @@ def _ipc_listing(ipc):
 def capture_codex(scenario):
     """Plan one Codex sandbox scenario and return its normalised record."""
     from ni_rua.cortex.agents.codex.sandbox import CodexSandbox
-    with tempfile.TemporaryDirectory(prefix="r45-", dir="/tmp") as temporary:
+    from support.paths import short_tmp_dir
+    with tempfile.TemporaryDirectory(prefix="r45-", dir=short_tmp_dir()) as temporary:
         # Depth >= 4 on every host: <ROOT> parents then sort after every fixed parent directory (depth <= 3),
         # so the --dir order does not depend on where the host's /tmp is (/tmp vs /private/tmp).
         root = Path(temporary).resolve() / "golden" / "root"

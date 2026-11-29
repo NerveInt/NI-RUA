@@ -26,7 +26,7 @@ from support import agent_fixtures as base
 from support.fake_claude_sdk import requires_sdk
 from support.fake_model_servers import FakeAnthropicServer, text_step, tool_step
 from support.host_capabilities import bubblewrap_namespaces, require
-from support.paths import REPO_ROOT
+from support.paths import REPO_ROOT, short_tmp_dir
 
 from ni_rua.core.config import Config
 from ni_rua.core.storage.store import Store
@@ -79,7 +79,7 @@ class SandboxedLaunchPlan(unittest.TestCase):
     def setUp(self):
         from ni_rua.cortex.agents.claude_code import options
         self.options = options
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r46-", dir="/tmp"))
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r46-", dir=short_tmp_dir()))
         self.root = Path(temporary).resolve()
         self.run_dir, self.ipc = self.root / "run", self.root / "ipc"
         self.snapshot = self.run_dir / "private" / "actor-source"
@@ -259,7 +259,7 @@ class SandboxedLaunchPlan(unittest.TestCase):
         self.assertEqual(list(self.ipc.iterdir()), [])   # relays and owner socket removed
 
     def test_ipc_directory_is_short_private_and_run_keyed(self):
-        with tempfile.TemporaryDirectory(prefix="r46x-", dir="/tmp") as runtime:
+        with tempfile.TemporaryDirectory(prefix="r46x-", dir=short_tmp_dir()) as runtime:
             os.chmod(runtime, 0o700)
             with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}):
                 first = self.options.prepare_sandbox_ipc(self.run_dir)
@@ -281,12 +281,12 @@ class SandboxedSessionCase(base.SessionCase):
 
     def setUp(self):
         super().setUp()
-        runtime_dir = tempfile.mkdtemp(prefix="r46r-", dir="/tmp")
+        runtime_dir = tempfile.mkdtemp(prefix="r46r-", dir=short_tmp_dir())
         self.addCleanup(shutil.rmtree, runtime_dir, True)
         environment = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime_dir})
         environment.start()
         self.addCleanup(environment.stop)
-        host = tempfile.TemporaryDirectory(prefix="r46h-", dir="/tmp")
+        host = tempfile.TemporaryDirectory(prefix="r46h-", dir=short_tmp_dir())
         self.addCleanup(host.cleanup)
         stack = contextlib.ExitStack()
         self.host = stack.enter_context(planning(Path(host.name).resolve()))
@@ -396,7 +396,7 @@ class LaunchGateAcceptsTheSandbox(base.SessionCase):
             self.assertIsNone(factory.backend_requirements(config))
 
     def test_a_host_without_bubblewrap_fails_at_start_without_running_the_cli(self):
-        runtime_dir = tempfile.mkdtemp(prefix="r48r-", dir="/tmp")
+        runtime_dir = tempfile.mkdtemp(prefix="r48r-", dir=short_tmp_dir())
         self.addCleanup(shutil.rmtree, runtime_dir, True)
         os.chmod(runtime_dir, 0o700)
         self.config = Config.from_dict(SANDBOX_CONFIG)
@@ -450,13 +450,13 @@ class RealClaudeCodeInNamespace(unittest.TestCase):
 
     def test_tool_turn_inside_the_sandbox(self):
         from ni_rua.cortex.agents.claude_code.session import ClaudeCodeSession
-        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="r46real-", dir="/tmp"))
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="r46real-", dir=short_tmp_dir()))
         outside = Path(directory).resolve()
         root = outside / "run"
         root.mkdir()
         secret = outside / "robodojo-secret.txt"
         secret.write_text("simulator source stand-in")
-        runtime_dir = tempfile.mkdtemp(prefix="r46rr-", dir="/tmp")
+        runtime_dir = tempfile.mkdtemp(prefix="r46rr-", dir=short_tmp_dir())
         self.addCleanup(shutil.rmtree, runtime_dir, True)
         home = Path.home().resolve()
         probe = ("printf 'HARNESS=%s\\nSECRET=%s\\nHOME_VISIBLE=%s\\n' "

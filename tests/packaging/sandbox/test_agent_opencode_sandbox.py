@@ -23,7 +23,7 @@ from unittest import mock
 import support.agent_sandbox_golden_fixture as golden
 from support.fake_opencode import PASSWORD, PIN, FakeOpenCodeServer
 from support.host_capabilities import bubblewrap_namespaces, require
-from support.paths import REPO_ROOT
+from support.paths import REPO_ROOT, short_tmp_dir
 from support.agent_fixtures import (
     MCP_TOOLS as TOOLS, OpenCodeSessionBase as SessionCase, alive,
     fake_opencode_server_binary as fake_binary, wait_until,
@@ -57,7 +57,7 @@ class SandboxLaunchPlanTest(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r47-", dir="/tmp"))
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r47-", dir=short_tmp_dir()))
         self.root = Path(temporary).resolve()
         self.run_dir, self.ipc = self.root / "run", self.root / "ipc"
         for path in (self.run_dir / "private", self.ipc, self.root / "snapshot/ni_rua"):
@@ -134,7 +134,7 @@ class UnixSocketClientTest(unittest.TestCase):
     def setUp(self):
         self.fake = FakeOpenCodeServer().start()
         self.addCleanup(self.fake.close)
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r47s-", dir="/tmp"))
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="r47s-", dir=short_tmp_dir()))
         self.path = os.path.join(temporary, "4096.sock")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.path)
@@ -256,7 +256,7 @@ class SandboxSessionTest(SessionCase):
     def setUp(self):
         # Short and private, whatever TMPDIR the suite runs with: the run IPC directory below it holds Unix sockets
         # (104-byte limit on macOS), and a macOS per-user TMPDIR is too deep for them. Removed last (LIFO).
-        runtime_dir = tempfile.mkdtemp(prefix="r47i-", dir="/tmp")
+        runtime_dir = tempfile.mkdtemp(prefix="r47i-", dir=short_tmp_dir())
         self.addCleanup(shutil.rmtree, runtime_dir, True)
         os.chmod(runtime_dir, 0o700)
         super().setUp()
@@ -376,7 +376,7 @@ class LaunchGateAcceptsTheSandbox(SessionCase):
             self.assertIsNone(factory.backend_requirements(self.sandbox_config()))
 
     def test_a_host_without_bubblewrap_fails_at_start_without_running_the_server(self):
-        runtime_dir = Path(tempfile.mkdtemp(prefix="r48o-", dir="/tmp"))     # short: Unix socket path limit
+        runtime_dir = Path(tempfile.mkdtemp(prefix="r48o-", dir=short_tmp_dir()))     # short: Unix socket path limit
         self.addCleanup(shutil.rmtree, runtime_dir, True)
         os.chmod(runtime_dir, 0o700)
         real = AgentSandbox._find_host_tool
