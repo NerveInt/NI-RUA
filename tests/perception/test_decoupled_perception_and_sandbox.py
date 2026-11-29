@@ -966,6 +966,42 @@ print(json.dumps({{"samples": results, "reg": reg, "screw_len": len(screw), "sta
         self.assertEqual(eff_emb, rc.embodiment)
         self.assertFalse(supports_6r_rc)
 
+    def test_prior_support_surfaces_effective_support_z_and_full_residual_fk_mad(self):
+        from ni_rua.core.config import Config
+        from ni_rua.perception.external.object_table import (
+            camera_prior_support_surfaces,
+            effective_support_z_m,
+        )
+
+        panda_prof = embodiments.LIBERO_FRANKA_PANDA_PROFILE
+        features_prof = Config().features
+        cam_priors = {
+            "prior_support_surfaces": [
+                {"surface_id": "tilted_rack", "origin_m": [0.2, 0.0, 0.25], "normal_world": [0.6, 0.0, 0.8]},
+                {"surface_id": "table", "origin_m": [0.0, 0.0, -0.012], "normal_world": [0.0, 0.0, 1.0]},
+            ]
+        }
+        self.assertAlmostEqual(effective_support_z_m(features_prof, cam_priors, panda_prof), -0.012, places=6)
+        cam_nested = {"calibration": cam_priors}
+        self.assertAlmostEqual(effective_support_z_m(features_prof, cam_nested, panda_prof), -0.012, places=6)
+        self.assertEqual(len(camera_prior_support_surfaces(cam_priors)), 2)
+
+        # P1-4: 14 mm Gaussian noise has ~71.6% inliers within 15 mm (truncated MAD ~6.5 mm <= 8 mm)
+        # yet true full-residual MAD ~9.44 mm > 8 mm and MUST be rejected with fk_mad_exceeded.
+        from ni_rua.perception.depth_and_scale import fit_fk_silhouette_affine_scale
+
+        rng = np.random.default_rng(2026)
+        h, w = 64, 64
+        sil = np.zeros((h, w), dtype=bool)
+        sil[4:60, 4:60] = True
+        yy, xx = np.mgrid[0:h, 0:w]
+        fk_z = 1.10 + 0.25 * ((xx - 4) / 55.0) + 0.08 * ((yy - 4) / 55.0)
+        noisy_obs = (fk_z + rng.normal(0.0, 0.014, size=(h, w))) / 2.0
+        fk_res = fit_fk_silhouette_affine_scale(noisy_obs, fk_z, sil, max_rel_jump=0.12)
+        self.assertFalse(fk_res["ok"])
+        self.assertEqual(fk_res["reason"], "fk_mad_exceeded")
+        self.assertGreater(fk_res["mad_m"], 0.008)
+
 
 if __name__ == "__main__":
     unittest.main()

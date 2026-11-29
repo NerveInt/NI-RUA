@@ -1138,6 +1138,10 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
             params=dict(z_above=float(features.scene3d_z_above_m), z_below=float(features.scene3d_z_below_m)),
             timeout_s=limit,
         )
+        from .object_table import camera_prior_support_surfaces
+        prior_surfaces = camera_prior_support_surfaces(camera)
+        if prior_surfaces:
+            base_body["prior_support_surfaces"] = list(prior_surfaces)
         ep_id = (getattr(runtime, "identity", None) or {}).get("episode_id")
         if persistent_tracking_enabled(runtime) and ep_id:
             base_body["session_id"] = str(ep_id)

@@ -199,8 +199,7 @@ def fit_fk_silhouette_affine_scale(
             "inlier_ratio": inlier_ratio,
         }
 
-    resid_inl = resid_all[inl_final]
-    mad_m = float(np.median(np.abs(resid_inl - np.median(resid_inl))))
+    mad_m = float(np.median(np.abs(resid_all - np.median(resid_all))))
     if mad_m > float(max_mad_m):
         return {
             "ok": False,
