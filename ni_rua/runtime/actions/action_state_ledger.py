@@ -188,6 +188,45 @@ def _upsert_hotspot(hotspots, arm, pos, reason, plan_id, telemetry=None):
         hotspots.pop(0)
 
 
+def _is_exploratory_contact_exempt_stage(harness, action, stage) -> bool:
+    """Return True when ``stage`` is a compliant/contact_stop probe exempt from 2.5 cm hotspot lockouts."""
+    if not isinstance(stage, dict) or stage.get("kind") != "move":
+        return False
+    own = stage.get("action") if isinstance(stage.get("action"), dict) else {}
+    path = own.get("path") if isinstance(own.get("path"), dict) else {}
+    stall_preset = (
+        path.get("stall_guard_preset")
+        or stage.get("stall_guard_preset")
+        or (action.get("stall_guard_preset") if isinstance(action, dict) else None)
+    )
+    comp = (
+        path.get("compliance")
+        or stage.get("compliance")
+        or (action.get("compliance") if isinstance(action, dict) else None)
+    )
+    comp_mode = comp.get("mode") if isinstance(comp, dict) else None
+    is_compliant_probe = (stall_preset == "contact_stop") or (
+        comp_mode in ("directional_contact", "compliant_push", "hinged_arc")
+    )
+    if not is_compliant_probe:
+        return False
+
+    contract = getattr(harness, "resolved_contract", None)
+    sup = getattr(contract, "supervision", None)
+    explicit_exempt = getattr(harness, "exploratory_contact_exempt", None)
+    if explicit_exempt is False or (sup is not None and not sup.exploratory_contact_exempt):
+        return False
+    regime = (
+        getattr(harness, "interaction_regime", None)
+        or getattr(sup, "interaction_regime", "tabletop_prehensile")
+    )
+    return bool(
+        explicit_exempt is True
+        or regime in ("articulated_manipulation", "non_prehensile_pushing")
+        or comp_mode in ("directional_contact", "compliant_push", "hinged_arc")
+    )
+
+
 def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=None):
     """在批次执行完成后更新会话动作账本与失败空间热点。"""
     if not isinstance(receipt, dict):
@@ -207,6 +246,7 @@ def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=
     stage_by_id = {s.get("id"): s for s in stages if isinstance(s, dict)}
     last_move_pos = {}
     fail_telemetry = {}
+    exploratory_exempt = False
     for s in stages:
         arm = s.get("arm")
         pos = _stage_target_pos(s)
@@ -221,7 +261,8 @@ def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=
             attr_3d = attribute_contact_block_3d(harness, action, receipt, fallback_pos=fpos, object_table=object_table)
             if attr_3d is not None:
                 fail_telemetry["contact_object_3d"] = attr_3d
-            if arm and fpos is not None:
+            exploratory_exempt = _is_exploratory_contact_exempt_stage(harness, action, s)
+            if arm and fpos is not None and not exploratory_exempt:
                 _upsert_hotspot(
                     ledger["failed_hotspots"],
                     arm,
@@ -237,6 +278,9 @@ def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=
         completed_stages=completed_ids[-4:],
         executed_native_steps=receipt.get("executed_native_steps"),
     )
+    if exploratory_exempt:
+        entry["exploratory_contact"] = True
+        entry["outcome_kind"] = "exploratory_contact"
     if stop_reason:
         entry["stop_reason"] = stop_reason
     from .rollout_tracker import has_process_slip

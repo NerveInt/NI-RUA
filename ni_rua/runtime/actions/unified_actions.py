@@ -988,7 +988,7 @@ def _reach_stage_fields(profile):
     return REACH_STAGE_FIELDS | extra
 
 
-def _reach(harness, args):
+def _reach(harness, args, correlation=None):
     """robot_action ``mode=reach``: inverse kinematics of every move stage pose; read-only.
 
     ``args``: ``REACH_REQUEST_FIELDS`` with 1..N move stages of ``_reach_stage_fields(profile)``. The stages are compiled exactly
@@ -1030,7 +1030,27 @@ def _reach(harness, args):
     if not isinstance(raw, dict) or raw.get('status') != 'solved':
         reason = raw.get('reason') if isinstance(raw, dict) else None
         raise ValueError(reason if isinstance(reason, str) and reason else 'robot_action_reach_failed')
-    return dict(deepcopy(raw), observation_id=observation['observation_id'])
+    out = dict(deepcopy(raw), observation_id=observation['observation_id'])
+    store_event = getattr(getattr(harness, 'store', None), 'event', None)
+    if callable(store_event):
+        budget_fn = getattr(harness, 'action_budget', None)
+        budget = budget_fn() if callable(budget_fn) else {}
+        store_event(
+            'action.batch_preview',
+            dict(
+                mode='reach',
+                status='solved',
+                observation_id=observation['observation_id'],
+                physics_advanced=False,
+                executed_native_steps=0,
+                stage_count=out.get('stage_count'),
+                reachable_stage_count=out.get('reachable_stage_count'),
+                action_budget=budget if isinstance(budget, dict) else {},
+            ),
+            correlation or {},
+            world_kind='internal',
+        )
+    return out
 
 
 def _lookup(harness, identifier):
@@ -1663,7 +1683,7 @@ def _dispatch(harness, args, correlation=None):
         # Read-only IK query: refused with plan_update / auto_execute_if_clean before either could act.
         if callable(getattr(getattr(harness, 'robot', None), 'reach_batch', None)):
             validate_raw_action_presets(args, profile)
-        return ToolOutput(_reach(harness, args), kind="data").response()
+        return ToolOutput(_reach(harness, args, correlation), kind="data").response()
     validate_raw_action_presets(args, profile)
     if 'image_delivery' in args and args.get('mode', 'preview') != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
         raise ValueError('invalid_image_delivery')
