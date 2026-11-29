@@ -167,7 +167,8 @@ def _legacy_robot_model_id(runtime, cfg, observation):
     model_id = getattr(getattr(cfg, "backend", None), "robot_model_id", None)
     if isinstance(observation, dict) and observation.get("robot_model_id"):
         return observation.get("robot_model_id")
-    if model_id in (None, "arx-x5"):
+    default_id = getattr(embodiment_of(None), "robot_model_id", None)
+    if model_id in (None, default_id):
         return _observed_robot_model_id(runtime, None) or model_id
     return model_id
 
@@ -175,14 +176,10 @@ def _legacy_robot_model_id(runtime, cfg, observation):
 def default_camera(runtime, observation=None) -> str:
     """features.vggt_camera_id: the camera used when a request omits camera_id and for the obs3d attachments.
 
-    The configured id wins, except the shared default ``DEFAULT_CAMERA`` (the ARX-X5 head camera) on an embodiment
-    that has no camera of that id: then the profile's ``overview_camera`` (SO-101 ``fixed``). The profile is
-    ``runtime.embodiment`` when it describes the observed robot (same robot_model_id as ``observation`` / the latest
-    observation / the capabilities). Offline recomputation of an archived run restores the run's archived profile
-    (``apps.evaluation.checkpoint.archived_embodiment``). Two cases keep the rule that predates the profile, the
-    SO-101 overview camera ``fixed`` for an ``so101`` observation: a runtime without a profile (an archive written
-    before the profile record existed, a bare config), and a profile that is the default robot of a backend without
-    an ``embodiment_profile`` hook while another robot is observed (test doubles)."""
+    The configured id wins, except the shared default ``DEFAULT_CAMERA`` on an embodiment that has no camera of that
+    id: then the profile's ``overview_camera``. Offline recomputation of an archived run restores the run's archived
+    profile; for legacy observations without an attached profile, resolves the embodiment's overview camera from its
+    registered robot descriptor."""
     cfg = getattr(runtime, "config", runtime)
     features = getattr(cfg, "features", cfg)
     cam = str(getattr(features, "vggt_camera_id", None) or DEFAULT_CAMERA)
@@ -192,8 +189,15 @@ def default_camera(runtime, observation=None) -> str:
         if cam == DEFAULT_CAMERA and cam not in profile.cameras and profile.overview_camera:
             return profile.overview_camera
         return cam
-    if cam == DEFAULT_CAMERA and _legacy_robot_model_id(runtime, cfg, observation) == "so101":   # (docstring)
-        return "fixed"
+    if cam == DEFAULT_CAMERA:
+        legacy_id = _legacy_robot_model_id(runtime, cfg, observation)
+        if legacy_id:
+            from ...robot.model import embodiments
+
+            if legacy_id == embodiments.SO101.robot_model_id:
+                return "fixed"
+            if legacy_id == embodiments.LIBERO_FRANKA_PANDA.robot_model_id:
+                return embodiments.LIBERO_FRANKA_PANDA_PROFILE.overview_camera or cam
     return cam
 
 

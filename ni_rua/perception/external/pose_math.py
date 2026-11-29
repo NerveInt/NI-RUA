@@ -1,20 +1,24 @@
-"""无状态三维位姿、四元数、李群算子与平行夹爪 TCP 几何纯函数底座 (`pose_math.py`)。
+"""Contract-driven stateless SE(3)/SO(3), quaternion, and tool-frame geometry helpers (`pose_math.py`).
 
-纯粹 SE(3)/SO(3)/四元数/角度算子唯一定义在 ``ni_rua/core/pose_math.py``（在脱敏沙盒中由 ``_pose_math_core.py`` 提供），
-本模块保持全部原有符号与 ARX X5 几何常量重导出，确保包内与独立沙盒调用方 100% 兼容。
+Eagerly loads and SHA-256-verifies ``_embodiment_contract.json`` from ``Path(__file__).resolve().parent``
+at module import time when staged inside a ``program_run`` sandbox workspace (remaining 100% immune to
+subsequent ``os.chdir(...)`` or ``seccomp`` restrictions), and synthesizes from the registered embodiment
+profile when imported inside the host package.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 if __package__:
     from ...core.pose_math import (
-        TOP_DOWN_QUAT_WXYZ,
-        _REFERENCE_QUAT,
         _axis_quat,
-        angles_deg_to_matrices_batch,
-        angles_deg_to_quat_wxyz,
-        angles_deg_to_quat_xyzw,
         axis_difference,
         axis_difference_deg,
         closure_yaws,
@@ -30,10 +34,8 @@ if __package__:
         quat_multiply_batch,
         quat_normalize,
         quat_slerp_wxyz,
-        quat_wxyz_to_angles_deg,
         quat_wxyz_to_matrix,
         quat_wxyz_to_xyzw,
-        quat_xyzw_to_angles_deg,
         quat_xyzw_to_matrix,
         quat_xyzw_to_wxyz,
         se3_adjoint,
@@ -51,12 +53,7 @@ if __package__:
 else:
     try:
         from _pose_math_core import (  # type: ignore[no-redef, import-not-found]
-            TOP_DOWN_QUAT_WXYZ,
-            _REFERENCE_QUAT,
             _axis_quat,
-            angles_deg_to_matrices_batch,
-            angles_deg_to_quat_wxyz,
-            angles_deg_to_quat_xyzw,
             axis_difference,
             axis_difference_deg,
             closure_yaws,
@@ -72,10 +69,8 @@ else:
             quat_multiply_batch,
             quat_normalize,
             quat_slerp_wxyz,
-            quat_wxyz_to_angles_deg,
             quat_wxyz_to_matrix,
             quat_wxyz_to_xyzw,
-            quat_xyzw_to_angles_deg,
             quat_xyzw_to_matrix,
             quat_xyzw_to_wxyz,
             se3_adjoint,
@@ -92,12 +87,7 @@ else:
         )
     except ImportError:
         from ni_rua.core.pose_math import (  # type: ignore[no-redef]
-            TOP_DOWN_QUAT_WXYZ,
-            _REFERENCE_QUAT,
             _axis_quat,
-            angles_deg_to_matrices_batch,
-            angles_deg_to_quat_wxyz,
-            angles_deg_to_quat_xyzw,
             axis_difference,
             axis_difference_deg,
             closure_yaws,
@@ -113,10 +103,8 @@ else:
             quat_multiply_batch,
             quat_normalize,
             quat_slerp_wxyz,
-            quat_wxyz_to_angles_deg,
             quat_wxyz_to_matrix,
             quat_wxyz_to_xyzw,
-            quat_xyzw_to_angles_deg,
             quat_xyzw_to_matrix,
             quat_xyzw_to_wxyz,
             se3_adjoint,
@@ -132,67 +120,306 @@ else:
             wrap180,
         )
 
-# ------------------------------------------------------------------ 机械臂末端与夹爪物理常量 (单位: m, deg)
-GRASP_POINT_OFFSET_M: float = 0.1501
-PAD_DEPTH_M: float = 0.015
-FINGERTIP_BELOW_PAD_M: float = 0.0075
+SANDBOX_CONTRACT_FILENAME = "_embodiment_contract.json"
+_MODULE_DIR = Path(__file__).resolve().parent
+_SANDBOX_CONTRACT_PATH = _MODULE_DIR / SANDBOX_CONTRACT_FILENAME
+_GIMBAL_EPS = 1e-7
+_CANONICAL_ZERO_ATOL = 1e-12
+
+
+def _canonicalize_json_obj(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non_finite_float_in_sandbox_contract")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, dict):
+        return {str(k): _canonicalize_json_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_json_obj(v) for v in value]
+    raise TypeError(f"unsupported_contract_value_type:{type(value).__name__}")
+
+
+def _verify_and_parse_sandbox_contract(path: Path) -> dict[str, Any]:
+    def _reject_non_finite(token: str) -> None:
+        raise ValueError(f"non_finite_constant_in_sandbox_contract:{token}")
+
+    doc = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_non_finite)
+    if not isinstance(doc, dict):
+        raise ValueError("sandbox_contract_must_be_json_object")
+    claimed = doc.get("contract_sha256")
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        raise ValueError("missing_or_invalid_sandbox_contract_sha256")
+    stripped = {str(k): _canonicalize_json_obj(v) for k, v in doc.items() if k != "contract_sha256"}
+    canonical = json.dumps(stripped, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    computed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if computed != claimed:
+        raise ValueError(f"sandbox_contract_sha256_mismatch: claimed={claimed} computed={computed}")
+    if doc.get("schema_version") != 1:
+        raise ValueError(f"unsupported_sandbox_contract_schema_version:{doc.get('schema_version')}")
+    return doc
+
+
+def _load_initial_contract() -> tuple[dict[str, Any], bool]:
+    if _SANDBOX_CONTRACT_PATH.is_file():
+        return _verify_and_parse_sandbox_contract(_SANDBOX_CONTRACT_PATH), True
+    if __package__:
+        from ._embodiment_adapter import build_sandbox_contract_dict
+
+        return build_sandbox_contract_dict(None), False
+    try:
+        from ni_rua.perception.external._embodiment_adapter import build_sandbox_contract_dict
+
+        return build_sandbox_contract_dict(None), False
+    except Exception as exc:
+        raise FileNotFoundError(
+            f"missing_staged_sandbox_contract:{_SANDBOX_CONTRACT_PATH}"
+        ) from exc
+
+
+def _canonicalize_quat_wxyz(quat_wxyz: Any) -> np.ndarray:
+    arr = np.asarray(quat_wxyz, dtype=np.float64).reshape(4)
+    norm = float(np.linalg.norm(arr))
+    if not np.isfinite(arr).all() or norm <= 1e-12:
+        raise ValueError("invalid_quat_wxyz")
+    q = arr / norm
+    for comp in q:
+        if abs(float(comp)) > _CANONICAL_ZERO_ATOL:
+            if float(comp) < 0.0:
+                q = -q
+            break
+    q = np.where(np.abs(q) <= _CANONICAL_ZERO_ATOL, 0.0, q)
+    q = q / float(np.linalg.norm(q))
+    return np.where(np.abs(q) <= _CANONICAL_ZERO_ATOL, 0.0, q) + 0.0
+
+
+def _top_down_rot_from_axes(approach_local: tuple[float, float, float], closing_local: tuple[float, float, float]) -> np.ndarray:
+    a = np.asarray(approach_local, dtype=np.float64)
+    c = np.asarray(closing_local, dtype=np.float64)
+    l_ax = np.cross(a, c)
+    local_basis = np.column_stack([a, c, l_ax])
+    d_w = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    r_w = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+    world_basis = np.column_stack([d_w, r_w, np.cross(d_w, r_w)])
+    rot = world_basis @ local_basis.T
+    return np.where(np.abs(rot) <= _CANONICAL_ZERO_ATOL, 0.0, rot) + 0.0
+
+
+SANDBOX_CONTRACT, LOADED_FROM_STAGED_CONTRACT = _load_initial_contract()
+CONTRACT_SHA256: str = str(SANDBOX_CONTRACT["contract_sha256"])
+ROBOT_MODEL_ID: str = str(SANDBOX_CONTRACT["robot_model_id"])
+PLANNING_FRAME_ID: str = str(SANDBOX_CONTRACT["planning_frame_id"])
+ARM_IDS: tuple[str, ...] = tuple(str(a) for a in SANDBOX_CONTRACT["arm_ids"])
+CHAIN_CONTRACTS: dict[str, dict[str, Any]] = {
+    str(k): dict(v) for k, v in (SANDBOX_CONTRACT.get("chains") or {}).items()
+}
+
+_PRIMARY_CHAIN = CHAIN_CONTRACTS[ARM_IDS[0]] if ARM_IDS and ARM_IDS[0] in CHAIN_CONTRACTS else next(iter(CHAIN_CONTRACTS.values()))
+APPROACH_AXIS_LOCAL: tuple[float, float, float] = tuple(float(v) for v in _PRIMARY_CHAIN["approach_axis_local"])  # type: ignore[assignment]
+CLOSING_AXIS_LOCAL: tuple[float, float, float] = tuple(float(v) for v in _PRIMARY_CHAIN["closing_axis_local"])  # type: ignore[assignment]
+LATERAL_AXIS_LOCAL: tuple[float, float, float] = tuple(float(v) for v in _PRIMARY_CHAIN["lateral_axis_local"])  # type: ignore[assignment]
+ROTATIONAL_SYMMETRY_ORDER: int = int(_PRIMARY_CHAIN.get("rotational_symmetry_order", 2))
+
+_PRIMARY_REF_ROT_MAT = _top_down_rot_from_axes(APPROACH_AXIS_LOCAL, CLOSING_AXIS_LOCAL)
+_PRIMARY_REF_ROT = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT)
+_PRIMARY_REF_INV = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT.T)
+_REFERENCE_QUAT = _canonicalize_quat_wxyz(_PRIMARY_REF_ROT.as_quat(scalar_first=True))
+TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (
+    float(_REFERENCE_QUAT[0]),
+    float(_REFERENCE_QUAT[1]),
+    float(_REFERENCE_QUAT[2]),
+    float(_REFERENCE_QUAT[3]),
+)
+
+# Physical gripper constants frozen from the active embodiment contract (units: m, deg)
+GRASP_POINT_OFFSET_M: float = float(_PRIMARY_CHAIN.get("grasp_point_offset_m") or 0.0)
+_CS = _PRIMARY_CHAIN.get("contact_sections")
+if isinstance(_CS, dict) and isinstance(_CS.get("presets_m"), dict) and _CS["presets_m"]:
+    CONTACT_DEPTH_PRESETS_M: dict[str, float] = {str(k): float(v) for k, v in _CS["presets_m"].items()}
+    FINGERTIP_BELOW_PAD_M: float = float(_CS.get("fingertip_protrusion_beyond_pad_m", -CONTACT_DEPTH_PRESETS_M.get("fingertip", 0.0)))
+    MIN_CONTACT_DEPTH_M: float = float(_CS.get("min_depth_m", min(CONTACT_DEPTH_PRESETS_M.values())))
+    MAX_CONTACT_DEPTH_M: float = float(_CS.get("max_depth_m", max(0.0625, max(CONTACT_DEPTH_PRESETS_M.values()))))
+else:
+    CONTACT_DEPTH_PRESETS_M = {"pad_center": 0.0}
+    FINGERTIP_BELOW_PAD_M = 0.0
+    MIN_CONTACT_DEPTH_M = -0.010
+    MAX_CONTACT_DEPTH_M = 0.070
+
+PAD_DEPTH_M: float = max(0.015, 2.0 * FINGERTIP_BELOW_PAD_M) if FINGERTIP_BELOW_PAD_M > 0.0 else 0.015
 FINGER_WIDTH_M: float = 0.018
 FINGER_THICKNESS_M: float = 0.008
 FINGER_LENGTH_M: float = 0.070
 PALM_LENGTH_M: float = 0.065
 PALM_WIDTH_M: float = 0.096
 PALM_THICKNESS_M: float = 0.056
-MAX_OPENING_M: float = 0.088
-CONTACT_DEPTH_PRESETS_M: dict[str, float] = {
-    "pad_center": 0.0,
-    "finger_middle": 0.0275,
-    "fingertip": -0.0075,
-}
+MAX_OPENING_M: float = float(_PRIMARY_CHAIN.get("full_open_aperture_m") or 0.088)
+
+
+def chain_contract(arm: str | None = None) -> dict[str, Any]:
+    """Return frozen chain contract dict for ``arm`` (default: primary arm)."""
+    if arm is None:
+        return _PRIMARY_CHAIN
+    if arm not in CHAIN_CONTRACTS:
+        raise ValueError(f"invalid_arm:{arm!r}; expected one of {ARM_IDS}")
+    return CHAIN_CONTRACTS[arm]
+
+
+def angles_deg_to_quat_wxyz(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> np.ndarray:
+    """Convert extrinsic world ``[pitch_deg, roll_deg, yaw_deg]`` relative to ``top_down_rot_world_tcp`` into ``(w, x, y, z)``."""
+    ref_rot = _PRIMARY_REF_ROT
+    if arm is not None and arm in CHAIN_CONTRACTS:
+        ch = CHAIN_CONTRACTS[arm]
+        ref_rot = Rotation.from_matrix(
+            _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"]))  # type: ignore[arg-type]
+        )
+    euler_rot = Rotation.from_euler("xyz", [float(pitch_deg), float(roll_deg), float(yaw_deg)], degrees=True)
+    return _canonicalize_quat_wxyz((euler_rot * ref_rot).as_quat(scalar_first=True))
+
+
+def angles_deg_to_quat_xyzw(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> list[float]:
+    """Convert extrinsic ``[pitch_deg, roll_deg, yaw_deg]`` into canonical ``[x, y, z, w]``."""
+    q_wxyz = angles_deg_to_quat_wxyz(pitch_deg, roll_deg, yaw_deg, arm=arm)
+    return [float(q_wxyz[1]), float(q_wxyz[2]), float(q_wxyz[3]), float(q_wxyz[0])]
+
+
+def quat_wxyz_to_angles_deg(quat_wxyz: Any, *, arm: str | None = None) -> tuple[float, float, float]:
+    """Recover extrinsic ``(pitch_deg, roll_deg, yaw_deg)`` relative to ``top_down_rot_world_tcp``."""
+    q = _canonicalize_quat_wxyz(quat_wxyz)
+    ref_inv = _PRIMARY_REF_INV
+    if arm is not None and arm in CHAIN_CONTRACTS:
+        ch = CHAIN_CONTRACTS[arm]
+        ref_inv = Rotation.from_matrix(
+            _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"])).T  # type: ignore[arg-type]
+        )
+    mat = (Rotation.from_quat(q, scalar_first=True) * ref_inv).as_matrix()
+    cos_roll = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
+    roll = math.atan2(float(-mat[2, 0]), cos_roll)
+    if cos_roll > _GIMBAL_EPS:
+        pitch = math.atan2(float(mat[2, 1]), float(mat[2, 2]))
+        yaw = math.atan2(float(mat[1, 0]), float(mat[0, 0]))
+    else:
+        yaw = 0.0
+        sign = 1.0 if mat[2, 0] < 0.0 else -1.0
+        pitch = math.atan2(sign * float(mat[0, 1]), float(mat[1, 1]))
+    return (math.degrees(pitch) + 0.0, math.degrees(roll) + 0.0, math.degrees(yaw) + 0.0)
+
+
+def quat_xyzw_to_angles_deg(quat_xyzw: Any, *, arm: str | None = None) -> tuple[float, float, float]:
+    """Convert ``[x, y, z, w]`` unit quaternion into ``(pitch_deg, roll_deg, yaw_deg)``."""
+    return quat_wxyz_to_angles_deg(quat_xyzw_to_wxyz(quat_xyzw), arm=arm)
+
+
+def angles_deg_to_matrices_batch(angles_deg: np.ndarray, *, arm: str | None = None) -> np.ndarray:
+    """Convert shape ``(N, 3)`` ``[pitch_deg, roll_deg, yaw_deg]`` into ``(N, 3, 3)`` ``R_world_tcp`` matrices."""
+    ang = np.asarray(angles_deg, dtype=np.float64).reshape(-1, 3)
+    if ang.shape[0] == 0:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    ref_rot = _PRIMARY_REF_ROT
+    if arm is not None and arm in CHAIN_CONTRACTS:
+        ch = CHAIN_CONTRACTS[arm]
+        ref_rot = Rotation.from_matrix(
+            _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"]))  # type: ignore[arg-type]
+        )
+    return (Rotation.from_euler("xyz", ang, degrees=True) * ref_rot).as_matrix()
+
+
+def tcp_position_from_contact_point(
+    p_contact_world: Any,
+    quat_wxyz: Any,
+    *,
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+    arm: str | None = None,
+) -> np.ndarray:
+    """Compute ``p_tcp = p_contact - R_world_tcp @ ((grasp_point_offset_m - d_contact) * a_local)``."""
+    ch = chain_contract(arm)
+    a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
+    g_off = float(ch.get("grasp_point_offset_m") or 0.0)
+    cs = ch.get("contact_sections")
+    presets = cs.get("presets_m", {}) if isinstance(cs, dict) else CONTACT_DEPTH_PRESETS_M
+    d_val = float(contact_depth_m) if contact_depth_m is not None else float(presets.get(contact_region, 0.0))
+    rot = quat_wxyz_to_matrix(_canonicalize_quat_wxyz(quat_wxyz))
+    p_c = np.asarray(p_contact_world, dtype=np.float64).reshape(3)
+    return p_c - rot @ ((g_off - d_val) * a_loc)
+
+
+def contact_point_from_tcp_pose(
+    p_tcp_world: Any,
+    quat_wxyz: Any,
+    *,
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+    arm: str | None = None,
+) -> np.ndarray:
+    """Recover ``p_contact = p_tcp + R_world_tcp @ ((grasp_point_offset_m - d_contact) * a_local)``."""
+    ch = chain_contract(arm)
+    a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
+    g_off = float(ch.get("grasp_point_offset_m") or 0.0)
+    cs = ch.get("contact_sections")
+    presets = cs.get("presets_m", {}) if isinstance(cs, dict) else CONTACT_DEPTH_PRESETS_M
+    d_val = float(contact_depth_m) if contact_depth_m is not None else float(presets.get(contact_region, 0.0))
+    rot = quat_wxyz_to_matrix(_canonicalize_quat_wxyz(quat_wxyz))
+    p_t = np.asarray(p_tcp_world, dtype=np.float64).reshape(3)
+    return p_t + rot @ ((g_off - d_val) * a_loc)
+
+
+def so3_geodesic_error_deg(first_quat_or_rot: Any, second_quat_or_rot: Any) -> float:
+    """Exact geodesic SO(3) angular distance in degrees ``[0, 180]``."""
+    a = np.asarray(first_quat_or_rot, dtype=np.float64)
+    b = np.asarray(second_quat_or_rot, dtype=np.float64)
+    q1 = matrix_to_quat_wxyz(a) if a.shape == (3, 3) else _canonicalize_quat_wxyz(a)
+    q2 = matrix_to_quat_wxyz(b) if b.shape == (3, 3) else _canonicalize_quat_wxyz(b)
+    q2_conj = np.array([q2[0], -q2[1], -q2[2], -q2[3]], dtype=np.float64)
+    q_rel = quat_multiply(q1, q2_conj)
+    sin_half = float(np.linalg.norm(q_rel[1:]))
+    cos_half = abs(float(q_rel[0]))
+    return math.degrees(2.0 * math.atan2(sin_half, cos_half))
 
 
 def flange_pose_to_grasp_pose(
-    position_m,
-    quaternion_xyzw,
+    position_m: Any,
+    quaternion_xyzw: Any,
     contact_region: str = "pad_center",
     contact_depth_m: float | None = None,
-    grasp_point_offset_m: float = GRASP_POINT_OFFSET_M,
-    fingertip_below_pad_m: float = FINGERTIP_BELOW_PAD_M,
+    grasp_point_offset_m: float | None = None,
+    fingertip_below_pad_m: float | None = None,
     *,
-    profile=None,
-) -> dict:
-    """将末端法兰位姿 `(position_m, quaternion_xyzw)` 转换为指垫目标位姿 `(grasp_position_m, angles_deg)`。
-
-    参数:
-        position_m: 法兰中心三维坐标 `[x, y, z]`，单位 `m`。
-        quaternion_xyzw: 法兰单位四元数 `[qx, qy, qz, qw]`。
-        contact_region: 接触截面名称（`'pad_center'` | `'fingertip'` | `'finger_middle'`），默认 `'pad_center'`。
-        contact_depth_m: 可选显式轴向接触深度偏移，单位 `m`；提供时覆盖 `contact_region`。
-        grasp_point_offset_m: 法兰沿接近轴到 `pad_center` 的基准距离，单位 `m`，默认 `0.1501`。
-        fingertip_below_pad_m: 指尖相对 `pad_center` 沿接近轴向前的突出距离，单位 `m`，默认 `0.0075`。
-
-    返回:
-        字典 `{'grasp_position_m': [x, y, z], 'angles_deg': [pitch_deg, roll_deg, yaw_deg]}`（单位 `m` / `deg`）。
-    """
+    profile: Any = None,
+    arm: str | None = None,
+) -> dict[str, list[float]]:
+    """Convert TCP/flange ``(position_m, quaternion_xyzw)`` into ``(grasp_position_m, angles_deg)``."""
     flange_pos = np.asarray(position_m, dtype=np.float64).reshape(3)
     qx, qy, qz, qw = (float(v) for v in np.asarray(quaternion_xyzw, dtype=np.float64).reshape(4))
-    quat_wxyz = np.array([qw, qx, qy, qz], dtype=np.float64)
-    presets = CONTACT_DEPTH_PRESETS_M
-    if profile is not None and getattr(profile, "robot_model_id", "arx-x5") == "libero-franka-panda":
-        from ...robot.embodiments.libero_franka_panda import grasp_contact as panda_contact, pose_convention as panda_pose
+    quat_wxyz = _canonicalize_quat_wxyz([qw, qx, qy, qz])
 
-        p_deg, r_deg, y_deg = panda_pose.quat_to_angles(quat_wxyz)
-        u_app = panda_pose.tool_axis(quat_wxyz)
-        presets = panda_contact.CONTACT_DEPTH_PRESETS_M
+    if profile is not None and __package__:
+        from ._embodiment_adapter import tool_basis_from_profile_or_spec
+
+        tb = tool_basis_from_profile_or_spec(profile, arm=arm)
+        p_deg, r_deg, y_deg = tb.quat_wxyz_to_angles_deg(quat_wxyz)
+        a_loc = np.asarray(tb.approach_axis_local, dtype=np.float64)
+        eff_off = float(tb.grasp_point_offset_m) if grasp_point_offset_m is None else float(grasp_point_offset_m)
+        grip = getattr(profile, "gripper", None)
+        presets = dict(getattr(grip, "contact_sections", None) or CONTACT_DEPTH_PRESETS_M)
+        eff_ft = float(getattr(grip, "fingertip_beyond_reference_m", FINGERTIP_BELOW_PAD_M)) if fingertip_below_pad_m is None else float(fingertip_below_pad_m)
     else:
-        p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(quat_wxyz)
-        u_app = quat_wxyz_to_matrix(quat_wxyz)[:, 0]
+        ch = chain_contract(arm)
+        p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(quat_wxyz, arm=arm)
+        a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
+        eff_off = float(ch.get("grasp_point_offset_m") or 0.0) if grasp_point_offset_m is None else float(grasp_point_offset_m)
+        cs = ch.get("contact_sections")
+        presets = cs.get("presets_m", {}) if isinstance(cs, dict) else CONTACT_DEPTH_PRESETS_M
+        eff_ft = FINGERTIP_BELOW_PAD_M if fingertip_below_pad_m is None else float(fingertip_below_pad_m)
+
+    u_app = quat_wxyz_to_matrix(quat_wxyz) @ a_loc
     if contact_depth_m is not None:
         depth = float(contact_depth_m)
     elif contact_region == "fingertip":
-        depth = -float(fingertip_below_pad_m)
+        depth = -eff_ft
     else:
         depth = float(presets.get(contact_region, 0.0))
-    grasp_pos = flange_pos + (float(grasp_point_offset_m) - depth) * u_app
+    grasp_pos = flange_pos + (eff_off - depth) * u_app
     return dict(
         grasp_position_m=[float(grasp_pos[0]), float(grasp_pos[1]), float(grasp_pos[2])],
         angles_deg=[float(p_deg), float(r_deg), float(y_deg)],
@@ -200,42 +427,42 @@ def flange_pose_to_grasp_pose(
 
 
 def gripper_frame(
-    position_m,
-    angles_deg,
+    position_m: Any,
+    angles_deg: Any,
     contact_region: str = "pad_center",
     contact_depth_m: float | None = None,
-    grasp_point_offset_m: float = GRASP_POINT_OFFSET_M,
-    fingertip_below_pad_m: float = FINGERTIP_BELOW_PAD_M,
-) -> dict:
-    """根据请求抓取位姿计算夹爪在世界系下的正交标架与关键几何参考点。
-
-    参数:
-        position_m: 长度为 3 的目标位置 [x, y, z]，单位 m (env_origin)。
-        angles_deg: 长度为 3 的姿态角 [pitch_deg, roll_deg, yaw_deg]，单位 deg。
-        contact_region: 接触截面名称 ('pad_center' | 'fingertip' | 'finger_middle')，默认 'pad_center'。
-        contact_depth_m: 可选自定义接触深度偏移，单位 m；若提供则覆盖 contact_region。
-        grasp_point_offset_m: 法兰沿接近轴到 pad_center 的基准距离，单位 m，默认 0.1501。
-        fingertip_below_pad_m: 指尖相对 pad_center 沿接近轴向前的突出距离，单位 m，默认 0.0075。
-
-    返回:
-        包含 pad_center_m, fingertip_center_m, flange_position_m, approach_dir, closing_dir, tangent_dir, axes 的字典。
-    """
+    grasp_point_offset_m: float | None = None,
+    fingertip_below_pad_m: float | None = None,
+    *,
+    arm: str | None = None,
+) -> dict[str, Any]:
+    """Compute world-frame orthogonal gripper triad and key contact/TCP reference coordinates."""
+    ch = chain_contract(arm)
     pos = np.asarray(position_m, dtype=np.float64).reshape(3)
     ang = np.asarray(angles_deg, dtype=np.float64).reshape(3)
-    quat = angles_deg_to_quat_wxyz(ang[0], ang[1], ang[2])
+    quat = angles_deg_to_quat_wxyz(float(ang[0]), float(ang[1]), float(ang[2]), arm=arm)
     R = quat_wxyz_to_matrix(quat)
-    approach_dir = R[:, 0].copy()
-    closing_dir = -R[:, 1].copy()
-    tangent_dir = R[:, 2].copy()
+    a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
+    c_loc = np.asarray(ch["closing_axis_local"], dtype=np.float64)
+    l_loc = np.asarray(ch["lateral_axis_local"], dtype=np.float64)
+    approach_dir = R @ a_loc
+    closing_dir = -(R @ c_loc)
+    tangent_dir = R @ l_loc
+
+    eff_off = float(ch.get("grasp_point_offset_m") or 0.0) if grasp_point_offset_m is None else float(grasp_point_offset_m)
+    cs = ch.get("contact_sections")
+    presets = cs.get("presets_m", {}) if isinstance(cs, dict) else CONTACT_DEPTH_PRESETS_M
+    eff_ft = FINGERTIP_BELOW_PAD_M if fingertip_below_pad_m is None else float(fingertip_below_pad_m)
+
     if contact_depth_m is not None:
         depth = float(contact_depth_m)
     elif contact_region == "fingertip":
-        depth = -float(fingertip_below_pad_m)
+        depth = -eff_ft
     else:
-        depth = float(CONTACT_DEPTH_PRESETS_M.get(contact_region, 0.0))
+        depth = float(presets.get(contact_region, 0.0))
     pad_center = pos + depth * approach_dir
-    fingertip_center = pad_center + float(fingertip_below_pad_m) * approach_dir
-    flange_pos = pad_center - float(grasp_point_offset_m) * approach_dir
+    fingertip_center = pad_center + eff_ft * approach_dir
+    flange_pos = pad_center - eff_off * approach_dir
     axes = np.column_stack([approach_dir, closing_dir, tangent_dir])
     return dict(
         pad_center_m=pad_center,

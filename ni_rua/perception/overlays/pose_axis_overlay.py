@@ -1,19 +1,18 @@
 """3D 夹爪抓取参考点、前向逼近轴与开合方向横杠的投影叠加辅助模块。
 
-The gripper geometry comes from the run's ``EmbodimentProfile`` (``profile``; None = ``ARX_X5_PROFILE``), through
-``grasp_frame``, for both gripper references the profile vocabulary defines:
+The gripper geometry comes from ``ToolFrameBasis`` or the run's ``EmbodimentProfile`` (``profile``; None = default
+profile), through ``grasp_frame``, for both gripper references the profile vocabulary defines:
 
-* ``tcp_offset`` (ARX-X5): the grasp centre lies ``grasp_reference_offset_m`` (0.1501 m, distal pad centre) minus
-  the ``finger_middle`` contact depth (0.0275 m) along the TCP approach axis (link6 +X), i.e. 0.1226 m; the pad
-  centre at 0.1501 m; the fingertip ``fingertip_beyond_reference_m`` (0.0075 m) beyond the pad, 0.1576 m. The
-  jaw crossbar spans ``JAW_CROSSBAR_HALF_M`` (0.036 m) each way along the jaw opening axis (link6 +Y).
-* ``jaw_fingertip_midpoint`` (SO-101): the CAD inner fixed and moving fingertips at the sample's jaw angle (rad,
-  ``so101_gripper_geometry.fingertip_reference``); the grasp centre is their midpoint, the crossbar joins the two
-  tips, the approach axis is the TCP approach axis (gripper_frame_link +Z).
+* ``tcp_offset``: the grasp centre lies ``grasp_reference_offset_m`` minus the ``finger_middle`` contact depth along
+  the TCP approach axis; the pad centre lies at ``grasp_reference_offset_m``; the fingertip lies
+  ``fingertip_beyond_reference_m`` beyond the pad. The jaw crossbar spans ``JAW_CROSSBAR_HALF_M`` (0.036 m) each way
+  along the local jaw closing axis (``tool_basis.closing_axis_local`` / ``gripper.jaw_opening_axis_local``).
+* ``jaw_fingertip_midpoint``: the CAD inner fixed and moving fingertips at the sample's jaw angle (rad); the grasp
+  centre is their midpoint, the crossbar joins the two tips, and the approach axis is the TCP approach axis.
 
 Offsets along the approach axis are rounded to 1 um (display geometry). TCP poses are read from the stored
-``<tcp_link>_pose`` (``position_m`` m, ``rotation_matrix``; X5 ``link6_pose``). All points are in the trajectory
-frame (m); nothing here is a measured object contact.
+``<tcp_link>_pose`` (``position_m`` m, ``rotation_matrix``). All points are in the trajectory frame (m); nothing here
+is a measured object contact.
 """
 import cv2
 import numpy as np
@@ -99,7 +98,9 @@ def grasp_frame(profile, origin, rotation, jaw_rad=None):
     if gripper.grasp_reference == "jaw_fingertip_midpoint":
         if jaw_rad is None:
             return None
-        from ...robot.model.so101_gripper_geometry import fingertip_reference
+        import importlib
+        slug = profile.robot_model_id.replace("-", "_")
+        fingertip_reference = importlib.import_module(f"ni_rua.robot.model.{slug}_gripper_geometry").fingertip_reference
         tips = fingertip_reference(jaw_rad)
         fixed = origin + rotation @ np.asarray(tips["fixed_tip_m"], dtype=float)
         moving = origin + rotation @ np.asarray(tips["moving_tip_m"], dtype=float)
@@ -242,11 +243,27 @@ def draw_pose_axis_frame(output, camera, arm, arm_data, arm_color, width, height
                 approach_axis_world=axis_x.round(4).tolist(), jaw_closing_axis_world=jaw_axis)
 
 
-def draw_contact_jaw_crossbar(output, camera, selected_pos, rotation_matrix, width, height):
-    """在接触点叠加图上补充绘制 ±Y 夹爪开合平面横杠，辅助判断旋转对齐。"""
-    axis_y = rotation_matrix[:, 1]
-    jaw_pos = (selected_pos + JAW_CROSSBAR_HALF_M * axis_y).tolist()
-    jaw_neg = (selected_pos - JAW_CROSSBAR_HALF_M * axis_y).tolist()
+def draw_contact_jaw_crossbar(
+    output,
+    camera,
+    selected_pos,
+    rotation_matrix,
+    width,
+    height,
+    *,
+    tool_basis=None,
+    profile=None,
+):
+    """在接触点叠加图上沿 `tool_basis.closing_axis_local` 绘制夹爪开合平面横杠，辅助判断旋转对齐。"""
+    if tool_basis is not None and hasattr(tool_basis, "closing_axis_local"):
+        closing_local = tool_basis.closing_axis_local
+    elif profile is not None and getattr(profile, "gripper", None) is not None:
+        closing_local = profile.gripper.jaw_opening_axis_local
+    else:
+        closing_local = (0.0, 1.0, 0.0)
+    axis_close = tcp_axis(np.asarray(rotation_matrix, dtype=float), closing_local)
+    jaw_pos = (selected_pos + JAW_CROSSBAR_HALF_M * axis_close).tolist()
+    jaw_neg = (selected_pos - JAW_CROSSBAR_HALF_M * axis_close).tolist()
     pixels, depths, in_img = project(camera, [jaw_neg, jaw_pos])
     if (
         len(depths) == 2
@@ -260,7 +277,7 @@ def draw_contact_jaw_crossbar(output, camera, selected_pos, rotation_matrix, wid
         b = tuple(np.rint(pixels[1]).astype(int))
         if not (a[0] < 55 and a[1] < 55) and not (b[0] < 55 and b[1] < 55):
             cv2.line(output, a, b, (90, 210, 70), 2, cv2.LINE_AA)
-    return axis_y.tolist()
+    return axis_close.tolist()
 
 
 def draw_object_long_axis_overlay(output, camera, targets_3d, width, height):

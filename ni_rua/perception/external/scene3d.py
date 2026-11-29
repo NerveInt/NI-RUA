@@ -130,8 +130,53 @@ def ik_prefilter_staged(profile=None) -> bool:
     return supports_6r_ik and kin_facts is not None
 
 
+def stage_sandbox_contract(workspace, *, profile=None) -> tuple[str, dict]:
+    """Write ``<workspace>/_embodiment_contract.json`` (mode ``0o444``) and return ``(contract_sha256, contract_dict)``."""
+    import os
+    from pathlib import Path
+    from ._embodiment_adapter import (
+        SANDBOX_CONTRACT_FILENAME,
+        build_sandbox_contract_dict,
+        load_sandbox_contract_dict,
+        serialize_canonical_json,
+    )
+
+    ws = Path(workspace)
+    contract_path = ws / SANDBOX_CONTRACT_FILENAME
+    contract_dict = build_sandbox_contract_dict(profile)
+    json_text = serialize_canonical_json(contract_dict)
+    if contract_path.exists():
+        try:
+            os.chmod(contract_path, 0o644)
+        except OSError:
+            pass
+        contract_path.unlink()
+    contract_path.write_text(json_text, encoding="utf-8")
+    os.chmod(contract_path, 0o444)
+    verified = load_sandbox_contract_dict(contract_path)
+    return str(verified["contract_sha256"]), verified
+
+
+def verify_sandbox_contract_integrity(workspace, expected_sha256: str) -> dict:
+    """Verify ``<workspace>/_embodiment_contract.json`` exists, passes self-hash check, and matches ``expected_sha256``."""
+    from pathlib import Path
+    from ._embodiment_adapter import SANDBOX_CONTRACT_FILENAME, load_sandbox_contract_dict
+
+    contract_path = Path(workspace) / SANDBOX_CONTRACT_FILENAME
+    if not contract_path.is_file():
+        raise ValueError(f"missing_sandbox_embodiment_contract:{contract_path}")
+    verified = load_sandbox_contract_dict(contract_path)
+    actual = str(verified.get("contract_sha256") or "")
+    if actual != str(expected_sha256):
+        raise ValueError(
+            f"sandbox_embodiment_contract_tampered: expected={expected_sha256} actual={actual}"
+        )
+    return verified
+
+
 def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
-    """Copy requested perception helper modules (plus ``scene3d_helpers`` and profile-matched kinematics companions) into ``workspace``."""
+    """Copy requested perception helper modules, stage ``_embodiment_contract.json`` (``0o444``), and kinematics companions."""
+    import os
     from pathlib import Path
     import shutil
 
@@ -140,13 +185,22 @@ def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
     ni_rua_root = Path(__file__).resolve().parents[2]
     core_pose_math = ni_rua_root / "core" / "pose_math.py"
     eff_profile, supports_6r_ik, kin_facts = _ik_staging(profile)
-    kin_json_name = "_x5_kinematics.json" if eff_profile.robot_model_id == "arx-x5" else "_kinematics.json"
+    default_prof = embodiment_of(None)
+    is_default_emb = getattr(eff_profile, "robot_model_id", None) == getattr(default_prof, "robot_model_id", None)
+    kin_json_name = "_x5_kinematics.json" if is_default_emb else "_kinematics.json"
     has_packaged_kinematics = kin_facts is not None
     copied_scene3d = False
     for module in modules:
-        shutil.copyfile(ext_dir / module, workspace / module)
+        dest_mod = workspace / module
+        if dest_mod.exists():
+            try:
+                os.chmod(dest_mod, 0o644)
+            except OSError:
+                pass
+        shutil.copyfile(ext_dir / module, dest_mod)
         if module == WORKSPACE_MODULE:
             copied_scene3d = True
+            stage_sandbox_contract(workspace, profile=profile)
             for extra_mod in WORKSPACE_COMPANION_MODULES:
                 if (
                     extra_mod == "ik_prefilter.py"
@@ -177,6 +231,10 @@ def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
                         if "default_mounts" in kin_facts:
                             payload["default_mounts"] = kin_facts["default_mounts"]
                         (workspace / kin_json_name).write_text(json.dumps(payload), encoding="utf-8")
+                        if kin_json_name != "_kinematics.json":
+                            (workspace / "_kinematics.json").write_text(json.dumps(payload), encoding="utf-8")
+    if not copied_scene3d and any(m in ("pose_math.py", "field_ops.py", "ik_prefilter.py") for m in modules):
+        stage_sandbox_contract(workspace, profile=profile)
     return copied_scene3d
 
 
@@ -418,8 +476,9 @@ def _resolve_observation_id(runtime, observation_id=None, q=None):
 def _resolve_arm_grasp_center(runtime, arm, observation_id=None, q=None):
     """Grasp centre (m, observation frame) of ``arm`` for in_hand_axis(arm=...): the observation's measured
     ``grasp_pose.position_m`` when present, else the profile's grasp reference of the measured TCP pose
-    (``geometry.grasp_reference``: X5 pad centre 0.1501 m along link6 +x; SO-101 CAD inner-fingertip midpoint at the
-    measured jaw angle). Never substitutes a different observation's state or a non-finite/offset flange pose."""
+    (``geometry.grasp_reference``: pad centre at ``grasp_reference_offset_m`` along ``approach_axis_local``, or CAD
+    inner-fingertip midpoint at the measured jaw angle). Never substitutes a different observation's state or a
+    non-finite/offset flange pose."""
     from ...robot.model.geometry import grasp_reference
     profile = embodiment_of(runtime)
     explicit_obs_id = (q.get("observation_id") if isinstance(q, dict) and q.get("observation_id") else None) or observation_id

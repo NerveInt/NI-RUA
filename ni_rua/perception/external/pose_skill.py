@@ -223,15 +223,29 @@ def row_from_table(table, object_id):
     return None
 
 
-def grasp_facts(row, *, measured_yaw=None, support_z=None, object_id=None, grasp_point=None, reason=None, profile=None):
+def grasp_facts(
+    row,
+    *,
+    measured_yaw=None,
+    support_z=None,
+    object_id=None,
+    grasp_point=None,
+    reason=None,
+    profile=None,
+    tool_basis=None,
+):
     """Geometry facts for a grasp of one table row; the grasp point stays the caller's choice. Pure function.
 
-    ``profile``: the run's EmbodimentProfile (None = the default ARX-X5 robot): the opening check uses
+    ``profile``: the run's EmbodimentProfile (None = default robot): the opening check uses
     ``gripper.full_open_aperture_m`` (m; ``tight`` within object_table.OPENING_TIGHT_MARGIN_M), the raised pad
     reference keeps the fingertips (``gripper.fingertip_beyond_reference_m`` beyond the pad centre)
-    ``SUPPORT_CLEARANCE_M`` above the support."""
+    ``SUPPORT_CLEARANCE_M`` above the support. Optional ``tool_basis`` (``ToolFrameBasis``) supplies exact
+    3D candidate TCP quaternion/position when requested."""
     from .object_table import OPENING_TIGHT_MARGIN_M
+    from ._embodiment_adapter import tool_basis_from_profile_or_spec
+
     profile = profile if profile is not None else embodiment_of(None)
+    basis = tool_basis if tool_basis is not None else tool_basis_from_profile_or_spec(profile)
     max_opening = profile.gripper.full_open_aperture_m
     fingertip_m = profile.gripper.fingertip_beyond_reference_m
     opening_mm = _mm(max_opening)
@@ -278,8 +292,13 @@ def grasp_facts(row, *, measured_yaw=None, support_z=None, object_id=None, grasp
     facts = dict(centre_m=[round(v, 4) for v in centre], top_z=round(float(top), 4) if _num(top) else None,
                  bottom_z=round(float(bottom), 4) if _num(bottom) else None, length=length, width=width,
                  yaw_deg=yaw, tilt_deg=tilt if _num(tilt) else None, quality=quality)
-    jaws = dict(angles_deg=[0.0, 0.0, chosen], equivalent_yaw_deg=other, closure_yaw_candidates_deg=candidates,
-                closing_to_long_axis_deg=round(axis_difference(chosen, yaw), 1))
+    jaws = dict(
+        angles_deg=[0.0, 0.0, chosen],
+        equivalent_yaw_deg=other,
+        closure_yaw_candidates_deg=candidates,
+        closing_to_long_axis_deg=round(axis_difference(chosen, yaw), 1),
+        tcp_quaternion_wxyz=[round(float(v), 6) for v in basis.angles_deg_to_quat_wxyz(0.0, 0.0, chosen)],
+    )
     point = None
     if grasp_point is not None:
         gx, gy = float(grasp_point[0]), float(grasp_point[1])
@@ -333,19 +352,22 @@ def _latest_observation_id(runtime):
     return latest.get("observation_id") if isinstance(latest, dict) else None
 
 
-def measured_yaw(runtime, arm):
-    """angles_deg yaw of the arm's measured link6 pose in the latest observation; None when unavailable (an arm the
-    embodiment does not have, or an embodiment without the grasp-angle convention)."""
+def measured_yaw(runtime, arm, *, tool_basis=None):
+    """angles_deg yaw of the arm's measured TCP pose in the latest observation using ``ToolFrameBasis``; None when
+    unavailable (an arm the embodiment does not have, or an embodiment without the grasp-angle convention)."""
+    from ._embodiment_adapter import tool_basis_from_profile_or_spec
+
     profile = embodiment_of(runtime)
     if arm not in profile.arms or "grasp_angles" not in profile.pose_inputs:
         return None
     try:
-        from ...robot.model import roboprobe_pose
+        basis = tool_basis if tool_basis is not None else tool_basis_from_profile_or_spec(runtime, arm=arm)
         latest = runtime.latest
         _, data = runtime.store.resolve_artifact(latest["robot_state_ref"], allowed_scopes=("actor",))
         pose = json.loads(data)["arms"][arm]["ee_pose"]
         x, y, z, w = pose["quaternion_xyzw"]
-        return round(roboprobe_pose.pose_to_values([*pose["position_m"], w, x, y, z])["yaw_deg"], 1)
+        _, _, yaw_deg = basis.quat_wxyz_to_angles_deg((float(w), float(x), float(y), float(z)))
+        return round(float(yaw_deg), 1)
     except Exception:
         return None
 

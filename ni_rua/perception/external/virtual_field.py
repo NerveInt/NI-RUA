@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 if __package__:
+    from ._embodiment_adapter import measure_gripper_aperture_m
     from .pose_math import (
         MAX_OPENING_M,
         angles_deg_to_quat_wxyz,
@@ -34,6 +35,7 @@ if __package__:
         simulate_stage_clearances,
     )
 else:
+    measure_gripper_aperture_m = None  # type: ignore[assignment]
     from pose_math import (  # type: ignore[no-redef]
         MAX_OPENING_M,
         angles_deg_to_quat_wxyz,
@@ -167,9 +169,18 @@ class VirtualSpatialField:
                 else:
                     self.arm_jaw_goals[arm] = None
 
+                measured_ap = (
+                    measure_gripper_aperture_m(arm_data, source=self.profile, arm=arm)
+                    if measure_gripper_aperture_m is not None
+                    else None
+                )
                 pos_m = grip.get("position_m")
-                if isinstance(pos_m, (list, tuple, np.ndarray)) and len(pos_m) >= 2 and _num(pos_m[0]) and _num(pos_m[1]):
-                    self.arm_apertures_m[arm] = float(np.clip(float(pos_m[0]) + float(pos_m[1]), 0.0, max_open))
+                if measured_ap is not None and _num(measured_ap):
+                    self.arm_apertures_m[arm] = float(np.clip(measured_ap, 0.0, max_open))
+                elif isinstance(pos_m, (list, tuple, np.ndarray)) and len(pos_m) >= 2 and _num(pos_m[0]) and _num(pos_m[1]):
+                    p0, p1 = float(pos_m[0]), float(pos_m[1])
+                    raw_ap = (p0 - p1) if (p0 > 1e-4 and p1 < -1e-4) else math.fsum((p0, p1))
+                    self.arm_apertures_m[arm] = float(np.clip(raw_ap, 0.0, max_open))
                 elif _num(pos_m):
                     self.arm_apertures_m[arm] = float(np.clip(float(pos_m), 0.0, max_open))
                 elif _num(grip.get("measured_aperture_m")):
@@ -195,7 +206,8 @@ class VirtualSpatialField:
 
         prev_objects = self.objects
         prev_historical = self.historical_unobserved_objects
-        valid_arms = set(self.jaw_geometry.arms) | {"left", "right"}
+        prof_arms = set(getattr(self.profile, "arms", None) or ())
+        valid_arms = set(self.jaw_geometry.arms) | prof_arms | set(self.arm_poses.keys()) | {"left", "right"}
         prev_held = {
             arm: obj
             for obj in prev_objects.values()

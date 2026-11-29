@@ -259,12 +259,14 @@ def _extract_closing_grasp_stages(action, arms=None, *, closed_empty_arms: dict[
     return closing
 
 
-def _match_object_row(table, gx, gy, max_opening_m):
-    """在 object_table 中匹配水平距离最近且可单爪抓取（排除超宽容器/支架及手中已夹持物）的 3D 物体行。
+def _match_object_row(table, gx, gy, max_opening_m, gz=None):
+    """在 object_table 中按 3D 有向包围盒 `(gx, gy, gz)` 距离匹配最近且可单爪抓取的 3D 物体行。
 
     ``max_opening_m`` (m): the gripper's full opening; wider rows do not fit between the jaws."""
     columns = list(table.get("columns") or [])
-    best_row, best_dist = None, math.inf
+    best_row, best_score, best_xy_dist = None, math.inf, math.inf
+    has_gz = isinstance(gz, (int, float)) and not isinstance(gz, bool) and math.isfinite(float(gz))
+    gz_f = float(gz) if has_gz else 0.0
     for raw in table.get("rows") or []:
         if not isinstance(raw, (list, tuple)) or len(raw) < 2:
             continue
@@ -283,13 +285,30 @@ def _match_object_row(table, gx, gy, max_opening_m):
         width = float(row.get("width") or 0.0)
         if width > max_opening_m:
             continue
-        cx, cy = float(centre[0]), float(centre[1])
+        cx, cy, cz = float(centre[0]), float(centre[1]), float(centre[2])
         length = float(row.get("length") or 0.0)
-        dist = math.hypot(gx - cx, gy - cy)
+        xy_dist = math.hypot(gx - cx, gy - cy)
         reach = max(0.5 * length + 0.035, 0.5 * width + 0.035, 0.065)
-        if dist <= reach and dist < best_dist:
-            best_row, best_dist = row, dist
-    return best_row, best_dist
+        if xy_dist > reach:
+            continue
+        yaw_rad = math.radians(float(row.get("yaw_deg") or 0.0))
+        dx, dy = float(gx) - cx, float(gy) - cy
+        along = abs(dx * math.cos(yaw_rad) + dy * math.sin(yaw_rad))
+        across = abs(-dx * math.sin(yaw_rad) + dy * math.cos(yaw_rad))
+        d_xy_obb = math.hypot(max(0.0, along - 0.5 * length), max(0.0, across - 0.5 * width))
+        if has_gz:
+            b_z, t_z = row.get("bottom_z"), row.get("top_z")
+            z_lo = float(b_z) if isinstance(b_z, (int, float)) else cz - 0.04
+            z_hi = float(t_z) if isinstance(t_z, (int, float)) else cz + 0.04
+            d_z = max(0.0, z_lo - gz_f, gz_f - z_hi)
+            if d_z > 0.16:
+                continue
+            score = math.hypot(d_xy_obb, d_z) + 1e-3 * math.hypot(xy_dist, abs(gz_f - cz))
+        else:
+            score = d_xy_obb + 1e-3 * xy_dist if d_xy_obb > 0.0 else xy_dist
+        if score < best_score:
+            best_row, best_score, best_xy_dist = row, score, xy_dist
+    return best_row, best_xy_dist
 
 
 def _get_world_obs(harness, obs_id: str | None):
@@ -375,9 +394,9 @@ def _match_sim_grasp_target(
     import numpy as np
 
     if world_obs is not None and world_obs.has_table:
-        row, _ = world_obs.match_graspable_row(gx, gy, max_opening_m)
+        row, _ = world_obs.match_graspable_row(gx, gy, max_opening_m, gz=gz)
     else:
-        row, _ = _match_object_row(table, gx, gy, max_opening_m)
+        row, _ = _match_object_row(table, gx, gy, max_opening_m, gz=gz)
     if row is not None:
         b_z = row.get("bottom_z")
         t_z = row.get("top_z")
@@ -620,9 +639,9 @@ def audit_batch_jaw_grasp(harness, action, observation_id=None, stage_plans=None
                     "about the TCP. Tighten the orientation tolerance or choose a reachable orientation.")
         audit["centre_check"] = centre_status
         if world_obs is not None and world_obs.has_table:
-            row, xy_dist = world_obs.match_graspable_row(centre[0], centre[1], bounds.max_gap_m)
+            row, xy_dist = world_obs.match_graspable_row(centre[0], centre[1], bounds.max_gap_m, gz=centre[2])
         else:
-            row, xy_dist = (_match_object_row(table, centre[0], centre[1], bounds.max_gap_m) if table is not None
+            row, xy_dist = (_match_object_row(table, centre[0], centre[1], bounds.max_gap_m, gz=centre[2]) if table is not None
                             else (None, None))
         audit["matched_object_id"] = None if row is None else row["id"]
         if row is not None:
@@ -702,7 +721,66 @@ def audit_batch_jaw_grasp(harness, action, observation_id=None, stage_plans=None
     return review, targets_3d
 
 
-def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None):
+def _distal_fingertip_support_clearance(
+    p_contact,
+    angles_deg,
+    *,
+    vf: VirtualSpatialField,
+    fingertip_m: float,
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+    jaw_width_m: float = 0.0,
+    fallback_support_z: float | None = None,
+    support_graph=None,
+) -> tuple[float | None, float, float | None]:
+    """Compute 3D distal fingertip clearance `(min_clearance_m, min_tip_z_m, effective_support_z_m)`.
+
+    Evaluates both distal jaw tips:
+    `p_tip_+- = p_contact + max(0, L_tip + d_contact_toward_palm) * a_world +- (w / 2) * c_world`
+    against `support_graph.local_support_under(p_tip)` when a `SupportSurfaceGraph` is present,
+    falling back to `fallback_support_z` along world `+Z`.
+    """
+    import numpy as np
+    from ...perception.external.pose_math import gripper_frame
+
+    jg = vf.jaw_geometry
+    d_contact = jg.contact_depth(contact_region, contact_depth_m)
+    protrusion = max(0.0, float(fingertip_m) + float(d_contact))
+    frame = gripper_frame(
+        p_contact,
+        angles_deg,
+        contact_region=contact_region,
+        contact_depth_m=d_contact,
+        grasp_point_offset_m=jg.grasp_point_offset_m,
+        fingertip_below_pad_m=jg.fingertip_below_pad_m,
+    )
+    a_world = np.asarray(frame["approach_dir"], dtype=np.float64)
+    c_world = np.asarray(frame["closing_dir"], dtype=np.float64)
+    p_c = np.asarray(p_contact, dtype=np.float64)
+    half_w = 0.5 * max(0.0, float(jaw_width_m))
+    tip_plus = p_c + protrusion * a_world + half_w * c_world
+    tip_minus = p_c + protrusion * a_world - half_w * c_world
+    min_tip_z = float(min(tip_plus[2], tip_minus[2]))
+
+    if support_graph is not None and hasattr(support_graph, "local_support_under"):
+        clearances: list[float] = []
+        eff_zs: list[float] = []
+        for pt in (tip_plus, tip_minus):
+            surf = support_graph.local_support_under((float(pt[0]), float(pt[1]), float(pt[2]) + 0.04))
+            if surf is not None:
+                clearances.append(float(surf.signed_distance_m(pt)))
+                nz = float(surf.normal_world[2])
+                if abs(nz) > 1e-6:
+                    eff_zs.append(float(-(surf.normal_world[0] * pt[0] + surf.normal_world[1] * pt[1] + surf.plane_offset_d) / nz))
+        if clearances:
+            return min(clearances), min_tip_z, (max(eff_zs) if eff_zs else fallback_support_z)
+
+    if fallback_support_z is not None:
+        return min_tip_z - float(fallback_support_z), min_tip_z, float(fallback_support_z)
+    return None, min_tip_z, None
+
+
+def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None, *, support_graph=None):
     """对批次中的闭合抓取阶段与搬运轨迹计算中性客观的 3D 几何参考；无缓存 object_table 时返回 (None, [])。
 
     Runs for an embodiment with the grasp-angle convention (``"grasp_angles" in profile.pose_inputs``); an embodiment
@@ -749,9 +827,9 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None)
         gx, gy, gz = item["position_m"]
         pitch, roll, yaw = item["angles_deg"]
         if world_obs is not None and world_obs.has_table:
-            row, xy_dist = world_obs.match_graspable_row(gx, gy, max_opening_m)
+            row, xy_dist = world_obs.match_graspable_row(gx, gy, max_opening_m, gz=gz)
         else:
-            row, xy_dist = _match_object_row(table, gx, gy, max_opening_m)
+            row, xy_dist = _match_object_row(table, gx, gy, max_opening_m, gz=gz)
         if row is None:
             continue
         oid = row["id"]
@@ -810,12 +888,57 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None)
                 )
             )
 
-        support = float(bottom_z) if isinstance(bottom_z, (int, float)) else (
+        raw_support = float(bottom_z) if isinstance(bottom_z, (int, float)) else (
             float(support_z) if isinstance(support_z, (int, float)) else None
         )
+        eff_support_graph = (
+            support_graph
+            or getattr(world_obs, "support_graph", None)
+            or getattr(harness, "support_graph", None)
+        )
+        if eff_support_graph is None and isinstance(table.get("support_surfaces"), list) and table["support_surfaces"]:
+            try:
+                from ...core.specs.scene_spec import SupportSurface, SupportSurfaceGraph
+
+                surfs = []
+                for idx_s, sd in enumerate(table["support_surfaces"]):
+                    if isinstance(sd, dict) and "normal_world" in sd and "plane_offset_d" in sd:
+                        poly = tuple((float(p[0]), float(p[1])) for p in (sd.get("polygon_xy_world") or ()))
+                        if len(poly) >= 3:
+                            surfs.append(
+                                SupportSurface(
+                                    surface_id=str(sd.get("surface_id") or f"s{idx_s}"),
+                                    frame_id=str(sd.get("frame_id") or profile.frame_id),
+                                    normal_world=tuple(float(v) for v in sd["normal_world"]),  # type: ignore[arg-type]
+                                    plane_offset_d=float(sd["plane_offset_d"]),
+                                    polygon_xy_world=poly,
+                                )
+                            )
+                if surfs:
+                    eff_support_graph = SupportSurfaceGraph(
+                        frame_id=profile.frame_id,
+                        surfaces=tuple(surfs),
+                        primary_surface_id=surfs[0].surface_id,
+                    )
+            except Exception:
+                eff_support_graph = None
+
+        jaw_span = min(max_opening_m, max(width + 0.015, 0.5 * max_opening_m))
+        raw_tip_clr, min_tip_z, eff_support = _distal_fingertip_support_clearance(
+            [gx, gy, gz],
+            [pitch, roll, yaw],
+            vf=vf,
+            fingertip_m=fingertip_m,
+            contact_region=item.get("contact_region", "pad_center"),
+            contact_depth_m=item.get("contact_depth_m"),
+            jaw_width_m=jaw_span,
+            fallback_support_z=raw_support,
+            support_graph=eff_support_graph,
+        )
+        support = eff_support
         pad_z = centre[2]
         height_status = "ok"
-        fingertip_clearance = round((gz - fingertip_m) - support, 4) if support is not None else None
+        fingertip_clearance = round(raw_tip_clr, 4) if raw_tip_clr is not None else None
         if isinstance(top_z, (int, float)) and gz > float(top_z) + 0.012:
             height_status = "warn_above_object_top"
             msg = (
@@ -834,16 +957,17 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None)
                     message=msg,
                 )
             )
-        elif support is not None and (gz - fingertip_m) < support - 0.003:
+        elif raw_tip_clr is not None and raw_tip_clr < -0.003:
             height_status = "warn_fingertip_below_support"
             compliance_note = (
                 ""
                 if item.get("has_vertical_compliance")
                 else "; effective max_upward_dz_m=0.0m, so set stall_guard_preset='contact_stop' to prevent support-contact tracking_error before gripper closure"
             )
+            sup_val = support if support is not None else min_tip_z - raw_tip_clr
             msg = (
-                f"Stage '{item['stage_id']}' fingertip z={gz - fingertip_m:.3f}m reaches below "
-                f"support={support:.3f}m (object centre pad_z={pad_z:.3f}m{compliance_note})."
+                f"Stage '{item['stage_id']}' fingertip z={min_tip_z:.3f}m reaches below "
+                f"support={sup_val:.3f}m (object centre pad_z={pad_z:.3f}m{compliance_note})."
             )
             stage_warnings.append(msg)
             stage_advisories.append(

@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from ...core.contracts import IDENTITY, digest, validate_identity, validate_observation
+from ..external._embodiment_adapter import infer_end_effector_kind_from_gripper
 from .depth_capture import validate_depth_archive
 from ...robot.model.geometry import GeometryTools, project
 from ...robot.model import embodiments
@@ -167,10 +168,22 @@ def _gripper(camera, arm, *, profile=None):
         grip = state.get("gripper", {})
         aperture = None
         if grip.get("position_source_kind") == "measurement":
+            ee_kind = infer_end_effector_kind_from_gripper(grip_spec)
             half_open_bound = max(0.0441, float(grip_spec.full_open_aperture_m) * 0.55)
-            fingers = _vector(grip["position_m"], 2, "finger_position", 0., half_open_bound)
-            zero_gap = APERTURE_ZERO_M if prof.robot_model_id == embodiments.ARX_X5_PROFILE.robot_model_id else float(grip_spec.empty_close_aperture_m or 0.0)
-            aperture = zero_gap + float(fingers.sum())
+            if ee_kind == "parallel_jaw_opposite_sign":
+                f0 = _number(grip["position_m"][0], "finger_position", -1e-4, half_open_bound)
+                f1 = _number(grip["position_m"][1], "finger_position", -half_open_bound, 1e-4)
+                if not isinstance(grip["position_m"], list) or len(grip["position_m"]) != 2:
+                    raise ValueError("invalid_finger_position")
+                aperture = float(f0) - float(f1)
+            else:
+                fingers = _vector(grip["position_m"], 2, "finger_position", 0., half_open_bound)
+                zero_gap = (
+                    APERTURE_ZERO_M
+                    if prof.robot_model_id == embodiments.ARX_X5_PROFILE.robot_model_id
+                    else float(grip_spec.empty_close_aperture_m or 0.0)
+                )
+                aperture = zero_gap + float(fingers.sum())
         return center, rotation, aperture
     except (KeyError, TypeError, ValueError):
         return None

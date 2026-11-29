@@ -13,7 +13,7 @@ in two ways; everything else (service call, table-plane scale of table objects, 
 
 2. Held row. For each arm whose jaws are commanded closed and stopped on something (_holding: goal < 0.5 and
    0.002 m < opening < full opening - 0.004 m), the grasp centre is
-   G = FK link6 + R [0.1501, 0, 0]. The service segments the held object (SAM 3.1 text instances of the phrase
+   G = FK link6 + R [grasp_reference_offset_m, 0, 0]. The service segments the held object (SAM 3.1 text instances of the phrase
    "object", plus the label of the arm's pose_plan grasp row when it has one; the instance containing the projected
    grasp centre, else the nearest within 40 px; robot pixels removed; SAM 3.1 point prompt at the nearest non-robot
    pixel as a fallback) in the requested camera and in the holding arm's wrist camera, and returns per view the
@@ -60,8 +60,8 @@ Everything robot-specific is one ``*Body`` object:
   ``max_gripper_aperture_m`` does not reach this jaw rule). The capsule segments stay in the request beside the mask.
 * ``SO101Body``: the run's profile (``tcp_link`` gripper_frame_link, ``gripper.approach_axis_local`` /
   ``jaw_opening_axis_local``, ``jaw_joint_names``, ``wrist_cameras``, ``gripper.empty_close_aperture_m`` /
-  ``full_open_aperture_m`` / ``preset_margins_m``) and the packaged SO-101 URDF + STL archive
-  (``robot_information_data/so101/geometry_model.zip``, every link's visual meshes). Differences from the X5 text:
+  ``full_open_aperture_m`` / ``preset_margins_m``) and the packaged rotary-jaw URDF + STL archive
+  (``geometry_model.zip``, every link's visual meshes). Differences from the X5 text:
   the mask is sent WITHOUT capsule segments, so the service's pixel rule decides (a mask is robot when >= 50 % of its
   pixels are robot pixels) and an object beside or under the gripper is kept; the silhouette is dilated by
   ``SO101Body.dilate_px`` = 5 px (real-arm FK and hand-eye error; chosen on the archived real observations, see
@@ -195,9 +195,8 @@ def _node_matrix(node):
     return M
 
 
-def load_glb(path):
-    """Triangles of a binary glTF in its own node frames (no axis conversion; as validated in pick_anatomy/cal_grip)."""
-    data = Path(path).read_bytes()
+def glb_mesh(data):
+    """Triangles of binary glTF bytes in its own node frames (no axis conversion)."""
     l0 = struct.unpack_from("<I", data, 12)[0]
     js = json.loads(data[20:20 + l0])
     off = 20 + l0
@@ -237,6 +236,11 @@ def load_glb(path):
     for root in js["scenes"][js.get("scene", 0)]["nodes"]:
         walk(root, np.eye(4))
     return np.vstack(verts), np.vstack(faces)
+
+
+def load_glb(path):
+    """Triangles of a binary glTF in its own node frames (no axis conversion; as validated in pick_anatomy/cal_grip)."""
+    return glb_mesh(Path(path).read_bytes())
 
 
 def decimate(V, F, cell=DECIMATE_M):
@@ -318,12 +322,11 @@ def _rpy_matrix(roll, pitch, yaw):
 
 
 def urdf_archive_meshes(archive_path, urdf_member, cell=DECIMATE_M):
-    """{link: (V, F)} of a zipped URDF: every link's ``<visual>`` STL meshes (scale and origin applied, link frame, m),
+    """{link: (V, F)} of a zipped URDF: every link's ``<visual>`` STL/GLB meshes (scale and origin applied, link frame, m),
     merged per link and decimated to ``cell`` (m); cached per archive. Links without a mesh are left out.
 
-    ``archive_path``: zip holding the URDF ``urdf_member`` and the STL files its ``<mesh filename>`` paths name
-    (relative to the URDF). Example: ``urdf_archive_meshes(so101_dir / "geometry_model.zip",
-    "so101_new_calib_camera.urdf")["moving_jaw_so101_v1_link"]``."""
+    ``archive_path``: zip holding the URDF ``urdf_member`` and the mesh files its ``<mesh filename>`` paths name
+    (relative to the URDF)."""
     import xml.etree.ElementTree as ElementTree
     import zipfile
     key = (str(archive_path), str(urdf_member), float(cell))
@@ -337,7 +340,9 @@ def urdf_archive_meshes(archive_path, urdf_member, cell=DECIMATE_M):
                     mesh = element.find("geometry/mesh")
                     if mesh is None:
                         continue
-                    V, F = stl_mesh(archive.read(mesh.attrib["filename"]))
+                    fname = mesh.attrib["filename"]
+                    raw_bytes = archive.read(fname)
+                    V, F = glb_mesh(raw_bytes) if fname.lower().endswith(".glb") else stl_mesh(raw_bytes)
                     V = V * np.array([float(v) for v in mesh.get("scale", "1 1 1").split()])
                     origin = element.find("origin")
                     if origin is not None:
@@ -440,6 +445,47 @@ def arm_link_poses(tools, identity, observation_id, observation):
             continue
         degraded.pop(arm, None)
         out[arm] = {name: np.asarray(item, dtype=np.float64) for name, item in poses.items()}
+    # Fallback for single-camera observations without wrist camera calibration entry (e.g., overview-only scene)
+    prof = getattr(tools, "profile", None)
+    if prof is not None and any(a not in out for a in getattr(prof, "arms", ())):
+        try:
+            from ...robot.model.kinematics import fk_links
+            if model is None and observation.get("robot_model_ref"):
+                model = tools.store.resolve_json(observation["robot_model_ref"])
+            state_doc = None
+            for frame in observation.get("cameras", []):
+                cid = frame.get("camera_id") if isinstance(frame, dict) else None
+                if cid:
+                    try:
+                        state_doc = tools.camera(identity, observation_id, cid).get("state")
+                        if state_doc:
+                            break
+                    except Exception:
+                        pass
+            if isinstance(model, dict) and isinstance(state_doc, dict):
+                arms_state = state_doc.get("arms") or {}
+                for arm in prof.arms:
+                    if arm in out or not isinstance(arms_state.get(arm), dict):
+                        continue
+                    adata = arms_state[arm]
+                    jnames = adata.get("joint_names") or []
+                    qrad = adata.get("q_rad") or []
+                    if len(jnames) != len(qrad) or not jnames:
+                        continue
+                    jmap = {j["name"]: 0.0 for j in model.get("joints", []) if j.get("type") != "fixed"}
+                    for jn, qv in zip(jnames, qrad):
+                        jmap[str(jn)] = float(qv)
+                    grip = adata.get("gripper") or {}
+                    gpos = grip.get("position_m") or []
+                    jaw_names = list((getattr(prof, "jaw_joint_names", {}) or {}).get(arm) or ())
+                    for jn, pv in zip(jaw_names, gpos):
+                        if _num(pv):
+                            jmap[str(jn)] = float(pv)
+                    poses = fk_links(model, jmap, T_world_base=np.eye(4, dtype=np.float64))
+                    out[arm] = {name: np.asarray(item, dtype=np.float64) for name, item in poses.items()}
+                    degraded.pop(arm, None)
+        except Exception:
+            pass
     return _ArmLinkPoses(out, degraded_arms=degraded)
 
 
@@ -457,21 +503,27 @@ EMPTY_CLOSED_M = 0.002          # m: fingers closed on nothing read at most this
 JAW_CLOSED_GOAL = 0.5           # goal_normalized below this = jaws commanded closed
 
 
-def _holding(arm_state, full_open_m=None):
+def _holding(arm_state, full_open_m=None, *, profile=None, arm=None):
     """The jaws are commanded closed and stopped on something (neither empty nor fully open).
 
-    ``full_open_m`` (m): the sum of both finger positions at the maximum opening (``profile.gripper.
-    full_open_aperture_m``; None = the ARX-X5 profile, 0.088 m)."""
-    full_open = full_open_m if full_open_m is not None else embodiment_of(None).gripper.full_open_aperture_m
+    ``full_open_m`` (m): physical aperture at maximum opening (``profile.gripper.full_open_aperture_m``;
+    None = default embodiment profile)."""
+    from ._embodiment_adapter import measure_gripper_aperture_m
+
+    prof = profile if profile is not None else embodiment_of(None)
+    full_open = full_open_m if full_open_m is not None else prof.gripper.full_open_aperture_m
     gripper = arm_state.get("gripper") if isinstance(arm_state, dict) else None
     if not isinstance(gripper, dict):
         return False
-    positions = gripper.get("position_m")
-    opening = float(sum(positions)) if isinstance(positions, list) and all(map(_num, positions)) else None
+    opening = measure_gripper_aperture_m(arm_state, source=profile, arm=arm)
     goal = gripper.get("goal_normalized")
     if opening is None or not (_num(goal) and goal < JAW_CLOSED_GOAL):
         return False
-    min_opening = max(EMPTY_CLOSED_M, float(goal) * full_open + EMPTY_CLOSED_M)
+    empty_closed = float(prof.gripper.empty_close_aperture_m) if (
+        profile is not None and getattr(prof.gripper, "empty_close_aperture_m", None) is not None
+    ) else EMPTY_CLOSED_M
+    margin = max(EMPTY_CLOSED_M, empty_closed + 0.0005) if profile is not None else EMPTY_CLOSED_M
+    min_opening = max(margin, float(goal) * full_open + margin)
     return bool(min_opening < opening < full_open - OPEN_MARGIN_M)
 
 
@@ -1174,9 +1226,13 @@ class SO101Body:
 
     def meshes(self, runtime):
         from ...robot.model import embodiments
-        native = embodiments.physical_facts("so101")["geometry"]["native_model"]
-        directory = Path(embodiments.__file__).with_name("robot_information_data") / "so101"
-        return urdf_archive_meshes(directory / (native["resource_id"] + ".zip"), native["assembly_member"])
+        from ._embodiment_adapter import load_packaged_native_model_info
+
+        prof = run_embodiment(runtime)
+        info = load_packaged_native_model_info(prof if prof is not None else embodiments.SO101)
+        if info is None:
+            return {}
+        return urdf_archive_meshes(info[0], info[1])
 
     def mask(self, camera, posed):
         width = int(camera["width"])
@@ -1245,7 +1301,7 @@ class SO101Body:
         (``gripper.preset_margins_m``, the margin of the grip guard's ``non_empty`` preset above the empty close;
         EMPTY_CLOSED_M when the profile has none) and is not fully open (< full_open_aperture_m - OPEN_MARGIN_M).
         False when ``opening_excess_m`` is unknown (``undecided`` gives the reason). On the 404 archived real readings
-        with the jaw commanded closed (tests/fixtures/so101_jaw_readings.json, docs/held_perception.md) the excess was
+        with the jaw commanded closed (docs/held_perception.md) the excess was
         -4.3 to 0.0 mm where the jaw closed to its command and +9.2 to +24.9 mm where it stopped on an object."""
         found = self.opening_excess_m(profile, arm, arm_state)
         if found is None or not arm_state["gripper"]["goal_normalized"] < JAW_CLOSED_GOAL:
@@ -1276,20 +1332,81 @@ class SO101Body:
                     third_local=self.third_local(profile).tolist())
 
 
-_BODIES = {"arx-x5": X5Body(), "so101": SO101Body()}
+class ParallelJawUrdfBody:
+    """Contract/profile-driven parallel-jaw URDF body (supports both symmetric and opposite-sign prismatic fingers)."""
+
+    camera_links = ("wrist_camera_mount_link", "wrist_camera_link", "camera_base", "camera")
+    segments_with_mask = False
+    measured_uncertainty = False
+    dilate_px = 3
+
+    def profile(self, runtime):
+        return embodiment_of(runtime)
+
+    def meshes(self, runtime):
+        from ._embodiment_adapter import load_packaged_native_model_info
+
+        prof = self.profile(runtime)
+        info = load_packaged_native_model_info(prof)
+        return urdf_archive_meshes(info[0], info[1]) if info is not None else {}
+
+    def mask(self, camera, posed):
+        return render_mask(camera["K"], camera["T"], int(camera["width"]), int(camera["height"]), posed,
+                           dilate_px=self.dilate_px)
+
+    def holding(self, profile, arm, arm_state):
+        return _holding(arm_state, profile.gripper.full_open_aperture_m, profile=profile, arm=arm)
+
+    def undecided(self, profile, arm, arm_state):
+        return None
+
+    def grasp_local(self, profile, arm, arm_state):
+        grip = profile.end_effectors[arm] if (getattr(profile, "end_effectors", None) and arm in profile.end_effectors) else profile.gripper
+        offset = float(grip.grasp_reference_offset_m or 0.0) if grip.grasp_reference == "tcp_offset" else 0.0
+        return np.asarray(grip.approach_axis_local, dtype=np.float64) * offset
+
+    def third_local(self, profile):
+        approach = np.asarray(profile.gripper.approach_axis_local, float)
+        closing = np.asarray(profile.gripper.jaw_opening_axis_local, float)
+        third = np.cross(approach, closing)
+        return third / max(float(np.linalg.norm(third)), 1e-12)
+
+    def closure_facts(self, profile, arm, arm_state):
+        grasp = self.grasp_local(profile, arm, arm_state)
+        return dict(grasp_local=grasp.tolist(),
+                    approach_local=[float(v) for v in profile.gripper.approach_axis_local],
+                    closing_local=[float(v) for v in profile.gripper.jaw_opening_axis_local],
+                    third_local=self.third_local(profile).tolist())
+
+
+_DEFAULT_TCP_BODY = X5Body()
+_ROTARY_JAW_BODY = SO101Body()
+_PARALLEL_URDF_BODY = ParallelJawUrdfBody()
 
 
 def body_of(profile):
-    """The ``*Body`` of ``profile.robot_model_id`` (ARX-X5, SO-101), or None for a robot without one."""
-    return _BODIES.get(getattr(profile, "robot_model_id", None))
+    """Resolve the held-perception body structurally from ``profile`` (no robot-ID string whitelist)."""
+    gripper = getattr(profile, "gripper", None)
+    if gripper is None:
+        return None
+    grasp_ref = getattr(gripper, "grasp_reference", None)
+    if grasp_ref == "jaw_fingertip_midpoint":
+        return _ROTARY_JAW_BODY
+    if grasp_ref == "tcp_offset":
+        default_prof = embodiment_of(None)
+        if getattr(profile, "robot_model_id", None) == getattr(default_prof, "robot_model_id", None):
+            return _DEFAULT_TCP_BODY
+        from ._embodiment_adapter import load_packaged_native_model_info
+
+        if load_packaged_native_model_info(profile) is not None:
+            return _PARALLEL_URDF_BODY
+    return None
 
 
 def body_and_profile(runtime):
-    """(body, profile) held perception computes with: the run's profile and its body; the ARX-X5 body with the
-    packaged ARX-X5 profile for a runtime without a profile or with a robot that has no body (the behaviour before
-    bodies existed: ``enabled`` keeps such a robot off)."""
+    """(body, profile) held perception computes with: the run's profile and its body; default body when unset."""
     body = body_of(run_embodiment(runtime))
-    body = body if body is not None else _BODIES["arx-x5"]
+    body = body if body is not None else _DEFAULT_TCP_BODY
     return body, body.profile(runtime)
 
 
@@ -1339,9 +1456,9 @@ def held_object(results, arm, T_link6, *, camera_ids, axis_measured=None, record
 
     ``T_link6``: 4x4 pose of the TCP link (the profile's ``tcp_link``; ARX-X5 link6) in the table frame (m).
     ``grasp_local`` (3, m) / ``third_local`` (unit 3-vector): the grasp centre and the static-prior long axis
-    (perpendicular to the approach axis and to the jaw closing line) in that link's frame; None = the ARX-X5 link6
-    values ([0.1501, 0, 0] and link6 z). ``uncertainty``: False when the centre-error statistics (measured on the
-    ARX-X5 in simulation) do not apply to this robot: ``uncertainty_p50_mm`` is then None and the note says so."""
+    (perpendicular to the approach axis and to the jaw closing line) in that link's frame; None = the default link6
+    values (``[grasp_reference_offset_m, 0, 0]`` and link6 z). ``uncertainty``: False when the centre-error statistics
+    do not apply to this robot: ``uncertainty_p50_mm`` is then None and the note says so."""
     partial = None
     if carried is not None:
         note_closure_length(carried, results)

@@ -36,8 +36,7 @@ TRAJECTORY_LABELS = {
 def labelled_links(profile, joints, arm):
     """Links whose projected origin gets an ``<arm initial>:<link>`` label: the child link of the arm's third arm
     joint, the TCP link and the child links of its jaw joints, looked up in the trajectory's ``robot_model`` joints
-    (unnamed joints label only the TCP link). X5: link3, link6, link7, link8; SO-101: lower_arm_link,
-    gripper_frame_link, moving_jaw_so101_v1_link."""
+    (unnamed joints label only the TCP link)."""
     children = {joint.get('name'): joint.get('child') for joint in joints if joint.get('name')}
     arm_joints = list(profile.arm_joint_names.get(arm, ()))
     named = ([arm_joints[2]] if len(arm_joints) > 2 else []) + list(profile.jaw_joint_names.get(arm, ()))

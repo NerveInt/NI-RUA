@@ -83,6 +83,9 @@ class ParallelJawGeometry:
     palm_thickness_m: float = PALM_THICKNESS_M
     arms: tuple[str, ...] = ("left", "right")
     contact_depths_m: tuple[tuple[str, float], ...] = tuple(CONTACT_DEPTH_PRESETS_M.items())
+    approach_axis_local: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    closing_axis_local: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    rotational_symmetry_order: int = 2
 
     def contact_depth(self, contact_region: str = "pad_center", contact_depth_m: float | None = None) -> float:
         """返回指定接触截面或显式偏移的轴向接触深度，单位 `m`。"""
@@ -92,9 +95,31 @@ class ParallelJawGeometry:
 
     @classmethod
     def from_profile(cls, profile: Any = None) -> "ParallelJawGeometry | None":
-        """从 `EmbodimentProfile` 提取平行夹爪几何参数；不采用 `grasp_angles` / `tcp_offset` 的异构夹爪返回 `None`。"""
+        """从 `EmbodimentProfile` 或 `EmbodimentSpec` 提取平行夹爪几何参数；旋臂连杆异构夹爪返回 `None`。"""
         if profile is None:
             return DEFAULT_JAW_GEOMETRY
+        chains = getattr(profile, "chains", None)
+        if isinstance(chains, (tuple, list)) and chains:
+            arm_ids = tuple(str(c.chain_id) for c in chains if getattr(c, "end_effector", None) is not None)
+            first_ee = next((c.end_effector for c in chains if getattr(c, "end_effector", None) is not None), None)
+            if first_ee is not None and hasattr(first_ee, "tool_basis"):
+                if str(getattr(first_ee, "kind", "")) == "rotary_linkage_jaw":
+                    return None
+                basis = first_ee.tool_basis
+                cs = getattr(first_ee, "contact_sections", None)
+                ft_below = float(cs.fingertip_protrusion_beyond_pad_m) if cs is not None else FINGERTIP_BELOW_PAD_M
+                depth_items = tuple(cs.presets_m) if cs is not None else tuple(CONTACT_DEPTH_PRESETS_M.items())
+                return cls(
+                    max_opening_m=float(first_ee.full_open_aperture_m or MAX_OPENING_M),
+                    grasp_point_offset_m=float(basis.grasp_point_offset_m),
+                    fingertip_below_pad_m=ft_below,
+                    pad_depth_m=max(0.002, 2.0 * ft_below) if ft_below > 0.0 else PAD_DEPTH_M,
+                    arms=arm_ids or tuple(str(c.chain_id) for c in chains),
+                    contact_depths_m=depth_items,
+                    approach_axis_local=tuple(float(v) for v in basis.approach_axis_local),  # type: ignore[arg-type]
+                    closing_axis_local=tuple(float(v) for v in basis.closing_axis_local),  # type: ignore[arg-type]
+                    rotational_symmetry_order=int(basis.rotational_symmetry_order),
+                )
         pose_inputs = getattr(profile, "pose_inputs", None) or ()
         grip = getattr(profile, "gripper", None)
         if "grasp_angles" not in pose_inputs or grip is None or getattr(grip, "grasp_reference", None) != "tcp_offset":
@@ -107,6 +132,8 @@ class ParallelJawGeometry:
             else tuple(CONTACT_DEPTH_PRESETS_M.items())
         )
         raw_offset = getattr(grip, "grasp_reference_offset_m", None)
+        app_loc = tuple(float(v) for v in (getattr(grip, "approach_axis_local", None) or (1.0, 0.0, 0.0)))
+        cls_loc = tuple(float(v) for v in (getattr(grip, "jaw_opening_axis_local", None) or (0.0, 1.0, 0.0)))
         return cls(
             max_opening_m=float(getattr(grip, "full_open_aperture_m", MAX_OPENING_M)),
             grasp_point_offset_m=GRASP_POINT_OFFSET_M if raw_offset is None else float(raw_offset),
@@ -114,6 +141,9 @@ class ParallelJawGeometry:
             pad_depth_m=max(0.002, 2.0 * ft_below) if ft_below > 0.0 else PAD_DEPTH_M,
             arms=tuple(getattr(profile, "arms", None) or ("left", "right")),
             contact_depths_m=depth_items,
+            approach_axis_local=app_loc,  # type: ignore[arg-type]
+            closing_axis_local=cls_loc,  # type: ignore[arg-type]
+            rotational_symmetry_order=2,
         )
 
 
@@ -889,9 +919,13 @@ def evaluate_grasp_clearance_batch(
     depth = jg.contact_depth(contact_region, contact_depth_m)
 
     rot_mats = angles_deg_to_matrices_batch(ang_arr)
-    u_app = rot_mats[:, :, 0]
-    u_close = -rot_mats[:, :, 1]
-    u_tan = rot_mats[:, :, 2]
+    from . import pose_math as _pm
+    a_loc = np.asarray(getattr(_pm, "APPROACH_AXIS_LOCAL", (1.0, 0.0, 0.0)), dtype=np.float64)
+    c_loc = np.asarray(getattr(_pm, "CLOSING_AXIS_LOCAL", (0.0, 1.0, 0.0)), dtype=np.float64)
+    l_loc = np.cross(a_loc, c_loc)
+    u_app = rot_mats @ a_loc
+    u_close = -(rot_mats @ c_loc)
+    u_tan = rot_mats @ l_loc
     axes_g = np.stack([u_app, u_close, u_tan], axis=2)
     g_bases = np.stack([u_close, u_tan, -u_app], axis=2)
 
