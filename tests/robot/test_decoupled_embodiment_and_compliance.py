@@ -786,10 +786,12 @@ class Gate0AZeroBrandAndGate0BImportPurityTests(unittest.TestCase):
             "    J_inv = so3_left_jacobian_inv(xi[3:])\n"
             "    assert np.allclose(J @ J_inv, np.eye(3), atol=1e-11)\n"
             "from ni_rua.core.presentation.reply_compaction import static_once_plan\n"
-            "tools_p = [{'name': 'robot_action', 'description': 'Move gripper0_grip_site'}]\n"
+            "tools_p = [{'name': 'robot_action', 'description': 'Move gripper0_grip_site in one native step'}]\n"
             "plan_p = static_once_plan(tools_p, {'robot_model_id': 'libero-franka-panda', 'tool_geometry': {'tcp_link': 'gripper0_grip_site'}})\n"
             "assert 'trajectory_gripper0_grip_site' in plan_p.segments, plan_p.segments\n"
             "assert 'link' + '6' not in plan_p.note\n"
+            "plan_unreg = static_once_plan([], {'robot_model_id': 'unregistered'})\n"
+            "assert plan_unreg.segments == ()\n"
             "print('GATE_0B_OK', len(mods))\n"
         )
         env = os.environ.copy()

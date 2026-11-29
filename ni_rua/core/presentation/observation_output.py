@@ -59,16 +59,14 @@ def same_frame_robot_state(observation, state, *, arms=None):
             tcp_config_id=state.get("tcp_config_id") if isinstance(state.get("tcp_config_id"), str) else None,
         )
         if (
-            resolved_arms is None
-            and isinstance(obs_model_id, str)
-            and obs_model_id
-            and all(
-                isinstance(arm_key, str)
-                and arm_key
-                and isinstance(arm_val, dict)
-                and "ee_pose" in arm_val
-                for arm_key, arm_val in raw_arms.items()
-            )
+            (resolved_arms is None and isinstance(obs_model_id, str) and obs_model_id)
+            or (resolved_arms is not None and not (set(resolved_arms) <= set(raw_arms)))
+        ) and all(
+            isinstance(arm_key, str)
+            and arm_key
+            and isinstance(arm_val, dict)
+            and "ee_pose" in arm_val
+            for arm_key, arm_val in raw_arms.items()
         ):
             resolved_arms = tuple(raw_arms)
     try:

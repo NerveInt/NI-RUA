@@ -304,7 +304,7 @@ _SEGMENTS = (
                  ("calibration_scope", "Declared common measured frame; inferred base fit is not independent calibration validation."),
                  ("image_scope", "Measured route; planned joint samples and tracking comparison included. Planned image is available on demand."),
                  ("limitations", "No object/contact truth or replanning. RGB/camera pose belongs to action start; scene changes, held objects and swept-volume collision are unknown."))),
-    _Segment("trajectory_tcp", ("{tcp_link}",), feature="trajectory_preview", note=
+    _Segment("trajectory_tcp", ("{tcp_link}", "native step"), feature="trajectory_preview", note=
              "trajectory_feedback.geometry includes measured jaws only where retained, and command geometry stops at "
              "{tcp_link}. ",
              strings=(("jaw_scope", "Measured jaws included only where retained; command geometry stops at {tcp_link}."),)),
@@ -341,7 +341,10 @@ def _resolve_tcp_link(capabilities=None) -> str:
     if isinstance(raw_tcp, str) and raw_tcp:
         return raw_tcp
     from ..embodiment import default_embodiment
-    return default_embodiment(caps.get("robot_model_id")).tcp_link
+    try:
+        return default_embodiment(caps.get("robot_model_id")).tcp_link
+    except KeyError:
+        return default_embodiment(None).tcp_link
 
 
 def static_once_plan(tools=None, capabilities=None, features=None):
