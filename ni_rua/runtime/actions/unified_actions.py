@@ -361,7 +361,7 @@ def _summarize_effective_tolerances(harness, action, raw=None):
         if resolved_tol.get('max_upward_dz_m') is not None:
             raw_up = float(resolved_tol['max_upward_dz_m'])
             eff_dz = raw_up if raw_up > 0.0 else 0.0
-        elif stall_preset == 'contact_stop' and 'vertical_compliance' in profile.supports and profile.clock == 'simulated_steps':
+        elif stall_preset == 'contact_stop' and 'max_upward_dz' in profile.supports and profile.clock == 'simulated_steps':
             eff_dz = max(pos_tol, 0.040)
         else:
             eff_dz = 0.0

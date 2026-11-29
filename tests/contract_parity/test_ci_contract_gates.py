@@ -485,7 +485,10 @@ class CiContractGatesTests(unittest.TestCase):
                                     "frame_id": profile.frame_id,
                                     "tcp_config_id": profile.tcp_config_id,
                                     "limits_profile": profile.limits_profiles[0],
-                                    "unified_action": {"available": True, "modes": ["preview", "execute", "inspect", "direct"]},
+                                    "unified_action": {
+                                        "available": True,
+                                        **({"modes": ["preview", "execute", "inspect", "direct"]} if robot_id != "arx-x5" else {}),
+                                    },
                                 }
 
                             def observe(self_inner):

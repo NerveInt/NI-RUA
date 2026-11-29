@@ -57,6 +57,11 @@ SOURCE_FILES = (
     "perception/depth/__init__.py",
     "perception/depth/depth_runtime.py",
     "perception/external/__init__.py",
+    *(
+        ("perception/external/_embodiment_adapter.py",)
+        if (Path(__file__).resolve().parents[2] / "perception/external/_embodiment_adapter.py").is_file()
+        else ()
+    ),
     "perception/external/_service_http.py",
     "perception/external/clearance_oracle.py",
     "perception/external/contact_height.py",

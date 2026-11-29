@@ -912,14 +912,17 @@ def compute_grasp_contact_feedback(
     contract: ResolvedRunContract | None,
     action: Mapping[str, Any],
     robot_state: Mapping[str, Any],
+    *,
+    contact_target_feedback_fn: Any = None,
 ) -> dict[str, Any]:
     """Compute ``grasp_contact_feedback`` uniformly across ``EEAction`` and ``BatchAction`` for any ``contact_sections`` embodiment."""
     if not isinstance(action, Mapping) or not isinstance(robot_state, Mapping):
         return {}
     if action.get("input_grasp_pose"):
-        from ...robot.model.grasp_contact import contact_target_feedback
+        if contact_target_feedback_fn is None:
+            from ...robot.model.grasp_contact import contact_target_feedback as contact_target_feedback_fn
 
-        legacy = contact_target_feedback(dict(action), dict(robot_state))
+        legacy = contact_target_feedback_fn(dict(action), dict(robot_state))
         if legacy:
             return legacy
 

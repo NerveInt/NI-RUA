@@ -791,7 +791,7 @@ class Workbench:
             # the instructions below otherwise. CodexSession._prepare refreshes the same copy.
             from ...cortex.session.actor_source import snapshot_actor_source
             (self.root / "private").mkdir(mode=0o700, exist_ok=True)
-            if self.actor_workspace_root is not None and getattr(self.session, "actor_dir", None) is not None:
+            if getattr(self, "actor_workspace_root", None) is not None and getattr(self.session, "actor_dir", None) is not None:
                 actor_source_root = (Path(self.session.actor_dir) / "actor-source").resolve()
                 if actor_source_root.exists():
                     for p in [actor_source_root, *actor_source_root.rglob("*")]:

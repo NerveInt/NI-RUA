@@ -580,13 +580,10 @@ class Harness:
             task_plan_required=self.task_planning.required,
         )
         ua_cap = self.capabilities.get("unified_action")
-        has_driver_contract = (
-            inspect.getattr_static(self.robot, "resolved_run_contract", None) is not None
-            or inspect.getattr_static(self.robot, "backend_execution_spec", None) is not None
-        )
         from ..core.action_validation import embodiment_or_default
+        is_default_robot = self.embodiment.robot_model_id == embodiment_or_default(None).robot_model_id
         if isinstance(ua_cap, dict) and ua_cap.get("available") is not False and (
-            has_driver_contract or self.embodiment.robot_model_id != embodiment_or_default(None).robot_model_id
+            not is_default_robot or not ua_cap.get("modes")
         ):
             from .actions.robot_action_schema import build as build_action_schema
             ua_cap["modes"] = list(
@@ -928,6 +925,7 @@ class Harness:
                                 action,
                                 actor_robot_state(terminal_raw["robot_state"], self.observation_profile,
                                                   arms=self.embodiment.arms),
+                                contact_target_feedback_fn=contact_target_feedback,
                             )
                             # Keep a diagnostic serialization failure from changing an executed action's status.
                             canonical(feedback)
