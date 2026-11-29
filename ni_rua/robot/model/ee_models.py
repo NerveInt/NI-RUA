@@ -726,6 +726,9 @@ def build_end_effector_model(spec: EndEffectorSpec) -> EndEffectorModel:
     raise ValueError(f"unsupported_end_effector_kind:{spec.kind}")
 
 
+create_end_effector_model = build_end_effector_model
+
+
 __all__ = [
     "ContactFrame3D",
     "DexterousHandModel",
@@ -737,4 +740,5 @@ __all__ = [
     "SuctionCupModel",
     "SymmetricPrismaticJawModel",
     "build_end_effector_model",
+    "create_end_effector_model",
 ]

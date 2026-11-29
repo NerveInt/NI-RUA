@@ -313,7 +313,16 @@ class EmbodimentSpatialProxy:
         return SilhouetteRender(mask=mask, depth_z_m=depth_z_m)
 
 
+    fk = fk_tcp
+
+
+def get_spatial_proxy(embodiment: EmbodimentSpec | str) -> EmbodimentSpatialProxy:
+    """Return an ``EmbodimentSpatialProxy`` backed by the LRU-cached ``UniversalPinocchioModel``."""
+    return EmbodimentSpatialProxy(embodiment)
+
+
 __all__ = [
     "EmbodimentSpatialProxy",
     "SilhouetteRender",
+    "get_spatial_proxy",
 ]

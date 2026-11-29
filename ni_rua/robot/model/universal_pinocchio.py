@@ -576,8 +576,21 @@ class UniversalPinocchioModel:
         obs_geoms: list[tuple[str, Any, Any]] = []
         for obs in obstacles or ():
             obs_id = str(obs.get("id") or obs.get("entity_id") or "obstacle")
-            ext = np.asarray(obs.get("extents_xyz_m") or obs.get("dimensions_m") or [0.05, 0.05, 0.05], dtype=np.float64)
-            center = np.asarray(obs.get("center_world_m") or obs.get("position_m") or obs.get("centre_m"), dtype=np.float64)
+            margin_m = float(obs.get("margin_m", 0.0) or 0.0)
+            if "min_m" in obs and "max_m" in obs:
+                lo_m = np.asarray(obs["min_m"], dtype=np.float64)
+                hi_m = np.asarray(obs["max_m"], dtype=np.float64)
+                center = 0.5 * (lo_m + hi_m)
+                ext = np.maximum(hi_m - lo_m, 1e-4) + 2.0 * margin_m
+            else:
+                ext = np.asarray(
+                    obs.get("extents_xyz_m") or obs.get("dimensions_m") or [0.05, 0.05, 0.05],
+                    dtype=np.float64,
+                ) + 2.0 * margin_m
+                center = np.asarray(
+                    obs.get("center_world_m") or obs.get("position_m") or obs.get("centre_m"),
+                    dtype=np.float64,
+                )
             rot = np.asarray(obs.get("rotation_world") or np.eye(3), dtype=np.float64).reshape(3, 3)
             box = coal.Box(max(float(ext[0]), 1e-4), max(float(ext[1]), 1e-4), max(float(ext[2]), 1e-4))
             obs_geoms.append((obs_id, box, coal.Transform3s(rot, center)))
