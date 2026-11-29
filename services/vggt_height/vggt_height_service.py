@@ -42,6 +42,21 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+import sys
+from pathlib import Path
+
+_SVC_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _SVC_REPO_ROOT not in sys.path:
+    sys.path.insert(0, _SVC_REPO_ROOT)
+
+from ni_rua.perception.intent_extraction import (  # noqa: E402
+    QueryIntent,
+    containment_fraction,
+    evaluate_contained_submask,
+    infer_query_intent,
+    shape_preserving_erode,
+    should_retain_fixture_candidate,
+)
 
 import cv2
 import numpy as np
@@ -560,11 +575,9 @@ def reconstruct_multiview(main_img_rgb, K, T, support_z, extra_imgs_rgb, fallbac
 K3 = np.ones((3, 3), np.uint8)
 
 
-def estimate(rec, mask, support_z):
+def estimate(rec, mask, support_z, *, fx=None):
     """analyze.py estimate(): VGGT points of a mask -> top (p98 z) and centre height."""
-    m2 = cv2.erode(mask.astype(np.uint8), K3, iterations=2).astype(bool)
-    if m2.sum() < 15:
-        m2 = mask
+    m2, _ = shape_preserving_erode(mask, fx=float(fx) if fx is not None else 300.0)
     sel = m2 & (rec["conf"] > rec["conf_p10"])
     if sel.sum() < 5:
         sel = m2
@@ -796,18 +809,10 @@ def _span_px(mask):
     return float(np.hypot(xs.max() - xs.min(), ys.max() - ys.min())) if len(xs) else 0.0
 
 
-def _erode(mask, *, thin=False):
-    u8 = mask.astype(np.uint8)
-    if thin:
-        total = int(u8.sum())
-        span0 = _span_px(mask)
-        for it in (2, 1):
-            m2 = cv2.erode(u8, K3, iterations=it).astype(bool)
-            if m2.sum() >= max(15, int(0.40 * total)) and _span_px(m2) >= 0.78 * span0:
-                return m2
-        return mask
-    m2 = cv2.erode(u8, K3, iterations=2).astype(bool)
-    return m2 if m2.sum() >= 15 else mask
+def _erode(mask, *, thin=False, fx=None):
+    _ = thin
+    eroded, _ = shape_preserving_erode(mask, fx=float(fx) if fx is not None else 300.0)
+    return eroded
 
 
 def _seg_dist(P, a, b):
@@ -839,21 +844,19 @@ def _shape(P):
 
 def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, return_points=False):
     """VGGT points of one mask -> geometry + quality (no names)."""
-    m2 = _erode(mask)
+    fx_val = float(K[0, 0])
+    m2 = _erode(mask, fx=fx_val)
     conf = rec["conf"]
-    thin_explicit = bool(explicit and int((m2 & (rec["X"][..., 2] > support_z + ABOVE)).sum()) < 45)
-    if thin_explicit:
-        m2 = _erode(mask, thin=True)
     sel = m2 & (conf > rec["conf_p10"])
     if sel.sum() < 5:
         sel = m2
-    if thin_explicit and sel.sum() < 5:
+    if sel.sum() < 5:
         sel = mask
     P = rec["X"][sel].astype(np.float64)
     if len(P) < 5:
         return None
     above = P[:, 2] > support_z + ABOVE
-    if thin_explicit:
+    if explicit and len(P) < 45:
         if above.mean() >= 0.5 and above.sum() >= 20:
             P = P[above]
     elif above.sum() >= 10:
@@ -861,7 +864,8 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     rng = np.random.default_rng(0)
     if len(P) > 4000:
         P = P[rng.choice(len(P), 4000, replace=False)]
-    P_main, cluster_frac, _ = voxel_connected_cluster(P, voxel_m=0.01, min_samples=5)
+    min_samp = min(5, max(3, len(P) // 2))
+    P_main, cluster_frac, _ = voxel_connected_cluster(P, voxel_m=0.01, min_samples=min_samp)
     if cluster_frac > 0.0 and (not explicit or len(P_main) >= 5):
         P = P_main
     if len(P) < 5:
@@ -875,9 +879,6 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     cm = conf[m2]
     flat = np.sort(conf.reshape(-1))
     rank = np.searchsorted(flat, cm) / flat.size
-    # contact consistency: the lowest mask pixels back-projected onto the support plane should not lie farther from
-    # the camera than the object's estimated centre by more than a margin; a centre much nearer the camera than its
-    # own contact means the depth under the mask places the object too high.
     ys, xs = np.nonzero(mask)
     vmax = ys.max()
     bot = xs[ys >= vmax - 2]
@@ -890,8 +891,6 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     fwd = T[:3, 2][:2]
     fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
     gap = (lambda xy: float(fwd @ (np.asarray(xy) - contact)) if contact is not None else None)
-    if reanchored is not None:
-        reanchored["contact_gap_m"] = gap(reanchored["centre_xy"])
     out = dict(shape, contact_gap_m=gap(shape["centre_xy"]), reanchored=reanchored,
                n_points=int(len(P)), cluster_frac=cluster_frac, conf_rank_p50=float(np.median(rank)),
                conf_rank_p10=float(np.percentile(rank, 10)), conf_p50=float(np.median(cm)), mask_px=int(mask.sum()))
@@ -900,14 +899,14 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     return out
 
 
-def relief(rec, mask, support_z):
+def relief(rec, mask, support_z, *, fx=None):
     """p75 height of the mask minus the median height of a ring around it (both VGGT, metres)."""
     m = mask.astype(np.uint8)
     ring = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=6).astype(bool) & ~cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=2).astype(bool)
     h = rec["X"][..., 2] - support_z
     if ring.sum() < 10:
         return None
-    return float(np.percentile(h[_erode(mask)], 75) - np.median(h[ring]))
+    return float(np.percentile(h[_erode(mask, fx=fx)], 75) - np.median(h[ring]))
 
 
 def _contour(mask):
@@ -967,6 +966,7 @@ def sam31_track(
 ):
     """调用 `:8333/track` 获取跨帧持久身份掩码、短语统计与可选点提示分割结果。"""
     has_explicit = bool(len(phrases) > len(generic_phrases) or reanchor)
+    eff_min_area = max(12, int(round(float(cfg["min_area"]) * min(1.0, float(H * W) / (640.0 * 480.0)))))
     body = dict(
         session_id=session_id,
         image_b64=image_b64,
@@ -976,8 +976,8 @@ def sam31_track(
         threshold=float(cfg["label_thr"]),
         max_per_phrase=int(cfg["label_max"]),
         dedup_iou=float(cfg["label_iou"]),
-        min_area=int(min(cfg["min_area"], 8)) if has_explicit else int(cfg["min_area"]),
-        max_area_frac=float(max(cfg["text_max_area_frac"], 0.25)) if has_explicit else float(cfg["text_max_area_frac"]),
+        min_area=int(min(eff_min_area, 8)) if has_explicit else int(eff_min_area),
+        max_area_frac=0.65 if has_explicit else 0.55,
     )
     if reanchor is not None:
         body["reanchor"] = reanchor
@@ -1138,19 +1138,24 @@ def object_table(req):
     else:
         backend = ("sam31_text" + (":labels" if labels else "") + (f":{auto_phrase}" if auto_phrase else "")) if use_text else "sam31_points"
     t_embed = 0.0
+    query_intent = infer_query_intent(labels, explicit_intent=req.get("query_intent"))
+    fx_val = float(K[0, 0])
+    eff_min_area = max(12, int(round(float(cfg["min_area"]) * min(1.0, float(H * W) / (640.0 * 480.0)))))
     h = rec["X"][..., 2] - support_z
-    z_ceil_rel = (float(w_max[2]) - support_z) if w_max is not None else float(cfg["bg_height"])
+    default_z_ceil = max(float(cfg["bg_height"]), 1.20)
+    z_ceil_rel = (float(w_max[2]) - support_z) if w_max is not None else default_z_ceil
     above = (h > cfg["min_above"]) & (h < z_ceil_rel) & (rec["conf"] > rec["conf_p10"])
     grid = []
-    border_np = np.zeros((H, W), dtype=bool)
-    border_np[:2, :] = True; border_np[-2:, :] = True; border_np[:, :2] = True; border_np[:, -2:] = True
+    img_border_np = np.zeros((H, W), dtype=bool)
+    img_border_np[:2, :] = True; img_border_np[-2:, :] = True; img_border_np[:, :2] = True; img_border_np[:, -2:] = True
     exclude_np = np.zeros((H, W), dtype=bool)
-    for x0, y0, x1, y1 in exclude:      # a mask reaching into an excluded box is treated like one touching the border
-        border_np[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+    for x0, y0, x1, y1 in exclude:      # a mask reaching into an excluded box (e.g. camera mount) is rejected
         exclude_np[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+    border_np = img_border_np | exclude_np
     reject = collections.Counter()
     t_sam = 0.0
     chosen, dropped = [], collections.Counter()
+    suppressed_parts: list[dict] = []
     n_cands = 0
     t = time.time()
 
@@ -1159,7 +1164,7 @@ def object_table(req):
         if pix_mask is not None and not segments:
             if pix_mask[mask].mean() >= cfg["robot_frac"]:
                 return None, "robot", True
-        rel = relief(rec, mask, support_z)          # cheap test first: plain table texture has no relief
+        rel = relief(rec, mask, support_z, fx=fx_val)          # cheap test first: plain table texture has no relief
         screen_flags = []
         if rel is not None and rel < cfg["min_relief"]:
             if not explicit:
@@ -1178,7 +1183,7 @@ def object_table(req):
         if screen_flags:
             st["screen_flags"] = screen_flags
         if segments:
-            Pm = rec["X"][_erode(mask)].astype(np.float64)
+            Pm = rec["X"][_erode(mask, fx=fx_val)].astype(np.float64)
             near = np.min([_seg_dist(Pm, a, b) for a, b in segments], axis=0) < radius
             if near.mean() >= cfg["robot_frac"] and robot_img[mask].mean() >= cfg["robot_frac"]:
                 return None, "robot", True
@@ -1188,7 +1193,6 @@ def object_table(req):
     label_idx_map = {lab_name: idx_l for idx_l, lab_name in enumerate(labels)}
 
     if persistent_ids:
-        # 持久跨帧模式：具名或显式重锚定实例优先筛选，严格锁定原始 track_num / track_id 身份
         ordered_tracked = sorted(
             tracked_insts,
             key=lambda it: (it["track_status"] != "reanchored" and not bool(it["labels"]), it["track_num"]),
@@ -1199,15 +1203,23 @@ def object_table(req):
             is_reanchored = inst["track_status"] == "reanchored"
             generic = (not inst_labs) and (not is_reanchored)
             area = float(m_np.sum())
-            min_a = cfg["min_area"] if generic else min(cfg["min_area"], 8)
-            max_a = (cfg["text_max_area_frac"] if generic else max(cfg["text_max_area_frac"], 0.25)) * H * W
-            why = (
-                "small" if area < min_a
-                else "large" if area > max_a
-                else "not_above_support" if (generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"])
-                else "border_or_excluded" if ((m_np & border_np).any() if generic else (m_np & exclude_np).any())
-                else None
-            )
+            min_a = eff_min_area if generic else min(eff_min_area, 8)
+            why = "small" if area < min_a else None
+            inferred_role = QueryIntent.MANIPULAND.value
+            if why is None:
+                ok_fix, why_fix, inferred_role = should_retain_fixture_candidate(
+                    area_px=area,
+                    image_hw=(H, W),
+                    touches_image_border=bool((m_np & img_border_np).any()),
+                    touches_excluded_box=bool((m_np & exclude_np).any()),
+                    above_support_frac=float((m_np & above).sum()) / max(area, 1.0),
+                    query_intent=query_intent,
+                    explicit_label=not generic,
+                    legacy_max_area_frac=float(cfg["text_max_area_frac"]),
+                    legacy_above_frac=float(cfg["above_frac"]),
+                )
+                if not ok_fix:
+                    why = why_fix
             if why is None:
                 dup, best_j = None, 0.0
                 for i, c in enumerate(chosen):
@@ -1216,9 +1228,6 @@ def object_table(req):
                         j = inter / float((m_np | c["mask"]).sum())
                         if j >= cfg["label_iou"] and j > best_j:
                             dup, best_j = i, j
-                if dup is None and generic and any((m_np & c["mask"]).sum() > cfg["part_frac"] * area for c in chosen):
-                    dropped["text_part_of_chosen"] += 1
-                    continue
                 if dup is not None:
                     if not generic:
                         lab = chosen[dup].setdefault("labels", [])
@@ -1230,7 +1239,7 @@ def object_table(req):
                 if st is not None:
                     if not generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"]:
                         st.setdefault("screen_flags", []).append("thin_or_on_support")
-                    if not generic and (m_np & border_np).any():
+                    if not generic and (m_np & img_border_np).any():
                         st.setdefault("screen_flags", []).append("touches_border")
                     chosen.append(
                         dict(
@@ -1240,6 +1249,7 @@ def object_table(req):
                             auto=False,
                             text=True,
                             labels=inst_labs,
+                            entity_role=inferred_role,
                             track_num=int(inst["track_num"]),
                             track_id=inst["track_id"],
                             track_conf=round(float(np.clip(inst["track_conf"], 0.0, 1.0)), 4),
@@ -1252,16 +1262,26 @@ def object_table(req):
                 label_drop[label_idx_map[nm]][why] += 1
             dropped["text_" + str(why)] += 1
     else:
-        # text-prompted instances, highest score first: same mask filters (text_max_area_frac for size),
-        # same screening; an instance that is the same mask as a chosen object (IoU >= label_iou) only adds its phrase
         for m_np, li, score in sorted(text_cands, key=lambda c: (c[1] >= len(labels), -c[2])):   # labelled first
             generic = li >= len(labels)
             area = float(m_np.sum())
-            min_a = cfg["min_area"] if generic else min(cfg["min_area"], 8)
-            max_a = (cfg["text_max_area_frac"] if generic else max(cfg["text_max_area_frac"], 0.25)) * H * W
-            why = ("small" if area < min_a else "large" if area > max_a
-                   else "not_above_support" if (generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"])
-                   else "border_or_excluded" if ((m_np & border_np).any() if generic else (m_np & exclude_np).any()) else None)
+            min_a = eff_min_area if generic else min(eff_min_area, 8)
+            why = "small" if area < min_a else None
+            inferred_role = QueryIntent.MANIPULAND.value
+            if why is None:
+                ok_fix, why_fix, inferred_role = should_retain_fixture_candidate(
+                    area_px=area,
+                    image_hw=(H, W),
+                    touches_image_border=bool((m_np & img_border_np).any()),
+                    touches_excluded_box=bool((m_np & exclude_np).any()),
+                    above_support_frac=float((m_np & above).sum()) / max(area, 1.0),
+                    query_intent=query_intent,
+                    explicit_label=not generic,
+                    legacy_max_area_frac=float(cfg["text_max_area_frac"]),
+                    legacy_above_frac=float(cfg["above_frac"]),
+                )
+                if not ok_fix:
+                    why = why_fix
             if why is None:
                 dup, best_j = None, 0.0
                 for i, c in enumerate(chosen):
@@ -1270,9 +1290,6 @@ def object_table(req):
                         j = inter / float((m_np | c["mask"]).sum())
                         if j >= cfg["label_iou"] and j > best_j:
                             dup, best_j = i, j
-                if dup is None and generic and any((m_np & c["mask"]).sum() > cfg["part_frac"] * area for c in chosen):
-                    dropped["text_part_of_chosen"] += 1
-                    continue
                 if dup is not None:
                     if generic:
                         continue
@@ -1284,14 +1301,91 @@ def object_table(req):
                 if st is not None:
                     if not generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"]:
                         st.setdefault("screen_flags", []).append("thin_or_on_support")
-                    if not generic and (m_np & border_np).any():
+                    if not generic and (m_np & img_border_np).any():
                         st.setdefault("screen_flags", []).append("touches_border")
                     chosen.append(dict(mask=m_np, iou_pred=score, stability=None, auto=False, text=True,
+                                       entity_role=inferred_role,
                                        labels=[] if generic else [[labels[li], round(score, 3)]], **st))
                     continue
             if not generic:
-                label_drop[li][why] += 1
-            dropped["text_" + why] += 1
+                label_drop[li][str(why)] += 1
+            dropped["text_" + str(why)] += 1
+
+    # Curved-surface-safe Parent-Part Contained Sub-Mask Pass (§1.4.3):
+    # Replaces unconditional `part_frac = 0.50` deletion with quadratic collar step, cavity containment,
+    # explicit label match, or CIE76 Lab Delta E >= 10.0 control-element retention with `parent_entity_id`.
+    if len(chosen) > 1:
+        cam_origin_sub = T[:3, 3]
+        sigma_sub_m = float(rec.get("sigma_fit_m", 0.002))
+        valid_sub_depth = rec["conf"] > rec["conf_p10"]
+        img_rgb_arr = entry.get("img")
+        for c in chosen:
+            c["_pre_cavity_m"] = compute_cavity_depth(
+                rec["X"],
+                rec["conf"],
+                rec["conf_p10"],
+                c["mask"],
+                cam_origin=cam_origin_sub,
+                depth_scale=1.0,
+            )
+        areas = [int(c["mask"].sum()) for c in chosen]
+        filtered_chosen = []
+        for idx_a, cand_a in enumerate(chosen):
+            area_a = areas[idx_a]
+            parent_idx = None
+            parent_area = None
+            for idx_b, cand_b in enumerate(chosen):
+                if idx_a == idx_b or areas[idx_b] <= area_a:
+                    continue
+                if containment_fraction(cand_a["mask"], cand_b["mask"]) > float(cfg["part_frac"]):
+                    if parent_area is None or areas[idx_b] < parent_area:
+                        parent_idx = idx_b
+                        parent_area = areas[idx_b]
+            if parent_idx is None:
+                filtered_chosen.append(cand_a)
+                continue
+            parent_b = chosen[parent_idx]
+            parent_is_fixture = bool(
+                parent_b.get("entity_role") == QueryIntent.FIXTURE_CONTAINER.value
+                or areas[parent_idx] >= int(0.04 * H * W)
+                or float(parent_b.get("length_m", 0.0)) >= 0.12
+            )
+            dec = evaluate_contained_submask(
+                mask_a=cand_a["mask"],
+                mask_b=parent_b["mask"],
+                surface_or_points=rec["X"],
+                valid_depth_mask=valid_sub_depth,
+                cam_origin_world=cam_origin_sub,
+                img_rgb=img_rgb_arr,
+                sigma_z_m=sigma_sub_m,
+                has_explicit_semantic_match=bool(cand_a.get("labels")),
+                parent_cavity_depth_m=float(parent_b.get("_pre_cavity_m", 0.0)),
+                parent_is_fixture_or_panel=parent_is_fixture,
+                query_intent=query_intent,
+                has_explicit_labels=bool(labels),
+            )
+            if not dec.keep:
+                dropped["text_part_of_chosen"] += 1
+                continue
+            cand_a["_parent_cand_obj"] = parent_b
+            cand_a["entity_role"] = dec.entity_role
+            cand_a["submask_reason"] = dec.reason
+            cand_a["collar_step_m"] = round(dec.collar_step_m, 5)
+            cand_a["suppressed_until_queried"] = bool(dec.suppressed_until_queried)
+            if dec.suppressed_until_queried:
+                suppressed_parts.append(
+                    dict(
+                        centre_m=[*cand_a["centre_xy"], (cand_a["top_z_m"] + cand_a["bottom_z_m"]) / 2],
+                        entity_role=dec.entity_role,
+                        submask_reason=dec.reason,
+                        delta_e_lab=round(dec.delta_e_lab, 2),
+                        suppressed_until_queried=True,
+                        _parent_cand_obj=parent_b,
+                    )
+                )
+                continue
+            filtered_chosen.append(cand_a)
+        chosen = filtered_chosen
 
     # model-requested pixels: SAM 3.1 point prompt each; reuse an existing object only when the pixel lies in its mask core and
     # the point-prompt mask is the same object (IoU >= reuse_iou); otherwise the point-prompt mask is a new object
@@ -1442,7 +1536,12 @@ def object_table(req):
                     sorted_labs[idx_c] = [lab[alt_idx], *lab[:alt_idx], *lab[alt_idx + 1:]]
                     break
     all_clean_pts_by_idx = [c.get("_clean_points") for c in chosen]
+    cand_id_to_tid: dict[int, str] = {}
+    pending_parent_links: list[tuple[int, int]] = []
     for idx_c, c in enumerate(chosen):
+        cand_obj_id = id(c)
+        parent_cand_obj = c.pop("_parent_cand_obj", None)
+        pre_cav = c.pop("_pre_cavity_m", None)
         flags = list(c.pop("screen_flags", None) or [])
         mask = c.pop("mask")
         c.pop("reanchored", None)
@@ -1470,9 +1569,10 @@ def object_table(req):
                 c["support"] = "table" if sid == "surf_main_table" else sid
                 c["floating"] = False
 
+        is_fixture_role = c.get("entity_role") == QueryIntent.FIXTURE_CONTAINER.value
         if c["floating"]:
             flags.append("floating")
-        if w_max is None and (c["top_z_m"] - support_z > max_h):
+        if w_max is None and not is_fixture_role and (c["top_z_m"] - support_z > max_h):
             flags.append("height_above_max")
         if c["conf_rank_p50"] < cfg["low_conf_rank"]:
             flags.append("low_depth_confidence")
@@ -1480,13 +1580,17 @@ def object_table(req):
                 and c["contact_gap_m"] < -cfg["contact_margin"]):
             flags.append("contact_mismatch")
 
-        cavity_depth_m = compute_cavity_depth(
-            rec["X"],
-            rec["conf"],
-            rec["conf_p10"],
-            mask,
-            cam_origin=cam_origin,
-            depth_scale=1.0,
+        cavity_depth_m = (
+            float(pre_cav)
+            if pre_cav is not None
+            else compute_cavity_depth(
+                rec["X"],
+                rec["conf"],
+                rec["conf_p10"],
+                mask,
+                cam_origin=cam_origin,
+                depth_scale=1.0,
+            )
         )
         surface_slices_m = compute_surface_slices(clean_pts, max_slices=3, max_vertices=12) if clean_pts is not None else []
 
@@ -1506,6 +1610,10 @@ def object_table(req):
             t_conf = round(float(np.clip(raw_q if raw_q is not None else 0.8, 0.0, 1.0)), 4)
             t_status = "stateless"
 
+        cand_id_to_tid[cand_obj_id] = t_id
+        if parent_cand_obj is not None:
+            pending_parent_links.append((len(objects), id(parent_cand_obj)))
+
         instance_masks_list.append((int(t_num), mask))
         cols, rows = np.nonzero(mask.any(0))[0], np.nonzero(mask.any(1))[0]
         lab = sorted_labs[idx_c]
@@ -1515,6 +1623,7 @@ def object_table(req):
                 track_id=t_id,
                 track_conf=t_conf,
                 track_status=t_status,
+                parent_entity_id=None,
                 cavity_depth_m=cavity_depth_m,
                 surface_slices_m=surface_slices_m,
                 centre_m=centre_raw,
@@ -1532,6 +1641,16 @@ def object_table(req):
                 bbox_px=[int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])],
             )
         )
+
+    for child_idx, parent_mem_id in pending_parent_links:
+        p_tid = cand_id_to_tid.get(parent_mem_id)
+        if p_tid is not None:
+            objects[child_idx]["parent_entity_id"] = p_tid
+            if objects[child_idx].get("support") in ("unknown", None):
+                objects[child_idx]["support"] = p_tid
+    for sp in suppressed_parts:
+        p_obj = sp.pop("_parent_cand_obj", None)
+        sp["parent_entity_id"] = cand_id_to_tid.get(id(p_obj)) if p_obj is not None else None
 
     # 在当前图像缓存 entry["instance_masks"] 保存持久物体掩码列表，供紧随其后的同图 /points 复用
     with CLOCK:
@@ -1571,7 +1690,9 @@ def object_table(req):
                 cache_hit=hit, image_size=[W, H], scale=rec["s"], scale_source=rec.get("scale_source", "multi_surface_ransac"),
                 support_fit=rec["table"], support_z_m=support_z,
                 support_surfaces=[s.to_dict() for s in det_surfaces],
-                objects=objects, tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
+                query_intent=query_intent.value,
+                objects=objects, suppressed_parts=suppressed_parts,
+                tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
                 rejected=dict(reject), n_prompts=len(grid), n_candidates=n_cands,
                 params=dict(cfg, max_objects=max_objects, max_object_height=max_h),
                 backend=backend, labels=label_report, **({"backend_error": diag_err} if diag_err else {}),

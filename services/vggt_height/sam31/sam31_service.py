@@ -398,8 +398,8 @@ def track(req):
         thr = float(req.get("threshold", 0.4))
         cap = int(req.get("max_per_phrase", 20))
         dedup_iou = float(req.get("dedup_iou", 0.5))
-        min_area = int(req.get("min_area", 16))
-        max_area_frac = float(req.get("max_area_frac", 0.25))
+        min_area = int(req.get("min_area", 12))
+        max_area_frac = float(req.get("max_area_frac", 0.55))
     except TypeError as exc:
         raise ValueError("invalid_track_params") from exc
 
