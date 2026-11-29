@@ -331,9 +331,11 @@ class ComplianceTracker:
             ori_tol_rad=self.ori_tol_rad,
             compliance=self.compliance,
         )
+        arc_goal_reached = False
         if self.compliance.mode == "articulated_arc":
             arc_done = self.traversed_arc_m >= max(0.0, self.total_arc_length_m - self.pos_tol_m)
             ori_ok = (self.ori_tol_rad >= math.pi - 1e-4) or (arrival["orientation_error_rad"] <= self.ori_tol_rad)
+            arc_goal_reached = bool((arc_done and ori_ok) or arrival["spherical_arrival_ok"])
             if arc_done and ori_ok:
                 arrival = dict(arrival, arrived=True, directional_arrival_ok=True, compliant_arrival=not arrival["spherical_arrival_ok"])
 
@@ -371,8 +373,8 @@ class ComplianceTracker:
                 T_hold, preload_m = compute_hold_preload_target(T_after, x_ref_used_world, self.compliance)
                 self.active_preload_T_hold = T_hold
 
-        # 2. Articulated arc goal completion
-        if not should_stop and self.compliance.mode == "articulated_arc" and arrival["arrived"]:
+        # 2. Articulated arc goal completion (gated strictly on arc_goal_reached so non-zero shortfall windows never premature-stop in free space)
+        if not should_stop and self.compliance.mode == "articulated_arc" and arc_goal_reached:
             should_stop = True
             reason = "arc_arrived"
 

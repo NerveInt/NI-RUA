@@ -893,6 +893,10 @@ class LiberoAdapter:
             "source_kind": "simulator_configuration",
             "simulation_only": True,
             "reference_frame_id": LIBERO_FRANKA_PANDA.frame_id,
+            "joint_calibration": {
+                "table_z_m": float(self.table_z_m),
+                "source": "LIBERO MuJoCo arena surface offset relative to franka_base",
+            },
             "prior_support_surfaces": [_to_jsonable(s) for s in self._prior_support_surfaces],
             "cameras": cameras,
         }
@@ -993,7 +997,7 @@ class LiberoAdapter:
 
     def step_control(self, cmd: LowLevelCommand) -> RawRobotSnapshot:
         snap = self.read_snapshot()
-        jaw_goal = float(cmd.ee_normalized_goals.get(self.arm, self.jaw_servo_goal))
+        jaw_goal = float((cmd.ee_normalized_goals or {}).get(self.arm, self.jaw_servo_goal))
         if cmd.chain_T_targets_world and self.arm in cmd.chain_T_targets_world:
             T_world = np.asarray(cmd.chain_T_targets_world[self.arm], dtype=np.float64)
             T_base = transform_world_target_to_base(T_world, snap.base_transform(self.arm))
@@ -1127,12 +1131,18 @@ class LiberoAdapter:
                 "during_motion": "linear ramp of continuous jaw target over start_fraction..end_fraction of the move stage",
             },
             "grip_guard": contract.grip_guard_capability(prof),
-            "scene_calibration": {
-                "table_z_m": self.table_z_m,
-                "arena_type": type(arena).__name__ if arena is not None else None,
-                "prior_support_surfaces": [_to_jsonable(s) for s in self._prior_support_surfaces],
-            },
-            "scene_manifest": self.scene_manifest_dict(),
+            **(
+                {
+                    "scene_calibration": {
+                        "table_z_m": self.table_z_m,
+                        "arena_type": type(arena).__name__ if arena is not None else None,
+                        "prior_support_surfaces": [_to_jsonable(s) for s in self._prior_support_surfaces],
+                    },
+                    "scene_manifest": self.scene_manifest_dict(),
+                }
+                if self.calibrated
+                else {}
+            ),
             "task_metadata": {
                 "suite_name": self.suite_name,
                 "task_id": self.task_id,
@@ -2464,13 +2474,18 @@ class LiberoAdapter:
                     "hold_confirmation": hold_conf,
                 }
 
-            # In free_space mode (zero overdrive), exit once nominal trajectory completed and settled within tolerance
+            # Exit once planned trajectory (including any phase-2 overdrive) completed and settled within tolerance
             # (NO 0.5 * pos_tol Catch-22!)
             if (
                 compliance.mode == "free_space"
                 and arrived
                 and not vertical_window_used
                 and steps_used >= planned_steps
+                and step_move < 0.0025
+            ) or (
+                compliance.mode in ("directional_contact", "compliant_push")
+                and steps_used >= total_plan_steps
+                and (arrived or upd.arrival["arrived"])
                 and step_move < 0.0025
             ):
                 break

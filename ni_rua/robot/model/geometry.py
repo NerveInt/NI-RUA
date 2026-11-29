@@ -416,6 +416,7 @@ class GeometryTools:
         calibration = calibration.get("cameras", {}).get(camera_id, calibration)
         if not isinstance(calibration,dict): raise ValueError("invalid_calibration_object")
         joint_calibration = root_calibration.get("joint_calibration", calibration.get("joint_calibration"))
+        prior_support_surfaces = root_calibration.get("prior_support_surfaces", calibration.get("prior_support_surfaces"))
         if "distortion" not in calibration:
             raise ValueError("missing_distortion_calibration")
         if isinstance(calibration["distortion"], dict) and calibration["distortion"].get("model") not in ("opencv", "opencv_plumb_bob"):
@@ -549,7 +550,7 @@ class GeometryTools:
                 else:
                     pose, pose_source = computed, "robot_kinematics"
                     diagnostics["pose_authority"] = "FK(measured_q) and disclosed fixed camera mount; reported USD pose is diagnostic only"
-        return {"K": k, "D": array(calibration.get("distortion", {}).get("coefficients", []) if isinstance(calibration.get("distortion"), dict) else calibration.get("distortion", [])), "T": pose, "width": width, "height": height, "frame": frame, "observation": observation, "reference_frame_id":reference_frame_id, "pose_source": pose_source, "pose_diagnostics":diagnostics, "sample":sample, "calibration":calibration, "joint_calibration":joint_calibration, "state":state}
+        return {"K": k, "D": array(calibration.get("distortion", {}).get("coefficients", []) if isinstance(calibration.get("distortion"), dict) else calibration.get("distortion", [])), "T": pose, "width": width, "height": height, "frame": frame, "observation": observation, "reference_frame_id":reference_frame_id, "pose_source": pose_source, "pose_diagnostics":diagnostics, "sample":sample, "calibration":calibration, "joint_calibration":joint_calibration, "prior_support_surfaces":prior_support_surfaces, "state":state}
 
     def image(self, camera):
         _, data = self.store.resolve_artifact(camera["frame"]["rgb_ref"])

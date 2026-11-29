@@ -173,7 +173,13 @@ class TaskComplianceSpec:
         if explicit_compliance is not None:
             mode: ComplianceMode = explicit_compliance.get("mode", "free_space")
             raw_dir = explicit_compliance.get("contact_direction_world")
-            if "max_overshoot_past_nominal_m" in explicit_compliance or "max_early_shortfall_m" in explicit_compliance:
+            has_named_win = (
+                "max_overshoot_past_nominal_m" in explicit_compliance
+                or "max_early_shortfall_m" in explicit_compliance
+            )
+            if has_named_win and "axial_stop_window_m" in explicit_compliance:
+                raise ValueError("conflicting_axial_stop_window_fields")
+            if has_named_win:
                 overshoot = float(explicit_compliance.get("max_overshoot_past_nominal_m", max_downward_dz_m))
                 shortfall = float(explicit_compliance.get("max_early_shortfall_m", max_upward_dz_m))
             elif "axial_stop_window_m" in explicit_compliance:
@@ -184,10 +190,10 @@ class TaskComplianceSpec:
             else:
                 overshoot, shortfall = float(max_downward_dz_m), float(max_upward_dz_m)
 
-            if mode == "free_space":
-                overdrive = 0.0
-            elif "impedance_overdrive_m" in explicit_compliance:
+            if "impedance_overdrive_m" in explicit_compliance:
                 overdrive = float(explicit_compliance["impedance_overdrive_m"])
+            elif mode == "free_space":
+                overdrive = 0.0
             elif (
                 mode in ("directional_contact", "compliant_push")
                 and control_mode in ("cartesian_impedance", "hybrid_mobile_osc")

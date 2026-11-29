@@ -359,6 +359,20 @@ class CompliancePlannerAndTrackerTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             TaskComplianceSpec(mode="free_space", impedance_overdrive_m=0.03)
+        with self.assertRaisesRegex(ValueError, "free_space_mode_forbids_nonzero_impedance_overdrive"):
+            TaskComplianceSpec.from_stage_tolerances(
+                pos_tol_m=0.01,
+                explicit_compliance={"mode": "free_space", "impedance_overdrive_m": 0.02},
+            )
+        with self.assertRaisesRegex(ValueError, "conflicting_axial_stop_window_fields"):
+            TaskComplianceSpec.from_stage_tolerances(
+                pos_tol_m=0.01,
+                explicit_compliance={
+                    "mode": "directional_contact",
+                    "axial_stop_window_m": [0.01, 0.02],
+                    "max_early_shortfall_m": 0.02,
+                },
+            )
         comp_free = TaskComplianceSpec(mode="free_space")
         samples, k_nom, k_od, v_peak = synthesize_se3_trajectory(
             T0, T1, controller=self.ctrl, compliance=comp_free, speed_scale=2.0
@@ -586,6 +600,28 @@ class CompliancePlannerAndTrackerTests(unittest.TestCase):
         self.assertEqual(upd.termination_reason, "arc_arrived")
         self.assertTrue(upd.arrival["arrived"])
         self.assertAlmostEqual(theta_cur, theta_goal, delta=0.05)
+
+        # Verify [P1-2]: articulated_arc with nonzero max_early_shortfall_m does NOT premature-stop in free space!
+        comp_arc_win = TaskComplianceSpec(
+            mode="articulated_arc",
+            contact_direction_world=(0.0, -1.0, 0.0),
+            max_early_shortfall_m=0.35,
+            lateral_tolerance_m=0.25,
+        )
+        tracker_win = ComplianceTracker(
+            T_start_world=T_start,
+            T_nom_world=T_goal,
+            compliance=comp_arc_win,
+            controller=self.ctrl,
+            pos_tol_m=0.015,
+            ori_tol_rad=2.0,
+        )
+        T_early = _door_pose(math.radians(10.0))
+        _, xr_e, Rr_e, _ = tracker_win.prepare_step_command(
+            T_start, samples[0].x_ref_world, samples[0].R_ref_world, s_fraction=samples[0].s_fraction
+        )
+        upd_early = tracker_win.observe_after_step(T_early, xr_e, Rr_e, is_final_planned_step=False)
+        self.assertFalse(upd_early.should_terminate_loop, "Must not stop at 10 deg before traversing 60 deg arc!")
 
     def test_mobile_base_per_tick_transform_chunk_dims_socket_pool_and_run_contracts(self) -> None:
         # 1. Dynamic mobile-base B(t_k)^(-1) T_goal_world transform
