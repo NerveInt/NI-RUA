@@ -347,14 +347,54 @@ def _axis_text(vector):
     return str(list(vector))
 
 
-def _contract_grasp_angles_motion_instructions(profile, contract):
-    """Compile 'Motion planning' + 'Coordinates and timing' for any non-default ``grasp_angles`` embodiment from ``contract``."""
-    emb = contract.embodiment
-    primary_chain = emb.chains[0]
-    primary_ee = primary_chain.end_effector
-    tb = primary_ee.tool_basis if primary_ee is not None else None
-    cs = primary_ee.contact_sections if primary_ee is not None else None
-    frame = contract.scene.planning_frame_id
+def _profile_stage_and_receipt_fields(profile):
+    """Derive ``(stage_fields, emitted_receipt_fields)`` directly from ``EmbodimentProfile`` (zero runtime import)."""
+    supports = set(profile.supports)
+    stage_fields: set[str] = set()
+    emitted: set[str] = {"position_error_m", "orientation_error_rad"}
+    if "obstacle_object_ids" in supports:
+        stage_fields.add("obstacle_object_ids")
+    if "joint_travel" in supports:
+        stage_fields.add("joint_travel_preset")
+    if "max_upward_dz" in supports or "vertical_compliance" in supports:
+        stage_fields.add("max_upward_dz_m")
+    if "vertical_compliance" in supports and profile.clock == "simulated_steps" and profile.gripper.contact_sections is not None:
+        stage_fields.add("max_downward_dz_m")
+    if profile.gripper.contact_sections is not None:
+        emitted.update({"actual_contact_position_m", "approach_shortfall_m"})
+    if "review_proxies" in supports:
+        emitted.update({"endpoint_residual_m", "first_divergence", "in_hand_tracking_error"})
+    elif "arrival_correction" in supports:
+        emitted.update({"endpoint_residual_m", "in_hand_tracking_error"})
+    return frozenset(stage_fields), frozenset(emitted)
+
+
+def _contract_grasp_angles_motion_instructions(profile, contract=None):
+    """Compile 'Motion planning' + 'Coordinates and timing' for any non-default ``grasp_angles`` embodiment."""
+    if contract is not None:
+        emb = contract.embodiment
+        primary_chain = emb.chains[0]
+        primary_ee = primary_chain.end_effector
+        tb = primary_ee.tool_basis if primary_ee is not None else None
+        cs = primary_ee.contact_sections if primary_ee is not None else None
+        frame = contract.scene.planning_frame_id
+        stage_fields = contract.backend.implemented_stage_fields
+        presets = [name for name, _ in cs.presets_m] if cs is not None else ["pad_center"]
+    else:
+        from ...core.specs import ToolFrameBasis
+        a_axis = tuple(float(v) for v in profile.gripper.approach_axis_local)
+        c_raw = tuple(-float(v) for v in profile.gripper.jaw_opening_axis_local)
+        tb = ToolFrameBasis(
+            tcp_link=profile.tcp_link,
+            tcp_config_id=profile.tcp_config_id,
+            approach_axis_local=a_axis,
+            closing_axis_local=c_raw,
+            rotational_symmetry_order=2,
+            grasp_point_offset_m=0.0,
+        )
+        frame = profile.frame_id
+        stage_fields, _ = _profile_stage_and_receipt_fields(profile)
+        presets = ["pad_center", "finger_middle", "fingertip"] if profile.gripper.contact_sections is not None else ["pad_center"]
     tcp = profile.tcp_link
     full_open = f"{profile.gripper.full_open_aperture_m:g}"
     empty_close = f"{profile.gripper.empty_close_aperture_m:g}" if profile.gripper.empty_close_aperture_m is not None else "0.0"
@@ -366,9 +406,7 @@ def _contract_grasp_angles_motion_instructions(profile, contract):
     )
     top_down = list(tb.top_down_quat_wxyz()) if tb is not None else [1.0, 0.0, 0.0, 0.0]
     approach_axis = _axis_text(tb.approach_axis_local) if tb is not None else "+z"
-    presets = [name for name, _ in cs.presets_m] if cs is not None else ["pad_center"]
     presets_str = ", ".join(presets[:-1]) + (f" or {presets[-1]}" if len(presets) > 1 else presets[0])
-    stage_fields = contract.backend.implemented_stage_fields
     has_downward = "max_downward_dz_m" in stage_fields
     has_upward = "max_upward_dz_m" in stage_fields
     has_obstacles = "obstacle_object_ids" in stage_fields
@@ -484,9 +522,6 @@ def instructions(observation_contract, handoff_text=None, *, source_root=None, o
         if profile.robot_model_id == _default_profile().robot_model_id:
             motion_text = ARX_X5_MOTION_INSTRUCTIONS
         else:
-            if contract is None:
-                from ...runtime.actions.contract_builders import build_resolved_run_contract
-                contract = build_resolved_run_contract(profile=profile, allow_shell=allow_shell)
             motion_text = _contract_grasp_angles_motion_instructions(profile, contract)
     else:
         motion_text = embodiment_motion
@@ -555,9 +590,6 @@ def operation_notes(profile=None, *, contract=None):
         and has_home_check
     ):
         return OPERATION_NOTES
-    if contract is None:
-        from ...runtime.actions.contract_builders import build_resolved_run_contract
-        contract = build_resolved_run_contract(profile=profile)
 
     row_task = (
         "| Task, roles or geometry are uncertain | Match the public task to the visible object, support and "
@@ -687,8 +719,11 @@ def operation_notes(profile=None, *, contract=None):
         if supports_6r_ik and has_home_check
         else ""
     )
-    emitted = contract.backend.emitted_receipt_fields
-    stage_fields = contract.backend.implemented_stage_fields
+    if contract is not None:
+        emitted = contract.backend.emitted_receipt_fields
+        stage_fields = contract.backend.implemented_stage_fields
+    else:
+        stage_fields, emitted = _profile_stage_and_receipt_fields(profile)
     arrival_metrics = [
         m for m in (
             "actual_contact_position_m",

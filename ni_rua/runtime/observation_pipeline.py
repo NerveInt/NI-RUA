@@ -431,7 +431,7 @@ class ObservationPipeline:
             source_kind = f"derived_from_measured_{h.embodiment.tcp_link}"
             contact_meaning = (
                 "center_between_fingers_at_distal_15mm_pad_center"
-                if cs is not None and abs(cs.tip_from_pad_center_m - 0.0075) < 1e-6
+                if cs is not None and abs(cs.fingertip_protrusion_beyond_pad_m - 0.0075) < 1e-6
                 else "center_between_fingers_at_pad_center"
             )
             state["grasp_pose"] = dict(
