@@ -1483,6 +1483,17 @@ class CodexSession(CodexModelListingMixin, AgentSession):
                 turn_id=params.get("turnId"),
                 raw_ref=ref,
             )
+            previous_usage = self.store.read_state("runtime", "token_usage")
+            last_input = (usage.get("last") or {}).get("input_tokens")
+            valid_last = type(last_input) is int and last_input >= 0
+            if isinstance(previous_usage, dict) and previous_usage.get("thread_id") == usage["thread_id"]:
+                prev_max = previous_usage.get("max_request_input_tokens")
+                if valid_last and type(prev_max) is int and prev_max >= 0:
+                    usage["max_request_input_tokens"] = max(prev_max, last_input)
+                else:
+                    usage["max_request_input_tokens"] = None
+            else:
+                usage["max_request_input_tokens"] = last_input if valid_last else None
             self.store.set_state("runtime", "token_usage", usage)
             accounting = account_usage(
                 usage,

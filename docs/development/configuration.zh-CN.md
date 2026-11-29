@@ -99,7 +99,7 @@ restored = Config.from_dict(snapshot)
 | `model.name` / `model.effort` | `gpt-6.1-sol` / `high`（新运行的仓库默认值） | 主 Actor 模型标识符与推理努力等级，彼此独立配置。 |
 | `model.verbosity` | `high`（仓库默认；`'low'`, `'medium'`, `'high'`） | 主 Actor 散文输出冗长度等级（`--verbosity`）；可选择 `'low'` 或 `'medium'` 来精简非推理正文生成，同时保持 `model.effort` 推理深度不变。 |
 | `model.codex_home` | `~/.codex`（新运行的仓库默认值） | 读取本地 Codex 供应商路由和凭据的宿主机目录；宿主机扩展不会被继承，会话在单次运行专属私有目录中运行，操作系统隔离由 `features.sandbox_enabled` 控制。 |
-| `model.price_card` | `null` | 可选的显式定价卡 JSON 文件路径；成本估算绝不会修改原始 Token 证据。 |
+| `model.price_card` | `null` | 可选的显式定价卡 JSON 文件路径；成本估算绝不会修改原始 Token 证据。费率条目除精确 `(provider, model)` 匹配外，还支持 `"provider": "*"` 作为显式跨供应商兜底；仓库内置默认参考价表为 `configs/pricing/price-card.json`（同步归档快照 `configs/pricing/openai-gpt-standard-2026-11-25.json`）。在 SO-101 视频导出时，当上游 API/CLI 未返回账单金额（如 Codex / GPT）且运行未配置 `model.price_card` 时，按 `--price-card` > `NI_RUA_PRICE_CARD` > `configs/pricing/price-card.local.json`（Git 忽略）> `~/.config/ni-rua/price-card.json` > 仓库默认 `configs/pricing/price-card.json` 顺序读取价表作为兜底估算（`--no-fallback-price-card` 可关闭）。 |
 | `model.native_memories` | `true`（新运行的仓库默认值） | 控制 Codex 与 Claude Code 的私有原生记忆（每运行专属私有目录；设为 `false` 时关闭 Codex 原生记忆并在 Claude Code 设置 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`），不修改宿主机配置或 NI-RUA 的 `operation_memory`。 |
 | `model.transport_recovery.max_rounds` | `10` | 明确可重试错误在 12 次自动重试耗尽后，或在上游 `transport_incomplete` 断开后的最大冷却重发轮数（每轮 1 次 HTTP 尝试）；`0` 禁用恢复，最大 `20`。 |
 | `model.transport_recovery.initial_delay_s` / `backoff_multiplier` / `max_delay_s` | `60` / `2` / `600` | 轮次间的冷却时间表：`60`, `120`, `240`, `480`, `600`... 秒。 |

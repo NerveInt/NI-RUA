@@ -38,6 +38,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recording", help="Recording dir; default: newest private/robot/videos/*/manifest.json")
     parser.add_argument("--model-label", help="Override the prettified model display name")
     parser.add_argument("--header-label", help="Override the full left header text")
+    parser.add_argument(
+        "--price-card",
+        help="Explicit price-card JSON path used when API/CLI billing feedback is absent",
+    )
+    parser.add_argument(
+        "--no-fallback-price-card",
+        action="store_true",
+        help="Disable automatic fallback to NI_RUA_PRICE_CARD or local price-card files",
+    )
     parser.add_argument("--crf", type=int, default=DEFAULT_CRF)
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="libx264 threads (default 2)")
     parser.add_argument("--preview-frame", type=int, help="Render only this output frame index to --preview-out")
@@ -69,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
         model_label=args.model_label,
         header_label=args.header_label,
         include_header=True,
+        price_card=args.price_card,
+        use_fallback_price_card=not args.no_fallback_price_card,
         preview_frame=args.preview_frame,
         preview_out=args.preview_out,
     )

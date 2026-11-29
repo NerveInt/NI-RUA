@@ -12,6 +12,7 @@ from ....core.config import namespace_values
 from ....core.contracts import utc_now
 from ....cortex.agents import profiles
 from ....cortex.agents.factory import EXTERNAL_BACKEND, actor_upstream
+from ....cortex.session.usage import find_price_rate
 from ...library.experiments import allocate_run, finish_run
 from ...library.scoring import classify_episode_result
 from .agent_settings import HANDOFF_BLOCKERS, _UNSET, _code
@@ -424,10 +425,7 @@ class HandoffExtension:
             return None
         upstream = actor_upstream(candidate, backend)
         provider, model = getattr(upstream, "provider", None), candidate.model.name
-        if any(
-            isinstance(rate, dict) and rate.get("provider") == provider and rate.get("model") == model
-            for rate in card.get("rates") or ()
-        ):
+        if find_price_rate(card, model=model, provider=provider) is not None:
             return None
         return (
             f"the run's price card (source {card.get('source')!r}, version {card.get('version')!r}) has no rate "

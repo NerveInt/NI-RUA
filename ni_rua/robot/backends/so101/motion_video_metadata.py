@@ -441,6 +441,7 @@ def _extract_accounting_record(
     cost_value = None
     currency = None
     cost_source = None
+    cost_from_provider = False
 
     if isinstance(token_accounting, dict):
         tokens = token_accounting.get("tokens")
@@ -457,6 +458,7 @@ def _extract_accounting_record(
                 raw_cur = provider_reported.get("currency")
                 currency = raw_cur.strip() if isinstance(raw_cur, str) and raw_cur.strip() else "USD"
                 cost_source = f"{source_prefix}.provider_reported"
+                cost_from_provider = True
         if cost_value is None:
             estimate = token_accounting.get("rate_card_estimate")
             if isinstance(estimate, dict) and estimate.get("status") == "complete":
@@ -481,28 +483,114 @@ def _extract_accounting_record(
         "currency": currency,
         "tokens_source": tokens_source,
         "cost_source": cost_source,
+        "cost_from_provider": cost_from_provider,
     }
+
+
+def _estimate_cost_from_price_card(
+    *,
+    state: dict[str, dict],
+    summary: dict | None,
+    events: list[dict] | None,
+    model_hint: str | None,
+    price_card=None,
+    use_fallback_price_card: bool = True,
+) -> tuple[float | None, str | None, str | None]:
+    """Compute reference cost using an explicit or locally defined fallback price card when API billing is absent."""
+    if price_card is None and not use_fallback_price_card:
+        return None, None, None
+    from ni_rua.core.usage import (
+        account_usage,
+        discover_fallback_price_card,
+        observed_max_request_input_tokens,
+    )
+
+    card, source_kind = discover_fallback_price_card(
+        explicit=price_card,
+        strict_local=False,
+    )
+    if card is None or source_kind is None:
+        return None, None, None
+
+    candidates = [
+        (state.get("token_accounting"), state.get("token_usage")),
+        (
+            summary.get("token_accounting") if isinstance(summary, dict) else None,
+            summary.get("token_usage") if isinstance(summary, dict) else None,
+        ),
+    ]
+    for accounting, token_usage in candidates:
+        tokens = None
+        if isinstance(accounting, dict) and isinstance(accounting.get("tokens"), dict):
+            tokens = accounting["tokens"]
+        elif isinstance(token_usage, dict) and isinstance(token_usage.get("total"), dict):
+            tokens = token_usage["total"]
+        if not isinstance(tokens, dict):
+            continue
+        model = (accounting.get("model") if isinstance(accounting, dict) else None) or model_hint
+        provider = accounting.get("provider") if isinstance(accounting, dict) else None
+        thread_id = (
+            (accounting.get("thread_id") if isinstance(accounting, dict) else None)
+            or (token_usage.get("thread_id") if isinstance(token_usage, dict) else None)
+        )
+        mcw = (
+            (accounting.get("model_context_window") if isinstance(accounting, dict) else None)
+            or (token_usage.get("model_context_window") if isinstance(token_usage, dict) else None)
+        )
+        max_req_in = token_usage.get("max_request_input_tokens") if isinstance(token_usage, dict) else None
+        if max_req_in is None and events:
+            max_req_in = observed_max_request_input_tokens(events, thread_id=thread_id)
+        snapshot = {
+            "total": tokens,
+            "model_context_window": mcw,
+            "max_request_input_tokens": max_req_in,
+            "thread_id": thread_id,
+        }
+        estimated = account_usage(snapshot, model=model, provider=provider, price_card=card).get("rate_card_estimate")
+        if isinstance(estimated, dict) and estimated.get("status") == "complete":
+            parsed_cost = _finite_nonneg_float(estimated.get("total"))
+            if parsed_cost is not None:
+                raw_cur = estimated.get("currency")
+                currency = raw_cur.strip() if isinstance(raw_cur, str) and raw_cur.strip() else "USD"
+                version = card.get("version")
+                label = f"{source_kind}:{version}" if isinstance(version, str) and version.strip() else source_kind
+                return parsed_cost, currency, label
+    return None, None, None
 
 
 def resolve_run_usage(
     run_root: Path | None,
     *,
     runtime_state: dict[str, dict] | None = None,
+    events: list[dict] | None = None,
+    model_hint: str | None = None,
+    price_card=None,
+    use_fallback_price_card: bool = True,
 ) -> dict:
     """Resolve cumulative ``(total_tokens, cost_usd, currency)`` across OpenCode, Claude Code, and Codex runs.
 
     Works both while a gateway run is still live (using ``agent-raw.jsonl`` and
     ``events.sqlite`` runtime state before ``summary.json`` exists) and offline
     on sealed archives (also consulting ``summary.json``). Never sums across
-    different accounting sources and never guesses missing values.
+    different accounting sources and never guesses missing values. When native
+    API/CLI billing feedback is absent, an explicit ``price_card``,
+    ``NI_RUA_PRICE_CARD``, a local override
+    (``configs/pricing/price-card.local.json`` or ``~/.config/ni-rua/price-card.json``),
+    or the repository default ``configs/pricing/price-card.json`` provides a
+    labelled reference estimate.
     """
     raw_usage = _usage_from_agent_raw(run_root)
     if raw_usage["total_tokens"] is not None and raw_usage["cost_usd"] is not None:
         return raw_usage
 
     state = runtime_state
-    if state is None and run_root is not None:
-        _, state = read_sqlite_snapshot(run_root)
+    loaded_events = events
+    if (state is None or loaded_events is None) and run_root is not None:
+        snap_events, snap_state = read_sqlite_snapshot(run_root)
+        if state is None:
+            state = snap_state
+        if loaded_events is None:
+            loaded_events = snap_events
     state = state or {}
 
     sqlite_usage = _extract_accounting_record(
@@ -519,7 +607,14 @@ def resolve_run_usage(
             source_prefix="summary",
         )
         if summary is not None
-        else dict(total_tokens=None, cost_usd=None, currency=None, tokens_source=None, cost_source=None)
+        else dict(
+            total_tokens=None,
+            cost_usd=None,
+            currency=None,
+            tokens_source=None,
+            cost_source=None,
+            cost_from_provider=False,
+        )
     )
 
     tokens = raw_usage["total_tokens"]
@@ -533,19 +628,35 @@ def resolve_run_usage(
     cost = raw_usage["cost_usd"]
     currency = raw_usage["currency"]
     cost_source = raw_usage["cost_source"]
+    has_provider_cost = cost is not None
+
     if cost is None:
-        if sqlite_usage["cost_usd"] is not None:
+        if sqlite_usage["cost_usd"] is not None and (price_card is None or sqlite_usage["cost_from_provider"]):
             cost, currency, cost_source = (
                 sqlite_usage["cost_usd"],
                 sqlite_usage["currency"],
                 sqlite_usage["cost_source"],
             )
-        elif summary_usage["cost_usd"] is not None:
+            has_provider_cost = sqlite_usage["cost_from_provider"]
+        elif summary_usage["cost_usd"] is not None and (price_card is None or summary_usage["cost_from_provider"]):
             cost, currency, cost_source = (
                 summary_usage["cost_usd"],
                 summary_usage["currency"],
                 summary_usage["cost_source"],
             )
+            has_provider_cost = summary_usage["cost_from_provider"]
+
+    if not has_provider_cost and (price_card is not None or (cost is None and use_fallback_price_card)):
+        est_cost, est_currency, est_source = _estimate_cost_from_price_card(
+            state=state,
+            summary=summary,
+            events=loaded_events,
+            model_hint=model_hint,
+            price_card=price_card,
+            use_fallback_price_card=use_fallback_price_card,
+        )
+        if est_cost is not None:
+            cost, currency, cost_source = est_cost, est_currency, est_source
 
     return {
         "total_tokens": tokens,
@@ -564,7 +675,10 @@ def resolve_header_metadata(
     label_override: str | None = None,
     include_header: bool = True,
     runtime_state: dict[str, dict] | None = None,
+    events: list[dict] | None = None,
     config_dict: dict | None = None,
+    price_card=None,
+    use_fallback_price_card: bool = True,
 ) -> dict | None:
     """Resolve complete header band metadata for one recording, or ``None`` when unavailable/disabled."""
     if not include_header:
@@ -576,7 +690,14 @@ def resolve_header_metadata(
         label_override=label_override,
         config_dict=config_dict,
     )
-    usage_info = resolve_run_usage(resolved_run_root, runtime_state=runtime_state)
+    usage_info = resolve_run_usage(
+        resolved_run_root,
+        runtime_state=runtime_state,
+        events=events,
+        model_hint=label_info["model"] if label_info is not None else None,
+        price_card=price_card,
+        use_fallback_price_card=use_fallback_price_card,
+    )
     if (
         label_info is None
         and usage_info["total_tokens"] is None

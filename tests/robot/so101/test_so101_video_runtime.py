@@ -717,6 +717,81 @@ class CompositeTests(unittest.TestCase):
         self.assertEqual(res_ro["status"], "complete")
         self.assertEqual(sorted(p.name for p in rec_dir.iterdir()), before_files)
 
+        # 7. Codex/GPT run without recorded price card falls back cleanly to explicit or local OpenAI reference price card,
+        # while respecting max_request_input_tokens <= 272K on 475K-window models and never overriding native OpenCode cost.
+        gpt_run = Path(self.root) / "gpt_fallback_run"
+        gpt_run.mkdir(parents=True)
+        (gpt_run / "effective_config.json").write_text(json.dumps({
+            "model": {"name": "gpt-6.2-sol", "effort": "high"},
+        }))
+        gpt_conn = sqlite3.connect(gpt_run / "events.sqlite")
+        gpt_conn.execute("PRAGMA journal_mode=WAL")
+        gpt_conn.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)")
+        gpt_conn.execute("CREATE TABLE state (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (kind, id))")
+        gpt_conn.execute(
+            "INSERT INTO events(body) VALUES (?)",
+            (json.dumps({
+                "type": "codex.thread/tokenUsage/updated",
+                "occurred_at": "2026-11-24T10:00:00Z",
+                "payload": {
+                    "token_usage": {
+                        "thread_id": "t-gpt",
+                        "last": {"input_tokens": 115000, "output_tokens": 500, "total_tokens": 115500},
+                    }
+                },
+            }),),
+        )
+        gpt_conn.execute(
+            "INSERT INTO state(kind, id, body) VALUES (?, ?, ?)",
+            ("runtime", "token_accounting", json.dumps({
+                "thread_id": "t-gpt",
+                "model": "gpt-6.2-sol",
+                "provider": "custom_gateway",
+                "model_context_window": 475000,
+                "tokens": {
+                    "input_tokens": 2_000_000,
+                    "cached_input_tokens": 1_900_000,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 10_000,
+                    "reasoning_output_tokens": 3_000,
+                    "total_tokens": 2_010_000,
+                    "uncached_input_tokens": 100_000,
+                },
+                "provider_reported": {"status": "unavailable", "amount": None, "currency": None},
+                "rate_card_estimate": {"status": "unavailable", "reason": "price_card_not_configured", "total": None},
+            })),
+        )
+        gpt_conn.commit()
+        self.addCleanup(gpt_conn.close)
+
+        no_fb = motion_video_metadata.resolve_header_metadata(
+            None, run_dir=gpt_run, use_fallback_price_card=False
+        )
+        self.assertEqual(no_fb["total_tokens"], 2_010_000)
+        self.assertIsNone(no_fb["cost_usd"])
+
+        official_card = Path(__file__).resolve().parents[3] / "configs" / "pricing" / "price-card.json"
+        with_explicit = motion_video_metadata.resolve_header_metadata(
+            None, run_dir=gpt_run, price_card=official_card, use_fallback_price_card=False
+        )
+        self.assertEqual(with_explicit["label"], "Codex-GPT 6.2 Sol-high")
+        self.assertAlmostEqual(with_explicit["cost_usd"], 0.49, places=6)
+        self.assertEqual(with_explicit["currency"], "USD")
+        self.assertEqual(with_explicit["cost_source"], "explicit_price_card:openai-gpt-standard-2026-11-25")
+
+        # Built-in repo default configs/pricing/price-card.json kicks in automatically with zero local config.
+        with unittest.mock.patch("ni_rua.core.usage.DEFAULT_LOCAL_PRICE_CARD_PATHS", ()):
+            with_default = motion_video_metadata.resolve_header_metadata(None, run_dir=gpt_run)
+        self.assertAlmostEqual(with_default["cost_usd"], 0.49, places=6)
+        self.assertEqual(with_default["cost_source"], "default_price_card:openai-gpt-standard-2026-11-25")
+
+        # Native OpenCode cost in agent-raw.jsonl always wins even when an explicit price card is passed.
+        oc_with_card = motion_video_metadata.resolve_header_metadata(
+            None, run_dir=oc_run, price_card=official_card
+        )
+        self.assertAlmostEqual(oc_with_card["cost_usd"], 0.42, places=6)
+        self.assertEqual(oc_with_card["cost_source"], "agent_raw.opencode_session_usage")
+
 
 if __name__ == "__main__":
     unittest.main()

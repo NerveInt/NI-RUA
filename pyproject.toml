@@ -46,7 +46,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 ni_rua = ["web_assets/*", "reference_sources/**/*"]
-"ni_rua.core" = ["default_config.json", "so101_standalone.json", "so101.example.json", "so101_board.json"]
+"ni_rua.core" = ["default_config.json", "default_price_card.json", "so101_standalone.json", "so101.example.json", "so101_board.json"]
 "ni_rua.cortex.session" = ["codex_responses.json", "codex_models.json"]
 "ni_rua.cortex.context" = ["robodojo_task_rules.json", "task_instruction_overrides.json"]
 "ni_rua.apps.library" = ["experiment_group_relations.json"]

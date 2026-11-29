@@ -19,6 +19,7 @@ ni_rua/reference_sources/
 # official-format key files claude*.local.json / opencode*.local.json) and the provider profiles directory
 # (<id>.local.json with inline keys, retired *.removed-* copies, model-listing cache, presets).
 /configs/*.local.json
+/configs/pricing/*.local.json
 /configs/profiles/
 /configs/profiles/.cache/
 # Private companion checkout with internal records, cloned separately.

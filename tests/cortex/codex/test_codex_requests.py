@@ -28,7 +28,16 @@ from ni_rua.core.storage.store import Store
 from ni_rua.cortex.context.task_planning import TaskPlanning
 import os
 import socket
-from ni_rua.cortex.session.usage import account_usage, account_responses_usage, aggregate_accounting, load_price_card, mixed_accounting
+from ni_rua.cortex.session.usage import (
+    account_usage,
+    account_responses_usage,
+    aggregate_accounting,
+    discover_fallback_price_card,
+    find_price_rate,
+    load_price_card,
+    mixed_accounting,
+    observed_max_request_input_tokens,
+)
 from support.paths import CONFIGS_ROOT
 
 # ==== tests/test_codex_requests.py ====
@@ -1217,6 +1226,136 @@ class TokenUsageCheck(unittest.TestCase):
                 card["rates"][0]["output_per_million"] = invalid
                 path.write_text(json.dumps(card))
                 with self.assertRaises(ValueError): load_price_card(path)
+
+    def test_wildcard_provider_and_observed_max_request_input_bound_and_local_fallback_discovery(self):
+        card = load_price_card(CONFIGS_ROOT / "pricing/openai-gpt-standard-2026-11-25.json")
+        # Wildcard '*' matches any provider alias (e.g. 'custom_gateway') for GPT models.
+        rate = find_price_rate(card, model="gpt-6.2-sol", provider="custom_gateway")
+        self.assertIsNotNone(rate)
+        self.assertEqual(rate["uncached_input_per_million"], "2")
+        self.assertEqual(rate["cached_input_per_million"], "0.10")
+        self.assertEqual(rate["output_per_million"], "10")
+        self.assertEqual(rate["max_input_tokens"], 272000)
+
+        # Exact (provider, model) takes precedence over wildcard ('*', model).
+        mixed_card = {
+            **card,
+            "rates": [
+                *card["rates"],
+                {
+                    "provider": "custom_gateway",
+                    "model": "gpt-6.2-sol",
+                    "uncached_input_per_million": "3",
+                    "cached_input_per_million": "0.15",
+                    "output_per_million": "15",
+                    "max_input_tokens": 272000,
+                },
+            ],
+        }
+        self.assertEqual(find_price_rate(mixed_card, model="gpt-6.2-sol", provider="custom_gateway")["uncached_input_per_million"], "3")
+        self.assertEqual(find_price_rate(mixed_card, model="gpt-6.2-sol", provider="other")["uncached_input_per_million"], "2")
+
+        # High-context window (475K) still prices at <=272K standard rate when observed max per-request input <= 272K,
+        # and refuses when an observed request exceeds 272K or when any request's input counter is unknown.
+        snapshot = {
+            "total": {
+                "input_tokens": 2_000_000,
+                "cached_input_tokens": 1_900_000,
+                "cache_write_input_tokens": 0,
+                "output_tokens": 10_000,
+                "reasoning_output_tokens": 3_000,
+                "total_tokens": 2_010_000,
+            },
+            "model_context_window": 475000,
+        }
+        # Without observed max_request_input_tokens, conservative context_window bound rejects (>272000).
+        conservative = account_usage(snapshot, model="gpt-6.2-sol", provider="custom_gateway", price_card=card)["rate_card_estimate"]
+        self.assertEqual(conservative["reason"], "request_input_bound_exceeds_flat_rate_limit")
+        self.assertIsNone(conservative["total"])
+
+        # With observed max_request_input_tokens <= 272000, exact standard total: 0.1M*2 + 1.9M*0.10 + 0.01M*10 = 0.20 + 0.19 + 0.10 = 0.49
+        bounded_ok = account_usage(
+            {**snapshot, "max_request_input_tokens": 178799},
+            model="gpt-6.2-sol",
+            provider="custom_gateway",
+            price_card=card,
+        )["rate_card_estimate"]
+        self.assertEqual(bounded_ok["status"], "complete")
+        self.assertEqual(bounded_ok["total"], "0.49")
+
+        # When observed max request actually exceeds 272000, refuse flat-rate pricing.
+        exceeded = account_usage(
+            {**snapshot, "max_request_input_tokens": 272001},
+            model="gpt-6.2-sol",
+            provider="custom_gateway",
+            price_card=card,
+        )["rate_card_estimate"]
+        self.assertEqual(exceeded["reason"], "request_input_bound_exceeds_flat_rate_limit")
+        self.assertIsNone(exceeded["total"])
+
+        # observed_max_request_input_tokens tracks max strictly and returns None if any matching event lacks last.input_tokens.
+        evs = [
+            {"type": "codex.thread/tokenUsage/updated", "payload": {"token_usage": {"thread_id": "t1", "last": {"input_tokens": 100000}}}},
+            {"type": "codex.thread/tokenUsage/updated", "payload": {"token_usage": {"thread_id": "t1", "last": {"input_tokens": 178799}}}},
+            {"type": "codex.thread/tokenUsage/updated", "payload": {"token_usage": {"thread_id": "t2", "last": {"input_tokens": 999999}}}},
+        ]
+        self.assertEqual(observed_max_request_input_tokens(evs, thread_id="t1"), 178799)
+        self.assertIsNone(
+            observed_max_request_input_tokens(
+                [*evs, {"type": "codex.thread/tokenUsage/updated", "payload": {"token_usage": {"thread_id": "t1", "last": {"input_tokens": None}}}}],
+                thread_id="t1",
+            )
+        )
+
+        # CodexSession tracks max_request_input_tokens monotonically across thread/tokenUsage/updated notifications.
+        identity = dict(run_id="synthetic-max-req", episode_id="ep", env_instance_id="env", env_generation=1)
+        temp_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = Store(temp_root / "run", identity)
+        self.addCleanup(store.close)
+        session = CodexSession(
+            store.root,
+            store,
+            lambda params: None,
+            model="gpt-6.2-sol",
+            price_card=card,
+            config=Config.from_dict({"model": {"codex_home": str(temp_root)}}),
+        )
+        self.addCleanup(session.close)
+        session.thread_id, session.provider = "t-max", "custom_gateway"
+        session._notification({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "t-max",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "modelContextWindow": 475000,
+                    "last": {"inputTokens": 120000, "cachedInputTokens": 100000, "cacheWriteInputTokens": 0, "outputTokens": 500, "reasoningOutputTokens": 100, "totalTokens": 120500},
+                    "total": {"inputTokens": 2_000_000, "cachedInputTokens": 1_900_000, "cacheWriteInputTokens": 0, "outputTokens": 10_000, "reasoningOutputTokens": 3_000, "totalTokens": 2_010_000},
+                },
+            },
+        })
+        self.assertEqual(store.read_state("runtime", "token_usage")["max_request_input_tokens"], 120000)
+        self.assertEqual(store.read_state("runtime", "token_accounting")["rate_card_estimate"]["total"], "0.49")
+
+        # discover_fallback_price_card precedence: explicit > NI_RUA_PRICE_CARD > local override > repo default.
+        local_p = temp_root / "local-price.json"
+        env_p = temp_root / "env-price.json"
+        local_p.write_text((CONFIGS_ROOT / "pricing/openai-gpt-standard-2026-11-25.json").read_text())
+        env_card = {**card, "version": "env-override"}
+        env_card.pop("sha256", None)
+        env_p.write_text(json.dumps(env_card))
+        got_default, src_default = discover_fallback_price_card(environ={}, local_paths=())
+        self.assertEqual(src_default, "default_price_card")
+        self.assertEqual(got_default["version"], "openai-gpt-standard-2026-11-25")
+        got_local, src_local = discover_fallback_price_card(environ={}, local_paths=(local_p,))
+        self.assertEqual(src_local, "local_price_card")
+        self.assertEqual(got_local["version"], "openai-gpt-standard-2026-11-25")
+        got_env, src_env = discover_fallback_price_card(environ={"NI_RUA_PRICE_CARD": str(env_p)}, local_paths=(local_p,))
+        self.assertEqual(src_env, "env_price_card")
+        self.assertEqual(got_env["version"], "env-override")
+        got_exp, src_exp = discover_fallback_price_card(explicit=local_p, environ={"NI_RUA_PRICE_CARD": str(env_p)}, local_paths=())
+        self.assertEqual(src_exp, "explicit_price_card")
+        self.assertEqual(got_exp["version"], "openai-gpt-standard-2026-11-25")
 
 
 class IpcPathCheck(unittest.TestCase):

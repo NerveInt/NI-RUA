@@ -754,6 +754,8 @@ def compose(
     model_label: str | None = None,
     header_label: str | None = None,
     include_header: bool = True,
+    price_card=None,
+    use_fallback_price_card: bool = True,
     preview_frame: int | None = None,
     preview_out=None,
 ):
@@ -764,9 +766,15 @@ def compose(
     ``fps``). ``directory``: optional override recording directory (e.g. relocated
     archive copy). ``run_dir``: optional explicit run archive root for header
     metadata/events (auto-discovered from ``directory`` ancestors by default).
-    ``output_path``: optional custom MP4 output path (writes atomically without
-    replacing ``combined.mp4``). ``preview_frame`` / ``preview_out``: encode and
-    decode only that single output frame index to a PNG for visual verification.
+    ``price_card``: optional explicit price-card path or loaded dict used when
+    native API/CLI billing feedback is unavailable. ``use_fallback_price_card``:
+    when True (default), falls back to ``NI_RUA_PRICE_CARD``, local overrides
+    (``configs/pricing/price-card.local.json`` / ``~/.config/ni-rua/price-card.json``),
+    or the built-in default ``configs/pricing/price-card.json`` if no cost was
+    reported. ``output_path``: optional custom MP4 output path
+    (writes atomically without replacing ``combined.mp4``). ``preview_frame`` /
+    ``preview_out``: encode and decode only that single output frame index to a
+    PNG for visual verification.
     """
     explicit_tools = ffmpeg is not None or ffprobe is not None
     custom_render = (
@@ -789,7 +797,10 @@ def compose(
         label_override=header_label,
         include_header=include_header,
         runtime_state=runtime_state,
+        events=sqlite_events,
         config_dict=config_dict,
+        price_card=price_card,
+        use_fallback_price_card=use_fallback_price_card,
     )
     header_h = HEADER_HEIGHT if header_summary is not None else 0
 
@@ -1069,6 +1080,15 @@ def main(argv=None):
     parser.add_argument("--model-label", help="Override the prettified model display name in the header.")
     parser.add_argument("--header-label", help="Override the entire left header text.")
     parser.add_argument("--no-header", action="store_true", help="Omit the top model/usage header band.")
+    parser.add_argument(
+        "--price-card",
+        help="Explicit price-card JSON path used to estimate cost when API/CLI billing feedback is absent.",
+    )
+    parser.add_argument(
+        "--no-fallback-price-card",
+        action="store_true",
+        help="Disable automatic fallback to NI_RUA_PRICE_CARD or local price-card files.",
+    )
     parser.add_argument("--crf", type=int, help="Override libx264 CRF (default: source camera CRF, typically 23).")
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS, help="libx264 encoder threads (default: 2).")
     parser.add_argument("--preview-frame", type=int, help="Render only this output frame index to --preview-out.")
@@ -1099,6 +1119,8 @@ def main(argv=None):
         model_label=arguments.model_label,
         header_label=arguments.header_label,
         include_header=not arguments.no_header,
+        price_card=arguments.price_card,
+        use_fallback_price_card=not arguments.no_fallback_price_card,
         preview_frame=arguments.preview_frame,
         preview_out=arguments.preview_out,
     )

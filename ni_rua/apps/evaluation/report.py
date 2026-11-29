@@ -10,7 +10,7 @@ from ni_rua.apps.evaluation.native_evidence import load_native_evidence
 from ni_rua.apps.library.scoring import load_effective_summary
 from ni_rua.core.storage.store import open_read_store
 from ni_rua.cortex.session.usage import (TOKEN_FIELDS, RelayUsageTotal, account_usage, add_served_model, aggregate_accounting,
-                                        counting_basis, load_price_card, responses_counters)
+                                        counting_basis, load_price_card, observed_max_request_input_tokens, responses_counters)
 
 
 def _recovery_delivery(root, manifest, store):
@@ -211,7 +211,18 @@ def summarize(root, price_card=None):
             relay_source, served_models = "derived_from_model_events", served_models or derived
         if not isinstance(relay, dict):
             relay, relay_source = None, None
+        observed_max_input = None
+        if isinstance(snapshot, dict) and snapshot.get("max_request_input_tokens") is None:
+            usage_events, after = [], 0
+            while page := store.events_by_type(("codex.thread/tokenUsage/updated",), after=after, limit=1000):
+                usage_events.extend(page)
+                after = page[-1]["server_seq"]
+            observed_max_input = observed_max_request_input_tokens(
+                usage_events, thread_id=snapshot.get("thread_id")
+            )
     usage = (snapshot or {}).get("total") or {}
+    if isinstance(snapshot, dict) and observed_max_input is not None:
+        snapshot = {**snapshot, "max_request_input_tokens": observed_max_input}
     model, provider = manifest.get("model"), manifest.get("provider")
     identity_source = "manifest" if model and provider else None
     saved_accounting = summary.get("token_accounting")
