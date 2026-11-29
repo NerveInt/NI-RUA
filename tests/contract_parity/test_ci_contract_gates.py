@@ -873,6 +873,117 @@ for robot_id, ws_dir in workspaces.items():
             preview_summary = attach_preview_ledger(h_probe, probe_action, {"status": "planned"})
             self.assertNotIn("hotspot_warnings", preview_summary)
 
+    # ------------------------------------------------------------------
+    # Camera Geometry Contract: GeometryTools.camera forwards prior_support_surfaces
+    # ------------------------------------------------------------------
+    def test_geometry_tools_camera_forwards_prior_support_surfaces(self) -> None:
+        from ni_rua.robot.model.geometry import GeometryTools
+
+        expected_surfaces = [
+            {
+                "surface_id": "table_top",
+                "origin_m": [0.0, 0.0, 0.80],
+                "normal_unit": [0.0, 0.0, 1.0],
+                "is_primary": True,
+            }
+        ]
+        cam_entry = {
+            "K": [[400.0, 0.0, 128.0], [0.0, 400.0, 128.0], [0.0, 0.0, 1.0]],
+            "distortion": {"model": "opencv", "coefficients": [0.0, 0.0, 0.0, 0.0, 0.0]},
+            "image_size": [256, 256],
+            "T_world_camera": [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 1.2],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+        state_obj = {
+            "arms": {"arm0": {"source_kind": "measurement", "q_rad": [0.0] * 7}},
+            "sim_step": 1,
+            "step_domain": "adapter_control_step",
+        }
+        obs_base = {
+            "observation_id": "obs_cam_1",
+            "sim_step": 1,
+            "step_domain": "adapter_control_step",
+            "robot_state_ref": "ref:state",
+            "cameras": [
+                {
+                    "camera_id": "agentview",
+                    "frame_id": "f_1",
+                    "width": 256,
+                    "height": 256,
+                    "calibration_ref": "ref:calib",
+                    "sim_step": 1,
+                    "step_domain": "adapter_control_step",
+                }
+            ],
+        }
+
+        class _StoreStub:
+            def __init__(self, calib_payload):
+                self._calib = calib_payload
+
+            def observation(self, _identity, _obs_id):
+                return dict(obs_base)
+
+            def resolve_json(self, ref):
+                if ref == "ref:calib":
+                    return self._calib
+                if ref == "ref:state":
+                    return state_obj
+                raise KeyError(ref)
+
+        panda_prof, _ = self.contracts[("libero", "libero-franka-panda")]
+
+        # Case 1: root_calibration carries prior_support_surfaces alongside multi-camera map
+        tools_root = GeometryTools(
+            _StoreStub(
+                {
+                    "reference_frame_id": "panda_link0",
+                    "cameras": {"agentview": dict(cam_entry)},
+                    "joint_calibration": {"table_z_m": 0.80},
+                    "prior_support_surfaces": expected_surfaces,
+                }
+            ),
+            profile=panda_prof,
+        )
+        cam_root = tools_root.camera({"session_id": "s1"}, "obs_cam_1", "agentview")
+        self.assertEqual(cam_root["prior_support_surfaces"], expected_surfaces)
+        self.assertEqual(cam_root["joint_calibration"], {"table_z_m": 0.80})
+
+        # Case 2: per-camera calibration carries prior_support_surfaces fallback
+        tools_per_cam = GeometryTools(
+            _StoreStub(
+                {
+                    "reference_frame_id": "panda_link0",
+                    "cameras": {
+                        "agentview": {
+                            **cam_entry,
+                            "prior_support_surfaces": expected_surfaces,
+                        }
+                    },
+                }
+            ),
+            profile=panda_prof,
+        )
+        cam_per = tools_per_cam.camera({"session_id": "s1"}, "obs_cam_1", "agentview")
+        self.assertEqual(cam_per["prior_support_surfaces"], expected_surfaces)
+
+        # Case 3: uncalibrated / no prior_support_surfaces yields None cleanly
+        tools_none = GeometryTools(
+            _StoreStub(
+                {
+                    "reference_frame_id": "panda_link0",
+                    "cameras": {"agentview": dict(cam_entry)},
+                }
+            ),
+            profile=panda_prof,
+        )
+        cam_none = tools_none.camera({"session_id": "s1"}, "obs_cam_1", "agentview")
+        self.assertIsNone(cam_none["prior_support_surfaces"])
+
 
 if __name__ == "__main__":
     unittest.main()
