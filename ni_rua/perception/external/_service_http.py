@@ -312,13 +312,12 @@ def post_json_keepalive(
     raise service_error_cls("http_keepalive_retry_exhausted")
 
 
-def make_image_cache_key(image_sha256: str, K, T, support_z: float) -> tuple[str, bytes, bytes, bytes]:
-    return (
-        str(image_sha256).lower(),
-        np.asarray(K, dtype=np.float64).reshape(3, 3).tobytes(),
-        np.asarray(T, dtype=np.float64).reshape(4, 4).tobytes(),
-        np.float64(support_z).tobytes(),
-    )
+def make_image_cache_key(image_sha256: str, K, T=None, support_z: float | None = None) -> tuple[str, str]:
+    """Neural feature LRU cache key decoupled from ``T`` and ``support_z``: strictly ``(image_sha256, K_digest)``."""
+    _ = T, support_z
+    import hashlib
+    k_digest = hashlib.sha256(np.asarray(K, dtype=np.float64).reshape(3, 3).tobytes()).hexdigest()
+    return (str(image_sha256).lower(), k_digest)
 
 
 def _get_endpoint_state(endpoint: str) -> _EndpointCacheState:

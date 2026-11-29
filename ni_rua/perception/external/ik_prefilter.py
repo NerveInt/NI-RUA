@@ -20,8 +20,11 @@ import numpy as np
 
 if __package__:
     from .pose_math import (
+        ARM_IDS,
         CONTACT_DEPTH_PRESETS_M,
         GRASP_POINT_OFFSET_M,
+        MAX_CONTACT_DEPTH_M,
+        MIN_CONTACT_DEPTH_M,
         angles_deg_to_quat_wxyz,
         quat_multiply,
         quat_slerp_wxyz,
@@ -30,8 +33,11 @@ if __package__:
     )
 else:
     from pose_math import (  # type: ignore[no-redef]
+        ARM_IDS,
         CONTACT_DEPTH_PRESETS_M,
         GRASP_POINT_OFFSET_M,
+        MAX_CONTACT_DEPTH_M,
+        MIN_CONTACT_DEPTH_M,
         angles_deg_to_quat_wxyz,
         quat_multiply,
         quat_slerp_wxyz,
@@ -39,7 +45,7 @@ else:
         quat_wxyz_to_matrix,
     )
 
-ARMS = ("left", "right")
+ARMS = ARM_IDS
 JOINT_NAMES = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
 
 CANONICAL_ANGLE_BOUNDS_DEG = (
@@ -47,9 +53,6 @@ CANONICAL_ANGLE_BOUNDS_DEG = (
     (-90.0, 90.0),
     (-180.0, 180.0),
 )
-
-MIN_CONTACT_DEPTH_M = -0.0075
-MAX_CONTACT_DEPTH_M = 0.0625
 
 JOINT_TRAVEL_PRESETS_RAD = {
     "standard": (math.pi, 0.5 * math.pi),

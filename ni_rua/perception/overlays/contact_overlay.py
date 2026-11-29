@@ -14,14 +14,17 @@ The gripper comes from the run's ``EmbodimentProfile`` (``profile``; None = ``AR
 """
 
 from copy import deepcopy
+import importlib
+import math
 
 import cv2
 import numpy as np
 
 from ...robot.model.geometry import array, project, transform
-from ...robot.model.grasp_contact import CONTACT_DEPTH_PRESETS_M, CONTACT_FIELDS, resolve_contact_spec
 from ...robot.model.roboprobe_pose import quat_to_matrix
 from .pose_axis_overlay import tcp_axis
+
+CONTACT_FIELDS = frozenset({'contact_region', 'contact_depth_m'})
 
 
 COLORS = {'pad_center': (30, 220, 250), 'finger_middle': (90, 210, 70),
@@ -29,6 +32,45 @@ COLORS = {'pad_center': (30, 220, 250), 'finger_middle': (90, 210, 70),
           'tcp': (30, 220, 250), 'fixed_tip': (90, 210, 70), 'moving_tip': (240, 170, 30)}
 #: Length (m) of the drawn approach arrows from the selected reference.
 APPROACH_ARROW_M = .06
+
+
+def _contact_resolver_for_profile(profile):
+    """Return ``(contact_presets_dict, resolve_spec_fn)`` from embodiment module or ``profile.gripper``."""
+    slug = str(getattr(profile, 'robot_model_id', '') or '').strip().replace('-', '_')
+    if slug:
+        try:
+            mod = importlib.import_module(f'ni_rua.robot.embodiments.{slug}.grasp_contact')
+            return dict(mod.CONTACT_DEPTH_PRESETS_M), mod.resolve_contact_spec
+        except Exception:
+            pass
+    presets = dict(profile.gripper.contact_sections or {'pad_center': 0.0})
+    grasp_offset = float(profile.gripper.grasp_reference_offset_m or 0.0)
+    min_d = min(float(min(presets.values())), -float(profile.gripper.fingertip_beyond_reference_m or 0.0))
+    max_d = max(float(max(presets.values())), 0.0625)
+
+    def _resolve(selection):
+        if not isinstance(selection, dict):
+            raise ValueError('invalid_contact_selection')
+        selected = CONTACT_FIELDS.intersection(selection)
+        if len(selected) > 1:
+            raise ValueError('contact_region_and_contact_depth_m_are_mutually_exclusive')
+        if 'contact_region' in selected:
+            region = selection['contact_region']
+            if not isinstance(region, str) or region not in presets:
+                raise ValueError('invalid_contact_region')
+            depth = float(presets[region])
+        elif 'contact_depth_m' in selected:
+            val = selection['contact_depth_m']
+            if type(val) not in (int, float) or not math.isfinite(val):
+                raise ValueError('invalid_contact_depth_m: requires a finite number')
+            if not min_d <= val <= max_d:
+                raise ValueError('invalid_contact_depth_m: outside exposed inner finger span')
+            region, depth = 'custom', float(val)
+        else:
+            region, depth = 'pad_center', float(presets.get('pad_center', 0.0))
+        return dict(contact_region=region, contact_depth_m=depth, offset_m=grasp_offset - depth)
+
+    return presets, _resolve
 
 
 def _vector(value, size, name):
@@ -67,20 +109,13 @@ def render_contact_overlay(camera, image_bgr, *, arms=None, selections=None, tar
     step, domain = observation.get('sim_step'), observation.get('step_domain')
     output = image_bgr.copy()
     points, lines, result_arms = [], [], {}
-    if profile.robot_model_id == 'arx-x5':
-        contact_presets = CONTACT_DEPTH_PRESETS_M
-        resolve_spec = resolve_contact_spec
-        measured_source = 'derived_from_measured_link6'
-        measured_pos_key = 'measured_link6_position_m'
-        semantics_text = 'actual labels use the synchronized measured link6 pose; requested labels use only caller inputs; selected references lie between finger faces, not on a measured object'
-    else:
-        from ...robot.embodiments.libero_franka_panda import grasp_contact as panda_contact
-
-        contact_presets = panda_contact.CONTACT_DEPTH_PRESETS_M
-        resolve_spec = panda_contact.resolve_contact_spec
-        measured_source = f'derived_from_measured_{profile.tcp_link}'
-        measured_pos_key = f'measured_{profile.tcp_link}_position_m'
-        semantics_text = f'actual labels use the synchronized measured {profile.tcp_link} pose; requested labels use only caller inputs; selected references lie between finger faces, not on a measured object'
+    contact_presets, resolve_spec = _contact_resolver_for_profile(profile)
+    measured_source = f'derived_from_measured_{profile.tcp_link}'
+    measured_pos_key = f'measured_{profile.tcp_link}_position_m'
+    semantics_text = (
+        f'actual labels use the synchronized measured {profile.tcp_link} pose; requested labels use only caller inputs; '
+        'selected references lie between finger faces, not on a measured object'
+    )
 
     def add(arm, name, position, source, color, label=None, marker='circle'):
         index = len(points)

@@ -166,13 +166,23 @@ def _extract_valid_pinhole_and_pose(
     return K, T
 
 
-def _extract_gripper_apertures_m(arms_doc: Mapping[str, Any] | None) -> dict[str, float]:
-    """提取各机械臂实测夹爪位置字典（取 `arm_doc["gripper"]["position_m"][0]`，单位 `m`）。"""
+def _extract_gripper_apertures_m(
+    arms_doc: Mapping[str, Any] | None,
+    *,
+    profile_or_spec: Any = None,
+) -> dict[str, float]:
+    """提取各机械臂实测夹爪物理总开度字典（单位 `m`，兼容同号对称、异号对向 `[+0.04, -0.04]` 与旋臂连杆夹爪）。"""
     if not isinstance(arms_doc, Mapping):
         return {}
+    from ._embodiment_adapter import measure_gripper_aperture_m
+
     apertures: dict[str, float] = {}
     for arm_name, arm_doc in arms_doc.items():
         if not isinstance(arm_doc, Mapping):
+            continue
+        ap = measure_gripper_aperture_m(dict(arm_doc), source=profile_or_spec, arm=str(arm_name))
+        if ap is not None and math.isfinite(ap):
+            apertures[str(arm_name)] = float(ap)
             continue
         jaw = arm_doc.get("gripper")
         if not isinstance(jaw, Mapping):

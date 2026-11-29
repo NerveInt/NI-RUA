@@ -951,15 +951,11 @@ def derive_table_spatial_meta(objects: list[dict], support_z_m: float | None = N
         )
         if meta.get("uncertainty_m") is not None:
             out[oid] = meta
-        raw = item.get("raw")
-        if isinstance(raw, dict) and "floating_rescaled_to_table" in (item.get("flags") or []):
-            xy = raw.get("centre_xy")
-            z = [raw.get("low_z_m"), raw.get("top_z_m")]
-            if isinstance(xy, (list, tuple)) and len(xy) == 2 and all(_num(v) for v in (*xy, *z)):
-                out.setdefault(oid, {})["before_table_rescale"] = {
-                    "centre_xy_m": [round(float(v), 3) for v in xy],
-                    "visible_z_range_m": [round(float(v), 3) for v in z],
-                }
+        snapped = item.get("support_snapped_centre_m")
+        if isinstance(snapped, (list, tuple)) and len(snapped) == 3 and all(_num(v) for v in snapped):
+            out.setdefault(oid, {})["support_snapped_centre_m"] = [round(float(v), 4) for v in snapped]
+            if item.get("support_surface_id") is not None:
+                out[oid]["support_surface_id"] = str(item["support_surface_id"])
     return out
 
 

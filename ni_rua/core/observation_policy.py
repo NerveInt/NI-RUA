@@ -14,8 +14,9 @@ LEGACY_ACTOR_POLICY = "robodojo-rgb-proprio-no-privilege-v1"
 DEVELOPMENT_TOOLS = {"geometry_query"}
 CALIBRATION_FIELDS = {"camera_calibration", "camera_pose_sample", "camera_poses", "calibration_ref",
                       "pose_sample_ref", "K", "T_world_camera", "T_link_camera", "T_world_link",
-                      "T_world_base", "robot_model", "robot_model_ref"}
-DEPTH_STORAGE_FIELDS = {"depth_path", "depth_ref", "depth_kind", "depth_unit", "depth_clip_m", "depth_shape"}
+                      "T_world_base", "robot_model", "robot_model_ref", "has_metric_depth"}
+DEPTH_STORAGE_FIELDS = {"depth_path", "depth_ref", "depth_kind", "depth_unit", "depth_clip_m", "depth_shape",
+                        "depth_sigma_z_m"}
 DEPTH_DERIVED_FIELDS = {"depth_derived", "depth_feedback"}
 PERMITTED_DEPTH_FIELDS = DEPTH_STORAGE_FIELDS | DEPTH_DERIVED_FIELDS
 DEPTH_FIELDS = PERMITTED_DEPTH_FIELDS | {"depth", "approximate_depth", "distance_to_image_plane",
@@ -32,6 +33,31 @@ def has_calibration(profile):
 
 def allows_depth(profile):
     return profile == DEPTH_ACTOR_PROFILE
+
+
+def allows_metric_rgbd_perception(profile, camera=None):
+    """Return True when the observation profile or calibrated camera permits metric RGB-D in 3D perception."""
+    has_cal_metric = bool(
+        has_calibration(profile)
+        and isinstance(camera, dict)
+        and isinstance(camera.get("calibration"), dict)
+        and camera["calibration"].get("has_metric_depth") is True
+    )
+    if not (allows_depth(profile) or has_cal_metric):
+        return False
+    if camera is None:
+        return True
+    if not isinstance(camera, dict):
+        return False
+    if has_cal_metric and "frame" not in camera and "depth_ref" not in camera and "depth_path" not in camera:
+        return True
+    frame = camera.get("frame") if isinstance(camera.get("frame"), dict) else camera
+    has_ref = bool(frame.get("depth_ref") or frame.get("depth_path"))
+    if not has_ref:
+        return False
+    kind = frame.get("depth_kind", "z")
+    unit = frame.get("depth_unit", "m")
+    return kind == "z" and unit == "m"
 
 
 def actor_policy(profile=ACTOR_PROFILE):

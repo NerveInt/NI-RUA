@@ -42,6 +42,21 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+import sys
+from pathlib import Path
+
+_SVC_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _SVC_REPO_ROOT not in sys.path:
+    sys.path.insert(0, _SVC_REPO_ROOT)
+
+from ni_rua.perception.intent_extraction import (  # noqa: E402
+    QueryIntent,
+    containment_fraction,
+    evaluate_contained_submask,
+    infer_query_intent,
+    shape_preserving_erode,
+    should_retain_fixture_candidate,
+)
 
 import cv2
 import numpy as np
@@ -62,6 +77,13 @@ try:
         voxel_connected_cluster,
         voxel_downsample_multiview,
     )
+    from .support_surfaces import (
+        DetectedSupportPlane,
+        build_detected_surfaces_from_metric_planes,
+        compute_local_support_snap,
+        extract_sequential_planes_ransac,
+        solve_multi_surface_scale_and_graph,
+    )
 except ImportError:
     from multiview_cluster import (  # type: ignore[no-redef]
         align_and_gate_extra_view,
@@ -71,6 +93,13 @@ except ImportError:
         compute_surface_slices,
         voxel_connected_cluster,
         voxel_downsample_multiview,
+    )
+    from support_surfaces import (  # type: ignore[no-redef]
+        DetectedSupportPlane,
+        build_detected_surfaces_from_metric_planes,
+        compute_local_support_snap,
+        extract_sequential_planes_ransac,
+        solve_multi_surface_scale_and_graph,
     )
 
 
@@ -229,7 +258,9 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
     dz_support = float(support_z - cam_z)
     if not math.isfinite(dz_support) or abs(dz_support) <= 1e-6:
         raise ValueError("invalid_support_scale")
-    valid = (conf > np.percentile(conf, 10)) & ((X1[..., 2] * dz_support) > 0)
+    p10 = float(np.percentile(conf, 10))
+    conf_ok = ((conf >= p10) & (conf > 0)) if float(np.max(conf)) <= p10 + 1e-6 else (conf > p10)
+    valid = conf_ok & ((X1[..., 2] * dz_support) > 0)
     idx = np.flatnonzero(valid.reshape(-1))
     if len(idx) < 3:
         raise ValueError("no_horizontal_support_plane")
@@ -331,33 +362,214 @@ def _run_vggt_batch(imgs_rgb):
     return depths, confs, mode, dt
 
 
-def _reconstruct_from_depth(depth, conf, K, T, support_z, dt, mode, allow_no_table=False):
+def _parse_workspace_bounds(req):
+    w_min_raw = req.get("workspace_min_m")
+    w_max_raw = req.get("workspace_max_m")
+    if w_min_raw is None or w_max_raw is None:
+        return None, None
+    w_min = np.asarray(w_min_raw, dtype=np.float64).reshape(3)
+    w_max = np.asarray(w_max_raw, dtype=np.float64).reshape(3)
+    if not (np.isfinite(w_min).all() and np.isfinite(w_max).all()) or np.any(w_min >= w_max):
+        raise ValueError("invalid_workspace_bounds")
+    return w_min, w_max
+
+
+def _parse_optional_metric_depth(req, H: int | None = None, W: int | None = None) -> np.ndarray | None:
+    raw_b64 = req.get("metric_depth_f32_b64")
+    if not raw_b64:
+        return None
+    shape_raw = req.get("metric_depth_shape")
+    if not isinstance(shape_raw, (list, tuple)) or len(shape_raw) != 2:
+        raise ValueError("invalid_metric_depth_shape")
+    dh, dw = int(shape_raw[0]), int(shape_raw[1])
+    if H is not None and W is not None and (dh, dw) != (H, W):
+        raise ValueError("metric_depth_shape_mismatch")
+    buf = base64.b64decode(raw_b64)
+    arr = np.frombuffer(buf, dtype=np.float32)
+    if arr.size != dh * dw:
+        raise ValueError("metric_depth_byte_size_mismatch")
+    return arr.reshape(dh, dw).astype(np.float64)
+
+
+def _reconstruct_from_depth(
+    depth,
+    conf,
+    K,
+    T,
+    support_z,
+    dt,
+    mode,
+    allow_no_table=False,
+    *,
+    prior_support_surfaces=None,
+    workspace_min_m=None,
+    workspace_max_m=None,
+    metric_depth_m=None,
+    cached_scale_hint=None,
+):
     H, W = depth.shape[:2]
     uu, vv = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    if metric_depth_m is not None:
+        d_m = np.asarray(metric_depth_m, dtype=np.float64).reshape(H, W)
+        Pc_m = np.stack([(uu - K[0, 2]) / K[0, 0] * d_m, (vv - K[1, 2]) / K[1, 1] * d_m, d_m], -1)
+        X = T[:3, 3] + (Pc_m @ T[:3, :3].T)
+        valid_m = np.isfinite(d_m) & (d_m > 1e-4)
+        planes = extract_sequential_planes_ransac(
+            X,
+            valid_m,
+            max_planes=4,
+            max_tilt_deg=60.0,
+            abs_thr_m=0.008,
+            min_inliers=max(20, min(80, int(0.01 * H * W))),
+        )
+        surfaces = build_detected_surfaces_from_metric_planes(planes, X, prior_surfaces=prior_support_surfaces)
+        table = dict(
+            scale_source="calibrated_rgbd",
+            tilt_deg=float(surfaces[0].tilt_deg) if surfaces else 0.0,
+            residual_p50_m=float(surfaces[0].fit_rms_m) if surfaces else 0.0,
+            residual_p90_m=float(surfaces[0].fit_rms_m) * 1.6 if surfaces else 0.0,
+            inlier_frac=float(surfaces[0].inlier_frac) if surfaces else 0.0,
+            n_surfaces=len(surfaces),
+        )
+        return dict(
+            X=X.astype(np.float32),
+            conf=conf.astype(np.float32),
+            conf_p10=float(np.percentile(conf, 10)),
+            s=1.0,
+            scale_source="calibrated_rgbd",
+            scale_uncertainty_rel=0.0,
+            sigma_fit_m=0.002,
+            surfaces=surfaces,
+            table=table,
+            vggt_s=dt,
+            mode=mode,
+            hw=(H, W),
+        )
+
     Pc = np.stack([(uu - K[0, 2]) / K[0, 0] * depth, (vv - K[1, 2]) / K[1, 1] * depth, depth], -1)
     X1 = Pc @ T[:3, :3].T
-    rng = np.random.default_rng(0)       # deterministic per image
-    try:
-        s, table = fit_table(X1, conf, T[2, 3], support_z, rng)
-    except ValueError as ex:
-        if not allow_no_table:
-            raise
-        s, table = 1.0, dict(error=str(ex))   # hp: unscaled points (held rows rescale them to the FK depth anyway)
+    rng = np.random.default_rng(0)
+    surfaces: list[DetectedSupportPlane] = []
+    scale_source = "multi_surface_ransac"
+    scale_unc_rel = 0.0
+    sigma_fit_m = 0.005
+
+    has_multi_priors = bool(prior_support_surfaces)
+    if has_multi_priors:
+        ms = solve_multi_surface_scale_and_graph(
+            X1,
+            conf,
+            T[:3, 3],
+            support_z_m=support_z,
+            prior_support_surfaces=prior_support_surfaces,
+            workspace_min_m=workspace_min_m,
+            workspace_max_m=workspace_max_m,
+            min_plane_pixels=80,
+            max_planes=4,
+            seed=0,
+        )
+        if ms.get("ok"):
+            s = float(ms["scale"])
+            table = dict(ms["table_fit"], scale_source="multi_surface_ransac")
+            surfaces = list(ms["surfaces"])
+            scale_unc_rel = float(ms["scale_uncertainty_rel"])
+            sigma_fit_m = max(0.002, 1.4826 * float(table.get("residual_p50_m", 0.004)))
+        elif cached_scale_hint is not None and float(cached_scale_hint) > 0:
+            s = float(cached_scale_hint)
+            scale_source = "cached_episode_scale"
+            scale_unc_rel = 0.05
+            table = dict(scale_source=scale_source, warning=ms.get("reason", "cached_fallback"))
+        elif allow_no_table:
+            s = 1.0
+            scale_source = "unscaled_relative"
+            scale_unc_rel = 1.0
+            table = dict(error=str(ms.get("reason", "no_support_plane")), scale_source=scale_source)
+        else:
+            raise ValueError(str(ms.get("reason") or "no_horizontal_support_plane"))
+    else:
+        try:
+            s, table = fit_table(X1, conf, T[2, 3], support_z, rng)
+            Xw_tmp = T[:3, 3] + s * X1
+            p10_c = float(np.percentile(conf, 10))
+            conf_ok_c = ((conf >= p10_c) & (conf > 0)) if float(np.max(conf)) <= p10_c + 1e-6 else (conf > p10_c)
+            valid_c = conf_ok_c & np.isfinite(Xw_tmp).all(axis=-1)
+            planes = extract_sequential_planes_ransac(
+                Xw_tmp,
+                valid_c,
+                max_planes=4,
+                max_tilt_deg=60.0,
+                abs_thr_m=0.010,
+                min_inliers=max(20, min(80, int(0.01 * H * W))),
+            )
+            surfaces = build_detected_surfaces_from_metric_planes(
+                planes,
+                Xw_tmp,
+                prior_surfaces=[{"surface_id": "surf_main_table", "kind": "horizontal", "origin_m": [T[0, 3], T[1, 3], support_z], "normal_world": [0.0, 0.0, 1.0]}],
+            )
+            p50 = float(table.get("residual_p50_m", 0.004))
+            sigma_fit_m = max(0.002, 1.4826 * p50)
+            scale_unc_rel = p50 / max(abs(float(support_z - T[2, 3])), 0.1)
+        except ValueError as ex:
+            if cached_scale_hint is not None and math.isfinite(float(cached_scale_hint)) and float(cached_scale_hint) > 0:
+                s = float(cached_scale_hint)
+                scale_source = "cached_episode_scale"
+                scale_unc_rel = 0.05
+                table = dict(scale_source=scale_source, warning=str(ex))
+            elif allow_no_table:
+                s, table = 1.0, dict(error=str(ex), scale_source="unscaled_relative")
+                scale_source = "unscaled_relative"
+                scale_unc_rel = 1.0
+            else:
+                raise
     X = T[:3, 3] + s * X1
-    return dict(X=X.astype(np.float32), conf=conf.astype(np.float32), conf_p10=float(np.percentile(conf, 10)),
-                s=s, table=table, vggt_s=dt, mode=mode, hw=(H, W))
+    p10_raw = float(np.percentile(conf, 10))
+    eff_p10 = min(p10_raw, float(np.max(conf)) - 1e-6) if float(np.max(conf)) > 0.0 else p10_raw
+    return dict(
+        X=X.astype(np.float32),
+        conf=conf.astype(np.float32),
+        conf_p10=eff_p10,
+        s=s,
+        scale_source=scale_source,
+        scale_uncertainty_rel=scale_unc_rel,
+        sigma_fit_m=sigma_fit_m,
+        surfaces=surfaces,
+        table=table,
+        vggt_s=dt,
+        mode=mode,
+        hw=(H, W),
+    )
 
 
-def reconstruct(img_rgb, K, T, support_z, allow_no_table=False):
+def reconstruct(img_rgb, K, T, support_z, allow_no_table=False, **recon_kwargs):
     depths, confs, mode, dt = _run_vggt_batch([img_rgb])
-    return _reconstruct_from_depth(depths[0], confs[0], K, T, support_z, dt, mode, allow_no_table=allow_no_table)
+    return _reconstruct_from_depth(
+        depths[0],
+        confs[0],
+        K,
+        T,
+        support_z,
+        dt,
+        mode,
+        allow_no_table=allow_no_table,
+        **recon_kwargs,
+    )
 
 
-def reconstruct_multiview(main_img_rgb, K, T, support_z, extra_imgs_rgb, fallback_rec=None):
+def reconstruct_multiview(main_img_rgb, K, T, support_z, extra_imgs_rgb, fallback_rec=None, **recon_kwargs):
     """将主视角与附加腕部视角拼成 `[S, 3, H, W]` Batch 一次送入 `VGGTOmega` 前向重建。"""
     depths, confs, mode, dt = _run_vggt_batch([main_img_rgb, *extra_imgs_rgb])
     try:
-        rec_0 = _reconstruct_from_depth(depths[0], confs[0], K, T, support_z, dt, mode, allow_no_table=False)
+        rec_0 = _reconstruct_from_depth(
+            depths[0],
+            confs[0],
+            K,
+            T,
+            support_z,
+            dt,
+            mode,
+            allow_no_table=False,
+            **recon_kwargs,
+        )
     except ValueError:
         if fallback_rec is None:
             raise
@@ -369,11 +581,9 @@ def reconstruct_multiview(main_img_rgb, K, T, support_z, extra_imgs_rgb, fallbac
 K3 = np.ones((3, 3), np.uint8)
 
 
-def estimate(rec, mask, support_z):
+def estimate(rec, mask, support_z, *, fx=None):
     """analyze.py estimate(): VGGT points of a mask -> top (p98 z) and centre height."""
-    m2 = cv2.erode(mask.astype(np.uint8), K3, iterations=2).astype(bool)
-    if m2.sum() < 15:
-        m2 = mask
+    m2, _ = shape_preserving_erode(mask, fx=float(fx) if fx is not None else 300.0)
     sel = m2 & (rec["conf"] > rec["conf_p10"])
     if sel.sum() < 5:
         sel = m2
@@ -605,18 +815,10 @@ def _span_px(mask):
     return float(np.hypot(xs.max() - xs.min(), ys.max() - ys.min())) if len(xs) else 0.0
 
 
-def _erode(mask, *, thin=False):
-    u8 = mask.astype(np.uint8)
-    if thin:
-        total = int(u8.sum())
-        span0 = _span_px(mask)
-        for it in (2, 1):
-            m2 = cv2.erode(u8, K3, iterations=it).astype(bool)
-            if m2.sum() >= max(15, int(0.40 * total)) and _span_px(m2) >= 0.78 * span0:
-                return m2
-        return mask
-    m2 = cv2.erode(u8, K3, iterations=2).astype(bool)
-    return m2 if m2.sum() >= 15 else mask
+def _erode(mask, *, thin=False, fx=None):
+    _ = thin
+    eroded, _ = shape_preserving_erode(mask, fx=float(fx) if fx is not None else 300.0)
+    return eroded
 
 
 def _seg_dist(P, a, b):
@@ -648,21 +850,19 @@ def _shape(P):
 
 def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, return_points=False):
     """VGGT points of one mask -> geometry + quality (no names)."""
-    m2 = _erode(mask)
+    fx_val = float(K[0, 0])
+    m2 = _erode(mask, fx=fx_val)
     conf = rec["conf"]
-    thin_explicit = bool(explicit and int((m2 & (rec["X"][..., 2] > support_z + ABOVE)).sum()) < 45)
-    if thin_explicit:
-        m2 = _erode(mask, thin=True)
     sel = m2 & (conf > rec["conf_p10"])
     if sel.sum() < 5:
         sel = m2
-    if thin_explicit and sel.sum() < 5:
+    if sel.sum() < 5:
         sel = mask
     P = rec["X"][sel].astype(np.float64)
     if len(P) < 5:
         return None
     above = P[:, 2] > support_z + ABOVE
-    if thin_explicit:
+    if explicit and len(P) < 45:
         if above.mean() >= 0.5 and above.sum() >= 20:
             P = P[above]
     elif above.sum() >= 10:
@@ -670,27 +870,21 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     rng = np.random.default_rng(0)
     if len(P) > 4000:
         P = P[rng.choice(len(P), 4000, replace=False)]
-    P_main, cluster_frac, _ = voxel_connected_cluster(P, voxel_m=0.01, min_samples=5)
+    min_samp = min(5, max(3, len(P) // 2))
+    P_main, cluster_frac, _ = voxel_connected_cluster(P, voxel_m=0.01, min_samples=min_samp)
     if cluster_frac > 0.0 and (not explicit or len(P_main) >= 5):
         P = P_main
     if len(P) < 5:
         return None
     shape = _shape(P)
-    # floating point set (lowest visible point well above the table): the same points rescaled along the camera rays
-    # so that the lowest one lies on the table plane (depth offset under the mask; the shape is kept)
+    # In-place camera-ray stretching to the support plane is permanently abolished (§1.4.2):
+    # raw measured coordinates are always preserved; local support contact hypotheses are computed non-destructively.
+    _ = floating
     reanchored = None
-    if floating is not None and shape["low_z_m"] - support_z > floating:
-        C = T[:3, 3]
-        lam = (support_z - C[2]) / (shape["low_z_m"] - C[2])
-        if 0 < lam < 10:
-            reanchored = dict(_shape(C + lam * (P - C)), depth_scale=float(lam))
     # depth confidence of the mask pixels as a rank within this image (0 = least confident pixel of the image)
     cm = conf[m2]
     flat = np.sort(conf.reshape(-1))
     rank = np.searchsorted(flat, cm) / flat.size
-    # contact consistency: the lowest mask pixels back-projected onto the support plane should not lie farther from
-    # the camera than the object's estimated centre by more than a margin; a centre much nearer the camera than its
-    # own contact means the depth under the mask places the object too high.
     ys, xs = np.nonzero(mask)
     vmax = ys.max()
     bot = xs[ys >= vmax - 2]
@@ -703,8 +897,6 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     fwd = T[:3, 2][:2]
     fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
     gap = (lambda xy: float(fwd @ (np.asarray(xy) - contact)) if contact is not None else None)
-    if reanchored is not None:
-        reanchored["contact_gap_m"] = gap(reanchored["centre_xy"])
     out = dict(shape, contact_gap_m=gap(shape["centre_xy"]), reanchored=reanchored,
                n_points=int(len(P)), cluster_frac=cluster_frac, conf_rank_p50=float(np.median(rank)),
                conf_rank_p10=float(np.percentile(rank, 10)), conf_p50=float(np.median(cm)), mask_px=int(mask.sum()))
@@ -713,14 +905,14 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     return out
 
 
-def relief(rec, mask, support_z):
+def relief(rec, mask, support_z, *, fx=None):
     """p75 height of the mask minus the median height of a ring around it (both VGGT, metres)."""
     m = mask.astype(np.uint8)
     ring = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=6).astype(bool) & ~cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=2).astype(bool)
     h = rec["X"][..., 2] - support_z
     if ring.sum() < 10:
         return None
-    return float(np.percentile(h[_erode(mask)], 75) - np.median(h[ring]))
+    return float(np.percentile(h[_erode(mask, fx=fx)], 75) - np.median(h[ring]))
 
 
 def _contour(mask):
@@ -780,6 +972,7 @@ def sam31_track(
 ):
     """调用 `:8333/track` 获取跨帧持久身份掩码、短语统计与可选点提示分割结果。"""
     has_explicit = bool(len(phrases) > len(generic_phrases) or reanchor)
+    eff_min_area = max(12, int(round(float(cfg["min_area"]) * min(1.0, float(H * W) / (640.0 * 480.0)))))
     body = dict(
         session_id=session_id,
         image_b64=image_b64,
@@ -789,8 +982,8 @@ def sam31_track(
         threshold=float(cfg["label_thr"]),
         max_per_phrase=int(cfg["label_max"]),
         dedup_iou=float(cfg["label_iou"]),
-        min_area=int(min(cfg["min_area"], 8)) if has_explicit else int(cfg["min_area"]),
-        max_area_frac=float(max(cfg["text_max_area_frac"], 0.25)) if has_explicit else float(cfg["text_max_area_frac"]),
+        min_area=int(min(eff_min_area, 8)) if has_explicit else int(eff_min_area),
+        max_area_frac=0.65 if has_explicit else 0.55,
     )
     if reanchor is not None:
         body["reanchor"] = reanchor
@@ -851,9 +1044,22 @@ def object_table(req):
             SESSION_KNOWN_TRACKS.pop(session_id, None)
 
     _reset_peak_mem()
-    entry_key = image_key(data, K, T, support_z)
-    entry, hit = _entry(data, K, T, support_z)
-    rec = entry["rec"]
+    w_min, w_max = _parse_workspace_bounds(req)
+    prior_surfaces = req.get("prior_support_surfaces")
+    metric_depth_m = _parse_optional_metric_depth(req)
+    cached_scale_hint = req.get("cached_scale_hint")
+    entry_key = image_key(data, K)
+    entry, hit, rec = _entry_with_rec(
+        data,
+        K,
+        T,
+        support_z,
+        prior_support_surfaces=prior_surfaces,
+        workspace_min_m=w_min,
+        workspace_max_m=w_max,
+        metric_depth_m=metric_depth_m,
+        cached_scale_hint=cached_scale_hint,
+    )
     H, W = rec["hw"]
     # robot links drawn into the image (capsules of the same radius projected with the calibration): a mask counts as
     # robot only when it is near the links both in 3D (VGGT points) and in the image, so a depth error under an object
@@ -938,18 +1144,24 @@ def object_table(req):
     else:
         backend = ("sam31_text" + (":labels" if labels else "") + (f":{auto_phrase}" if auto_phrase else "")) if use_text else "sam31_points"
     t_embed = 0.0
+    query_intent = infer_query_intent(labels, explicit_intent=req.get("query_intent"))
+    fx_val = float(K[0, 0])
+    eff_min_area = max(12, int(round(float(cfg["min_area"]) * min(1.0, float(H * W) / (640.0 * 480.0)))))
     h = rec["X"][..., 2] - support_z
-    above = (h > cfg["min_above"]) & (h < cfg["bg_height"]) & (rec["conf"] > rec["conf_p10"])
+    default_z_ceil = max(float(cfg["bg_height"]), 1.20)
+    z_ceil_rel = (float(w_max[2]) - support_z) if w_max is not None else default_z_ceil
+    above = (h > cfg["min_above"]) & (h < z_ceil_rel) & (rec["conf"] > rec["conf_p10"])
     grid = []
-    border_np = np.zeros((H, W), dtype=bool)
-    border_np[:2, :] = True; border_np[-2:, :] = True; border_np[:, :2] = True; border_np[:, -2:] = True
+    img_border_np = np.zeros((H, W), dtype=bool)
+    img_border_np[:2, :] = True; img_border_np[-2:, :] = True; img_border_np[:, :2] = True; img_border_np[:, -2:] = True
     exclude_np = np.zeros((H, W), dtype=bool)
-    for x0, y0, x1, y1 in exclude:      # a mask reaching into an excluded box is treated like one touching the border
-        border_np[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+    for x0, y0, x1, y1 in exclude:      # a mask reaching into an excluded box (e.g. camera mount) is rejected
         exclude_np[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
+    border_np = img_border_np | exclude_np
     reject = collections.Counter()
     t_sam = 0.0
     chosen, dropped = [], collections.Counter()
+    suppressed_parts: list[dict] = []
     n_cands = 0
     t = time.time()
 
@@ -958,7 +1170,7 @@ def object_table(req):
         if pix_mask is not None and not segments:
             if pix_mask[mask].mean() >= cfg["robot_frac"]:
                 return None, "robot", True
-        rel = relief(rec, mask, support_z)          # cheap test first: plain table texture has no relief
+        rel = relief(rec, mask, support_z, fx=fx_val)          # cheap test first: plain table texture has no relief
         screen_flags = []
         if rel is not None and rel < cfg["min_relief"]:
             if not explicit:
@@ -967,7 +1179,7 @@ def object_table(req):
         st = object_stats(rec, mask, support_z, T, K, cfg["floating"], explicit=explicit, return_points=True)
         if st is None:
             return None, "no_points", False
-        if st["top_z_m"] - support_z > cfg["bg_height"]:
+        if st["top_z_m"] - support_z > z_ceil_rel:
             return None, "background_height", True
         if st["cluster_frac"] < cfg["cluster_frac"]:
             if not explicit:
@@ -977,7 +1189,7 @@ def object_table(req):
         if screen_flags:
             st["screen_flags"] = screen_flags
         if segments:
-            Pm = rec["X"][_erode(mask)].astype(np.float64)
+            Pm = rec["X"][_erode(mask, fx=fx_val)].astype(np.float64)
             near = np.min([_seg_dist(Pm, a, b) for a, b in segments], axis=0) < radius
             if near.mean() >= cfg["robot_frac"] and robot_img[mask].mean() >= cfg["robot_frac"]:
                 return None, "robot", True
@@ -987,7 +1199,6 @@ def object_table(req):
     label_idx_map = {lab_name: idx_l for idx_l, lab_name in enumerate(labels)}
 
     if persistent_ids:
-        # 持久跨帧模式：具名或显式重锚定实例优先筛选，严格锁定原始 track_num / track_id 身份
         ordered_tracked = sorted(
             tracked_insts,
             key=lambda it: (it["track_status"] != "reanchored" and not bool(it["labels"]), it["track_num"]),
@@ -998,15 +1209,23 @@ def object_table(req):
             is_reanchored = inst["track_status"] == "reanchored"
             generic = (not inst_labs) and (not is_reanchored)
             area = float(m_np.sum())
-            min_a = cfg["min_area"] if generic else min(cfg["min_area"], 8)
-            max_a = (cfg["text_max_area_frac"] if generic else max(cfg["text_max_area_frac"], 0.25)) * H * W
-            why = (
-                "small" if area < min_a
-                else "large" if area > max_a
-                else "not_above_support" if (generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"])
-                else "border_or_excluded" if ((m_np & border_np).any() if generic else (m_np & exclude_np).any())
-                else None
-            )
+            min_a = eff_min_area if generic else min(eff_min_area, 8)
+            why = "small" if area < min_a else None
+            inferred_role = QueryIntent.MANIPULAND.value
+            if why is None:
+                ok_fix, why_fix, inferred_role = should_retain_fixture_candidate(
+                    area_px=area,
+                    image_hw=(H, W),
+                    touches_image_border=bool((m_np & img_border_np).any()),
+                    touches_excluded_box=bool((m_np & exclude_np).any()),
+                    above_support_frac=float((m_np & above).sum()) / max(area, 1.0),
+                    query_intent=query_intent,
+                    explicit_label=not generic,
+                    legacy_max_area_frac=float(cfg["text_max_area_frac"]),
+                    legacy_above_frac=float(cfg["above_frac"]),
+                )
+                if not ok_fix:
+                    why = why_fix
             if why is None:
                 dup, best_j = None, 0.0
                 for i, c in enumerate(chosen):
@@ -1015,9 +1234,6 @@ def object_table(req):
                         j = inter / float((m_np | c["mask"]).sum())
                         if j >= cfg["label_iou"] and j > best_j:
                             dup, best_j = i, j
-                if dup is None and generic and any((m_np & c["mask"]).sum() > cfg["part_frac"] * area for c in chosen):
-                    dropped["text_part_of_chosen"] += 1
-                    continue
                 if dup is not None:
                     if not generic:
                         lab = chosen[dup].setdefault("labels", [])
@@ -1029,7 +1245,7 @@ def object_table(req):
                 if st is not None:
                     if not generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"]:
                         st.setdefault("screen_flags", []).append("thin_or_on_support")
-                    if not generic and (m_np & border_np).any():
+                    if not generic and (m_np & img_border_np).any():
                         st.setdefault("screen_flags", []).append("touches_border")
                     chosen.append(
                         dict(
@@ -1039,6 +1255,7 @@ def object_table(req):
                             auto=False,
                             text=True,
                             labels=inst_labs,
+                            entity_role=inferred_role,
                             track_num=int(inst["track_num"]),
                             track_id=inst["track_id"],
                             track_conf=round(float(np.clip(inst["track_conf"], 0.0, 1.0)), 4),
@@ -1051,16 +1268,26 @@ def object_table(req):
                 label_drop[label_idx_map[nm]][why] += 1
             dropped["text_" + str(why)] += 1
     else:
-        # text-prompted instances, highest score first: same mask filters (text_max_area_frac for size),
-        # same screening; an instance that is the same mask as a chosen object (IoU >= label_iou) only adds its phrase
         for m_np, li, score in sorted(text_cands, key=lambda c: (c[1] >= len(labels), -c[2])):   # labelled first
             generic = li >= len(labels)
             area = float(m_np.sum())
-            min_a = cfg["min_area"] if generic else min(cfg["min_area"], 8)
-            max_a = (cfg["text_max_area_frac"] if generic else max(cfg["text_max_area_frac"], 0.25)) * H * W
-            why = ("small" if area < min_a else "large" if area > max_a
-                   else "not_above_support" if (generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"])
-                   else "border_or_excluded" if ((m_np & border_np).any() if generic else (m_np & exclude_np).any()) else None)
+            min_a = eff_min_area if generic else min(eff_min_area, 8)
+            why = "small" if area < min_a else None
+            inferred_role = QueryIntent.MANIPULAND.value
+            if why is None:
+                ok_fix, why_fix, inferred_role = should_retain_fixture_candidate(
+                    area_px=area,
+                    image_hw=(H, W),
+                    touches_image_border=bool((m_np & img_border_np).any()),
+                    touches_excluded_box=bool((m_np & exclude_np).any()),
+                    above_support_frac=float((m_np & above).sum()) / max(area, 1.0),
+                    query_intent=query_intent,
+                    explicit_label=not generic,
+                    legacy_max_area_frac=float(cfg["text_max_area_frac"]),
+                    legacy_above_frac=float(cfg["above_frac"]),
+                )
+                if not ok_fix:
+                    why = why_fix
             if why is None:
                 dup, best_j = None, 0.0
                 for i, c in enumerate(chosen):
@@ -1069,9 +1296,6 @@ def object_table(req):
                         j = inter / float((m_np | c["mask"]).sum())
                         if j >= cfg["label_iou"] and j > best_j:
                             dup, best_j = i, j
-                if dup is None and generic and any((m_np & c["mask"]).sum() > cfg["part_frac"] * area for c in chosen):
-                    dropped["text_part_of_chosen"] += 1
-                    continue
                 if dup is not None:
                     if generic:
                         continue
@@ -1083,14 +1307,91 @@ def object_table(req):
                 if st is not None:
                     if not generic and (m_np & above).sum() / max(area, 1.0) < cfg["above_frac"]:
                         st.setdefault("screen_flags", []).append("thin_or_on_support")
-                    if not generic and (m_np & border_np).any():
+                    if not generic and (m_np & img_border_np).any():
                         st.setdefault("screen_flags", []).append("touches_border")
                     chosen.append(dict(mask=m_np, iou_pred=score, stability=None, auto=False, text=True,
+                                       entity_role=inferred_role,
                                        labels=[] if generic else [[labels[li], round(score, 3)]], **st))
                     continue
             if not generic:
-                label_drop[li][why] += 1
-            dropped["text_" + why] += 1
+                label_drop[li][str(why)] += 1
+            dropped["text_" + str(why)] += 1
+
+    # Curved-surface-safe Parent-Part Contained Sub-Mask Pass (§1.4.3):
+    # Replaces unconditional `part_frac = 0.50` deletion with quadratic collar step, cavity containment,
+    # explicit label match, or CIE76 Lab Delta E >= 10.0 control-element retention with `parent_entity_id`.
+    if len(chosen) > 1:
+        cam_origin_sub = T[:3, 3]
+        sigma_sub_m = float(rec.get("sigma_fit_m", 0.002))
+        valid_sub_depth = rec["conf"] > rec["conf_p10"]
+        img_rgb_arr = entry.get("img")
+        for c in chosen:
+            c["_pre_cavity_m"] = compute_cavity_depth(
+                rec["X"],
+                rec["conf"],
+                rec["conf_p10"],
+                c["mask"],
+                cam_origin=cam_origin_sub,
+                depth_scale=1.0,
+            )
+        areas = [int(c["mask"].sum()) for c in chosen]
+        filtered_chosen = []
+        for idx_a, cand_a in enumerate(chosen):
+            area_a = areas[idx_a]
+            parent_idx = None
+            parent_area = None
+            for idx_b, cand_b in enumerate(chosen):
+                if idx_a == idx_b or areas[idx_b] <= area_a:
+                    continue
+                if containment_fraction(cand_a["mask"], cand_b["mask"]) > float(cfg["part_frac"]):
+                    if parent_area is None or areas[idx_b] < parent_area:
+                        parent_idx = idx_b
+                        parent_area = areas[idx_b]
+            if parent_idx is None:
+                filtered_chosen.append(cand_a)
+                continue
+            parent_b = chosen[parent_idx]
+            parent_is_fixture = bool(
+                parent_b.get("entity_role") == QueryIntent.FIXTURE_CONTAINER.value
+                or areas[parent_idx] >= int(0.04 * H * W)
+                or float(parent_b.get("length_m", 0.0)) >= 0.12
+            )
+            dec = evaluate_contained_submask(
+                mask_a=cand_a["mask"],
+                mask_b=parent_b["mask"],
+                surface_or_points=rec["X"],
+                valid_depth_mask=valid_sub_depth,
+                cam_origin_world=cam_origin_sub,
+                img_rgb=img_rgb_arr,
+                sigma_z_m=sigma_sub_m,
+                has_explicit_semantic_match=bool(cand_a.get("labels")),
+                parent_cavity_depth_m=float(parent_b.get("_pre_cavity_m", 0.0)),
+                parent_is_fixture_or_panel=parent_is_fixture,
+                query_intent=query_intent,
+                has_explicit_labels=bool(labels),
+            )
+            if not dec.keep:
+                dropped["text_part_of_chosen"] += 1
+                continue
+            cand_a["_parent_cand_obj"] = parent_b
+            cand_a["entity_role"] = dec.entity_role
+            cand_a["submask_reason"] = dec.reason
+            cand_a["collar_step_m"] = round(dec.collar_step_m, 5)
+            cand_a["suppressed_until_queried"] = bool(dec.suppressed_until_queried)
+            if dec.suppressed_until_queried:
+                suppressed_parts.append(
+                    dict(
+                        centre_m=[*cand_a["centre_xy"], (cand_a["top_z_m"] + cand_a["bottom_z_m"]) / 2],
+                        entity_role=dec.entity_role,
+                        submask_reason=dec.reason,
+                        delta_e_lab=round(dec.delta_e_lab, 2),
+                        suppressed_until_queried=True,
+                        _parent_cand_obj=parent_b,
+                    )
+                )
+                continue
+            filtered_chosen.append(cand_a)
+        chosen = filtered_chosen
 
     # model-requested pixels: SAM 3.1 point prompt each; reuse an existing object only when the pixel lies in its mask core and
     # the point-prompt mask is the same object (IoU >= reuse_iou); otherwise the point-prompt mask is a new object
@@ -1217,18 +1518,14 @@ def object_table(req):
                 chosen[best]["top_z_m"] < c["low_z_m"] + cfg["support_gap"]
                 and chosen[best]["top_z_m"] < c["top_z_m"] - 0.004
             ) else c["low_z_m"]
+    det_surfaces = list(rec.get("surfaces") or [])
+    sigma_fit_m = float(rec.get("sigma_fit_m", 0.005))
+    scale_unc_rel = float(rec.get("scale_uncertainty_rel", 0.0))
+    cam_origin = T[:3, 3]
     for c in chosen:
         c["floating"] = c["support"] == "unknown" and c["low_z_m"] - support_z > cfg["floating"]
-        rescale = c["floating"] and cfg["reanchor"] and c.get("reanchored") and not c.get("point_only")
-        if rescale and cfg["reanchor_mode"] == "thickness":
-            rescale = c["low_z_m"] - support_z > (c["top_z_m"] - c["low_z_m"]) + float(cfg["reanchor_margin"])
-        if rescale:
-            raw = {k: c[k] for k in ("centre_xy", "top_z_m", "low_z_m", "yaw_deg", "length_m", "width_m", "axis_tilt_deg",
-                                     "elongation", "contact_gap_m")}
-            c.update({k: v for k, v in c["reanchored"].items() if k != "depth_scale"})
-            c["raw"], c["support"], c["bottom_z_m"] = raw, "table", support_z
     t_held = time.time()
-    held_out = [held_estimate(entry, req["image_b64"], K, T, support_z, pix_mask, item, [c["mask"] for c in chosen])
+    held_out = [held_estimate(dict(entry, rec=rec), req["image_b64"], K, T, support_z, pix_mask, item, [c["mask"] for c in chosen])
                 for item in (req.get("held") or [])[:2]] if req.get("held") else None
     t_held = time.time() - t_held
     objects = []
@@ -1244,33 +1541,62 @@ def object_table(req):
                     primary_counts[alt_p] += 1
                     sorted_labs[idx_c] = [lab[alt_idx], *lab[:alt_idx], *lab[alt_idx + 1:]]
                     break
-    cam_origin = T[:3, 3]
+    all_clean_pts_by_idx = [c.get("_clean_points") for c in chosen]
+    cand_id_to_tid: dict[int, str] = {}
+    pending_parent_links: list[tuple[int, int]] = []
     for idx_c, c in enumerate(chosen):
+        cand_obj_id = id(c)
+        parent_cand_obj = c.pop("_parent_cand_obj", None)
+        pre_cav = c.pop("_pre_cavity_m", None)
         flags = list(c.pop("screen_flags", None) or [])
+        mask = c.pop("mask")
+        c.pop("reanchored", None)
+        clean_pts = c.pop("_clean_points", None)
+        c.pop("core", None)
+        centre_raw = [*c["centre_xy"], (c["top_z_m"] + c["bottom_z_m"]) / 2]
+
+        snap_info = {"support_snapped_centre_m": None, "support_surface_id": None, "support_gap_m": None}
+        if clean_pts is not None and det_surfaces:
+            z_dist = float(np.median(np.linalg.norm(clean_pts - cam_origin[None, :], axis=1)))
+            obj_sigma_z = math.sqrt(sigma_fit_m * sigma_fit_m + (z_dist * scale_unc_rel) ** 2)
+            other_pts_list = [pts for j, pts in enumerate(all_clean_pts_by_idx) if j != idx_c and pts is not None]
+            other_pts = np.vstack(other_pts_list) if other_pts_list else None
+            snap_info = compute_local_support_snap(
+                clean_points_world=clean_pts,
+                centre_m=centre_raw,
+                object_mask_hw=mask,
+                cam_origin_world=cam_origin,
+                surfaces=det_surfaces,
+                sigma_z_m=obj_sigma_z,
+                other_points_world=other_pts,
+            )
+            if snap_info["support_snapped_centre_m"] is not None and c["support"] == "unknown":
+                sid = str(snap_info["support_surface_id"] or "table")
+                c["support"] = "table" if sid == "surf_main_table" else sid
+                c["floating"] = False
+
+        is_fixture_role = c.get("entity_role") == QueryIntent.FIXTURE_CONTAINER.value
         if c["floating"]:
-            flags.append("floating_rescaled_to_table" if c.get("raw") else "floating")
-        if c["top_z_m"] - support_z > max_h:
+            flags.append("floating")
+        if w_max is None and not is_fixture_role and (c["top_z_m"] - support_z > max_h):
             flags.append("height_above_max")
         if c["conf_rank_p50"] < cfg["low_conf_rank"]:
             flags.append("low_depth_confidence")
         if (not c["floating"] and c["contact_gap_m"] is not None and not isinstance(c["support"], int)
                 and c["contact_gap_m"] < -cfg["contact_margin"]):
             flags.append("contact_mismatch")
-        mask = c.pop("mask")
-        reanc_info = c.pop("reanchored", None)
-        clean_pts = c.pop("_clean_points", None)
-        c.pop("core", None)
-        applied_scale = float(reanc_info["depth_scale"]) if (c.get("raw") and reanc_info and "depth_scale" in reanc_info) else 1.0
-        if clean_pts is not None and abs(applied_scale - 1.0) > 1e-9:
-            clean_pts = cam_origin + applied_scale * (clean_pts - cam_origin)
 
-        cavity_depth_m = compute_cavity_depth(
-            rec["X"],
-            rec["conf"],
-            rec["conf_p10"],
-            mask,
-            cam_origin=cam_origin,
-            depth_scale=applied_scale,
+        cavity_depth_m = (
+            float(pre_cav)
+            if pre_cav is not None
+            else compute_cavity_depth(
+                rec["X"],
+                rec["conf"],
+                rec["conf_p10"],
+                mask,
+                cam_origin=cam_origin,
+                depth_scale=1.0,
+            )
         )
         surface_slices_m = compute_surface_slices(clean_pts, max_slices=3, max_vertices=12) if clean_pts is not None else []
 
@@ -1290,6 +1616,10 @@ def object_table(req):
             t_conf = round(float(np.clip(raw_q if raw_q is not None else 0.8, 0.0, 1.0)), 4)
             t_status = "stateless"
 
+        cand_id_to_tid[cand_obj_id] = t_id
+        if parent_cand_obj is not None:
+            pending_parent_links.append((len(objects), id(parent_cand_obj)))
+
         instance_masks_list.append((int(t_num), mask))
         cols, rows = np.nonzero(mask.any(0))[0], np.nonzero(mask.any(1))[0]
         lab = sorted_labs[idx_c]
@@ -1299,9 +1629,13 @@ def object_table(req):
                 track_id=t_id,
                 track_conf=t_conf,
                 track_status=t_status,
+                parent_entity_id=None,
                 cavity_depth_m=cavity_depth_m,
                 surface_slices_m=surface_slices_m,
-                centre_m=[*c["centre_xy"], (c["top_z_m"] + c["bottom_z_m"]) / 2],
+                centre_m=centre_raw,
+                support_snapped_centre_m=snap_info["support_snapped_centre_m"],
+                **({"support_surface_id": snap_info["support_surface_id"], "support_gap_m": snap_info["support_gap_m"]}
+                   if snap_info["support_snapped_centre_m"] is not None else {}),
                 height_m=c["top_z_m"] - c["bottom_z_m"],
                 flags=flags,
                 quality="low" if flags else "ok",
@@ -1313,6 +1647,16 @@ def object_table(req):
                 bbox_px=[int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])],
             )
         )
+
+    for child_idx, parent_mem_id in pending_parent_links:
+        p_tid = cand_id_to_tid.get(parent_mem_id)
+        if p_tid is not None:
+            objects[child_idx]["parent_entity_id"] = p_tid
+            if objects[child_idx].get("support") in ("unknown", None):
+                objects[child_idx]["support"] = p_tid
+    for sp in suppressed_parts:
+        p_obj = sp.pop("_parent_cand_obj", None)
+        sp["parent_entity_id"] = cand_id_to_tid.get(id(p_obj)) if p_obj is not None else None
 
     # 在当前图像缓存 entry["instance_masks"] 保存持久物体掩码列表，供紧随其后的同图 /points 复用
     with CLOCK:
@@ -1349,8 +1693,12 @@ def object_table(req):
     diag_err = text_err or track_fallback_err
     return dict(status="ok", version=OT_VERSION, source="vggt_estimate", image_sha256=hashlib.sha256(data).hexdigest(),
                 caps=list(SERVICE_CAPS),
-                cache_hit=hit, image_size=[W, H], scale=rec["s"], support_fit=rec["table"], support_z_m=support_z,
-                objects=objects, tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
+                cache_hit=hit, image_size=[W, H], scale=rec["s"], scale_source=rec.get("scale_source", "multi_surface_ransac"),
+                support_fit=rec["table"], support_z_m=support_z,
+                support_surfaces=[s.to_dict() for s in det_surfaces],
+                query_intent=query_intent.value,
+                objects=objects, suppressed_parts=suppressed_parts,
+                tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
                 rejected=dict(reject), n_prompts=len(grid), n_candidates=n_cands,
                 params=dict(cfg, max_objects=max_objects, max_object_height=max_h),
                 backend=backend, labels=label_report, **({"backend_error": diag_err} if diag_err else {}),
@@ -1380,7 +1728,7 @@ def plausibility(rec, mask, support_z, T, K, top_z, max_h):
 
 
 # ------------------------------------------------------------------ hp: held objects (NI-RUA features.held_perception)
-# The robot's own kinematics give the grasp centre (FK link6 + R [0.1501, 0, 0]); camera model and FK are exact in this sim,
+# The robot's own kinematics give the grasp centre from measured FK + ToolFrameBasis; camera model and FK are exact in sim,
 # VGGT depth of a held object is not (pick_anatomy/cal_grip). Per held item {arm, grasp_centre_m, phrases?}:
 #   mask  = SAM 3.1 text instance (caller phrases + "object", threshold text_thr) whose mask contains the projected grasp
 #           centre, else the nearest within max_dist_px, minus the robot pixel mask; fallback: SAM 3.1 point prompt at the
@@ -1566,7 +1914,18 @@ def points(req):
     segments = [np.asarray(s, float).reshape(2, 3) for s in req.get("robot_segments_m") or []]
     session_id = str(req.get("session_id") or "").strip() or None
     extra_views = [ev for ev in (req.get("extra_views") or []) if isinstance(ev, dict)][:6]
-    c_key = image_key_from_sha(img_sha, K, T, support_z)
+    w_min, w_max = _parse_workspace_bounds(req)
+    prior_surfaces = req.get("prior_support_surfaces")
+    metric_depth_m = _parse_optional_metric_depth(req)
+    cached_scale_hint = req.get("cached_scale_hint")
+    recon_kw = dict(
+        prior_support_surfaces=prior_surfaces,
+        workspace_min_m=w_min,
+        workspace_max_m=w_max,
+        metric_depth_m=metric_depth_m,
+        cached_scale_hint=cached_scale_hint,
+    )
+    c_key = image_key_from_sha(img_sha, K)
 
     if data is None:
         with CLOCK:
@@ -1589,7 +1948,9 @@ def points(req):
                 if cached_mv is not None:
                     MULTIVIEW_CACHE.move_to_end(mv_key)
             if cached_mv is not None:
-                rec, extra_preds = cached_mv
+                mv_depths, mv_confs, mv_mode, mv_dt = cached_mv
+                rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+                extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
                 entry = cached_entry
                 hit = True
                 STATS["cache_hits"] += 1
@@ -1599,16 +1960,23 @@ def points(req):
                     np.asarray(Image.open(io.BytesIO(ev_b)).convert("RGB"))
                     for ev_b in ev_bytes_list
                 ]
-                rec, extra_preds = reconstruct_multiview(
-                    main_img,
-                    K,
-                    T,
-                    support_z,
-                    extra_imgs,
-                    fallback_rec=cached_entry["rec"],
-                )
+                mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+                try:
+                    rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+                except ValueError:
+                    rec = _reconstruct_from_depth(
+                        cached_entry["depth"],
+                        cached_entry["conf"],
+                        K,
+                        T,
+                        support_z,
+                        mv_dt,
+                        cached_entry["mode"],
+                        **recon_kw,
+                    )
+                extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
                 with CLOCK:
-                    MULTIVIEW_CACHE[mv_key] = (rec, extra_preds)
+                    MULTIVIEW_CACHE[mv_key] = (mv_depths, mv_confs, mv_mode, mv_dt)
                     while len(MULTIVIEW_CACHE) > args.cache:
                         MULTIVIEW_CACHE.popitem(last=False)
                 entry = cached_entry
@@ -1617,7 +1985,16 @@ def points(req):
                 STATS["vggt_s"].append(rec["vggt_s"])
         else:
             entry = cached_entry
-            rec = entry["rec"]
+            rec = _reconstruct_from_depth(
+                entry["depth"],
+                entry["conf"],
+                K,
+                T,
+                support_z,
+                entry["vggt_s"],
+                entry["mode"],
+                **recon_kw,
+            )
             extra_preds = []
             hit = True
             STATS["cache_hits"] += 1
@@ -1632,13 +2009,23 @@ def points(req):
             if cached_mv is not None:
                 MULTIVIEW_CACHE.move_to_end(mv_key)
         if cached_mv is not None:
-            rec, extra_preds = cached_mv
+            mv_depths, mv_confs, mv_mode, mv_dt = cached_mv
+            rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+            extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
             if cached_entry is None:
                 main_img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
                 with CLOCK:
                     entry = CACHE.get(c_key)
                     if entry is None:
-                        entry = dict(rec=rec, img=main_img)
+                        entry = dict(
+                            depth=mv_depths[0],
+                            conf=mv_confs[0],
+                            vggt_s=mv_dt,
+                            mode=mv_mode,
+                            hw=mv_depths[0].shape[:2],
+                            rec=rec,
+                            img=main_img,
+                        )
                         CACHE[c_key] = entry
                         while len(CACHE) > args.cache:
                             CACHE.popitem(last=False)
@@ -1656,21 +2043,38 @@ def points(req):
                 np.asarray(Image.open(io.BytesIO(ev_b)).convert("RGB"))
                 for ev_b in ev_bytes_list
             ]
-            rec, extra_preds = reconstruct_multiview(
-                main_img,
-                K,
-                T,
-                support_z,
-                extra_imgs,
-                fallback_rec=cached_entry["rec"] if cached_entry is not None else None,
-            )
+            mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+            try:
+                rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+            except ValueError:
+                if cached_entry is None:
+                    raise
+                rec = _reconstruct_from_depth(
+                    cached_entry["depth"],
+                    cached_entry["conf"],
+                    K,
+                    T,
+                    support_z,
+                    mv_dt,
+                    cached_entry["mode"],
+                    **recon_kw,
+                )
+            extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
             with CLOCK:
-                MULTIVIEW_CACHE[mv_key] = (rec, extra_preds)
+                MULTIVIEW_CACHE[mv_key] = (mv_depths, mv_confs, mv_mode, mv_dt)
                 while len(MULTIVIEW_CACHE) > args.cache:
                     MULTIVIEW_CACHE.popitem(last=False)
                 entry = CACHE.get(c_key)
                 if entry is None:
-                    entry = dict(rec=rec, img=main_img)
+                    entry = dict(
+                        depth=mv_depths[0],
+                        conf=mv_confs[0],
+                        vggt_s=mv_dt,
+                        mode=mv_mode,
+                        hw=mv_depths[0].shape[:2],
+                        rec=rec,
+                        img=main_img,
+                    )
                     CACHE[c_key] = entry
                     while len(CACHE) > args.cache:
                         CACHE.popitem(last=False)
@@ -1678,8 +2082,7 @@ def points(req):
             STATS["images"] += 1 + len(extra_imgs)
             STATS["vggt_s"].append(rec["vggt_s"])
     else:
-        entry, hit = _entry(data, K, T, support_z)
-        rec = entry["rec"]
+        entry, hit, rec = _entry_with_rec(data, K, T, support_z, **recon_kw)
         extra_preds = []
 
     H, W = rec["hw"]
@@ -1696,12 +2099,13 @@ def points(req):
     n_pix = len(conf)
     rank = compute_conf_rank(conf)
     cam = T[:3, 3]
-    keep = (
-        np.isfinite(X).all(1)
-        & (X[:, 2] >= support_z - cfg["z_below"])
-        & (X[:, 2] <= support_z + cfg["z_above"])
-        & (np.linalg.norm(X - cam, axis=1) <= cfg["max_range"])
-    )
+    if w_min is not None and w_max is not None:
+        in_ws = np.all((X >= w_min[None, :]) & (X <= w_max[None, :]), axis=1)
+        z_range_out = [float(w_min[2]), float(w_max[2])]
+    else:
+        in_ws = (X[:, 2] >= support_z - cfg["z_below"]) & (X[:, 2] <= support_z + cfg["z_above"])
+        z_range_out = [support_z - cfg["z_below"], support_z + cfg["z_above"]]
+    keep = np.isfinite(X).all(1) & in_ws & (np.linalg.norm(X - cam, axis=1) <= cfg["max_range"])
     idx = np.flatnonzero(keep)
 
     xyz_parts = [X[idx]]
@@ -1733,6 +2137,8 @@ def points(req):
             support_z=support_z,
             z_below=cfg["z_below"],
             z_above=cfg["z_above"],
+            workspace_min_m=w_min,
+            workspace_max_m=w_max,
             max_range_m=ex_max_range,
             max_residual_m=0.025,
         )
@@ -1813,7 +2219,7 @@ def points(req):
         support_fit=rec["table"],
         support_z_m=support_z,
         voxel_m=voxel,
-        z_range_m=[support_z - cfg["z_below"], support_z + cfg["z_above"]],
+        z_range_m=z_range_out,
         max_range_m=cfg["max_range"],
         n_points=int(len(P)),
         n_pixels_kept=int(len(idx)),
@@ -1856,7 +2262,7 @@ def _evict_local_session(session_id: str) -> bool:
     return local_closed
 
 
-def _record_session_masks(session_id: str, entry_key: str, entry: dict, instance_masks_list: list, *, persistent_ids: bool):
+def _record_session_masks(session_id: str, entry_key: tuple[str, str] | str, entry: dict, instance_masks_list: list, *, persistent_ids: bool):
     if session_id in SESSION_CACHE_KEYS:
         SESSION_CACHE_KEYS.move_to_end(session_id)
     else:
@@ -1922,65 +2328,132 @@ _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
 
 
-def image_key_from_sha(image_sha256: str, K, T, support_z) -> str:
-    h = hashlib.sha256(str(image_sha256).lower().encode("ascii"))
-    h.update(np.asarray(K, np.float64).tobytes())
-    h.update(np.asarray(T, np.float64).tobytes())
-    h.update(np.float64(support_z).tobytes())
-    return h.hexdigest()
+def k_digest(K) -> str:
+    return hashlib.sha256(np.asarray(K, dtype=np.float64).reshape(3, 3).tobytes()).hexdigest()
 
 
-def image_key(data, K, T, support_z):
+def image_key_from_sha(image_sha256: str, K, T=None, support_z=None) -> tuple[str, str]:
+    """Scale-free neural LRU cache key: strictly ``(image_sha256, K_digest)`` (decoupled from ``T`` & ``support_z``)."""
+    _ = T, support_z
+    return (str(image_sha256).lower(), k_digest(K))
+
+
+def image_key(data, K, T=None, support_z=None) -> tuple[str, str]:
     return image_key_from_sha(hashlib.sha256(data).hexdigest(), K, T, support_z)
 
 
-def multiview_key(c_key: str, extra_views: list[dict], *, ev_bytes_list: list[bytes] | None = None) -> tuple:
-    """构建主视角键与全部附加视角（图像 SHA-256、内外参字节、距离门限）的不可变多视角缓存键。"""
+def multiview_key(c_key: tuple[str, str] | str, extra_views: list[dict], *, ev_bytes_list: list[bytes] | None = None) -> tuple:
+    """构建主视角与附加视角神经网络前向缓存键 ``(c_key, ((ev_sha256, ev_K_digest), ...))``。"""
     decoded = ev_bytes_list if ev_bytes_list is not None else [base64.b64decode(ev["image_b64"]) for ev in extra_views]
     return (
         c_key,
         tuple(
             (
                 hashlib.sha256(ev_b).hexdigest(),
-                np.asarray(ev["K"], np.float64).reshape(3, 3).tobytes(),
-                np.asarray(ev["T_world_camera"], np.float64).reshape(4, 4).tobytes(),
-                round(float(ev.get("max_range_m", 0.40)), 6),
+                k_digest(ev["K"]),
             )
             for ev, ev_b in zip(extra_views, decoded)
         ),
     )
 
 
-def _entry(data, K, T, support_z, allow_no_table=False):
-    key = image_key(data, K, T, support_z)
-    with CLOCK:
-        in_cache = key in CACHE
-    if allow_no_table and not in_cache:
-        try:
-            return _entry(data, K, T, support_z)
-        except ValueError:
-            key = key + ":no_table"
+def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs):
+    key = image_key(data, K)
     with CLOCK:
         entry = CACHE.get(key)
         if entry is not None:
             CACHE.move_to_end(key)
+    if entry is not None:
+        rec = _reconstruct_from_depth(
+            entry["depth"],
+            entry["conf"],
+            K,
+            T,
+            support_z,
+            entry["vggt_s"],
+            entry["mode"],
+            allow_no_table=allow_no_table,
+            **recon_kwargs,
+        )
+        with CLOCK:
+            entry["rec"] = rec
             STATS["cache_hits"] += 1
-            return entry, True
+        return entry, True, rec
+
     img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
-    rec = reconstruct(img, K, T, support_z, allow_no_table=key.endswith(":no_table"))
+    if recon_kwargs.get("metric_depth_m") is not None:
+        m_depth = np.asarray(recon_kwargs["metric_depth_m"], dtype=np.float32)
+        depth_0 = m_depth
+        conf_0 = np.ones_like(m_depth, dtype=np.float32)
+        mode, dt = "calibrated_rgbd", 0.0
+    else:
+        depths, confs, mode, dt = _run_vggt_batch([img])
+        depth_0, conf_0 = depths[0], confs[0]
+
+    rec = _reconstruct_from_depth(
+        depth_0,
+        conf_0,
+        K,
+        T,
+        support_z,
+        dt,
+        mode,
+        allow_no_table=allow_no_table,
+        **recon_kwargs,
+    )
     with CLOCK:
         existing = CACHE.get(key)
         if existing is not None:
             CACHE.move_to_end(key)
+            existing["rec"] = rec
             entry = existing
         else:
-            entry = dict(rec=rec, img=img)
+            entry = dict(depth=depth_0, conf=conf_0, vggt_s=dt, mode=mode, hw=depth_0.shape[:2], rec=rec, img=img)
             CACHE[key] = entry
             while len(CACHE) > args.cache:
                 CACHE.popitem(last=False)
     STATS["images"] += 1
-    STATS["vggt_s"].append(rec["vggt_s"])
-    return entry, False
+    STATS["vggt_s"].append(dt)
+    return entry, False, rec
+
+
+def _entry(data, K, T, support_z, allow_no_table=False, **recon_kwargs):
+    entry, hit, _ = _entry_with_rec(data, K, T, support_z, allow_no_table=allow_no_table, **recon_kwargs)
+    return entry, hit
+
+
+def reconstruct_endpoint(req):
+    """POST /reconstruct: run or fetch cached VGGT depth + 4-tier SupportSurfaceGraph scale alignment."""
+    t_all = time.time()
+    data, K, T, support_z = _parse_cam_inputs(req)
+    w_min, w_max = _parse_workspace_bounds(req)
+    entry, hit, rec = _entry_with_rec(
+        data,
+        K,
+        T,
+        support_z,
+        allow_no_table=bool(req.get("allow_no_table", False)),
+        prior_support_surfaces=req.get("prior_support_surfaces"),
+        workspace_min_m=w_min,
+        workspace_max_m=w_max,
+        metric_depth_m=_parse_optional_metric_depth(req),
+        cached_scale_hint=req.get("cached_scale_hint"),
+    )
+    H, W = rec["hw"]
+    total = time.time() - t_all
+    STATS["total_s"].append(total)
+    return dict(
+        status="ok",
+        version=VERSION,
+        image_sha256=hashlib.sha256(data).hexdigest(),
+        cache_hit=hit,
+        image_size=[W, H],
+        scale=rec["s"],
+        scale_source=rec.get("scale_source", "multi_surface_ransac"),
+        support_fit=rec["table"],
+        support_surfaces=[s.to_dict() for s in (rec.get("surfaces") or [])],
+        timing=dict(vggt_s=None if hit else rec["vggt_s"], total_s=total),
+    )
 
 
 def handle(req):
@@ -2097,6 +2570,7 @@ def worker():
             "object_table": object_table,
             "points": points,
             "held": held,
+            "reconstruct": reconstruct_endpoint,
             "session_close": session_close,
         }.get(job.get("kind"), handle)
         try:
@@ -2186,6 +2660,8 @@ class H(BaseHTTPRequestHandler):
             kind = "points"
         elif self.path.startswith("/held"):
             kind = "held"
+        elif self.path.startswith("/reconstruct"):
+            kind = "reconstruct"
         elif self.path.startswith("/session_close"):
             kind = "session_close"
         elif self.path.startswith("/height"):

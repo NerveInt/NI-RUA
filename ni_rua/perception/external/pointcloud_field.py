@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import re
 from typing import Any
 
 import numpy as np
 
 if __package__:
+    from ._embodiment_adapter import strip_held_object_prefix
     from .virtual_field import VirtualSpatialField
     from .geometry_ops import (
         DEFAULT_SURFACE_VOXEL_RADIUS_M,
@@ -39,6 +41,19 @@ if __package__:
         simulate_stage_clearances,
     )
 else:
+    _HELD_RE = re.compile(r"^held_[^_]+_(.+)$")
+
+    def strip_held_object_prefix(key_or_support: str, arm_ids: tuple[str, ...] | list[str] = ()) -> str | None:
+        text = str(key_or_support or "")
+        if not text.startswith("held_"):
+            return None
+        for arm_id in arm_ids:
+            prefix = f"held_{arm_id}_"
+            if text.startswith(prefix) and len(text) > len(prefix):
+                return text[len(prefix):]
+        m = _HELD_RE.match(text)
+        return m.group(1) if m else None
+
     from virtual_field import VirtualSpatialField  # type: ignore[no-redef]
     from geometry_ops import (  # type: ignore[no-redef]
         DEFAULT_SURFACE_VOXEL_RADIUS_M,
@@ -241,12 +256,12 @@ class PointCloudSpatialField(VirtualSpatialField):
         valid_xyz = xyz[valid] if has_cloud else xyz
         valid_oids = obj_ids[valid] if has_cloud else obj_ids
 
+        known_arms = tuple(getattr(self.jaw_geometry, "arms", None) or ()) + tuple(
+            getattr(self.profile, "arms", None) or ()
+        )
         for oid, obj in self.objects.items():
             if obj.held_by_arm is not None:
-                base_id = oid
-                for prefix in ("held_left_", "held_right_"):
-                    if base_id.startswith(prefix):
-                        base_id = base_id[len(prefix):]
+                base_id = strip_held_object_prefix(oid, known_arms) or oid
                 kept_tree = prev_local_trees.get(oid) or prev_local_trees.get(base_id)
                 cur_obb = obj.obb()
                 self._initial_obb_poses[oid] = (cur_obb.center.copy(), cur_obb.axes.copy())
@@ -347,12 +362,14 @@ class PointCloudSpatialField(VirtualSpatialField):
             surface_slices_m=surface_slices_m,
             raw_objects=raw_objects,
         )
+        known_arms = tuple(getattr(self.jaw_geometry, "arms", None) or ()) + tuple(
+            getattr(self.profile, "arms", None) or ()
+        )
+        held_base_ids: set[str] = set()
         for oid, obj in self.objects.items():
             if obj.held_by_arm is not None:
-                base_id = oid
-                for prefix in ("held_left_", "held_right_"):
-                    if base_id.startswith(prefix):
-                        base_id = base_id[len(prefix):]
+                base_id = strip_held_object_prefix(oid, known_arms) or oid
+                held_base_ids.add(base_id)
                 if oid not in self.cavity_depths_m and base_id in prev_cavities:
                     self.cavity_depths_m[oid] = prev_cavities[base_id]
                 if oid not in self.surface_slices_m and base_id in prev_slices:
@@ -361,7 +378,7 @@ class PointCloudSpatialField(VirtualSpatialField):
         self._rebuild_surface_caches(
             prev_local_trees=prev_local_trees if effective_cloud is None else {
                 k: v for k, v in prev_local_trees.items()
-                if (k in self.objects and self.objects[k].held_by_arm is not None)
+                if (k in self.objects and self.objects[k].held_by_arm is not None) or k in held_base_ids
             },
             prev_slice_trees=prev_slice_trees,
         )

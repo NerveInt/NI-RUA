@@ -401,21 +401,48 @@ class WorldObservation3D:
             return table_bzs[len(table_bzs) // 2]
         return None
 
-    def match_graspable_row(self, gx: float, gy: float, max_opening_m: float) -> tuple[dict[str, Any] | None, float]:
-        """Match the closest non-held 3D object row within grasp reach that fits `max_opening_m`."""
+    def match_graspable_row(
+        self,
+        gx: float,
+        gy: float,
+        max_opening_m: float,
+        gz: float | None = None,
+    ) -> tuple[dict[str, Any] | None, float]:
+        """Match the closest non-held 3D object row within grasp reach using 3D OBB `(gx, gy, gz)` distance."""
         best_row: ObjectRow3D | None = None
-        best_dist = math.inf
+        best_score = math.inf
+        best_xy_dist = math.inf
+        has_gz = gz is not None and math.isfinite(float(gz))
+        gz_f = float(gz) if has_gz else 0.0
         for r in self.rows:
             if r.is_held or r.centre_m is None or r.length is None or r.width is None or r.yaw_deg is None:
                 continue
             if r.width > max_opening_m:
                 continue
-            cx, cy = r.centre_m[0], r.centre_m[1]
-            dist = math.hypot(float(gx) - cx, float(gy) - cy)
+            cx, cy, cz = r.centre_m[0], r.centre_m[1], r.centre_m[2]
+            xy_dist = math.hypot(float(gx) - cx, float(gy) - cy)
             reach = max(0.5 * r.length + 0.035, 0.5 * r.width + 0.035, 0.065)
-            if dist <= reach and dist < best_dist:
-                best_row, best_dist = r, dist
-        return (best_row.to_row_dict() if best_row is not None else None), best_dist
+            if xy_dist > reach:
+                continue
+            yaw_rad = math.radians(float(r.yaw_deg))
+            dx, dy = float(gx) - cx, float(gy) - cy
+            along = abs(dx * math.cos(yaw_rad) + dy * math.sin(yaw_rad))
+            across = abs(-dx * math.sin(yaw_rad) + dy * math.cos(yaw_rad))
+            d_xy_obb = math.hypot(max(0.0, along - 0.5 * r.length), max(0.0, across - 0.5 * r.width))
+            if has_gz:
+                z_lo = float(r.bottom_z) if r.bottom_z is not None and math.isfinite(r.bottom_z) else cz - 0.04
+                z_hi = float(r.top_z) if r.top_z is not None and math.isfinite(r.top_z) else cz + 0.04
+                d_z = max(0.0, z_lo - gz_f, gz_f - z_hi)
+                if d_z > 0.16:
+                    continue
+                score = math.hypot(d_xy_obb, d_z) + 1e-3 * math.hypot(xy_dist, abs(gz_f - cz))
+            else:
+                score = d_xy_obb + 1e-3 * xy_dist if d_xy_obb > 0.0 else xy_dist
+            if score < best_score:
+                best_score = score
+                best_row = r
+                best_xy_dist = xy_dist
+        return (best_row.to_row_dict() if best_row is not None else None), best_xy_dist
 
     def envelope_target(
         self,

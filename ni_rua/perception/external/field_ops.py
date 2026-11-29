@@ -20,9 +20,16 @@ from scipy.spatial.transform import Rotation
 
 if __package__:
     from .pose_math import (
+        APPROACH_AXIS_LOCAL,
+        ARM_IDS,
+        CLOSING_AXIS_LOCAL,
         CONTACT_DEPTH_PRESETS_M,
         GRASP_POINT_OFFSET_M,
+        MAX_CONTACT_DEPTH_M,
+        MAX_OPENING_M,
+        MIN_CONTACT_DEPTH_M,
         angles_deg_to_quat_wxyz,
+        chain_contract,
         matrix_to_quat_wxyz,
         orthonormal_triad_from_axes,
         quat_normalize,
@@ -42,9 +49,16 @@ if __package__:
     from ...core.pose_math import _unit_vec3, _vec3, _vec6
 else:
     from pose_math import (  # type: ignore[no-redef]
+        APPROACH_AXIS_LOCAL,
+        ARM_IDS,
+        CLOSING_AXIS_LOCAL,
         CONTACT_DEPTH_PRESETS_M,
         GRASP_POINT_OFFSET_M,
+        MAX_CONTACT_DEPTH_M,
+        MAX_OPENING_M,
+        MIN_CONTACT_DEPTH_M,
         angles_deg_to_quat_wxyz,
+        chain_contract,
         matrix_to_quat_wxyz,
         orthonormal_triad_from_axes,
         quat_normalize,
@@ -61,9 +75,12 @@ else:
         so3_log,
         so3_skew,
     )
-    from _pose_math_core import _unit_vec3, _vec3, _vec6  # type: ignore[no-redef, import-not-found]
+    try:
+        from _pose_math_core import _unit_vec3, _vec3, _vec6  # type: ignore[no-redef, import-not-found]
+    except ImportError:
+        from ni_rua.core.pose_math import _unit_vec3, _vec3, _vec6  # type: ignore[no-redef]
 
-ARMS = ("left", "right")
+ARMS = ARM_IDS
 SPEED_PRESETS = ("slower", "slow", "careful", "normal", "fast", "faster")
 STALL_GUARD_PRESETS = ("off", "contact_stop", "strict")
 TOLERANCE_PRESETS = (
@@ -81,33 +98,47 @@ TOLERANCE_PRESETS = (
 )
 GRIP_GUARD_PRESETS = ("none", "non_empty", "thin_object", "rigid_object", "wide_object")
 JOINT_TRAVEL_PRESETS = ("standard", "extended", "unconstrained")
-MIN_CONTACT_DEPTH_M = -0.0075
-MAX_CONTACT_DEPTH_M = 0.0625
 MAX_SCHEMA_POS_TOL_M = 0.10
 MAX_SCHEMA_ORI_TOL_RAD = math.pi
 MAX_SCHEMA_UPWARD_DZ_M = 0.15
 MAX_SCHEMA_DOWNWARD_DZ_M = 0.15
-DEFAULT_MAX_APERTURE_M = 0.088
+DEFAULT_MAX_APERTURE_M = MAX_OPENING_M
 
 
 def _validate_arm(arm: str) -> str:
-    if arm not in ARMS:
-        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
+    if arm not in ARM_IDS:
+        raise ValueError(f"invalid_arm: {arm!r}; expected one of {ARM_IDS}")
     return arm
 
 
-def _validate_contact_spec(contact_region: str = "pad_center", contact_depth_m: float | None = None) -> float:
-    """校验接触截面参数并返回接触参考点距 `link6` 沿接近轴 `+X` 的偏移距离（单位 `m`）。"""
+def _validate_contact_spec(
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+    *,
+    arm: str | None = None,
+) -> float:
+    """校验接触截面参数并返回接触参考点距 TCP 法兰沿接近轴的偏移距离（单位 `m`）。"""
+    ch = chain_contract(arm)
+    g_off = float(ch.get("grasp_point_offset_m") or 0.0)
+    cs = ch.get("contact_sections")
+    if isinstance(cs, dict) and isinstance(cs.get("presets_m"), dict) and cs["presets_m"]:
+        presets = {str(k): float(v) for k, v in cs["presets_m"].items()}
+        min_d = float(cs.get("min_depth_m", MIN_CONTACT_DEPTH_M))
+        max_d = float(cs.get("max_depth_m", MAX_CONTACT_DEPTH_M))
+    else:
+        presets = CONTACT_DEPTH_PRESETS_M
+        min_d = MIN_CONTACT_DEPTH_M
+        max_d = MAX_CONTACT_DEPTH_M
     if contact_depth_m is not None:
         if type(contact_depth_m) not in (int, float) or not math.isfinite(contact_depth_m):
             raise ValueError("invalid_contact_depth_m: expected finite number")
         d = float(contact_depth_m)
-        if not MIN_CONTACT_DEPTH_M <= d <= MAX_CONTACT_DEPTH_M:
-            raise ValueError(f"contact_depth_m_out_of_range: {d}; expected [{MIN_CONTACT_DEPTH_M}, {MAX_CONTACT_DEPTH_M}]")
-        return float(GRASP_POINT_OFFSET_M - d)
-    if contact_region not in CONTACT_DEPTH_PRESETS_M:
+        if not min_d <= d <= max_d:
+            raise ValueError(f"contact_depth_m_out_of_range: {d}; expected [{min_d}, {max_d}]")
+        return float(g_off - d)
+    if contact_region not in presets:
         raise ValueError(f"invalid_contact_region: {contact_region!r}")
-    return float(GRASP_POINT_OFFSET_M - CONTACT_DEPTH_PRESETS_M[contact_region])
+    return float(g_off - presets[contact_region])
 
 
 def _canonicalize_angles_deg(angles_deg: Any) -> list[float]:
@@ -387,9 +418,9 @@ def _build_stage_move_dict(
             raise ValueError(f"invalid_grip_guard_preset: {grip_guard_preset!r}")
         st["grip_guard_preset"] = grip_guard_preset
     if min_aperture_m is not None:
-        st["min_aperture_m"] = round(float(np.clip(float(min_aperture_m), 0.0, 0.088)), 5)
+        st["min_aperture_m"] = round(float(np.clip(float(min_aperture_m), 0.0, MAX_OPENING_M)), 5)
     if max_aperture_m is not None:
-        st["max_aperture_m"] = round(float(np.clip(float(max_aperture_m), 0.0, 0.088)), 5)
+        st["max_aperture_m"] = round(float(np.clip(float(max_aperture_m), 0.0, MAX_OPENING_M)), 5)
     if joint_travel_preset is not None:
         if joint_travel_preset not in JOINT_TRAVEL_PRESETS:
             raise ValueError(f"invalid_joint_travel_preset: {joint_travel_preset!r}")
@@ -470,7 +501,8 @@ def align_in_hand_feature_to_target(
         triad_t = orthonormal_triad_from_axes(u_targ, target_secondary_axis)
         rot_base = triad_t @ triad_f.T
     else:
-        rot_base = _minimal_axis_alignment_rotation(u_feat, u_targ, fallback_hint=-rot_g0[:, 1])
+        c_loc = np.asarray(CLOSING_AXIS_LOCAL, dtype=np.float64)
+        rot_base = _minimal_axis_alignment_rotation(u_feat, u_targ, fallback_hint=-(rot_g0 @ c_loc))
 
     rot_roll = _rodrigues_axis_angle(u_targ, math.radians(float(roll_about_target_axis_deg)))
     rot_align = rot_roll @ rot_base
@@ -492,7 +524,8 @@ def align_in_hand_feature_to_target(
     axis_cos = float(np.clip(np.dot(feat_axis_after, u_targ), -1.0, 1.0))
     axis_err_deg = math.degrees(math.acos(axis_cos))
 
-    flange_pos_m = p_g_target - offset_m * rot_check[:, 0]
+    a_loc = np.asarray(APPROACH_AXIS_LOCAL, dtype=np.float64)
+    flange_pos_m = p_g_target - offset_m * (rot_check @ a_loc)
     quat_xyzw = [float(quat_check_wxyz[1]), float(quat_check_wxyz[2]), float(quat_check_wxyz[3]), float(quat_check_wxyz[0])]
     rot_trace = float(np.clip(0.5 * (np.trace(rot_align) - 1.0), -1.0, 1.0))
     total_rot_deg = math.degrees(math.acos(rot_trace))

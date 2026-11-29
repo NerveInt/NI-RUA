@@ -167,7 +167,8 @@ def _legacy_robot_model_id(runtime, cfg, observation):
     model_id = getattr(getattr(cfg, "backend", None), "robot_model_id", None)
     if isinstance(observation, dict) and observation.get("robot_model_id"):
         return observation.get("robot_model_id")
-    if model_id in (None, "arx-x5"):
+    default_id = getattr(embodiment_of(None), "robot_model_id", None)
+    if model_id in (None, default_id):
         return _observed_robot_model_id(runtime, None) or model_id
     return model_id
 
@@ -175,14 +176,10 @@ def _legacy_robot_model_id(runtime, cfg, observation):
 def default_camera(runtime, observation=None) -> str:
     """features.vggt_camera_id: the camera used when a request omits camera_id and for the obs3d attachments.
 
-    The configured id wins, except the shared default ``DEFAULT_CAMERA`` (the ARX-X5 head camera) on an embodiment
-    that has no camera of that id: then the profile's ``overview_camera`` (SO-101 ``fixed``). The profile is
-    ``runtime.embodiment`` when it describes the observed robot (same robot_model_id as ``observation`` / the latest
-    observation / the capabilities). Offline recomputation of an archived run restores the run's archived profile
-    (``apps.evaluation.checkpoint.archived_embodiment``). Two cases keep the rule that predates the profile, the
-    SO-101 overview camera ``fixed`` for an ``so101`` observation: a runtime without a profile (an archive written
-    before the profile record existed, a bare config), and a profile that is the default robot of a backend without
-    an ``embodiment_profile`` hook while another robot is observed (test doubles)."""
+    The configured id wins, except the shared default ``DEFAULT_CAMERA`` on an embodiment that has no camera of that
+    id: then the profile's ``overview_camera``. Offline recomputation of an archived run restores the run's archived
+    profile; for legacy observations without an attached profile, resolves the embodiment's overview camera from its
+    registered robot descriptor."""
     cfg = getattr(runtime, "config", runtime)
     features = getattr(cfg, "features", cfg)
     cam = str(getattr(features, "vggt_camera_id", None) or DEFAULT_CAMERA)
@@ -192,27 +189,56 @@ def default_camera(runtime, observation=None) -> str:
         if cam == DEFAULT_CAMERA and cam not in profile.cameras and profile.overview_camera:
             return profile.overview_camera
         return cam
-    if cam == DEFAULT_CAMERA and _legacy_robot_model_id(runtime, cfg, observation) == "so101":   # (docstring)
-        return "fixed"
+    if cam == DEFAULT_CAMERA:
+        legacy_id = _legacy_robot_model_id(runtime, cfg, observation)
+        if legacy_id:
+            from ...robot.model import embodiments
+
+            if legacy_id == embodiments.SO101.robot_model_id:
+                return "fixed"
+            if legacy_id == embodiments.LIBERO_FRANKA_PANDA.robot_model_id:
+                return embodiments.LIBERO_FRANKA_PANDA_PROFILE.overview_camera or cam
     return cam
 
 
 camera_of = default_camera
 
 
+def camera_prior_support_surfaces(camera) -> list[dict]:
+    """Extract normalized ``prior_support_surfaces`` dicts from ``camera`` or ``camera['calibration']``."""
+    if not isinstance(camera, dict):
+        return []
+    raw = camera.get("prior_support_surfaces")
+    if raw is None and isinstance(camera.get("calibration"), dict):
+        raw = camera["calibration"].get("prior_support_surfaces")
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return []
+    surfaces: list[dict] = []
+    for item in raw:
+        if hasattr(item, "to_dict") and callable(item.to_dict):
+            item = item.to_dict()
+        elif not isinstance(item, dict) and hasattr(item, "origin_m"):
+            item = {
+                "surface_id": getattr(item, "surface_id", "table"),
+                "origin_m": list(getattr(item, "origin_m")),
+                "normal_world": list(getattr(item, "normal_world", (0.0, 0.0, 1.0))),
+            }
+        if isinstance(item, dict):
+            surfaces.append(item)
+    return surfaces
+
+
 def effective_support_z_m(features, camera=None, profile=None) -> float:
     """Resolve support-plane height in m in the frozen observation's reference frame.
 
     ``features.vggt_support_z_m`` (core.config): ``"profile"`` (the default; also when ``features`` carries no such
-    field) = ``profile.support_surface_z_m`` (ARX-X5 0.765 m), or the camera's joint calibration when the embodiment
-    has no fixed support height (SO-101: None); an explicit finite number in [-3, 3] m (authoritative for every
-    robot); None = the supplied camera's joint calibration.
+    field) = ``profile.support_surface_z_m`` (ARX-X5 0.765 m), or the camera's joint calibration / prior support
+    surfaces when the embodiment has no fixed support height (SO-101 / LIBERO: None); an explicit finite number in
+    [-3, 3] m (authoritative for every robot); None = the supplied camera's joint calibration or prior surfaces.
     ``profile``: the run's EmbodimentProfile (None = the default ARX-X5 robot).
     ``camera``: GeometryTools.camera payload from the same archived observation as RGB/K/T;
-    its joint_calibration.table_z_m is used only in the calibration form. No current active-version lookup.
+    its joint_calibration.table_z_m or prior_support_surfaces is used only in the calibration form.
     Returns the effective scalar m sent to the service; raises ValueError if unavailable/invalid.
-    Example: effective_support_z_m(Config.from_dict({'features': {'vggt_support_z_m': None}}).features,
-                                  {'joint_calibration': {'table_z_m': -0.016}}) == -0.016.
     """
     configured = getattr(features, "vggt_support_z_m", SUPPORT_Z_FROM_PROFILE)
     if configured == SUPPORT_Z_FROM_PROFILE:
@@ -224,10 +250,29 @@ def effective_support_z_m(features, camera=None, profile=None) -> float:
     jc = camera.get("joint_calibration") if isinstance(camera, dict) else None
     if jc is None and isinstance(camera, dict) and isinstance(camera.get("calibration"), dict):
         jc = camera["calibration"].get("joint_calibration")
-    table_z = jc.get("table_z_m") if isinstance(jc, dict) else None
-    if type(table_z) not in (int, float) or not np.isfinite(table_z) or not -3 <= table_z <= 3:
-        raise ValueError("observation_support_z_unavailable_or_invalid")
-    return float(table_z)
+    has_explicit_table_z = isinstance(jc, dict) and "table_z_m" in jc and jc["table_z_m"] is not None
+    if has_explicit_table_z:
+        table_z = jc["table_z_m"]
+        if type(table_z) not in (int, float) or not np.isfinite(table_z) or not -3 <= table_z <= 3:
+            raise ValueError("observation_support_z_unavailable_or_invalid")
+        return float(table_z)
+    for surf in camera_prior_support_surfaces(camera):
+        origin = surf.get("origin_m")
+        if not isinstance(origin, (list, tuple)) or len(origin) != 3:
+            continue
+        normal = surf.get("normal_world", (0.0, 0.0, 1.0))
+        if isinstance(normal, (list, tuple)) and len(normal) == 3:
+            try:
+                nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+                norm_n = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if norm_n <= 1e-9 or (nz / norm_n) < 0.85:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        z_val = origin[2]
+        if isinstance(z_val, (int, float, np.floating)) and not isinstance(z_val, bool) and np.isfinite(z_val) and -3 <= float(z_val) <= 3:
+            return float(z_val)
+    raise ValueError("observation_support_z_unavailable_or_invalid")
 
 
 def enabled(runtime) -> bool:
@@ -1047,6 +1092,9 @@ def object_table_query(
                     robot_segments_m=segments, robot_radius_m=LINK_RADIUS_M,
                     max_objects=int(features.object_table_max_objects if max_objects is None else max_objects),
                     max_object_height_m=float(features.object_table_max_height_m), timeout_s=limit)
+        prior_surfaces = camera_prior_support_surfaces(camera)
+        if prior_surfaces:
+            body["prior_support_surfaces"] = list(prior_surfaces)
         ep_id = (getattr(runtime, "identity", None) or {}).get("episode_id")
         eff_reanchor = reanchor if isinstance(reanchor, dict) and reanchor else (
             request.get("reanchor") if isinstance(request.get("reanchor"), dict) and request.get("reanchor") else None
