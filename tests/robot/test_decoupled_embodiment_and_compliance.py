@@ -764,7 +764,7 @@ class Gate0AZeroBrandAndGate0BImportPurityTests(unittest.TestCase):
 
         self.assertGreater(len(py_files), 35)
         script = (
-            "import importlib, sys\n"
+            "import importlib, numpy as np, sys\n"
             "for blocked in ('pinocchio', 'coal', 'hppfcl', 'pink', 'ruckig'):\n"
             "    sys.modules[blocked] = None\n"
             "import scipy.spatial.transform as sst\n"
@@ -773,6 +773,23 @@ class Gate0AZeroBrandAndGate0BImportPurityTests(unittest.TestCase):
             f"mods = {modules!r}\n"
             "for m in mods:\n"
             "    importlib.import_module(m)\n"
+            "from ni_rua.core.pose_math import se3_exp, se3_log, so3_left_jacobian, so3_left_jacobian_inv\n"
+            "for xi in (\n"
+            "    np.array([0.12, -0.05, 0.31, 0.45, -1.10, 0.85], dtype=np.float64),\n"
+            "    np.array([0.03, 0.02, -0.04, 1e-9, -2e-9, 1.5e-9], dtype=np.float64),\n"
+            "    np.array([0.0, 0.0, 0.1, 0.0, 0.0, 0.0], dtype=np.float64),\n"
+            "):\n"
+            "    T = se3_exp(xi)\n"
+            "    xi_rec = se3_log(T)\n"
+            "    assert np.allclose(xi_rec, xi, atol=1e-11), (xi_rec, xi)\n"
+            "    J = so3_left_jacobian(xi[3:])\n"
+            "    J_inv = so3_left_jacobian_inv(xi[3:])\n"
+            "    assert np.allclose(J @ J_inv, np.eye(3), atol=1e-11)\n"
+            "from ni_rua.core.presentation.reply_compaction import static_once_plan\n"
+            "tools_p = [{'name': 'robot_action', 'description': 'Move gripper0_grip_site'}]\n"
+            "plan_p = static_once_plan(tools_p, {'robot_model_id': 'libero-franka-panda', 'tool_geometry': {'tcp_link': 'gripper0_grip_site'}})\n"
+            "assert 'trajectory_gripper0_grip_site' in plan_p.segments, plan_p.segments\n"
+            "assert 'link' + '6' not in plan_p.note\n"
             "print('GATE_0B_OK', len(mods))\n"
         )
         env = os.environ.copy()

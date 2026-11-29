@@ -412,40 +412,55 @@ def so3_log(rot: Any) -> np.ndarray:
     return Rotation.from_matrix(_so3_matrix(rot)).as_rotvec()
 
 
-def _rigid_transform():
-    """SciPy ``RigidTransform`` (SciPy >= 1.16), imported lazily only inside ``se3_exp`` / ``se3_log``."""
-    from scipy.spatial.transform import RigidTransform
-    return RigidTransform
-
-
 def so3_left_jacobian(omega_rad: Any) -> np.ndarray:
-    """Compute the ``3x3`` SO(3) left Jacobian ``J_l(omega)``."""
+    """Compute the ``3x3`` SO(3) left Jacobian ``J_l(omega)`` (pure NumPy, SciPy < 1.16 safe)."""
     w = _vec3(omega_rad, "omega_rad")
-    return np.ascontiguousarray(
-        _rigid_transform().from_exp_coords(
-            np.column_stack([np.broadcast_to(w, (3, 3)), np.eye(3, dtype=np.float64)])
-        ).translation.T
-    )
+    th2 = float(np.dot(w, w))
+    th = math.sqrt(th2)
+    W = so3_skew(w)
+    W2 = W @ W
+    if th < 1e-4:
+        c1 = 0.5 - th2 / 24.0 + (th2 * th2) / 720.0
+        c2 = (1.0 / 6.0) - th2 / 120.0 + (th2 * th2) / 5040.0
+    else:
+        c1 = (1.0 - math.cos(th)) / th2
+        c2 = (th - math.sin(th)) / (th2 * th)
+    return np.ascontiguousarray(np.eye(3, dtype=np.float64) + c1 * W + c2 * W2)
 
 
 def so3_left_jacobian_inv(omega_rad: Any) -> np.ndarray:
     """Compute the inverse SO(3) left Jacobian ``J_l^{-1}(omega)`` (``||omega|| < 2*pi``)."""
     w = _vec3(omega_rad, "omega_rad")
-    if float(np.linalg.norm(w)) >= 2.0 * math.pi - 1e-7:
+    th2 = float(np.dot(w, w))
+    th = math.sqrt(th2)
+    if th >= 2.0 * math.pi - 1e-7:
         raise ValueError("singular_so3_left_jacobian_inv")
-    return np.linalg.inv(so3_left_jacobian(w))
+    W = so3_skew(w)
+    W2 = W @ W
+    if th < 1e-4:
+        c2 = (1.0 / 12.0) + th2 / 720.0 + (th2 * th2) / 30240.0
+    else:
+        c2 = (1.0 / th2) - (1.0 + math.cos(th)) / (2.0 * th * math.sin(th))
+    return np.ascontiguousarray(np.eye(3, dtype=np.float64) - 0.5 * W + c2 * W2)
 
 
 def se3_exp(xi_6d: Any) -> np.ndarray:
-    """Compute the SE(3) exponential map ``exp([v; omega]^wedge)``."""
+    """Compute the SE(3) exponential map ``exp([v; omega]^wedge)`` (pure NumPy/Rotation, zero RigidTransform)."""
     xi = _vec6(xi_6d, "xi_6d")
-    return _rigid_transform().from_exp_coords(np.r_[xi[3:], xi[:3]]).as_matrix()
+    v = xi[:3]
+    w = xi[3:]
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = so3_exp(w)
+    out[:3, 3] = so3_left_jacobian(w) @ v
+    return out
 
 
 def se3_log(T_4x4: Any) -> np.ndarray:
-    """Compute the SE(3) logarithmic map ``log(T) = [v; omega] in R^6``."""
-    ec = _rigid_transform().from_matrix(_se3_matrix(T_4x4)).as_exp_coords()
-    return np.r_[ec[3:], ec[:3]]
+    """Compute the SE(3) logarithmic map ``log(T) = [v; omega] in R^6`` (pure NumPy/Rotation, zero RigidTransform)."""
+    mat = _se3_matrix(T_4x4)
+    w = so3_log(mat[:3, :3])
+    v = so3_left_jacobian_inv(w) @ mat[:3, 3]
+    return np.r_[v, w]
 
 
 def se3_inverse(T_4x4: Any) -> np.ndarray:
