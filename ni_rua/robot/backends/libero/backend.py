@@ -148,7 +148,8 @@ class LiberoBackend(WorkerProcess):
         return libero_franka_panda_profile(thresholds=self.motion_thresholds)
 
     def embodiment_spec(self) -> EmbodimentSpec:
-        return libero_franka_panda_spec()
+        from ..driver_protocol import overlay_profile_onto_spec
+        return overlay_profile_onto_spec(libero_franka_panda_spec(), self.embodiment_profile())
 
     def controller_capabilities(self) -> ControllerCapabilities:
         return contract.libero_controller_capabilities()
@@ -180,7 +181,7 @@ class LiberoBackend(WorkerProcess):
             )
             return SceneArenaManifest(
                 environment_id=str(raw_manifest.get("environment_id", ENVIRONMENT)),
-                display_name=str(raw_manifest.get("display_name", "LIBERO (robosuite MuJoCo)")),
+                display_name=str(raw_manifest.get("display_name", "LIBERO")),
                 planning_frame_id=str(raw_manifest.get("planning_frame_id", contract.FRAME_ID)),
                 workspace_min_m=tuple(float(v) for v in raw_manifest.get("workspace_min_m", contract.WORKSPACE_MIN_M)),
                 workspace_max_m=tuple(float(v) for v in raw_manifest.get("workspace_max_m", contract.WORKSPACE_MAX_M)),
@@ -194,7 +195,7 @@ class LiberoBackend(WorkerProcess):
             )
         return SceneArenaManifest(
             environment_id=ENVIRONMENT,
-            display_name="LIBERO (robosuite MuJoCo)",
+            display_name="LIBERO",
             planning_frame_id=contract.FRAME_ID,
             workspace_min_m=contract.WORKSPACE_MIN_M,
             workspace_max_m=contract.WORKSPACE_MAX_M,

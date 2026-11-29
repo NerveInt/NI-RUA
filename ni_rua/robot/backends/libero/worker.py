@@ -916,7 +916,7 @@ class LiberoAdapter:
             }
         return SceneArenaManifest(
             environment_id=contract.ENVIRONMENT,
-            display_name="LIBERO (robosuite MuJoCo)",
+            display_name="LIBERO",
             planning_frame_id=LIBERO_FRANKA_PANDA.frame_id,
             workspace_min_m=contract.WORKSPACE_MIN_M,
             workspace_max_m=contract.WORKSPACE_MAX_M,

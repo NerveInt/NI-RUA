@@ -86,9 +86,10 @@ class RobotBackend(RobotProcess):
                               motion_execution_mode=getattr(self, "motion_execution_mode", "resampled"))
 
     def embodiment_spec(self):
-        """Return intrinsic ``EmbodimentSpec`` for RoboDojo's ARX-X5 binding (pure, no worker)."""
+        """Return ``EmbodimentSpec`` for RoboDojo's ARX-X5 binding overlaid with ``embodiment_profile()``."""
+        from ..driver_protocol import overlay_profile_onto_spec
         from ...embodiments.arx_x5.profile import arx_x5_spec
-        return arx_x5_spec()
+        return overlay_profile_onto_spec(arx_x5_spec(), self.embodiment_profile())
 
     def controller_capabilities(self):
         """Return ``ControllerCapabilities`` for RoboDojo's 250 Hz joint/resampled trajectory driver."""
@@ -107,54 +108,71 @@ class RobotBackend(RobotProcess):
     def backend_execution_spec(self):
         """Return ``BackendExecutionSpec`` for RoboDojo."""
         from ....core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec
-        modes = ("preview", "preflight", "execute", "direct", *(["execute_if_clean"] if self.motion_execution_mode != "feedback" else []))
+        prof = self.embodiment_profile()
+        supports = set(prof.supports)
+        modes = (
+            "preview",
+            "preflight",
+            "execute",
+            *(["execute_if_clean"] if ("execute_if_clean" in supports and self.motion_execution_mode != "feedback") else []),
+            "direct",
+            *(["reach"] if "reach" in supports else []),
+        )
         return BackendExecutionSpec(
             environment_id="robodojo",
-            display_name="RoboDojo (Isaac Sim)",
+            display_name="RoboDojo",
             controller=self.controller_capabilities(),
             ik_capabilities=IkCapabilitySpec(
                 solver_kind="analytic_6r_plus_pinocchio",
                 supports_jaw_symmetry=True,
                 supports_approach_tilt=True,
-                reach_pose_forms=frozenset({"cartesian_quat", "grasp_angles"}),
+                reach_pose_forms=frozenset({"cartesian_quat", "grasp_angles"}) if "reach" in modes else frozenset(),
             ),
             supported_modes=modes,
             implemented_batch_fields=frozenset({
-                "mode", "image_delivery", "auto_execute_if_clean", "plan_update",
+                "mode", "image_delivery", "camera_id", "detail", "plan_update",
+                *(["auto_execute_if_clean"] if "execute_if_clean" in modes else []),
                 "observation_id", "action_id", "plan_id", "source_plan_id",
                 "start_from_stage_id", "stage_overrides", "skip_failed_stage",
                 "expected_cursor", "expected_revision", "trajectory_ref", "path_kind",
                 "stages", "checkpoint_after_gripper", "allow_jaw_symmetry", "allow_approach_tilt",
-                "grip_guard_preset", "min_grip_aperture_m", "max_grip_aperture_m",
-                "carry_slip_guard", "carry_slip_min_aperture_m",
+                "grip_guard_preset", "min_aperture_m", "max_aperture_m",
+                "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
                 "joint_travel_preset", "max_joint_travel_rad", "max_backtracking_rad",
                 "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
                 "max_upward_dz_m", "max_downward_dz_m", "stall_guard_preset", "max_tracking_divergence_m",
-                "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
-                "review_proxies", "obstacle_policy", "ignore_obstacle_ids", "obstacle_object_ids",
-                "obstacles", "held_object", "timeout_s",
+                "clearance_preset", "clearance_height_m", "target_exemption_preset", "target_exemption_radius_m",
+                "settle", "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+                "review_proxies", "obstacles", "obstacle_object_ids", "obstacle_policy", "ignore_obstacle_ids",
+                "held_object", "held_objects", "contact_entity_id", "initial_contact", "placement_contact",
+                "timeout_s",
             }),
             implemented_stage_fields=frozenset({
-                "id", "kind", "arm", "reason", "position_m", "quaternion_xyzw",
+                "id", "kind", "arm", "depends_on", "reason", "position_m", "quaternion_xyzw",
                 "grasp_position_m", "angles_deg", "via_grasp_poses", "contact_region", "contact_depth_m",
                 "goal_normalized", "gripper_goal_normalized", "gripper_motion", "checkpoint_after_gripper",
-                "allow_jaw_symmetry", "allow_approach_tilt", "clearance_z_m",
-                "grip_guard_preset", "min_grip_aperture_m", "max_grip_aperture_m",
-                "carry_slip_guard", "carry_slip_min_aperture_m",
+                "allow_jaw_symmetry", "allow_approach_tilt", "clearance_preset", "clearance_height_m",
+                "grip_guard_preset", "min_aperture_m", "max_aperture_m",
+                "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
                 "joint_travel_preset", "max_joint_travel_rad", "max_backtracking_rad",
                 "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
                 "max_upward_dz_m", "max_downward_dz_m", "stall_guard_preset", "max_tracking_divergence_m",
-                "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+                "settle_steps", "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
             }),
             emitted_receipt_fields=frozenset({
-                "status", "reason", "physics_advanced", "executed_steps", "executed_native_steps",
+                "status", "reason", "batch_status", "action_id",
+                "batch_plan_id", "batch_cursor", "batch_revision",
+                "completed_stage_ids", "failed_stage_id", "failed_arm", "pending_stage_ids",
+                "physics_advanced", "executed_steps", "executed_native_steps",
                 "completed_native_steps", "executed_control_steps", "wall_clock_duration_s",
                 "execution_interval", "before_state", "before_observation", "terminal_observation",
+                "result_observation_id", "stop_confirmed", "stop_confirmation",
+                "checkpoint_reason", "checkpoint_reason_code", "actual_trace_ref",
                 "planned_trace", "dispatched_trace", "actual_trace", "episode_terminal",
-                "stage_results", "waypoint_results", "gripper_execution", "grip_facts",
+                "stage_results", "arm_results", "waypoint_results", "gripper_execution", "grip_facts",
                 "grasp_contact_feedback", "contact_stopped", "contact_block_summary",
-                "vertical_compliance_accepted", "stop_confirmation", "endpoint_residual_m",
-                "wait", "failed_stage_id", "failed_arm",
+                "vertical_compliance_accepted", "endpoint_residual_m", "first_divergence",
+                "in_hand_tracking_error", "wait",
             }),
         )
 
@@ -164,7 +182,7 @@ class RobotBackend(RobotProcess):
         prof = self.embodiment_profile()
         return SceneArenaManifest(
             environment_id="robodojo",
-            display_name="RoboDojo (Isaac Sim)",
+            display_name="RoboDojo",
             planning_frame_id=prof.frame_id,
             workspace_min_m=(-1.0, -1.2, 0.0),
             workspace_max_m=(1.4, 1.2, 1.8),
