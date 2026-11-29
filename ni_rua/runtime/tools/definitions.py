@@ -338,9 +338,14 @@ _PUBLIC_EXAMPLES = {
 # Camera ids, arm ids, frame, TCP, clock wording and wait/timeout numbers come from the profile; the tables above hold
 # only profile-independent text. DESCRIPTIONS, PARAMETER_DESCRIPTIONS, GEOMETRY_REQUEST_DESCRIPTIONS and
 # PUBLIC_EXAMPLES stay importable as the default robot's (ARX-X5) rendering (module __getattr__).
+def _default_profile():
+    from ...core.action_validation import embodiment_or_default
+    return embodiment_or_default(None)
+
+
 def _profile(profile):
     if profile is None:
-        from ...robot.model.embodiments import ARX_X5_PROFILE as profile
+        return _default_profile()
     return profile
 
 
@@ -386,7 +391,7 @@ def descriptions(profile=None, *, context_delivery="delta"):
     still = "without advancing simulation" if simulated else "without capturing a new frame"
     overview = profile.overview_camera or _camera_example(profile)
     frame = profile.frame_id
-    return dict(_DESCRIPTIONS,
+    out = dict(_DESCRIPTIONS,
         robot_observe=(
             f"Capture current permitted RGB, same-frame measured joint/EE/gripper state and budgets. Returns observation_id, state/calibration metadata and images. "
             f"Optional image_delivery selects 'none' (0 images; fast numeric state refresh), 'focus_roi' (1:1 native-sensor local crops around focus_3d), 'head_only' ({overview} RGB only) or 'all' (all calibrated views). "
@@ -400,6 +405,29 @@ def descriptions(profile=None, *, context_delivery="delta"):
             f"Optional image_delivery ('none', 'focus_roi', 'head_only', 'all') controls image transport; optional focus_3d projects a 3D target_m ({frame} m) or object_id sphere to 1:1 native-sensor crops with crop_xywh_px=[crop_x,crop_y,w,h], projected_center_uv_px and full_uv = [crop_x + local_u, crop_y + local_v]. "
             f"Manual camera_id selects one view and roi/scale crop or enlarge it while recording the pixel transform (mutually exclusive with focus_3d). Historical frames remain historical; full repeats saved geometry metadata."
         ))
+    if profile.robot_model_id != _default_profile().robot_model_id:
+        out["robot_policy_step"] = (
+            f"Delegate one local intent to the matched {profile.robot_model_id} policy when enabled. "
+            f"Uses current RGB/proprioception, executes only the selected prefix and returns an action receipt plus fresh feedback. "
+            f"Default prefix=5 at {_g(hz)} Hz; each row costs a step and native success stops execution. "
+            "The actor still selects targets and the next goal; prompt text naming an arm or distance is not a movement constraint. "
+            "Requires the initial task plan. Review feedback before another prefix; do not delegate an entire task."
+        )
+    return out
+
+
+def depth_request_descriptions(profile=None):
+    profile = _profile(profile)
+    if profile.robot_model_id == _default_profile().robot_model_id:
+        return dict(DEPTH_REQUEST_DESCRIPTIONS)
+    full_open = _g(profile.gripper.full_open_aperture_m)
+    arms_str = "/".join(profile.arms)
+    return dict(
+        DEPTH_REQUEST_DESCRIPTIONS,
+        frame_id=f"Optional measurement frame; only {profile.frame_id} is supported and is the default.",
+        max_opening_m=f"Optional grasp jaw-opening bound 0.005..{full_open} metres, default {full_open}; a geometry constraint, not grasp verification.",
+        arm=f"Optional {arms_str} for register_target, or compare_regions to report motion relative to that measured gripper.",
+    )
 
 
 def parameter_descriptions(profile=None):
@@ -418,8 +446,12 @@ def parameter_descriptions(profile=None):
     overlay = result["robot_contact_overlay"]
     overlay["camera_id"] = camera
     if _contact_sections(profile):
+        from ..actions.contract_builders import build_embodiment_spec_from_profile
+        emb_spec = build_embodiment_spec_from_profile(profile)
+        cs = emb_spec.chains[0].end_effector.contact_sections if emb_spec.chains and emb_spec.chains[0].end_effector else None
+        depth_span = f"{_g(cs.min_depth_m)}..{_g(cs.max_depth_m)}" if cs is not None else "-0.0075..0.0625"
         overlay["arms"] = f"Optional unique {'/'.join(arms)} arms to draw; defaults to {'both' if len(arms) == 2 else 'all'}. selections/targets may name only these arms."
-        overlay["selections"] = "Optional arm-to-contact-selection map. Each arm chooses contact_region=pad_center (default), finger_middle or fingertip OR contact_depth_m=-0.0075..0.0625 metres toward the palm from pad_center; never both."
+        overlay["selections"] = f"Optional arm-to-contact-selection map. Each arm chooses contact_region=pad_center (default), finger_middle or fingertip OR contact_depth_m={depth_span} metres toward the palm from pad_center; never both."
         overlay["targets"] = f"Optional arm-to-requested-target map. Each target requires position_m=[x,y,z] in {frame} metres for the selected contact center, not {profile.tcp_link}; optional approach_axis_world=[x,y,z] is a nonzero world direction. No target is a measured object position."
     else:
         overlay["arms"] = (f"Optional unique {'/'.join(arms)} arms to draw; defaults to all. targets may name only these arms." if len(arms) > 1
@@ -714,7 +746,7 @@ def _with_input_guide(item):
     return item
 
 
-def _publish(item, catalog_profile='full_v1', robot=None):
+def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True):
     """Write the input contract of ``item`` into its description in the form ``catalog_profile`` selects
     (``features.tool_catalog_profile``): ``full_v1`` the prose field guide (also ``guide_only_v1``, which differs only
     in the schema the Codex session sends), ``compact_v1`` / ``layered_v1`` the typed guide of ``catalog_guide``.
@@ -731,13 +763,13 @@ def _publish(item, catalog_profile='full_v1', robot=None):
     if item['name'] in cold_tools(robot, catalog_profile):
         item['deferLoading'] = True
     try:
-        return with_guide(item, catalog_profile, robot)
+        return with_guide(item, catalog_profile, robot, allow_shell=allow_shell)
     except UnsupportedSchema:
         return _with_input_guide(item)
 
 
 def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, *, profile=None, tables=None, reanchor_tracks=None,
-                     catalog_profile='full_v1'):
+                     catalog_profile='full_v1', allow_shell=True):
     from ...core.contracts import canonical
     profile = _profile(profile)
     tables = tables or _tables(profile)
@@ -802,12 +834,22 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
             else:
                 from ...perception.depth.depth_runtime import request_schema
                 depth = request_schema()
-                _describe_request(depth, DEPTH_REQUEST_DESCRIPTIONS)
+                if profile.robot_model_id != _default_profile().robot_model_id:
+                    full_open_num = _num(profile.gripper.full_open_aperture_m)
+                    for d_branch in depth.get('oneOf', ()):
+                        d_props = d_branch.get('properties', {})
+                        if 'max_opening_m' in d_props:
+                            d_props['max_opening_m'] = dict(d_props['max_opening_m'], maximum=full_open_num, default=full_open_num)
+                        if 'arm' in d_props and 'enum' in d_props['arm']:
+                            d_props['arm'] = dict(d_props['arm'], enum=list(profile.arms))
+                        if 'frame_id' in d_props and 'enum' in d_props['frame_id']:
+                            d_props['frame_id'] = dict(d_props['frame_id'], enum=[profile.frame_id], default=profile.frame_id)
+                _describe_request(depth, depth_request_descriptions(profile))
                 request.update(depth)
     if name in tables["examples"]:
         schema["examples"] = deepcopy(tables["examples"][name])
         item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
-    return _publish(item, catalog_profile, profile.robot_model_id)
+    return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell)
 
 
 def _tables(profile, context_delivery="delta"):
@@ -815,18 +857,21 @@ def _tables(profile, context_delivery="delta"):
                 geometry=geometry_request_descriptions(profile), examples=public_examples(profile))
 
 
-def public_definitions(*, profile=None, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False),
-                       pose_skill=False, reanchor_tracks=None, context_delivery="delta", catalog_profile="full_v1"):
+def public_definitions(*, profile=None, contract=None, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False),
+                       pose_skill=False, reanchor_tracks=None, context_delivery="delta", catalog_profile="full_v1",
+                       allow_shell=True):
     """Publish the same documented input contract to actor and program callers.
 
     ``catalog_profile``: ``features.tool_catalog_profile`` (see ``_publish``); it changes how each description states
     the input contract and, for ``layered_v1``, which tools are published for on-demand discovery, never a schema.
 
-    ``profile``: the run's ``EmbodimentProfile`` (``harness.embodiment``; None = the default robot ARX-X5). Arm ids,
+    ``profile``: the run's ``EmbodimentProfile`` (``harness.embodiment``; None = the default robot). Arm ids,
     TCP, frame, cameras, gripper, clock wording, timeouts and the whole robot_action contract
-    (``robot_action_schema.build(profile)``) are rendered from it; the ARX-X5 rendering is the historical catalogue."""
+    (``robot_action_schema.build(profile, contract=contract)``) are rendered from it."""
     from ..actions.robot_action_schema import build as robot_action_contract
     from ...cortex.context.operation_memory import MEMORY_DESCRIPTION
+    if contract is not None and allow_shell is True:
+        allow_shell = bool(contract.supervision.allow_shell)
     profile = _profile(profile)
     tables = _tables(profile, context_delivery)
     selected = []
@@ -891,14 +936,17 @@ def public_definitions(*, profile=None, vggt_height=False, object_table=False, s
             operation_schema["required"].append("evidence_mode")
             item["inputSchema"] = dict(type="object", oneOf=[image_schema, operation_schema])
         selected.append(_describe_public(item, vggt_height, object_table, scene3d, profile=profile, tables=tables,
-                                         reanchor_tracks=reanchor_tracks, catalog_profile=catalog_profile))
-    selected.append(_publish(deepcopy(robot_action_contract(profile).tool), catalog_profile, profile.robot_model_id))
+                                         reanchor_tracks=reanchor_tracks, catalog_profile=catalog_profile,
+                                         allow_shell=allow_shell))
+    selected.append(_publish(deepcopy(robot_action_contract(profile, contract=contract).tool), catalog_profile,
+                             profile.robot_model_id, allow_shell=allow_shell))
     selected.append(_describe_public(dict(type="function", name="operation_memory", description=MEMORY_DESCRIPTION,
             inputSchema=dict(type="object", properties=dict(request=dict(type="object",
                 description="Required operation-memory request. kind selects help/query/record; scope selects current-task or shared experience. Read the operation_memory description for kind-specific fields and evidence requirements.")),
                 required=["request"], additionalProperties=False)), profile=profile, tables=tables,
-            catalog_profile=catalog_profile))
+            catalog_profile=catalog_profile, allow_shell=allow_shell))
     if pose_skill:
         from ...perception.external.pose_skill import definition as pose_plan_definition
-        selected.append(_publish(pose_plan_definition(profile), catalog_profile, profile.robot_model_id))
+        selected.append(_publish(pose_plan_definition(profile), catalog_profile, profile.robot_model_id,
+                                 allow_shell=allow_shell))
     return selected

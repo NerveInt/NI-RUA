@@ -606,6 +606,10 @@ def _derive_scene_manifest(
         if isinstance(budget, Mapping) and type(budget.get("native_step_limit")) is int and budget["native_step_limit"] > 0:
             horizon = int(budget["native_step_limit"])
 
+    per_req_limit = profile.per_request_step_limit
+    if per_req_limit is None and profile.clock == "simulated_steps" and str(profile.step_domain) == "adapter_control_step":
+        per_req_limit = int(math.ceil(10.0 * float(profile.control_hz)))
+
     return SceneArenaManifest(
         environment_id=environment_id,
         display_name=display_name,
@@ -617,7 +621,7 @@ def _derive_scene_manifest(
         clock=profile.clock,
         control_hz=float(profile.control_hz),
         step_domain=str(profile.step_domain),
-        per_request_step_limit=profile.per_request_step_limit,
+        per_request_step_limit=per_req_limit,
         episode_horizon_steps=horizon,
     )
 
@@ -641,23 +645,20 @@ def _derive_backend_execution_spec(
             return cand
 
     supports = set(profile.supports)
-    # Determine supported modes from runtime capabilities when published, else from profile.supports.
-    cap_modes: tuple[ActionRunMode, ...] | None = None
+    # Determine supported modes: Harness always provides preflight & execute_if_clean (when supported) over preview+execute.
+    raw_cap_modes: set[str] = set()
     if isinstance(capabilities, Mapping):
         ua = capabilities.get("unified_action")
         if isinstance(ua, Mapping) and isinstance(ua.get("modes"), (list, tuple)):
-            valid = [m for m in ua["modes"] if m in _CANONICAL_MODES_ORDER]
-            if valid:
-                cap_modes = tuple(valid)
+            raw_cap_modes.update(str(m) for m in ua["modes"])
 
-    if cap_modes is None:
-        modes_list: list[ActionRunMode] = ["preview", "preflight", "execute"]
-        if "execute_if_clean" in supports:
-            modes_list.append("execute_if_clean")
-        modes_list.append("direct")
-        if "reach" in supports:
-            modes_list.append("reach")
-        cap_modes = tuple(modes_list)
+    modes_list: list[ActionRunMode] = ["preview", "preflight", "execute"]
+    if "execute_if_clean" in supports or "execute_if_clean" in raw_cap_modes:
+        modes_list.append("execute_if_clean")
+    modes_list.append("direct")
+    if "reach" in supports or "reach" in raw_cap_modes:
+        modes_list.append("reach")
+    cap_modes: tuple[ActionRunMode, ...] = tuple(modes_list)
 
     any_sym = any(
         c.end_effector is not None and c.end_effector.tool_basis.rotational_symmetry_order >= 2
@@ -738,10 +739,22 @@ def _derive_backend_execution_spec(
             "initial_contact",
             "placement_contact",
         })
+        receipt_fields.update({
+            "endpoint_residual_m",
+            "first_divergence",
+            "contact_block_summary",
+            "in_hand_tracking_error",
+        })
     elif "collision_world" in supports:
         batch_fields.update({"obstacles", "obstacle_policy", "held_object"})
         if "obstacle_object_ids" in supports:
             batch_fields.add("obstacle_object_ids")
+    if "arrival_correction" in supports:
+        receipt_fields.update({
+            "endpoint_residual_m",
+            "contact_block_summary",
+            "in_hand_tracking_error",
+        })
     if "path_check" in supports:
         receipt_fields.add("path_check")
 
@@ -886,3 +899,137 @@ def build_resolved_run_contract(
         scene=scene,
         supervision=supervision,
     )
+
+
+def compute_grasp_contact_feedback(
+    contract: ResolvedRunContract | None,
+    action: Mapping[str, Any],
+    robot_state: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute ``grasp_contact_feedback`` uniformly across ``EEAction`` and ``BatchAction`` for any ``contact_sections`` embodiment."""
+    if not isinstance(action, Mapping) or not isinstance(robot_state, Mapping):
+        return {}
+    if action.get("input_grasp_pose"):
+        from ...robot.model.grasp_contact import contact_target_feedback
+
+        legacy = contact_target_feedback(dict(action), dict(robot_state))
+        if legacy:
+            return legacy
+
+    if contract is None or not contract.embodiment.chains:
+        return {}
+    primary_chain = contract.embodiment.chains[0]
+    primary_ee = primary_chain.end_effector
+    if primary_ee is None or primary_ee.contact_sections is None or primary_ee.tool_basis is None:
+        return {}
+
+    from ...core.specs.embodiment_spec import quat_multiply_wxyz, quat_wxyz_to_rotmat, so3_geodesic_angle_rad
+    import numpy as np
+
+    tb = primary_ee.tool_basis
+    cs = primary_ee.contact_sections
+    presets_map = dict(cs.presets_m)
+    tcp_link = primary_chain.tcp_link
+    tcp_config_id = primary_chain.tcp_config_id
+    frame_id = str(action.get("frame_id") or contract.scene.planning_frame_id)
+
+    per_arm_grasp: dict[str, Mapping[str, Any]] = {}
+    if isinstance(action.get("input_grasp_pose"), Mapping) and isinstance(action.get("path"), Mapping):
+        meta = action["input_grasp_pose"]
+        waypoints = action["path"].get("waypoints") or []
+        for arm in dict.fromkeys(arm for pt in waypoints if isinstance(pt, Mapping) for arm in pt):
+            g = meta.get(arm) if arm in meta else meta
+            if isinstance(g, Mapping) and "position_m" in g and "angles_deg" in g:
+                per_arm_grasp[str(arm)] = g
+    elif action.get("type") == "BatchAction" and isinstance(action.get("stages"), (list, tuple)):
+        for stage in action["stages"]:
+            if not isinstance(stage, Mapping) or stage.get("kind") != "move":
+                continue
+            arm = stage.get("arm")
+            own = stage.get("action")
+            if not isinstance(arm, str) or not isinstance(own, Mapping):
+                continue
+            meta = own.get("input_grasp_pose")
+            if isinstance(meta, Mapping):
+                g = meta.get(arm) if arm in meta else meta
+                if isinstance(g, Mapping) and "position_m" in g and "angles_deg" in g:
+                    per_arm_grasp[arm] = g
+
+    if not per_arm_grasp:
+        return {}
+
+    arms_state = robot_state.get("arms") if isinstance(robot_state.get("arms"), Mapping) else {}
+    approach_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
+    output: dict[str, Any] = {}
+
+    for arm, grasp in per_arm_grasp.items():
+        frames = grasp.get("waypoint_contact_frames")
+        if isinstance(frames, (list, tuple)) and frames and isinstance(frames[-1], Mapping):
+            last_f = frames[-1]
+            region = str(last_f.get("contact_region", "pad_center"))
+            depth = float(last_f.get("contact_depth_m", 0.0))
+        else:
+            region = str(grasp.get("contact_region", "pad_center"))
+            depth = float(grasp.get("contact_depth_m", presets_map.get(region, 0.0)))
+        offset_m = float(tb.grasp_point_offset_m - depth)
+
+        target = np.asarray(grasp["position_m"], dtype=np.float64)
+        angles = np.asarray(grasp["angles_deg"], dtype=np.float64)
+        wanted_q = tb.angles_deg_to_quat_wxyz(float(angles[0]), float(angles[1]), float(angles[2]))
+        wanted_rot = quat_wxyz_to_rotmat(wanted_q)
+        target_axis = wanted_rot @ approach_local
+
+        entry: dict[str, Any] = {
+            "contact_region": region,
+            "contact_depth_m": depth,
+            "offset_m": offset_m,
+            "requested_contact_position_m": target.tolist(),
+            "available": False,
+        }
+        arm_dict = arms_state.get(arm) if isinstance(arms_state, Mapping) else None
+        pose = arm_dict.get("ee_pose", {}) if isinstance(arm_dict, Mapping) else {}
+        if (
+            not isinstance(pose, Mapping)
+            or pose.get("source_kind") != "measurement"
+            or pose.get("tcp_config_id") != tcp_config_id
+            or pose.get("frame_id") != frame_id
+        ):
+            entry["unavailable_reason"] = f"terminal_measured_{tcp_link}_unavailable"
+            output[arm] = entry
+            continue
+
+        ee_pos = np.asarray(pose["position_m"], dtype=np.float64)
+        xyzw = np.asarray(pose["quaternion_xyzw"], dtype=np.float64)
+        actual_q = (float(xyzw[3]), float(xyzw[0]), float(xyzw[1]), float(xyzw[2]))
+        actual = np.asarray(
+            tb.contact_point_from_tcp_pose(ee_pos, actual_q, contact_depth_m=depth),
+            dtype=np.float64,
+        )
+        error = actual - target
+        ori_err_rad = min(
+            so3_geodesic_angle_rad(actual_q, quat_multiply_wxyz(wanted_q, sym_q))
+            for sym_q in tb.symmetry_quats_local_wxyz()
+        )
+        entry.update(
+            available=True,
+            actual_contact_position_m=actual.tolist(),
+            position_error_vector_m=error.tolist(),
+            position_error_m=float(np.linalg.norm(error)),
+            orientation_error_rad=float(ori_err_rad),
+            approach_shortfall_m=float(np.dot(-error, target_axis)),
+        )
+        output[arm] = entry
+
+    if not output:
+        return {}
+    return {
+        "target_scope": "requested_final_pose_not_completion_claim",
+        "source_kind": f"derived_from_terminal_measured_{tcp_link}",
+        "frame_id": frame_id,
+        "arms": output,
+        "interpretation": (
+            "Positive approach_shortfall_m means the selected reference remains behind its requested final target "
+            "along the requested approach axis. The final target may not have been attempted after failure/stop. "
+            "Robot geometry and pose feedback do not establish object contact or retention."
+        ),
+    }

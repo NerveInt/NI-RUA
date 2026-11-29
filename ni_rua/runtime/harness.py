@@ -896,11 +896,25 @@ class Harness:
                 if terminal_raw:
                     terminal = self.publish_observation(terminal_raw, correlation, action_id)
                     receipt["result_observation_id"] = terminal["observation_id"]
-                    if action.get("input_grasp_pose"):
+                    has_grasp_pose = bool(action.get("input_grasp_pose")) or (
+                        action.get("type") == "BatchAction"
+                        and any(
+                            isinstance(st, dict)
+                            and isinstance(st.get("action"), dict)
+                            and bool(st["action"].get("input_grasp_pose"))
+                            for st in (action.get("stages") or ())
+                        )
+                    )
+                    if has_grasp_pose:
                         try:
-                            feedback = contact_target_feedback(action,
+                            from .actions.contract_builders import compute_grasp_contact_feedback
+
+                            feedback = compute_grasp_contact_feedback(
+                                getattr(self, "resolved_contract", None),
+                                action,
                                 actor_robot_state(terminal_raw["robot_state"], self.observation_profile,
-                                                  arms=self.embodiment.arms))
+                                                  arms=self.embodiment.arms),
+                            )
                             # Keep a diagnostic serialization failure from changing an executed action's status.
                             canonical(feedback)
                             if feedback:

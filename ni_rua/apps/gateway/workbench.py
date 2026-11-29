@@ -684,7 +684,7 @@ class Workbench:
         embodiment = self._embodiment()
         from ...cortex.context.actor_instructions import task_notes as current_task_notes
         if not self.resume:
-            notes = current_task_notes(notes, profile=embodiment)
+            notes = current_task_notes(notes, profile=embodiment, contract=self.resolved_contract)
         task_notes, task_notes_source = notes["text"], notes["source"]
         # None for an embodiment without a cross-arm handoff: no section, prompt-record or manifest policy.
         handoff = embodiment_handoff_policy(embodiment, self.config.features.airborne_handoff,
@@ -828,7 +828,8 @@ class Workbench:
                 embodiment_motion=(self.robot.actor_motion_instructions()
                                    if callable(getattr(self.robot, "actor_motion_instructions", None)) else None),
                 profile=embodiment, external_agent=backend_kind == EXTERNAL_BACKEND,
-                allow_shell=allow_shell, allow_external_read=allow_external_read)
+                allow_shell=allow_shell, allow_external_read=allow_external_read,
+                contract=self.resolved_contract)
             if self.visual_review_model and not {"vision_review", "operation_verify"}.intersection(self.config.features.disabled_tools):
                 from ...cortex.context.operation_verification import INSTRUCTIONS as verification_instructions
                 instructions += "\n" + verification_instructions.replace("operation_verify", "vision_review(evidence_mode='operation')")

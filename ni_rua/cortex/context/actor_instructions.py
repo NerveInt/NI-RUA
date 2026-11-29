@@ -94,8 +94,8 @@ def _local_source_instructions(source_root, *, allow_shell=True, allow_external_
     tool_line = (
         "Use native shell and file tools for computation, files and memory in your working directory.\n"
         if allow_shell
-        else "Use allowed file tools inside your working directory for files and memory, and program_run for Python "
-             "computation; native shell tools are disabled.\n"
+        else "Use allowed native file tools (such as read and grep) inside your working directory for files and memory, "
+             "and program_run for Python computation; native shell tools are disabled.\n"
     )
     if allow_external_read:
         source_line = f"Read the public Harness implementation under {source_root}.\n"
@@ -329,11 +329,130 @@ def _legacy_observation(tcp_link, clock):
 LEGACY_OBSERVATION_INSTRUCTIONS = _legacy_observation("link6", "simulated_steps")
 
 
+def _default_profile():
+    from ...core.action_validation import embodiment_or_default
+    return embodiment_or_default(None)
+
+
 def _profile(profile):
     if profile is None:
-        from ...robot.model.embodiments import ARX_X5_PROFILE
-        return ARX_X5_PROFILE
+        return _default_profile()
     return profile
+
+
+def _axis_text(vector):
+    for name, value in zip(('x', 'y', 'z'), vector):
+        if abs(value) == 1:
+            return ('+' if value > 0 else '-') + name
+    return str(list(vector))
+
+
+def _contract_grasp_angles_motion_instructions(profile, contract):
+    """Compile 'Motion planning' + 'Coordinates and timing' for any non-default ``grasp_angles`` embodiment from ``contract``."""
+    emb = contract.embodiment
+    primary_chain = emb.chains[0]
+    primary_ee = primary_chain.end_effector
+    tb = primary_ee.tool_basis if primary_ee is not None else None
+    cs = primary_ee.contact_sections if primary_ee is not None else None
+    frame = contract.scene.planning_frame_id
+    tcp = profile.tcp_link
+    full_open = f"{profile.gripper.full_open_aperture_m:g}"
+    empty_close = f"{profile.gripper.empty_close_aperture_m:g}" if profile.gripper.empty_close_aperture_m is not None else "0.0"
+    overview = profile.overview_camera or (profile.cameras[0] if profile.cameras else "overview RGB")
+    wrist_label = (
+        "both close-range wrist RGB views"
+        if len(profile.arms) > 1
+        else (f"{next(iter(profile.wrist_cameras.values()))} wrist RGB" if profile.wrist_cameras else "wrist RGB")
+    )
+    top_down = list(tb.top_down_quat_wxyz()) if tb is not None else [1.0, 0.0, 0.0, 0.0]
+    approach_axis = _axis_text(tb.approach_axis_local) if tb is not None else "+z"
+    presets = [name for name, _ in cs.presets_m] if cs is not None else ["pad_center"]
+    presets_str = ", ".join(presets[:-1]) + (f" or {presets[-1]}" if len(presets) > 1 else presets[0])
+    stage_fields = contract.backend.implemented_stage_fields
+    has_downward = "max_downward_dz_m" in stage_fields
+    has_upward = "max_upward_dz_m" in stage_fields
+    has_obstacles = "obstacle_object_ids" in stage_fields
+    has_joint_travel = "joint_travel_preset" in stage_fields
+    dual_arm = len(profile.arms) > 1
+
+    obs_clause = (
+        " Pass `obstacle_object_ids=[...]` only for non-target intermediate objects to route over/around "
+        "(never pass the target object or hollow racks, hooks, slots, or open containers being entered)."
+        if has_obstacles
+        else ""
+    )
+    travel_clause = (
+        " Match joint-travel bounds to the maneuver: `standard` catches unintended 360° wrist winding on short moves; "
+        "set `joint_travel_preset` (`'extended'` or `'unconstrained'`) or custom `max_joint_travel_rad`/`max_backtracking_rad` "
+        "when wide-arc sweeps or large orientation flips are intentional."
+        if has_joint_travel
+        else ""
+    )
+    multi_clause = (
+        "Stages on each arm are ordered; `depends_on` adds cross-arm prerequisites. Independent work can overlap.\n"
+        if dual_arm
+        else "Stages on the arm run in list order.\n"
+    )
+    downward_clause = (
+        " and loaded lift/transport/hover moves (pair `max_downward_dz_m` in `[0, 0.15]` m when held payload weight "
+        "causes static `-Z` gravity sag while horizontal `(dx, dy)` stays aligned)"
+        if has_downward
+        else ""
+    )
+    compliant_clause = (
+        "- `compliant` (0.015 m, 0.20 rad, `max_upward_dz_m=0.040` m): contact seating and placing onto support where "
+        "physical support stops Z above target (increase explicit `max_upward_dz_m` up to `0.15` m when deeper upward "
+        "contact stop travel is expected; keep `normal` rather than `compliant` on small/thin grasps).\n"
+        if has_upward
+        else ""
+    )
+    return (
+        "## Motion planning\n"
+        "robot_action is the common interface for arm and gripper motion. Match batch granularity to physical uncertainty "
+        "rather than fragmenting into 1-stage nudges: combine clear multi-stage manipulation sequences "
+        "(approach -> grasp -> lift -> transport -> place -> release -> withdraw) into one `robot_action` batch with "
+        "conditional `grip_guard_preset` and execute in a single turn via `robot_action(mode='execute_if_clean', "
+        "plan_update={...}, observation_id=..., stages=[...])` (or `mode='direct'` / `program_run(allow_direct_actions=True)`)."
+        f"{obs_clause} Reserve two-turn `mode='preview'` -> `mode='execute'` for inspecting rendered trajectory overlays "
+        "when swept-arm clearance around complex 3D structures is genuinely ambiguous, and use zero-image `mode='preflight'` "
+        f"for fast multi-candidate kinematic checks. Omit `image_delivery` on physical `robot_action` calls so post-action "
+        f"`{overview}`, {wrist_label}, and trajectory feedback arrive together automatically.\n"
+        "Omit redundant `observe` checkpoints on jaw opening, open-area release-and-retract, or at the end of a batch "
+        f"(every physical `robot_action` already returns updated `{overview}`, {wrist_label}, `grip_facts`, and `obs3d`). "
+        "Stage closed-loop visual verification right before high-precision contact: use `checkpoint_after_gripper=true` "
+        "when deformable/edge co-motion is uncertain before lifting, or place a single pre-entry `observe` stage at hover/align "
+        "before sub-centimetre hole/slot/post entry; resume with `mode='execute'` and the same `plan_id` if aligned, or pass "
+        "`source_plan_id` + `start_from_stage_id` (with `stage_overrides`) to recompile only the remaining stages. "
+        "Execution never silently replans.\n"
+        f"Completed stages report objective `grip_facts` (`measured_jaw_before`, `measured_jaw_after`, `jaw_delta`, "
+        f"`measured_aperture_m`, `aperture_delta_m`; full open is {full_open} m, closed is {empty_close} m). Match "
+        "`grip_guard_preset` to incompressible thickness: reserve `non_empty`, `rigid_object`, and `wide_object` strictly "
+        "for incompressible rigid blocks/cylinders >=8 mm thick so empty closures pause while valid grasps continue into lift; "
+        "for thin, slender, or compressible items use `thin_object` or `none`. On open-jaw grasp moves (`allow_jaw_symmetry=true` "
+        "by default; set `false` when finger polarity must stay fixed), the planner automatically resolves the exact 180° "
+        "parallel-jaw twin if the primary branch hits IK or wrist-winding limits (and resolves small contact-invariant approach "
+        "tilts only when `allow_approach_tilt=true` is opted in), while closed-jaw/holding moves keep rigid orientation."
+        f"{travel_clause}\n"
+        f"{multi_clause}"
+        "Robot-model clearance and 2D overlays do not prove task-object clearance, contact, support or retention.\n\n"
+        "## Coordinates and timing\n"
+        f"Positions are metres in {frame}. Use `grasp_position_m` + `angles_deg` for task poses; reserve raw EE targets "
+        f"(`position_m` + `quaternion_xyzw`) strictly for replaying saved measured `{tcp}` `ee_pose` dicts "
+        f"(since `angles_deg=[0,0,0]` maps to top-down reference `{top_down}`, not identity quaternion).\n"
+        f"Grasp targets describe the center BETWEEN opposing fingers at the selected contact section; the tool converts its "
+        f"`{tcp}` offset once, so do not add a manual offset. `angles_deg=[pitch,roll,yaw]` are extrinsic world x,y,z rotations "
+        f"from the top-down reference, not conventional absolute Euler angles. `[0,0,0]` points `{tcp}` local {approach_axis} "
+        f"straight down (-Z in {frame}). `contact_region` selects {presets_str}; `contact_depth_m` is the alternative depth "
+        "toward the palm from `pad_center`.\n"
+        "An omitted arm speed uses this run's default; `speed_preset` and `speed_scale` are alternatives. "
+        "Match arrival tolerances and stall guards to each stage's contact physics:\n"
+        f"- `normal` (0.010 m, 0.15 rad, default): standard workspace moves and surface grasps (add `stall_guard_preset='contact_stop'` "
+        f"on low-clearance support descents so contact stops cleanly while keeping planar centering){downward_clause}.\n"
+        "- `tight` (0.003 m, 0.05 rad): millimeter free-space pre-entry alignment before contact.\n"
+        f"{compliant_clause}"
+        "- `coarse` (0.025 m, 0.35 rad): unloaded transit, approach waypoints, or post-release retraction "
+        "(and `unconstrained_orientation` when wrist yaw is free)."
+    )
 
 
 def legacy_observation_instructions(profile=None):
@@ -351,34 +470,30 @@ def _supports_6r_ik(profile):
 
 def instructions(observation_contract, handoff_text=None, *, source_root=None, operation_memory=True,
                  embodiment_motion=None, profile=None, external_agent=False, allow_shell=True,
-                 allow_external_read=True):
-    """Startup contract (module docstring) for the run's embodiment.
-
-    ``observation_contract``: text of the ``## Observation contract`` section (``CALIBRATED_OBSERVATION_INSTRUCTIONS``,
-    ``legacy_observation_instructions(profile)`` or the depth contract), used verbatim. ``handoff_text``: the run's
-    handoff policy text (``task_notes.handoff_policy(...)["text"]``), or None for no ``## Run handoff policy`` section;
-    a text for an embodiment without a cross-arm handoff (``profile.handoff`` false) raises
-    ``ValueError("handoff_policy_requires_cross_arm_embodiment")``. ``source_root``: None when the actor runs in the
-    OS sandbox (Harness source at /harness), else the directory holding the published Harness source.
-    ``operation_memory``: False only when the operation_memory tool is disabled. ``embodiment_motion``: the backend's
-    own "Motion planning" + "Coordinates and timing" text (``RobotBackend.actor_motion_instructions()``); None uses
-    the ARX-X5 sections, which a profile without the ``grasp_angles`` pose input refuses
-    (``ValueError("embodiment_motion_section_required")``). ``profile``: ``EmbodimentProfile``; None = ARX-X5.
-    ``external_agent``: True for an agent NI-RUA does not run (``agent.backend="external"``): the source-access block
-    is ``EXTERNAL_AGENT_SOURCE_INSTRUCTIONS`` and ``source_root`` is ignored; default False (every hosted agent).
-    ``allow_shell`` / ``allow_external_read``: False when host confinement disables native shell or reads outside the
-    actor working directory (affects ``_local_source_instructions`` only).
-    """
+                 allow_external_read=True, contract=None):
+    """Startup contract (module docstring) for the run's embodiment."""
     profile = _profile(profile)
     if handoff_text is not None and not profile.handoff:
         raise ValueError("handoff_policy_requires_cross_arm_embodiment")
     grasp_angles = "grasp_angles" in profile.pose_inputs
     if embodiment_motion is None and not grasp_angles:
         raise ValueError("embodiment_motion_section_required")
+    if contract is not None and allow_shell is True:
+        allow_shell = bool(contract.supervision.allow_shell)
+    if embodiment_motion is None:
+        if profile.robot_model_id == _default_profile().robot_model_id:
+            motion_text = ARX_X5_MOTION_INSTRUCTIONS
+        else:
+            if contract is None:
+                from ...runtime.actions.contract_builders import build_resolved_run_contract
+                contract = build_resolved_run_contract(profile=profile, allow_shell=allow_shell)
+            motion_text = _contract_grasp_angles_motion_instructions(profile, contract)
+    else:
+        motion_text = embodiment_motion
     supports_6r_ik = _supports_6r_ik(profile)
     execution = _execution_sections(
         arm_count=len(profile.arms), source_root=source_root,
-        motion=ARX_X5_MOTION_INSTRUCTIONS if embodiment_motion is None else embodiment_motion,
+        motion=motion_text,
         pose_form="grasp_angles" if grasp_angles else "tcp_quaternion", clock=profile.clock,
         operation_memory=operation_memory, external_agent=external_agent,
         supports_6r_ik=supports_6r_ik, allow_shell=allow_shell, allow_external_read=allow_external_read)
@@ -410,10 +525,12 @@ arms in clear workspace postures and return to initial poses only when required 
 completion. Recheck object order, reachability and whole-arm/held-object clearance as the scene changes."""
 
 
-def operation_notes(profile=None):
+def operation_notes(profile=None, *, contract=None):
     """Embodiment-aware rendering of ``OPERATION_NOTES`` (ARX-X5 / None returns ``OPERATION_NOTES`` verbatim)."""
-    if profile is None:
+    if profile is None and contract is None:
         return OPERATION_NOTES
+    if profile is None and contract is not None:
+        profile = _default_profile()
     dual_arm = len(profile.arms) > 1
     has_handoff = bool(profile.handoff)
     supports_6r_ik = _supports_6r_ik(profile)
@@ -438,6 +555,9 @@ def operation_notes(profile=None):
         and has_home_check
     ):
         return OPERATION_NOTES
+    if contract is None:
+        from ...runtime.actions.contract_builders import build_resolved_run_contract
+        contract = build_resolved_run_contract(profile=profile)
 
     row_task = (
         "| Task, roles or geometry are uncertain | Match the public task to the visible object, support and "
@@ -567,21 +687,49 @@ def operation_notes(profile=None):
         if supports_6r_ik and has_home_check
         else ""
     )
+    emitted = contract.backend.emitted_receipt_fields
+    stage_fields = contract.backend.implemented_stage_fields
+    arrival_metrics = [
+        m for m in (
+            "actual_contact_position_m",
+            "approach_shortfall_m",
+            "endpoint_residual_m",
+            "first_divergence",
+            "position_error_m",
+            "orientation_error_rad",
+        )
+        if m in emitted
+    ]
+    if len(arrival_metrics) > 1:
+        metrics_str = ", ".join(arrival_metrics[:-1]) + " and " + arrival_metrics[-1]
+    elif arrival_metrics:
+        metrics_str = arrival_metrics[0]
+    else:
+        metrics_str = "stage_results"
+    downward_note = (
+        " (pairing max_downward_dz_m in [0, 0.15] m when holding a payload that sags in -Z under gravity)"
+        if "max_downward_dz_m" in stage_fields
+        else ""
+    )
+    endpoint_axis_note = (
+        " Read endpoint_residual_m={dx_m, dy_m, dz_m} by axis: horizontal (dx_m, dy_m) error means planar "
+        "misalignment, whereas vertical dz_m (>0 stopped higher on contact, <0 sagged under load) reflects "
+        "vertical contact or payload compliance."
+        if "endpoint_residual_m" in emitted
+        else ""
+    )
+    in_hand_tag = " (in_hand_tracking_error)" if "in_hand_tracking_error" in emitted else ""
     row_fail = (
-        "| A motion or expected event fails | Compare the measured arrival (such as actual_contact_position_m, "
-        "approach_shortfall_m, endpoint_residual_m and first_divergence) and visible event with the intended target, "
-        "or use history_list_actions(anchor='failures' or 'gripper_commands') on demand in multi-step recovery to "
-        "compare prior measured_delta; count observed object events, not commands. | State a cause hypothesis and "
-        "choose a distinguishing observation or changed mechanism. Match orthogonal tolerances to stage physics: use "
-        "tolerance_preset='coarse' (0.025 m, 0.35 rad) for unloaded transit, approach waypoints or retract, 'normal' "
-        f"(0.010 m, 0.15 rad) for surface grasps{stall_note} and loaded lift/transport/hover moves (pairing "
-        "max_downward_dz_m in [0, 0.15] m when holding a payload that sags in -Z under gravity), 'tight' (0.003 m, "
-        f"0.05 rad) for {tight_scope} before contact, and 'compliant' (0.015 m, 0.20 rad{compliant_note}) for contact "
-        f"seating onto support{safe_return_note}. Read endpoint_residual_m={{dx_m, dy_m, dz_m}} by axis: horizontal "
-        "(dx_m, dy_m) error means planar misalignment, whereas vertical dz_m (>0 stopped higher on contact, <0 sagged "
-        "under load) reflects vertical contact or payload compliance. If a motion stops while an object is still held "
-        "between the fingers (in_hand_tracking_error), lift clear and adjust horizontal alignment before descending "
-        "again rather than releasing at a blocked pose. |"
+        f"| A motion or expected event fails | Compare the measured arrival (such as {metrics_str}) and visible "
+        "event with the intended target, or use history_list_actions(anchor='failures' or 'gripper_commands') on "
+        "demand in multi-step recovery to compare prior measured_delta; count observed object events, not commands. "
+        "| State a cause hypothesis and choose a distinguishing observation or changed mechanism. Match orthogonal "
+        "tolerances to stage physics: use tolerance_preset='coarse' (0.025 m, 0.35 rad) for unloaded transit, "
+        f"approach waypoints or retract, 'normal' (0.010 m, 0.15 rad) for surface grasps{stall_note} and loaded "
+        f"lift/transport/hover moves{downward_note}, 'tight' (0.003 m, 0.05 rad) for {tight_scope} before contact, "
+        f"and 'compliant' (0.015 m, 0.20 rad{compliant_note}) for contact seating onto support{safe_return_note}."
+        f"{endpoint_axis_note} If a motion stops while an object is still held between the fingers{in_hand_tag}, "
+        "lift clear and adjust alignment before descending again rather than releasing at a blocked pose. |"
     )
 
     if dual_arm:
@@ -628,12 +776,12 @@ def operation_notes(profile=None):
     )
 
 
-def task_notes(notes, *, profile=None):
+def task_notes(notes, *, profile=None, contract=None):
     """Retain custom notes and archive settings without legacy tool instructions."""
     from copy import deepcopy
     result = deepcopy(notes)
     settings = result.get("config", {})
-    parts = [operation_notes(profile)] if settings.get("default_enabled") else []
+    parts = [operation_notes(profile, contract=contract)] if settings.get("default_enabled") else []
     if settings.get("custom_text"):
         parts.append(settings["custom_text"])
     result["text"] = "\n\n".join(parts) or None

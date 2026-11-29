@@ -199,20 +199,29 @@ def create_registry(extra_specs=(), *, runtime=None):
     from ...core.embodiment import EmbodimentProfile
     profile = getattr(runtime, 'embodiment', None)
     profile = profile if isinstance(profile, EmbodimentProfile) else None
+    contract = getattr(runtime, 'resolved_contract', None)
+    agent = getattr(getattr(runtime, 'config', None), 'agent', None)
+    allow_shell = True
+    if contract is not None:
+        allow_shell = bool(contract.supervision.allow_shell)
+    elif getattr(agent, 'backend', None) == 'opencode':
+        allow_shell = bool(getattr(getattr(agent, 'opencode', None), 'allow_shell', False))
     # The run's delivery mode (config.agent.context_delivery; 'delta' without a config): a description claims that
     # summary replies leave out unchanged static metadata only where the Harness does that.
-    agent = getattr(getattr(runtime, 'config', None), 'agent', None)
     delivery = 'full' if getattr(agent, 'context_delivery', None) == 'full' else 'delta'
     catalog_profile = catalog_profile_of(getattr(runtime, 'config', None))
-    definitions = {item['name']: item for item in (public_definitions(profile=profile, vggt_height=selected or False,
+    definitions = {item['name']: item for item in (public_definitions(profile=profile, contract=contract,
+                                                                      vggt_height=selected or False,
                                                                       object_table=object_table, scene3d=scene3d,
                                                                       observe3d=observe3d, pose_skill=pose_skill,
                                                                       reanchor_tracks=reanchor_tracks,
                                                                       context_delivery=delivery,
-                                                                      catalog_profile=catalog_profile)
+                                                                      catalog_profile=catalog_profile,
+                                                                      allow_shell=allow_shell)
                    if (selected or object_table or scene3d or any(observe3d) or reanchor_tracks)
-                   else public_definitions(profile=profile, pose_skill=pose_skill, context_delivery=delivery,
-                                           catalog_profile=catalog_profile))}
+                   else public_definitions(profile=profile, contract=contract, pose_skill=pose_skill,
+                                           context_delivery=delivery, catalog_profile=catalog_profile,
+                                           allow_shell=allow_shell))}
     effects = dict(robot_action=action_effect, robot_wait='physical', robot_policy_step='physical',
         program_run='physical', task_plan=plan_effect, operation_memory=memory_effect,
         history_annotate_action='record', depth_query=geometry_effect, geometry_query=geometry_effect,
