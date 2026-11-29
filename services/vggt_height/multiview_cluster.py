@@ -352,6 +352,8 @@ def align_and_gate_extra_view(
     support_z: float,
     z_below: float = 0.05,
     z_above: float = 0.60,
+    workspace_min_m: Any | None = None,
+    workspace_max_m: Any | None = None,
     max_range_m: float = 0.40,
     max_residual_m: float = 0.025,
     min_conf_rank: float = 0.25,
@@ -374,17 +376,18 @@ def align_and_gate_extra_view(
     T_i = np.asarray(extra_T, dtype=np.float64).reshape(4, 4)
     R_i = T_i[:3, :3]
     C_i = T_i[:3, 3]
+    w_min = np.asarray(workspace_min_m, dtype=np.float64).reshape(3) if workspace_min_m is not None else None
+    w_max = np.asarray(workspace_max_m, dtype=np.float64).reshape(3) if workspace_max_m is not None else None
 
     # 筛选主视角高置信工作空间三维点并投影到附加视角相机坐标系
     X0_flat = main_X.reshape(-1, 3).astype(np.float64)
     c0_flat = main_conf.reshape(-1)
     c0_thr = float(np.percentile(c0_flat, 25))
-    valid_0 = (
-        np.isfinite(X0_flat).all(axis=1)
-        & (c0_flat >= c0_thr)
-        & (X0_flat[:, 2] >= support_z - z_below)
-        & (X0_flat[:, 2] <= support_z + z_above)
-    )
+    if w_min is not None and w_max is not None:
+        in_ws_0 = np.all((X0_flat >= w_min[None, :]) & (X0_flat <= w_max[None, :]), axis=1)
+    else:
+        in_ws_0 = (X0_flat[:, 2] >= support_z - z_below) & (X0_flat[:, 2] <= support_z + z_above)
+    valid_0 = np.isfinite(X0_flat).all(axis=1) & (c0_flat >= c0_thr) & in_ws_0
     P0 = X0_flat[valid_0]
     if len(P0) < min_overlap:
         return dict(accepted=False, residual_m=None, scale=None, n_overlap=0, reason="insufficient_main_points")
@@ -470,13 +473,16 @@ def align_and_gate_extra_view(
     rank_i = compute_conf_rank(extra_conf)
     dist_cam = np.linalg.norm(Xi_world - C_i, axis=1)
 
+    if w_min is not None and w_max is not None:
+        in_ws_i = np.all((Xi_world >= w_min[None, :]) & (Xi_world <= w_max[None, :]), axis=1)
+    else:
+        in_ws_i = (Xi_world[:, 2] >= support_z - z_below) & (Xi_world[:, 2] <= support_z + z_above)
     keep_i = (
         np.isfinite(Xi_world).all(axis=1)
         & (depth_f64.reshape(-1) > 1e-6)
         & (dist_cam <= float(max_range_m))
         & (rank_i >= float(min_conf_rank))
-        & (Xi_world[:, 2] >= support_z - z_below)
-        & (Xi_world[:, 2] <= support_z + z_above)
+        & in_ws_i
     )
     if not keep_i.any():
         return dict(
