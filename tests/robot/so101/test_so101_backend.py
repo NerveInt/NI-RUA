@@ -965,6 +965,319 @@ class LeRobotConnectOrderTests(unittest.TestCase):
         self.assertIn("motor_calibration_mismatch", str(error))
         self.assertEqual(log, ["bus.connect:handshake=False", "preflight", "bus.disconnect:False"])
 
+
+class LeRobotSerialContentionAndRecoveryTests(unittest.TestCase):
+    """Regression tests for A3 SO-101 ``[TxRxResult] Port is in use!`` wedge and bus serialization."""
+
+    def _make_feetech_fixture(self, *, fail_once_on=None, fail_all_motor_status=False, delay_s=0.0):
+        from types import SimpleNamespace
+        from ni_rua.robot.backends.so101.driver import ARM_JOINTS, LeRobotSO101Driver, STS_STATUS_LENGTH
+
+        valid_status = [
+            0x00, 0x00,  # Present_Load = 0
+            122,         # Present_Voltage = 12.2 V
+            31,          # Present_Temperature = 31.0 degC
+            0, 0, 0, 0, 0,
+            0x00, 0x00,  # Present_Current = 0 mA
+        ]
+        assert len(valid_status) == STS_STATUS_LENGTH
+
+        class FakeSerial:
+            def __init__(self):
+                self.input_resets = 0
+
+            def reset_input_buffer(self):
+                self.input_resets += 1
+
+        class FakePortHandler:
+            def __init__(self):
+                self.is_using = False
+                self.cleared = 0
+                self.ser = FakeSerial()
+
+            def clearPort(self):
+                self.cleared += 1
+
+        state = {
+            "in_flight": 0,
+            "max_in_flight": 0,
+            "fail_remaining": dict(fail_once_on or {}),
+            "tx_count": 0,
+        }
+        guard = threading.Lock()
+        port = FakePortHandler()
+
+        def enter_bus(op_name, *, wedge_without_clearing=False):
+            # Model scservo_sdk txPacket(): if port.is_using is True, immediately fail with COMM_PORT_BUSY.
+            if port.is_using:
+                raise ConnectionError(f"Failed {op_name}. [TxRxResult] Port is in use!")
+            port.is_using = True
+            with guard:
+                state["in_flight"] += 1
+                state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+                state["tx_count"] += 1
+                should_fail = state["fail_remaining"].get(op_name, 0) > 0
+                if should_fail:
+                    state["fail_remaining"][op_name] -= 1
+            if delay_s > 0:
+                time.sleep(delay_s)
+            if should_fail:
+                with guard:
+                    state["in_flight"] -= 1
+                # Simulate scservo_sdk raising mid-transaction before rxPacket resets port.is_using = False.
+                raise OSError(f"simulated USB-serial glitch during {op_name}")
+            if not wedge_without_clearing:
+                port.is_using = False
+            with guard:
+                state["in_flight"] -= 1
+
+        class FakeSyncReader:
+            def __init__(self):
+                self.port = port
+                self.data_dict = {}
+                self.calls = 0
+
+            def txRxPacket(self):
+                self.calls += 1
+                if fail_all_motor_status:
+                    # Leave port.is_using = True via mid-transaction exception on every attempt.
+                    if port.is_using:
+                        return -1  # COMM_PORT_BUSY
+                    port.is_using = True
+                    raise OSError("persistent status read glitch")
+                enter_bus("motor_status")
+                self.data_dict = {mid: list(valid_status) for mid in range(1, 7)}
+                return 0
+
+        class FakeBus:
+            def __init__(self):
+                self.port_handler = port
+                self.motors = {name: SimpleNamespace(id=idx) for idx, name in enumerate((*ARM_JOINTS, "gripper"), 1)}
+                self.sync_reader = FakeSyncReader()
+                self.torque = True
+
+            def _setup_sync_reader(self, ids, addr, length):
+                self.sync_reader.data_dict = {mid: [] for mid in ids}
+
+            def _is_comm_success(self, comm):
+                return comm == 0
+
+            def sync_read(self, register, motors=None, normalize=True, num_retry=0):
+                enter_bus(f"sync_read:{register}")
+                if register == "Present_Position":
+                    return {**{name: 0.0 for name in ARM_JOINTS}, "gripper": 50.0}
+                if register == "Torque_Enable":
+                    return {name: int(self.torque) for name in (*ARM_JOINTS, "gripper")}
+                if register == "Present_Load":
+                    names = list(motors) if motors is not None else list(self.motors)
+                    return {name: 0 for name in names}
+                if register == "Present_Temperature":
+                    return {name: 31 for name in self.motors}
+                if register == "Present_Voltage":
+                    return {name: 122 for name in self.motors}
+                if register == "Present_Current":
+                    return {name: 0 for name in self.motors}
+                raise AssertionError(f"unexpected register {register}")
+
+            def enable_torque(self, num_retry=0):
+                enter_bus("enable_torque")
+                self.torque = True
+
+            def disable_torque(self, num_retry=0):
+                enter_bus("disable_torque")
+                self.torque = False
+
+        class FakeRobot:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.disconnected = False
+
+            def send_action(self, action):
+                enter_bus("send_action:read")
+                enter_bus("send_action:write")
+                return action
+
+            def disconnect(self):
+                enter_bus("disconnect")
+                self.disconnected = True
+
+        deploy = deployment()
+        deploy["num_read_retries"] = 2
+        drv = LeRobotSO101Driver(deploy)
+        drv.robot = FakeRobot()
+        return drv, port, state
+
+    def test_concurrent_bus_calls_serialize_without_port_in_use(self):
+        drv, port, state = self._make_feetech_fixture(delay_s=0.002)
+        barrier = threading.Barrier(6)
+        errors = []
+
+        def run_loop(fn):
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(8):
+                    fn()
+            except BaseException as exc:
+                errors.append(exc)
+
+        workers = [
+            threading.Thread(target=run_loop, args=(drv.read,)),
+            threading.Thread(target=run_loop, args=(lambda: drv.send_goal([0.0] * 5, 0.5),)),
+            threading.Thread(target=run_loop, args=(drv.motor_status,)),
+            threading.Thread(target=run_loop, args=(drv.torque_enabled,)),
+            threading.Thread(target=run_loop, args=(lambda: drv.set_torque(True),)),
+            threading.Thread(target=run_loop, args=(lambda: drv.arm_load(["shoulder_lift", "elbow_flex"]),)),
+        ]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(state["max_in_flight"], 1)
+        self.assertFalse(port.is_using)
+        self.assertGreater(state["tx_count"], 40)
+
+    def test_mid_transaction_exception_clears_wedged_port_is_using_and_recovers(self):
+        # 1) read(), send_goal(), torque_enabled(), arm_load(): mid-transaction error surfaces once,
+        #    clears port.is_using + resets RX buffer, and the immediate next call succeeds cleanly.
+        drv, port, _ = self._make_feetech_fixture(
+            fail_once_on={
+                "sync_read:Present_Position": 1,
+                "send_action:write": 1,
+                "sync_read:Torque_Enable": 1,
+                "sync_read:Present_Load": 1,
+            }
+        )
+        with self.assertRaises(OSError):
+            drv.read()
+        self.assertFalse(port.is_using)
+        self.assertGreaterEqual(port.cleared, 1)
+        self.assertGreaterEqual(port.ser.input_resets, 1)
+        sample = drv.read()
+        self.assertEqual(len(sample["q_rad"]), 5)
+
+        with self.assertRaises(OSError):
+            drv.send_goal([0.0] * 5, 0.5)
+        self.assertFalse(port.is_using)
+        drv.send_goal([0.0] * 5, 0.5)
+
+        with self.assertRaises(OSError):
+            drv.torque_enabled()
+        self.assertFalse(port.is_using)
+        self.assertTrue(drv.torque_enabled())
+
+        with self.assertRaises(OSError):
+            drv.arm_load(["shoulder_lift"])
+        self.assertFalse(port.is_using)
+        self.assertEqual(drv.arm_load(["shoulder_lift"]), {"shoulder_lift": 0.0})
+
+        # 2) motor_status() fast-path: attempt 1 raises leaving port.is_using=True; retry resets port and succeeds.
+        drv_ms, port_ms, _ = self._make_feetech_fixture(fail_once_on={"motor_status": 1})
+        rows = drv_ms.motor_status()
+        self.assertFalse(port_ms.is_using)
+        self.assertEqual(drv_ms.robot.bus.sync_reader.calls, 2)
+        self.assertEqual(port_ms.cleared, 1)
+        self.assertEqual(port_ms.ser.input_resets, 1)
+        self.assertEqual(rows["gripper"]["temperature_c"], 31.0)
+
+        # 3) motor_status() when every retry raises leaving port.is_using=True: must still release port.is_using
+        #    before exiting so subsequent driver.read() does NOT wedge permanently with Port is in use!
+        drv_all, port_all, _ = self._make_feetech_fixture(fail_all_motor_status=True)
+        bad_rows = drv_all.motor_status()
+        self.assertIsNone(bad_rows["gripper"]["temperature_c"])
+        self.assertFalse(port_all.is_using)
+        self.assertEqual(len(drv_all.read()["q_rad"]), 5)
+
+        # 4) motor_status() fallback path (no sync_reader): register 1 raises leaving is_using=True;
+        #    subsequent registers in the same call recover instead of cascading Port is in use!
+        drv_fb, port_fb, _ = self._make_feetech_fixture(fail_once_on={"sync_read:Present_Temperature": 1})
+        del drv_fb.robot.bus.sync_reader
+        fb_rows = drv_fb.motor_status()
+        self.assertFalse(port_fb.is_using)
+        self.assertIsNone(fb_rows["gripper"]["temperature_c"])
+        self.assertEqual(fb_rows["gripper"]["voltage_v"], 12.2)
+
+        # 5) Stale port.is_using=True before entry is healed automatically on entry and on disconnect.
+        port.is_using = True
+        self.assertEqual(len(drv.read()["q_rad"]), 5)
+        self.assertFalse(port.is_using)
+        port.is_using = True
+        drv.disconnect()
+        self.assertFalse(port.is_using)
+        self.assertIsNone(drv.robot)
+
+    def test_adapter_concurrent_observe_telemetry_and_hold_never_collide(self):
+        from ni_rua.core.config import Config
+        from ni_rua.robot.backends.so101 import worker
+        from ni_rua.robot.backends.so101.driver import FakeCameraSource, FakeClock
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        drv, port, state = self._make_feetech_fixture(delay_s=0.001)
+        drv.connect = lambda: None
+        clock = FakeClock()
+        cameras = {name: FakeCameraSource(name, clock=clock) for name in ("fixed", "wrist")}
+        adapter = worker.SO101Adapter(
+            drv.deployment,
+            tmp,
+            "rgb_proprio_v1",
+            driver=drv,
+            cameras=cameras,
+            clock=clock,
+            image_settings=Config().images.to_dict(),
+            start_telemetry=False,
+        )
+        self.addCleanup(adapter.close)
+
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def run_observe():
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(6):
+                    obs = adapter.observe()
+                    self.assertIn("robot_state", obs)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_telemetry():
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(10):
+                    clock.sleep(0.2)
+                    adapter._last_motor_read = None
+                    tick = adapter.telemetry_tick(frames=False)
+                    self.assertTrue(tick["connected"], tick)
+                    self.assertEqual(tick["faults"], [])
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_hold():
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(4):
+                    res = adapter.operator("hold")
+                    self.assertIn(res["status"], ("held", "unknown"))
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run_observe),
+            threading.Thread(target=run_telemetry),
+            threading.Thread(target=run_hold),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(state["max_in_flight"], 1)
+        self.assertFalse(port.is_using)
+
 # === tests/test_so101_worker_signals.py ===
 
 import json

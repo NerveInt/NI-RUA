@@ -275,6 +275,7 @@ class SO101Adapter:
             self._telemetry_stop = threading.Event()
             self._last_motor_read = None
             self._last_motor_status = {}
+            self._last_telemetry_fault = None
             self._last_frame_write = None
             self.telemetry_thread = None
             if start_telemetry:
@@ -2914,12 +2915,14 @@ class SO101Adapter:
         faults = list(self.faults)
         sample, connected = self.last_sample, True
         period = 1 / self.deployment["telemetry"]["joint_hz"]
+        tick_fault = None
         if sample is None or now - sample["t"] > period:
             try:
                 sample = self.read()
             except Exception as error:
                 connected, sample = False, None
                 faults.append(f"telemetry_read_failed: {type(error).__name__}")
+                tick_fault = f"telemetry_read_failed: {type(error).__name__}: {error}"
         motor_hz = self.deployment["telemetry"]["motor_status_hz"]
         if connected and motor_hz > 0 and (self._last_motor_read is None or now - self._last_motor_read >= 1 / motor_hz):
             self._last_motor_read = now
@@ -2929,6 +2932,11 @@ class SO101Adapter:
                     self.torque_known = self.driver.torque_enabled()
             except Exception as error:
                 faults.append(f"motor_status_read_failed: {type(error).__name__}")
+                tick_fault = f"motor_status_read_failed: {type(error).__name__}: {error}"
+        if tick_fault != self._last_telemetry_fault:
+            self._last_telemetry_fault = tick_fault
+            if tick_fault is not None:
+                print(f"so101_telemetry_fault {tick_fault}", file=sys.stderr, flush=True)
         tcp_position = tcp_quaternion = None
         if sample is not None:
             T = self.tcp(sample["q_rad"])

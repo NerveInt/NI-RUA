@@ -10,6 +10,7 @@ RANGE_0_100 conventions stay inside ``LeRobotSO101Driver``.
 """
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import math
 import sys
@@ -182,46 +183,110 @@ class LeRobotSO101Driver(ArmDriver):
         self.deployment = deployment
         self.mapping = deployment["joint_mapping"]
         self.robot = None
+        self._bus_lock = threading.RLock()
+
+    @staticmethod
+    def _port_handler(bus):
+        if bus is None:
+            return None
+        port = getattr(bus, "port_handler", None)
+        if port is not None:
+            return port
+        return getattr(getattr(bus, "sync_reader", None), "port", None)
+
+    @staticmethod
+    def _reset_port(port, *, drain_input=True):
+        """Release a wedged Feetech ``PortHandler.is_using`` latch and flush stale bytes.
+
+        Caller must hold ``self._bus_lock`` so no live transaction is active on ``port``.
+        """
+        if port is None:
+            return
+        if hasattr(port, "is_using"):
+            port.is_using = False
+        clear = getattr(port, "clearPort", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
+        if drain_input:
+            ser = getattr(port, "ser", None)
+            reset_in = getattr(ser, "reset_input_buffer", None)
+            if callable(reset_in):
+                try:
+                    reset_in()
+                except Exception:
+                    pass
+
+    @contextlib.contextmanager
+    def _bus_transaction(self, bus=None):
+        """Serialize all Feetech bus I/O on ``_bus_lock`` and guarantee ``PortHandler.is_using`` cleanup.
+
+        Feetech's ``scservo_sdk.protocol_packet_handler.txPacket`` sets ``port.is_using = True`` and
+        only clears it at the end of ``rxPacket`` without a ``try/finally``. Any exception raised
+        mid-transaction (USB-serial glitch, malformed packet, interrupt) or early exit otherwise
+        leaves ``port.is_using = True`` permanently, wedging every subsequent transaction with
+        ``[TxRxResult] Port is in use!``.
+        """
+        with self._bus_lock:
+            active_bus = bus if bus is not None else (None if self.robot is None else getattr(self.robot, "bus", None))
+            port = self._port_handler(active_bus)
+            if port is not None and getattr(port, "is_using", False):
+                self._reset_port(port)
+            try:
+                yield active_bus
+            except BaseException:
+                active_bus = bus if bus is not None else (None if self.robot is None else getattr(self.robot, "bus", None))
+                self._reset_port(self._port_handler(active_bus))
+                raise
+            finally:
+                active_bus = bus if bus is not None else (None if self.robot is None else getattr(self.robot, "bus", None))
+                port = self._port_handler(active_bus)
+                if port is not None and getattr(port, "is_using", False):
+                    self._reset_port(port)
 
     def connect(self):
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
         from pathlib import Path
-        d = self.deployment
-        kwargs = dict(port=d["port"], id=d["robot_id"], use_degrees=True,
-                      max_relative_target=lerobot_max_relative_target(d),
-                      disable_torque_on_disconnect=d["disable_torque_on_disconnect"],
-                      num_read_retries=d["num_read_retries"],
-                      position_p_coefficient=d["servo"]["p_coefficient"],
-                      position_i_coefficient=d["servo"]["i_coefficient"],
-                      position_d_coefficient=d["servo"]["d_coefficient"])
-        if d.get("calibration_dir"):
-            kwargs["calibration_dir"] = Path(d["calibration_dir"])
-        robot = SO101Follower(SO101FollowerConfig(**kwargs))
-        # Not robot.connect(): its configure() re-enables torque via
-        # bus.torque_disabled(), and a servo with torque on chases whatever
-        # Goal_Position register is left over (e.g. from earlier teleop).
-        # Connect the bus, refuse unverified calibration, pin raw goal to the
-        # raw present position while torque is still off, then configure.
-        import os
-        from ni_rua.robot.backends.so101.preflight import run_preflight
-        from ni_rua.robot.model import so101_kinematics
-        limits = so101_kinematics.joint_limits_rad(so101_kinematics.load_model())
-        self.preflight_report = None
-        if not os.path.exists(d["port"]):
-            run_preflight(None, calibrated=None, deployment=d, limits_rad={}, to_rad=None, port_exists=False)
-        # handshake=False: a missing/unpowered servo must reach the preflight's specific diagnosis.
-        robot.bus.connect(handshake=False)
-        try:
-            self.preflight_report = run_preflight(
-                robot.bus, calibrated=lambda: robot.is_calibrated, deployment=d,
-                limits_rad={name: limits[name] for name in ARM_JOINTS}, to_rad=self._to_rad)
-            pin_goal_to_present(robot.bus, self.deployment["num_read_retries"])
-            robot.configure()
-            pin_goal_to_present(robot.bus, self.deployment["num_read_retries"])
-        except BaseException:
-            robot.bus.disconnect(disable_torque=False)
-            raise
-        self.robot = robot
+        with self._bus_lock:
+            d = self.deployment
+            kwargs = dict(port=d["port"], id=d["robot_id"], use_degrees=True,
+                          max_relative_target=lerobot_max_relative_target(d),
+                          disable_torque_on_disconnect=d["disable_torque_on_disconnect"],
+                          num_read_retries=d["num_read_retries"],
+                          position_p_coefficient=d["servo"]["p_coefficient"],
+                          position_i_coefficient=d["servo"]["i_coefficient"],
+                          position_d_coefficient=d["servo"]["d_coefficient"])
+            if d.get("calibration_dir"):
+                kwargs["calibration_dir"] = Path(d["calibration_dir"])
+            robot = SO101Follower(SO101FollowerConfig(**kwargs))
+            # Not robot.connect(): its configure() re-enables torque via
+            # bus.torque_disabled(), and a servo with torque on chases whatever
+            # Goal_Position register is left over (e.g. from earlier teleop).
+            # Connect the bus, refuse unverified calibration, pin raw goal to the
+            # raw present position while torque is still off, then configure.
+            import os
+            from ni_rua.robot.backends.so101.preflight import run_preflight
+            from ni_rua.robot.model import so101_kinematics
+            limits = so101_kinematics.joint_limits_rad(so101_kinematics.load_model())
+            self.preflight_report = None
+            if not os.path.exists(d["port"]):
+                run_preflight(None, calibrated=None, deployment=d, limits_rad={}, to_rad=None, port_exists=False)
+            # handshake=False: a missing/unpowered servo must reach the preflight's specific diagnosis.
+            robot.bus.connect(handshake=False)
+            try:
+                with self._bus_transaction(robot.bus):
+                    self.preflight_report = run_preflight(
+                        robot.bus, calibrated=lambda: robot.is_calibrated, deployment=d,
+                        limits_rad={name: limits[name] for name in ARM_JOINTS}, to_rad=self._to_rad)
+                    pin_goal_to_present(robot.bus, self.deployment["num_read_retries"])
+                    robot.configure()
+                    pin_goal_to_present(robot.bus, self.deployment["num_read_retries"])
+            except BaseException:
+                robot.bus.disconnect(disable_torque=False)
+                raise
+            self.robot = robot
 
     def _to_rad(self, name, degrees):
         m = self.mapping[name]
@@ -232,8 +297,8 @@ class LeRobotSO101Driver(ArmDriver):
         return math.degrees((radians - m["offset_rad"]) * m["sign"])
 
     def read(self):
-        bus = self.robot.bus
-        values = bus.sync_read("Present_Position", num_retry=self.deployment["num_read_retries"])
+        with self._bus_transaction() as bus:
+            values = bus.sync_read("Present_Position", num_retry=self.deployment["num_read_retries"])
         g = self.deployment["gripper"]
         normalized = (float(values["gripper"]) - g["lerobot_closed"]) / (g["lerobot_open"] - g["lerobot_closed"])
         return {"q_rad": [self._to_rad(name, float(values[name])) for name in ARM_JOINTS],
@@ -243,81 +308,90 @@ class LeRobotSO101Driver(ArmDriver):
         g = self.deployment["gripper"]
         action = {f"{name}.pos": self._to_deg(name, float(q)) for name, q in zip(ARM_JOINTS, q_rad)}
         action["gripper.pos"] = g["lerobot_closed"] + float(gripper_normalized) * (g["lerobot_open"] - g["lerobot_closed"])
-        self.robot.send_action(action)
+        with self._bus_transaction():
+            self.robot.send_action(action)
 
     def set_torque(self, enabled):
-        if enabled:
-            self.robot.bus.enable_torque(num_retry=self.deployment["num_read_retries"])
-        else:
-            self.robot.bus.disable_torque(num_retry=self.deployment["num_read_retries"])
+        with self._bus_transaction() as bus:
+            if enabled:
+                bus.enable_torque(num_retry=self.deployment["num_read_retries"])
+            else:
+                bus.disable_torque(num_retry=self.deployment["num_read_retries"])
 
     def torque_enabled(self):
-        values = self.robot.bus.sync_read("Torque_Enable", normalize=False,
-                                          num_retry=self.deployment["num_read_retries"])
+        with self._bus_transaction() as bus:
+            values = bus.sync_read("Torque_Enable", normalize=False,
+                                   num_retry=self.deployment["num_read_retries"])
         states = {bool(value) for value in values.values()}
         return states.pop() if len(states) == 1 else None
 
     def motor_status(self):
-        bus, out = self.robot.bus, {}
-        retries = int(self.deployment["num_read_retries"])
-        if hasattr(bus, "_setup_sync_reader") and hasattr(bus, "sync_reader"):
-            motor_ids = [motor.id for motor in bus.motors.values()]
-            reader = bus.sync_reader
-            for attempt in range(1 + retries):
+        with self._bus_transaction() as bus:
+            out = {}
+            retries = int(self.deployment["num_read_retries"])
+            if hasattr(bus, "_setup_sync_reader") and hasattr(bus, "sync_reader"):
+                motor_ids = [motor.id for motor in bus.motors.values()]
+                reader = bus.sync_reader
+                port = getattr(reader, "port", None) or self._port_handler(bus)
+                for attempt in range(1 + retries):
+                    try:
+                        bus._setup_sync_reader(motor_ids, STS_STATUS_ADDR, STS_STATUS_LENGTH)
+                        comm = reader.txRxPacket()
+                        ok = bus._is_comm_success(comm) and all(
+                            len(reader.data_dict.get(motor_id) or ()) == STS_STATUS_LENGTH for motor_id in motor_ids
+                        )
+                    except Exception:
+                        ok = False
+                    if ok:
+                        break
+                    if attempt < retries:
+                        self._reset_port(port)
+                data_by_id = getattr(reader, "data_dict", None) or {}
+                for name, motor in bus.motors.items():
+                    decoded = decode_sts_status_block(data_by_id.get(motor.id))
+                    out[name] = decoded if decoded is not None else {
+                        "temperature_c": None, "load": None, "voltage_v": None, "current_ma": None
+                    }
+                return out
+            readings = {}
+            port = self._port_handler(bus)
+            for register in ("Present_Temperature", "Present_Load", "Present_Voltage", "Present_Current"):
                 try:
-                    bus._setup_sync_reader(motor_ids, STS_STATUS_ADDR, STS_STATUS_LENGTH)
-                    comm = reader.txRxPacket()
-                    ok = bus._is_comm_success(comm) and all(
-                        len(reader.data_dict.get(motor_id) or ()) == STS_STATUS_LENGTH for motor_id in motor_ids
-                    )
+                    readings[register] = bus.sync_read(register, normalize=False, num_retry=retries)
                 except Exception:
-                    ok = False
-                if ok:
-                    break
-                if attempt < retries:
-                    clear = getattr(getattr(reader, "port", None), "clearPort", None)
-                    if callable(clear):
-                        try:
-                            clear()
-                        except Exception:
-                            pass
-            data_by_id = getattr(reader, "data_dict", None) or {}
-            for name, motor in bus.motors.items():
-                decoded = decode_sts_status_block(data_by_id.get(motor.id))
-                out[name] = decoded if decoded is not None else {
-                    "temperature_c": None, "load": None, "voltage_v": None, "current_ma": None
-                }
+                    self._reset_port(port)
+                    readings[register] = {}
+            for name in bus.motors:
+                temperature = readings["Present_Temperature"].get(name)
+                load = readings["Present_Load"].get(name)
+                voltage = readings["Present_Voltage"].get(name)
+                current = readings["Present_Current"].get(name)
+                # STS3215 registers: temperature in degC, load in 0.1 % of max torque
+                # (sign-magnitude decoded by LeRobot), voltage in 0.1 V, current in STS_CURRENT_MA_PER_COUNT.
+                out[name] = {"temperature_c": None if temperature is None else float(temperature),
+                             "load": None if load is None else float(load) / 10.0,
+                             "voltage_v": None if voltage is None else float(voltage) / 10.0,
+                             "current_ma": None if current is None else sts_current_ma(current)}
             return out
-        readings = {}
-        for register in ("Present_Temperature", "Present_Load", "Present_Voltage", "Present_Current"):
-            try:
-                readings[register] = bus.sync_read(register, normalize=False, num_retry=retries)
-            except Exception:
-                readings[register] = {}
-        for name in bus.motors:
-            temperature = readings["Present_Temperature"].get(name)
-            load = readings["Present_Load"].get(name)
-            voltage = readings["Present_Voltage"].get(name)
-            current = readings["Present_Current"].get(name)
-            # STS3215 registers: temperature in degC, load in 0.1 % of max torque
-            # (sign-magnitude decoded by LeRobot), voltage in 0.1 V, current in STS_CURRENT_MA_PER_COUNT.
-            out[name] = {"temperature_c": None if temperature is None else float(temperature),
-                         "load": None if load is None else float(load) / 10.0,
-                         "voltage_v": None if voltage is None else float(voltage) / 10.0,
-                         "current_ma": None if current is None else sts_current_ma(current)}
-        return out
 
     def arm_load(self, names):
         """Raw STS3215 ``Present_Load`` (0.1 % of max torque, signed) of ``names`` (touch-off contact trigger)."""
-        values = self.robot.bus.sync_read("Present_Load", list(names), normalize=False,
-                                          num_retry=self.deployment["num_read_retries"])
+        with self._bus_transaction() as bus:
+            values = bus.sync_read("Present_Load", list(names), normalize=False,
+                                   num_retry=self.deployment["num_read_retries"])
         return {name: float(values[name]) for name in names}
 
     def disconnect(self):
-        if self.robot is not None:
-            # SOFollower.disconnect also closes its (unused, empty) camera dict.
-            self.robot.disconnect()
-            self.robot = None
+        with self._bus_lock:
+            if self.robot is not None:
+                port = self._port_handler(getattr(self.robot, "bus", None))
+                if port is not None and getattr(port, "is_using", False):
+                    self._reset_port(port)
+                try:
+                    # SOFollower.disconnect also closes its (unused, empty) camera dict.
+                    self.robot.disconnect()
+                finally:
+                    self.robot = None
 
 
 class FakeArmDriver(ArmDriver):
