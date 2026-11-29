@@ -635,7 +635,7 @@ class SO101Adapter:
             "contact_sensing": "unavailable: no force or contact sensor",
             "motion_preview": {"available": False},
             "unified_action": {"available": True, "requires_camera_calibration": False,
-                               "modes": ["preview", "execute", "inspect", "direct",
+                               "modes": ["preview", "preflight", "execute", "direct",
                                          *(["execute_if_clean"] if "execute_if_clean" in profile.supports else []),
                                          *(["reach"] if "reach" in profile.supports else [])],
                                **({"reach": "solves IK for each move stage independently from the measured joints at the "

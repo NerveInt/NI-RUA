@@ -34,7 +34,22 @@ import numpy as np
 
 from ni_rua.core.contracts import canonical, digest, validate_depth_metadata
 from ni_rua.core.observation_policy import ACTOR_PROFILES, actor_robot_state, allows_depth, has_calibration
+from ni_rua.core.pose_math import so3_geodesic_angle_rad
+from ni_rua.core.specs.controller_spec import ControllerCapabilities, TaskComplianceSpec
+from ni_rua.core.specs.embodiment_spec import (
+    EmbodimentSpec,
+    quat_multiply_wxyz,
+    quat_wxyz_to_rotmat,
+)
+from ni_rua.core.specs.run_contract import _to_jsonable
+from ni_rua.core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
 from ni_rua.core.storage.images import camera_path, encode_image, image_settings as load_image_settings
+from ni_rua.robot.backends.driver_protocol import (
+    CameraFrame,
+    LowLevelCommand,
+    RawRobotSnapshot,
+    transform_world_target_to_base,
+)
 from ni_rua.robot.backends.libero import contract
 from ni_rua.robot.embodiments.libero_franka_panda import grasp_contact, pose_convention
 from ni_rua.robot.embodiments.libero_franka_panda.profile import (
@@ -52,9 +67,10 @@ from ni_rua.robot.embodiments.libero_franka_panda.profile import (
     ik_position_priority,
     joint_limits_rad,
     libero_franka_panda_profile,
+    libero_franka_panda_spec,
     load_model,
 )
-from ni_rua.robot.ipc import WIRE_PREFIX, serve_worker
+from ni_rua.robot.ipc import WIRE_PREFIX, serve_socket_pool, serve_worker
 from ni_rua.robot.ipc.protocol import _error_frame
 from ni_rua.robot.motion.batch_scheduler import (
     ArmLayout,
@@ -63,6 +79,12 @@ from ni_rua.robot.motion.batch_scheduler import (
     order_stages,
     pause_receipt,
     summarize_batch,
+)
+from ni_rua.robot.motion.compliance_tracker import (
+    ComplianceTracker,
+    clip_vector_euclidean,
+    compute_hold_preload_target,
+    evaluate_directional_arrival,
 )
 from ni_rua.robot.motion.grip_guard import (
     CARRY_SLIP_GUARD_FIELDS,
@@ -74,6 +96,11 @@ from ni_rua.robot.motion.grip_guard import (
     validate_batch_carry_slip_guard,
 )
 from ni_rua.robot.motion.motion_tolerance import orientation_is_free
+from ni_rua.robot.motion.unified_planner import (
+    MotionAndContactPlanner,
+    nominal_bandwidth_rad_s,
+    synthesize_se3_trajectory,
+)
 
 STEP_DOMAIN = "libero_control_step"
 CAMERA_MAP: tuple[tuple[str, str], ...] = (
@@ -95,6 +122,9 @@ REACH_EXCLUDED_TOLERANCES = frozenset({
     "max_downward_dz_m",
     "max_tracking_divergence_m",
     "stall_guard_preset",
+    "compliance",
+    "allow_jaw_symmetry",
+    "allow_approach_tilt",
 })
 
 _STDIO_LOCK = threading.Lock()
@@ -398,9 +428,13 @@ class LiberoAdapter:
         self.env = None
         self._loaded_bddl_file: str | None = None
         self._loaded_resolution: int | None = None
+        self.embodiment_spec: EmbodimentSpec = libero_franka_panda_spec()
+        self.controller_capabilities: ControllerCapabilities = contract.libero_controller_capabilities()
         self.model = load_model()
         self.limits = joint_limits_rad(self.model)
         self.arm = ARM_ID
+        self._active_preload_T_hold: np.ndarray | None = None
+        self._prior_support_surfaces: tuple[SupportSurface3D, ...] = ()
         self.open_episode(arguments)
 
     # ----------------------------------------------------- episode setup ---
@@ -627,14 +661,18 @@ class LiberoAdapter:
         self.native_actions_dispatched = 0
         self.evaluator_settle_steps = 0
         self._locked_terminal: dict[str, Any] | None = None
+        self._active_preload_T_hold = None
         self._plans.clear()
         self.video_export = None
+        self.sim.forward()
         self.table_z_m = self._measure_table_z_m()
+        self._prior_support_surfaces = self._extract_mujoco_support_surfaces()
         self.camera_calibration = self._build_camera_calibration() if self.calibrated else None
         self.active_init_state_id = chosen_idx
         return chosen_idx
 
     def _bind_mujoco_handles(self) -> None:
+        self.sim.forward()
         m = self.sim.model
         self._link0_bid = m.body_name2id("robot0_link0")
         self._grip_sid = m.site_name2id("gripper0_grip_site")
@@ -662,6 +700,141 @@ class LiberoAdapter:
             surface_world_z = 0.0
         return round(float(surface_world_z - float(self._T_world_base[2, 3])), 6)
 
+    def _extract_mujoco_support_surfaces(self) -> tuple[SupportSurface3D, ...]:
+        """Extract multi-plane horizontal & sloped (<= 60 deg) arena/fixture surfaces in ``franka_base``."""
+        self.sim.forward()
+        m = self.sim.model
+        R_bw = self._T_base_world[:3, :3]
+        surfaces: list[SupportSurface3D] = []
+        used_ids: set[str] = set()
+
+        # 1. Primary arena table / floor support surface
+        arena = getattr(getattr(self.env.env, "model", None), "mujoco_arena", None)
+        arena_name = type(arena).__name__.lower() if arena is not None else ""
+        primary_id = "surf_floor" if "floor" in arena_name or "empty" in arena_name else "surf_main_table"
+        table_half_u, table_half_v = 0.60, 0.60
+        table_origin_xy = (0.35, 0.0)
+        for gid in range(int(m.ngeom)):
+            gname = (m.geom_id2name(gid) or "").lower()
+            if "table" in gname and "leg" not in gname:
+                gpos_b = (self._T_base_world @ np.array([*self.sim.data.geom_xpos[gid], 1.0], dtype=np.float64))[:3]
+                gsize = np.asarray(m.geom_size[gid], dtype=np.float64)
+                if gsize.size >= 2 and float(gsize[0]) > 0.15 and float(gsize[1]) > 0.15:
+                    table_origin_xy = (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6))
+                    table_half_u = round(float(gsize[0]), 6)
+                    table_half_v = round(float(gsize[1]), 6)
+                    break
+        surfaces.append(
+            SupportSurface3D(
+                surface_id=primary_id,
+                kind="horizontal",
+                origin_m=(table_origin_xy[0], table_origin_xy[1], float(self.table_z_m)),
+                normal_world=(0.0, 0.0, 1.0),
+                axis_u_world=(1.0, 0.0, 0.0),
+                axis_v_world=(0.0, 1.0, 0.0),
+                polygon_uv_m=(
+                    (-table_half_u, -table_half_v),
+                    (table_half_u, -table_half_v),
+                    (table_half_u, table_half_v),
+                    (-table_half_u, table_half_v),
+                ),
+                fit_rms_m=0.0,
+                parent_entity_id=primary_id,
+            )
+        )
+        used_ids.add(primary_id)
+
+        # 2. Static/articulated fixture top & shelf surfaces (stove, cabinet, rack, caddy, microwave)
+        free_bodies: set[int] = set()
+        for jid in range(int(m.njnt)):
+            if int(m.jnt_type[jid]) == 0:  # mjJNT_FREE (movable manipuland)
+                free_bodies.add(int(m.jnt_bodyid[jid]))
+
+        skip_body_prefixes = ("world", "robot0_", "gripper0_", "table", "floor", "mounted_")
+        for gid in range(int(m.ngeom)):
+            bid = int(m.geom_bodyid[gid])
+            if bid in free_bodies or bid <= 0:
+                continue
+            bname = m.body_id2name(bid) or ""
+            if not bname or bname.startswith(skip_body_prefixes):
+                continue
+            # Inspect box (6) and cylinder (5) collision/fixture geoms
+            gtype = int(m.geom_type[gid])
+            if gtype not in (5, 6):
+                continue
+            gsize = np.asarray(m.geom_size[gid], dtype=np.float64)
+            R_wg = np.asarray(self.sim.data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+            R_bg = R_bw @ R_wg
+            p_wg = np.asarray(self.sim.data.geom_xpos[gid], dtype=np.float64)
+            p_bg = (self._T_base_world @ np.array([*p_wg, 1.0], dtype=np.float64))[:3]
+
+            if gtype == 6:  # mjGEOM_BOX: find steepest upward-facing face normal (cos(60 deg) = 0.5)
+                best_axis = -1
+                best_sign = 1.0
+                best_nz = 0.5
+                for ax in range(3):
+                    col_z = float(R_bg[2, ax])
+                    if abs(col_z) > best_nz:
+                        best_nz = abs(col_z)
+                        best_axis = ax
+                        best_sign = 1.0 if col_z >= 0.0 else -1.0
+                if best_axis < 0:
+                    continue
+                u_ax = (best_axis + 1) % 3
+                v_ax = (best_axis + 2) % 3
+                hu, hv, hn = float(gsize[u_ax]), float(gsize[v_ax]), float(gsize[best_axis])
+                if hu * hv * 4.0 < 0.004 or hu < 0.025 or hv < 0.025:
+                    continue
+                normal_b = best_sign * R_bg[:, best_axis]
+                u_b = R_bg[:, u_ax]
+                v_b = np.cross(normal_b, u_b)
+                origin_b = p_bg + hn * normal_b
+            else:  # mjGEOM_CYLINDER: radius=gsize[0], half_height=gsize[1] along local Z
+                col_z = float(R_bg[2, 2])
+                if abs(col_z) <= 0.5:
+                    continue
+                rad, hh = float(gsize[0]), float(gsize[1])
+                if math.pi * rad * rad < 0.004 or rad < 0.025:
+                    continue
+                sign = 1.0 if col_z >= 0.0 else -1.0
+                normal_b = sign * R_bg[:, 2]
+                u_b = R_bg[:, 0]
+                v_b = np.cross(normal_b, u_b)
+                hu, hv = rad, rad
+                origin_b = p_bg + hh * normal_b
+
+            # Deduplicate co-planar duplicate visual/collision geoms on the same fixture
+            if any(
+                s.parent_entity_id == bname
+                and abs(s.origin_m[2] - float(origin_b[2])) < 0.008
+                and math.hypot(s.origin_m[0] - float(origin_b[0]), s.origin_m[1] - float(origin_b[1])) < 0.03
+                for s in surfaces
+            ):
+                continue
+            gname = m.geom_id2name(gid) or f"g{gid}"
+            raw_sid = f"surf_{bname}_{gname}".replace(":", "_").replace(" ", "_")
+            sid = raw_sid
+            suffix = 1
+            while sid in used_ids:
+                suffix += 1
+                sid = f"{raw_sid}_{suffix}"
+            used_ids.add(sid)
+            kind = "horizontal" if float(normal_b[2]) >= 0.985 else "sloped"
+            surfaces.append(
+                SupportSurface3D(
+                    surface_id=sid,
+                    kind=kind,
+                    origin_m=(round(float(origin_b[0]), 6), round(float(origin_b[1]), 6), round(float(origin_b[2]), 6)),
+                    normal_world=(float(normal_b[0]), float(normal_b[1]), float(normal_b[2])),
+                    axis_u_world=(float(u_b[0]), float(u_b[1]), float(u_b[2])),
+                    axis_v_world=(float(v_b[0]), float(v_b[1]), float(v_b[2])),
+                    polygon_uv_m=((-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)),
+                    fit_rms_m=0.0,
+                    parent_entity_id=bname,
+                )
+            )
+        return tuple(surfaces)
+
     def _camera_intrinsics(self, mj_cam_id: int) -> np.ndarray:
         res = float(self.camera_resolution)
         fovy_deg = float(self.sim.model.cam_fovy[mj_cam_id])
@@ -675,30 +848,34 @@ class LiberoAdapter:
             dtype=np.float64,
         )
 
-    def _camera_pose_in_base(self, pub_name: str) -> np.ndarray:
+    def _camera_pose_in_base(self, pub_name: str, *, forward_done: bool = False) -> np.ndarray:
+        if not forward_done:
+            self.sim.forward()
         cid = self._cam_ids[pub_name]
         T_wc = np.eye(4, dtype=np.float64)
-        cmat = self.sim.data.cam_xmat[cid].reshape(3, 3)
+        cmat = np.asarray(self.sim.data.cam_xmat[cid], dtype=np.float64).reshape(3, 3)
         # Convert MuJoCo OpenGL camera axes (+X right, +Y up, -Z forward) to OpenCV (+X right, +Y down, +Z forward)
+        # matching vertical raster flip raw_rgb[::-1] in observe().
         T_wc[:3, :3] = cmat @ np.diag([1.0, -1.0, -1.0])
         T_wc[:3, 3] = self.sim.data.cam_xpos[cid]
         return self._T_base_world @ T_wc
 
     def _build_camera_calibration(self) -> dict[str, Any]:
+        self.sim.forward()
         sample = self.read()
         T_base_hand = fk(self.model, sample["q_rad"], link=WRIST_CAMERA_PARENT_LINK)
         cameras: dict[str, dict[str, Any]] = {}
         for pub_name, _mj_name in CAMERA_MAP:
             cid = self._cam_ids[pub_name]
             K = self._camera_intrinsics(cid)
-            T_base_cam = self._camera_pose_in_base(pub_name)
+            T_base_cam = self._camera_pose_in_base(pub_name, forward_done=True)
             entry: dict[str, Any] = {
                 "K": K.tolist(),
                 "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
                 "distortion_model": "pinhole_no_distortion",
                 "image_size": [self.camera_resolution, self.camera_resolution],
                 "optical_axes": "+x right,+y down,+z forward",
-                "calibration_source": "LIBERO MuJoCo simulator camera parameters (simulation-only)",
+                "calibration_source": "LIBERO MuJoCo live post-forward simulator camera parameters (simulation-only)",
             }
             if pub_name == "wrist":
                 T_link_cam = np.linalg.inv(T_base_hand) @ T_base_cam
@@ -716,12 +893,154 @@ class LiberoAdapter:
             "source_kind": "simulator_configuration",
             "simulation_only": True,
             "reference_frame_id": LIBERO_FRANKA_PANDA.frame_id,
-            "joint_calibration": {
-                "table_z_m": self.table_z_m,
-                "source": "LIBERO MuJoCo arena surface offset relative to franka_base",
-            },
+            "prior_support_surfaces": [_to_jsonable(s) for s in self._prior_support_surfaces],
             "cameras": cameras,
         }
+
+    def scene_manifest(self) -> SceneArenaManifest:
+        """Return live ``SceneArenaManifest`` for the active LIBERO episode."""
+        self.sim.forward()
+        cams: dict[str, dict[str, Any]] = {}
+        for pub_name, _mj_name in CAMERA_MAP:
+            cid = self._cam_ids[pub_name]
+            K = self._camera_intrinsics(cid)
+            T_base_cam = self._camera_pose_in_base(pub_name, forward_done=True)
+            cams[pub_name] = {
+                "camera_id": pub_name,
+                "mount": "eye_in_hand" if pub_name == "wrist" else "fixed",
+                "width": self.camera_resolution,
+                "height": self.camera_resolution,
+                "K": K.tolist(),
+                "T_world_camera": T_base_cam.tolist(),
+                **({"arm": self.arm, "link_name": WRIST_CAMERA_PARENT_LINK} if pub_name == "wrist" else {}),
+            }
+        return SceneArenaManifest(
+            environment_id=contract.ENVIRONMENT,
+            display_name="LIBERO (robosuite MuJoCo)",
+            planning_frame_id=LIBERO_FRANKA_PANDA.frame_id,
+            workspace_min_m=contract.WORKSPACE_MIN_M,
+            workspace_max_m=contract.WORKSPACE_MAX_M,
+            prior_support_surfaces=self._prior_support_surfaces,
+            cameras=cams,
+            clock="simulated_steps",
+            control_hz=self.control_hz,
+            step_domain=STEP_DOMAIN,
+            per_request_step_limit=None,
+            episode_horizon_steps=self.max_episode_steps,
+        )
+
+    def scene_manifest_dict(self) -> dict[str, Any]:
+        return _to_jsonable(self.scene_manifest())
+
+    # ------------------------------- EnvironmentBackendDriver protocol ---
+    def open_or_reset_episode(
+        self, episode_payload: dict[str, Any]
+    ) -> tuple[SceneArenaManifest, RawRobotSnapshot]:
+        ns = SimpleNamespace(**episode_payload)
+        self.open_episode(ns)
+        return self.scene_manifest(), self.read_snapshot()
+
+    def read_snapshot(self) -> RawRobotSnapshot:
+        s = self.read()
+        return RawRobotSnapshot(
+            native_step=int(self.control_step),
+            timestamp_s=round(self.control_step / max(1e-6, self.control_hz), 6),
+            T_world_bases={self.arm: np.eye(4, dtype=np.float64)},
+            chain_q_rad={self.arm: np.asarray(s["q_rad"], dtype=np.float64)},
+            chain_dq_rad_s={self.arm: np.asarray(s["qdot_rad_s"], dtype=np.float64)},
+            ee_raw_joint_pos={self.arm: np.asarray(s["finger_q_m"], dtype=np.float64)},
+            ee_contact_or_vacuum=None,
+            dynamic_task_instruction=self.language_instruction,
+        )
+
+    def capture_cameras(
+        self, camera_ids: tuple[str, ...] = ("agentview", "wrist"), include_depth: bool = False
+    ) -> dict[str, CameraFrame]:
+        self.sim.forward()
+        extent = float(self.sim.model.stat.extent)
+        near = float(self.sim.model.vis.map.znear) * extent
+        far = float(self.sim.model.vis.map.zfar) * extent
+        mj_lookup = dict(CAMERA_MAP)
+        frames: dict[str, CameraFrame] = {}
+        for pub_name in camera_ids:
+            mj_name = mj_lookup[pub_name]
+            cid = self._cam_ids[pub_name]
+            rendered = self.sim.render(
+                width=self.camera_resolution,
+                height=self.camera_resolution,
+                camera_name=mj_name,
+                depth=include_depth,
+            )
+            if include_depth:
+                raw_rgb, raw_dep = rendered
+                dep_flip = np.asarray(raw_dep[::-1], dtype=np.float32)
+                if dep_flip.ndim == 3:
+                    dep_flip = dep_flip[..., 0]
+                depth_m = near / (1.0 - np.clip(dep_flip, 0.0, 0.999999) * (1.0 - near / far))
+            else:
+                raw_rgb, depth_m = rendered, None
+            rgb = np.ascontiguousarray(raw_rgb[::-1], dtype=np.uint8)
+            frames[pub_name] = CameraFrame(
+                camera_id=pub_name,
+                rgb=rgb,
+                depth_m=depth_m,
+                intrinsics_K=self._camera_intrinsics(cid),
+                T_world_camera=self._camera_pose_in_base(pub_name, forward_done=True),
+                frame_id=LIBERO_FRANKA_PANDA.frame_id,
+                sim_step=int(self.control_step),
+            )
+        return frames
+
+    def step_control(self, cmd: LowLevelCommand) -> RawRobotSnapshot:
+        snap = self.read_snapshot()
+        jaw_goal = float(cmd.ee_normalized_goals.get(self.arm, self.jaw_servo_goal))
+        if cmd.chain_T_targets_world and self.arm in cmd.chain_T_targets_world:
+            T_world = np.asarray(cmd.chain_T_targets_world[self.arm], dtype=np.float64)
+            T_base = transform_world_target_to_base(T_world, snap.base_transform(self.arm))
+        elif cmd.chain_q_targets_rad and self.arm in cmd.chain_q_targets_rad:
+            T_base = fk(self.model, cmd.chain_q_targets_rad[self.arm], link=TCP_LINK)
+        else:
+            T_base = np.asarray(self.read()["T_base_tcp"], dtype=np.float64)
+        self._step_osc(
+            T_base,
+            jaw_servo_goal=jaw_goal,
+            speed_scale=float(cmd.speed_scale),
+            task_stiffness_scale=cmd.task_stiffness_scale,
+            count_actor_step=bool(cmd.count_actor_step),
+        )
+        return self.read_snapshot()
+
+    def step_raw_policy_chunk(
+        self, chunk: np.ndarray, representation: str = "osc_pose_7d"
+    ) -> list[RawRobotSnapshot]:
+        arr = np.asarray(chunk, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 1 or not np.isfinite(arr).all():
+            raise ValueError(f"invalid_policy_chunk_shape:{arr.shape}")
+        snapshots: list[RawRobotSnapshot] = []
+        for row in arr:
+            if representation == "osc_pose_7d" and row.shape == (7,):
+                self.env.step(np.asarray(row, dtype=np.float64))
+                self.sim.forward()
+                self.control_step += 1
+                self.native_actions_dispatched += 1
+                snapshots.append(self.read_snapshot())
+            elif representation == "joint_8d" and row.shape == (8,):
+                T_tgt = fk(self.model, row[:7], link=TCP_LINK)
+                snapshots.append(
+                    self.step_control(
+                        LowLevelCommand(
+                            kind="cartesian_impedance",
+                            chain_T_targets_world={self.arm: T_tgt},
+                            ee_normalized_goals={self.arm: float(np.clip(row[7], 0.0, 1.0))},
+                        )
+                    )
+                )
+            else:
+                raise ValueError(f"unsupported_policy_chunk_representation:{representation}:{row.shape}")
+        return snapshots
+
+    def evaluate_episode(self) -> dict[str, Any]:
+        return self.evaluate(final_check=True)
 
     # ------------------------------------------------------------ basics ---
     @property
@@ -811,7 +1130,9 @@ class LiberoAdapter:
             "scene_calibration": {
                 "table_z_m": self.table_z_m,
                 "arena_type": type(arena).__name__ if arena is not None else None,
+                "prior_support_surfaces": [_to_jsonable(s) for s in self._prior_support_surfaces],
             },
+            "scene_manifest": self.scene_manifest_dict(),
             "task_metadata": {
                 "suite_name": self.suite_name,
                 "task_id": self.task_id,
@@ -821,15 +1142,15 @@ class LiberoAdapter:
             },
             "clock_policy": "physics advances only during worker action execution; paused completely during agent reasoning",
             "cancellation": "checked before every 20 Hz control step; stop holds current measured EE pose",
-            "collision_scope": "7-DoF URDF kinematic reachability check in preview/reach; no scene-object collision proof",
+            "collision_scope": "7-DoF URDF kinematic reachability check along trajectory in preview/reach; no scene-object collision proof",
             "motion_preview": {"available": False},
             "unified_action": {
                 "available": True,
                 "requires_camera_calibration": False,
-                "modes": ["preview", "execute", "inspect", "direct", "execute_if_clean", "reach"],
+                "modes": ["preview", "preflight", "execute", "execute_if_clean", "direct", "reach"],
                 "max_stages": prof.max_stages,
                 "max_stages_per_arm": prof.stages_per_arm,
-                "planning": "7-DoF URDF IK reachability check per move stage without advancing MuJoCo physics",
+                "planning": "7-DoF URDF IK & quintic SE(3) trajectory check per move stage without advancing MuJoCo physics",
                 "execution": "20 Hz closed-loop operational-space control via robosuite native OSC_POSE",
             },
             "reset": True,
@@ -970,7 +1291,7 @@ class LiberoAdapter:
             cameras.append(cam_entry)
 
             if self.calibrated and not video_only:
-                T_base_cam = self._camera_pose_in_base(pub_name)
+                T_base_cam = self._camera_pose_in_base(pub_name, forward_done=True)
                 if pub_name == "wrist" and T_base_hand is not None:
                     poses[pub_name] = {
                         "T_world_camera": T_base_cam.tolist(),
@@ -1022,6 +1343,7 @@ class LiberoAdapter:
         if self.calibrated and self.camera_calibration is not None:
             observation.update(
                 camera_calibration=deepcopy(self.camera_calibration),
+                scene_manifest=self.scene_manifest_dict(),
                 robot_model=self.model,
                 camera_pose_sample={
                     "reference_frame_id": LIBERO_FRANKA_PANDA.frame_id,
@@ -1033,6 +1355,15 @@ class LiberoAdapter:
         return observation
 
     # ---------------------------------------------- IK & preview / reach ---
+    def _resolve_task_compliance(self, path: dict[str, Any], tols: dict[str, Any]) -> TaskComplianceSpec:
+        return TaskComplianceSpec.from_stage_tolerances(
+            pos_tol_m=float(tols["position_tolerance_m"]),
+            max_upward_dz_m=float(tols.get("max_upward_dz_m") or 0.0),
+            max_downward_dz_m=float(tols.get("max_downward_dz_m") or 0.0),
+            stall_guard_preset=str(tols.get("stall_guard_preset") or "off"),
+            explicit_compliance=path.get("compliance") if isinstance(path.get("compliance"), dict) else None,
+        )
+
     def _effective_tolerances(self, path: dict[str, Any]) -> dict[str, Any]:
         prof = self.embodiment
         preset = path.get("tolerance_preset")
@@ -1050,7 +1381,7 @@ class LiberoAdapter:
         div = path.get("max_tracking_divergence_m")
         if div is None:
             div = prof.stall_guard_presets_m.get(stall_preset)
-        return {
+        out: dict[str, Any] = {
             "tolerance_preset": preset or prof.default_tolerance_preset,
             "position_tolerance_m": round(pos_tol, 6),
             "orientation_tolerance_rad": round(ori_tol, 6),
@@ -1060,16 +1391,22 @@ class LiberoAdapter:
             "max_tracking_divergence_m": None if div is None else round(float(div), 6),
             "checked_on": "measured MuJoCo gripper0_grip_site pose in franka_base",
         }
+        if isinstance(path.get("compliance"), dict):
+            out["compliance"] = deepcopy(path["compliance"])
+        if path.get("allow_jaw_symmetry") is not None:
+            out["allow_jaw_symmetry"] = bool(path["allow_jaw_symmetry"])
+        if path.get("allow_approach_tilt") is not None:
+            out["allow_approach_tilt"] = bool(path["allow_approach_tilt"])
+        return out
 
-    def _solve_stage_ik(
+    def _solve_single_pose_ik(
         self,
         pose: dict[str, Any],
         seed_q: list[float],
-        tolerances: dict[str, Any],
+        pos_tol: float,
+        ori_tol: float,
     ) -> tuple[list[float], dict[str, Any]]:
         T_target = _pose_to_matrix(pose)
-        pos_tol = float(tolerances["position_tolerance_m"])
-        ori_tol = float(tolerances["orientation_tolerance_rad"])
         ik_pos_tol = min(pos_tol, 1e-3)
         ik_ori_tol = min(ori_tol, 5e-3)
 
@@ -1107,7 +1444,7 @@ class LiberoAdapter:
             pp_q = [float(v) for v in pp["q_rad"]]
             T_pp = fk(self.model, pp_q, link=TCP_LINK)
             pp_pos_err = float(np.linalg.norm(T_target[:3, 3] - T_pp[:3, 3]))
-            pp_ori_err = float(np.linalg.norm(_so3_log(T_target[:3, :3] @ T_pp[:3, :3].T)))
+            pp_ori_err = float(so3_geodesic_angle_rad(T_target[:3, :3], T_pp[:3, :3]))
             pos_prio_summary = {
                 "quaternion_xyzw": [round(v, 5) for v in _matrix_to_quaternion_xyzw(T_pp[:3, :3])],
                 "position_error_m": round(pp_pos_err, 6),
@@ -1130,6 +1467,75 @@ class LiberoAdapter:
         if not ok and pos_prio_summary is not None:
             record["position_priority"] = pos_prio_summary
         return q_sol, record
+
+    def _solve_stage_ik(
+        self,
+        pose: dict[str, Any],
+        seed_q: list[float],
+        tolerances: dict[str, Any],
+        *,
+        contact_depth_m: float = 0.0,
+    ) -> tuple[list[float], dict[str, Any]]:
+        pos_tol = float(tolerances["position_tolerance_m"])
+        ori_tol = float(tolerances["orientation_tolerance_rad"])
+        allow_sym = bool(tolerances.get("allow_jaw_symmetry", False))
+        allow_tilt = bool(tolerances.get("allow_approach_tilt", False))
+
+        if not (allow_sym or allow_tilt):
+            return self._solve_single_pose_ik(pose, seed_q, pos_tol, ori_tol)
+
+        ee_spec = self.embodiment_spec.chain(self.arm).end_effector
+        assert ee_spec is not None
+        tb = ee_spec.tool_basis
+        xyzw = np.asarray(pose["quaternion_xyzw"], dtype=np.float64)
+        q_wxyz = np.array([xyzw[3], xyzw[0], xyzw[1], xyzw[2]], dtype=np.float64)
+        T0 = _pose_to_matrix(pose)
+        a_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
+        axial_shift = float(tb.grasp_point_offset_m) - float(contact_depth_m)
+        p_contact = np.asarray(pose["position_m"], dtype=np.float64) + axial_shift * (T0[:3, :3] @ a_local)
+
+        sym_quats = tb.symmetry_quats_local_wxyz() if allow_sym else ((1.0, 0.0, 0.0, 0.0),)
+        tilts = (0.0, -15.0, 15.0, -30.0, 30.0) if allow_tilt else (0.0,)
+        candidates: list[tuple[np.ndarray, np.ndarray, float, int]] = []
+        for tilt_deg in tilts:
+            q_tilt = np.asarray(tb.tilt_quat_local_wxyz(tilt_deg), dtype=np.float64)
+            for sym_idx, q_sym in enumerate(sym_quats):
+                q_cand = quat_multiply_wxyz(quat_multiply_wxyz(q_wxyz, q_tilt), np.asarray(q_sym, dtype=np.float64))
+                R_cand = quat_wxyz_to_rotmat(q_cand)
+                p_cand = p_contact - axial_shift * (R_cand @ a_local)
+                candidates.append((p_cand, q_cand, float(tilt_deg), int(sym_idx)))
+        seed_arr = np.asarray(seed_q, dtype=np.float64)
+        best_ok: tuple[float, list[float], dict[str, Any], dict[str, Any]] | None = None
+        fallback_first: tuple[list[float], dict[str, Any]] | None = None
+        for p_cand, q_cand_wxyz, tilt_deg, sym_idx in candidates:
+            cand_pose = {
+                "position_m": [float(v) for v in p_cand],
+                "quaternion_xyzw": [
+                    float(q_cand_wxyz[1]),
+                    float(q_cand_wxyz[2]),
+                    float(q_cand_wxyz[3]),
+                    float(q_cand_wxyz[0]),
+                ],
+            }
+            q_sol, rec = self._solve_single_pose_ik(cand_pose, seed_q, pos_tol, ori_tol)
+            if fallback_first is None:
+                fallback_first = (q_sol, rec)
+            if rec["ok"]:
+                travel = float(np.max(np.abs(np.asarray(q_sol, dtype=np.float64) - seed_arr)))
+                # Small preference for nominal (tilt=0, sym=0) when joint travel is comparable
+                cost = travel + (0.03 if sym_idx > 0 else 0.0) + 0.002 * abs(tilt_deg)
+                if best_ok is None or cost < best_ok[0]:
+                    rec_aug = dict(
+                        rec,
+                        symmetry_index=int(sym_idx),
+                        tilt_deg=round(float(tilt_deg), 3),
+                        resolved_pose=cand_pose,
+                    )
+                    best_ok = (cost, q_sol, rec_aug, cand_pose)
+        if best_ok is not None:
+            return best_ok[1], best_ok[2]
+        assert fallback_first is not None
+        return fallback_first
 
     @staticmethod
     def _estimate_move_steps(p_start: np.ndarray, R_start: np.ndarray, T_target: np.ndarray, speed_scale: float) -> int:
@@ -1195,7 +1601,21 @@ class LiberoAdapter:
         ]
         batch = {
             key: action[key]
-            for key in ("checkpoint_after_gripper", *contract.GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS)
+            for key in (
+                "checkpoint_after_gripper",
+                "allow_jaw_symmetry",
+                "allow_approach_tilt",
+                "tolerance_preset",
+                "position_tolerance_m",
+                "orientation_tolerance_rad",
+                "max_upward_dz_m",
+                "max_downward_dz_m",
+                "stall_guard_preset",
+                "max_tracking_divergence_m",
+                "compliance",
+                *contract.GRIP_GUARD_FIELDS,
+                *CARRY_SLIP_GUARD_FIELDS,
+            )
             if key in action
         }
         return digest(
@@ -1224,8 +1644,10 @@ class LiberoAdapter:
         for stage in stages:
             leaf = stage["action"]
             pose = leaf["path"]["waypoints"][0][self.arm]
-            tols = self._effective_tolerances(leaf["path"])
-            q_sol, record = self._solve_stage_ik(pose, seed, tols)
+            eff_path = contract.effective_stage_path(stage, action)
+            tols = self._effective_tolerances(eff_path)
+            contact_depth = float((leaf.get("input_grasp_pose") or {}).get("contact_depth_m") or 0.0)
+            q_sol, record = self._solve_stage_ik(pose, seed, tols, contact_depth_m=contact_depth)
             T_reached = fk(self.model, q_sol, link=TCP_LINK)
             reach_tols = {k: v for k, v in tols.items() if k not in REACH_EXCLUDED_TOLERANCES}
             reach_tols["checked_on"] = "FK of 7-DoF URDF IK solution (nothing moves)"
@@ -1309,9 +1731,13 @@ class LiberoAdapter:
                 records[sid] = {"kind": kind, "arm": stage.get("arm")}
             elif kind == "move":
                 leaf = stage["action"]
-                pose = leaf["path"]["waypoints"][0][self.arm]
-                tols = self._effective_tolerances(leaf["path"])
-                q_target, ik_rec = self._solve_stage_ik(pose, q_cur, tols)
+                raw_pose = leaf["path"]["waypoints"][0][self.arm]
+                eff_path = contract.effective_stage_path(stage, action)
+                tols = self._effective_tolerances(eff_path)
+                contact_depth = float((leaf.get("input_grasp_pose") or {}).get("contact_depth_m") or 0.0)
+                q_target, ik_rec = self._solve_stage_ik(
+                    raw_pose, q_cur, tols, contact_depth_m=contact_depth
+                )
                 if not ik_rec["ok"]:
                     return {
                         "status": "failed",
@@ -1321,24 +1747,51 @@ class LiberoAdapter:
                         "failure_feedback": {"ik": ik_rec, "effective_tolerances": tols},
                         **zero,
                     }
+                pose = ik_rec.get("resolved_pose", raw_pose)
                 T_target = _pose_to_matrix(pose)
-                steps = self._estimate_move_steps(
-                    T_cur[:3, 3],
-                    T_cur[:3, :3],
-                    T_target,
-                    float(leaf.get("speed_scale", 1.0)),
+                compliance = self._resolve_task_compliance(eff_path, tols)
+                planner = MotionAndContactPlanner(
+                    embodiment=self.embodiment_spec,
+                    controller=self.controller_capabilities,
                 )
+                stage_plan = planner.plan_stage(
+                    self.arm,
+                    T_start_world=T_cur,
+                    T_nom_world=T_target,
+                    q_start_rad=np.asarray(q_cur, dtype=np.float64),
+                    compliance=compliance,
+                    speed_scale=float(leaf.get("speed_scale", 1.0)),
+                    pos_tol_m=float(tols["position_tolerance_m"]),
+                    ori_tol_rad=float(tols["orientation_tolerance_rad"]),
+                )
+                steps = max(1, int(stage_plan.nominal_steps))
                 event = next(iter(leaf.get("gripper_events") or []), None)
                 start_jaw = jaw_cur
                 if event is not None:
                     jaw_cur = float(event["goal_normalized"])
                 n_pts = min(steps, PATH_OVERLAY_SAMPLES)
                 fracs = np.linspace(1.0 / max(1, n_pts), 1.0, n_pts)
+                q_seed_sample = list(q_cur)
                 q_arr_0 = np.asarray(q_cur, dtype=np.float64)
                 q_arr_1 = np.asarray(q_target, dtype=np.float64)
-                for frac in fracs:
-                    step_idx = max(1, int(round(frac * steps)))
-                    q_interp = (q_arr_0 + float(frac) * (q_arr_1 - q_arr_0)).tolist()
+                for sample_i, frac in enumerate(fracs):
+                    step_idx = max(1, min(steps, int(round(frac * steps))))
+                    if sample_i == len(fracs) - 1:
+                        q_interp = list(q_target)
+                    else:
+                        T_sample = stage_plan.samples[step_idx - 1].T_ref_world
+                        sol_s = ik(
+                            self.model,
+                            T_sample,
+                            q_seed_sample,
+                            position_tolerance_m=2e-3,
+                            orientation_tolerance_rad=1e-2,
+                        )
+                        if float(sol_s["position_error_m"]) <= max(0.015, float(tols["position_tolerance_m"])):
+                            q_interp = [float(v) for v in sol_s["q_rad"]]
+                            q_seed_sample = q_interp
+                        else:
+                            q_interp = (q_arr_0 + float(frac) * (q_arr_1 - q_arr_0)).tolist()
                     if event is not None:
                         s_f = float(event["start_fraction"])
                         e_f = float(event["end_fraction"])
@@ -1364,6 +1817,7 @@ class LiberoAdapter:
                     "arm": self.arm,
                     "q_rad": q_target,
                     "pose": pose,
+                    "effective_path": eff_path,
                     "ik": ik_rec,
                     "start_q": list(q_cur),
                     "tolerances": tols,
@@ -1488,6 +1942,9 @@ class LiberoAdapter:
         *,
         jaw_servo_goal: float,
         speed_scale: float = 1.0,
+        task_stiffness_scale: tuple[float, float, float, float, float, float] | None = None,
+        contact_frame_R_base: np.ndarray | None = None,
+        feedforward_pos_lead_base: np.ndarray | None = None,
         run: dict[str, Any] | None = None,
         kind: str = "motion",
         count_actor_step: bool = True,
@@ -1497,21 +1954,25 @@ class LiberoAdapter:
         R_wb = self._T_world_base[:3, :3]
 
         pos_err_base = target_T_base[:3, 3] - T_cur[:3, 3]
-        pos_err_world = R_wb @ pos_err_base
+        if feedforward_pos_lead_base is not None:
+            pos_err_base = pos_err_base + np.asarray(feedforward_pos_lead_base, dtype=np.float64)
+        rot_err_base = _so3_log(target_T_base[:3, :3] @ T_cur[:3, :3].T)
 
-        R_cur_world = R_wb @ T_cur[:3, :3]
-        R_tgt_world = R_wb @ target_T_base[:3, :3]
-        rot_err_world = _so3_log(R_tgt_world @ R_cur_world.T)
+        if task_stiffness_scale is not None and tuple(task_stiffness_scale) != (1.0, 1.0, 1.0, 1.0, 1.0, 1.0):
+            R_cf = contact_frame_R_base if contact_frame_R_base is not None else T_cur[:3, :3]
+            sp = np.asarray(task_stiffness_scale[:3], dtype=np.float64)
+            sr = np.asarray(task_stiffness_scale[3:], dtype=np.float64)
+            pos_err_base = R_cf @ (sp * (R_cf.T @ pos_err_base))
+            rot_err_base = R_cf @ (sr * (R_cf.T @ rot_err_base))
+
+        pos_err_world = R_wb @ pos_err_base
+        rot_err_world = R_wb @ rot_err_base
 
         cap = min(1.0, max(0.08, 0.65 * float(speed_scale)))
-        raw_pos = pos_err_world / 0.05
-        raw_ori = rot_err_world / 0.50
-        pos_mag = float(np.max(np.abs(raw_pos))) if raw_pos.size else 0.0
-        if pos_mag > cap:
-            raw_pos = raw_pos * (cap / pos_mag)
-        ori_mag = float(np.max(np.abs(raw_ori))) if raw_ori.size else 0.0
-        if ori_mag > cap:
-            raw_ori = raw_ori * (cap / ori_mag)
+        clipped_pos = clip_vector_euclidean(pos_err_world, 0.05 * cap)
+        clipped_ori = clip_vector_euclidean(rot_err_world, 0.50 * cap)
+        raw_pos = clipped_pos / 0.05
+        raw_ori = clipped_ori / 0.50
 
         self.jaw_servo_goal = float(np.clip(jaw_servo_goal, 0.0, 1.0))
         self._apply_gripper_goal(self.jaw_servo_goal)
@@ -1563,9 +2024,20 @@ class LiberoAdapter:
             self.observe(video_only=True)
         return after
 
-    def hold(self, run: dict[str, Any] | None = None, *, settle_steps: int = 2) -> dict[str, Any]:
+    def hold(
+        self,
+        run: dict[str, Any] | None = None,
+        *,
+        settle_steps: int = 2,
+        target_T_base: np.ndarray | None = None,
+    ) -> dict[str, Any]:
         snap = self.read()
-        T_hold = np.asarray(snap["T_base_tcp"], dtype=np.float64)
+        if target_T_base is not None:
+            T_hold = np.asarray(target_T_base, dtype=np.float64)
+        elif self._active_preload_T_hold is not None:
+            T_hold = np.asarray(self._active_preload_T_hold, dtype=np.float64)
+        else:
+            T_hold = np.asarray(snap["T_base_tcp"], dtype=np.float64)
         steps_taken = 0
         for _ in range(max(0, int(settle_steps))):
             if self.step_budget_remaining() == 0:
@@ -1580,7 +2052,11 @@ class LiberoAdapter:
             steps_taken += 1
             if max(abs(v) for v in after["qdot_rad_s"]) < 0.03:
                 break
-        return {"confirmed": True, "settling_steps": steps_taken}
+        return {
+            "confirmed": True,
+            "settling_steps": steps_taken,
+            "preload_retained": target_T_base is not None or self._active_preload_T_hold is not None,
+        }
 
     def step_budget_remaining(self) -> int:
         return max(0, self.max_episode_steps - self.native_actions_dispatched)
@@ -1661,11 +2137,17 @@ class LiberoAdapter:
         gripper_speed_scale: float = 1.0,
     ) -> tuple[bool, str | None, dict[str, Any]]:
         goal = float(np.clip(goal_normalized, 0.0, 1.0))
+        start_servo_goal = float(self.jaw_servo_goal)
         self.jaw_goal = goal
         start_sample = self.read()
-        T_hold = np.asarray(start_sample["T_base_tcp"], dtype=np.float64)
+        preload_retained = self._active_preload_T_hold is not None
+        T_hold = (
+            np.asarray(self._active_preload_T_hold, dtype=np.float64)
+            if preload_retained
+            else np.asarray(start_sample["T_base_tcp"], dtype=np.float64)
+        )
         max_step = max(0.05, 0.25 * float(gripper_speed_scale))
-        ramp_steps = max(4, int(math.ceil(abs(goal - self.jaw_servo_goal) / max_step)))
+        ramp_steps = max(4, int(math.ceil(abs(goal - start_servo_goal) / max_step)))
         max_total = ramp_steps + 18
 
         prev_ap = float(start_sample["aperture_m"])
@@ -1696,6 +2178,16 @@ class LiberoAdapter:
                     settled_streak = 0
             prev_ap = cur_ap
 
+        # If jaw opened to release a seated object, smoothly clear preload after jaw open settles
+        preload_released_after_open = False
+        if preload_retained and goal > start_servo_goal + 0.05 and interrupt_reason is None:
+            self._active_preload_T_hold = None
+            preload_released_after_open = True
+            if self.step_budget_remaining() > 0:
+                T_relaxed = np.asarray(self.read()["T_base_tcp"], dtype=np.float64)
+                self._step_osc(T_relaxed, jaw_servo_goal=self.jaw_servo_goal, speed_scale=0.35, run=run, kind="gripper")
+                steps_used += 1
+
         end_sample = self.read()
         info = {
             "goal_normalized": round(goal, 6),
@@ -1706,6 +2198,8 @@ class LiberoAdapter:
             "started": steps_used > 0,
             "command_complete": abs(self.jaw_servo_goal - goal) < 1e-6,
             "jaw_settled": jaw_settled,
+            "preload_retained": preload_retained,
+            **({"preload_released_after_open": True} if preload_released_after_open else {}),
         }
         if interrupt_reason:
             return False, interrupt_reason, info
@@ -1723,18 +2217,49 @@ class LiberoAdapter:
         stage_id: str = "move",
         carry_slip_monitor: Any = None,
     ) -> tuple[bool, str | None, dict[str, Any]]:
+        # Starting a new move stage clears any previous contact-stop preload hold
+        self._active_preload_T_hold = None
         tols = self._effective_tolerances(path)
+        compliance = self._resolve_task_compliance(path, tols)
         T_target = _pose_to_matrix(pose)
         start = self.read()
         T_start = np.asarray(start["T_base_tcp"], dtype=np.float64)
         total_dist = float(np.linalg.norm(T_target[:3, 3] - T_start[:3, 3]))
-        planned_steps = self._estimate_move_steps(T_start[:3, 3], T_start[:3, :3], T_target, speed_scale)
-        max_steps = max(40, min(240, int(round(planned_steps * 2.4))))
 
+        pos_tol = float(tols["position_tolerance_m"])
+        ori_tol = float(tols["orientation_tolerance_rad"])
         stall_preset = tols["stall_guard_preset"]
         div_thresh = tols["max_tracking_divergence_m"]
-        stall_vel_thresh = float(self.motion_thresholds.get("stall_guard_step_velocity_threshold_m", 0.001))
-        stall_needed = max(4, int(self.motion_thresholds.get("stall_guard_consecutive_steps", 6)))
+
+        snap_0 = self.read_snapshot()
+        T_wb_0 = snap_0.base_transform(self.arm)
+        T_start_world = T_wb_0 @ T_start
+        T_nom_world = T_wb_0 @ T_target
+
+        samples_se3, k_nom, k_od, _ = synthesize_se3_trajectory(
+            T_start_world,
+            T_nom_world,
+            controller=self.controller_capabilities,
+            compliance=compliance,
+            speed_scale=speed_scale,
+        )
+        ee_spec = self.embodiment_spec.chain(self.arm).end_effector
+        tb = ee_spec.tool_basis if ee_spec is not None else None
+        tracker = ComplianceTracker(
+            T_start_world=T_start_world,
+            T_nom_world=T_nom_world,
+            compliance=compliance,
+            controller=self.controller_capabilities,
+            pos_tol_m=pos_tol,
+            ori_tol_rad=ori_tol,
+            tool_basis=tb,
+            max_tracking_divergence_m=div_thresh if stall_preset != "off" else None,
+        )
+        planned_steps = max(1, int(k_nom))
+        total_plan_steps = len(samples_se3)
+        max_steps = max(48, min(240, total_plan_steps + 40))
+        omega_n = nominal_bandwidth_rad_s(self.controller_capabilities)
+        dt_s = 1.0 / float(self.controller_capabilities.native_action_hz)
 
         start_jaw = float(self.jaw_servo_goal)
         end_jaw = float(during_jaw["goal_normalized"]) if during_jaw is not None else start_jaw
@@ -1742,17 +2267,29 @@ class LiberoAdapter:
             self.jaw_goal = end_jaw
 
         prev_pos = np.asarray(start["position_m"], dtype=np.float64)
-        stall_streak = 0
+        prev_x_ref_world = T_start_world[:3, 3].copy()
         steps_used = 0
-        contact_stopped = False
         interrupt_reason: str | None = None
         slip_trigger: dict[str, Any] | None = None
         cur = start
+        T_cur = T_start
 
         for step_idx in range(max_steps):
             interrupt_reason = self._check_interrupt(run)
             if interrupt_reason:
                 break
+
+            snap = self.read_snapshot()
+            T_world_base_chain = snap.base_transform(self.arm)
+            T_meas_world = T_world_base_chain @ T_cur
+
+            s_plan = samples_se3[min(step_idx, total_plan_steps - 1)]
+            T_cmd_world, x_ref_used, R_ref_used, R_c_k = tracker.prepare_step_command(
+                T_meas_world,
+                s_plan.x_ref_world,
+                s_plan.R_ref_world,
+                s_fraction=s_plan.s_fraction if step_idx < total_plan_steps else 1.0,
+            )
 
             if during_jaw is not None:
                 step_frac = float(step_idx + 1) / float(max(1, planned_steps))
@@ -1772,13 +2309,32 @@ class LiberoAdapter:
             else:
                 jaw_cmd = self.jaw_servo_goal
 
+            v_ref_world = (
+                (s_plan.x_ref_world - prev_x_ref_world) / dt_s
+                if step_idx < total_plan_steps and compliance.mode != "articulated_arc"
+                else np.zeros(3, dtype=np.float64)
+            )
+            prev_x_ref_world = s_plan.x_ref_world.copy()
+            ff_lead_base = T_world_base_chain[:3, :3].T @ ((2.0 / omega_n) * v_ref_world)
+
+            # Note: T_cmd_world already incorporates co-moving stiffness projection; transform to base frame
+            T_ref_base = transform_world_target_to_base(
+                T_cmd_world if compliance.mode == "articulated_arc" else s_plan.T_ref_world,
+                T_world_base_chain,
+            )
+            R_cf_base = T_world_base_chain[:3, :3].T @ R_c_k
+
             cur = self._step_osc(
-                T_target,
+                T_ref_base,
                 jaw_servo_goal=jaw_cmd,
                 speed_scale=speed_scale,
+                task_stiffness_scale=compliance.task_stiffness_scale if compliance.mode != "articulated_arc" else None,
+                contact_frame_R_base=R_cf_base,
+                feedforward_pos_lead_base=ff_lead_base,
                 run=run,
                 kind="motion",
             )
+            T_cur = np.asarray(cur["T_base_tcp"], dtype=np.float64)
             steps_used += 1
 
             if carry_slip_monitor is not None:
@@ -1791,52 +2347,133 @@ class LiberoAdapter:
                 if slip_trigger is not None:
                     break
 
+            snap_after = self.read_snapshot()
+            T_wb_after = snap_after.base_transform(self.arm)
+            T_after_world = T_wb_after @ T_cur
+            upd = tracker.observe_after_step(
+                T_after_world,
+                x_ref_used,
+                R_ref_used,
+                is_final_planned_step=(step_idx + 1 >= max_steps),
+            )
+
             cur_pos = np.asarray(cur["position_m"], dtype=np.float64)
             step_move = float(np.linalg.norm(cur_pos - prev_pos))
             prev_pos = cur_pos
             errs = self._pose_errors(cur, T_target)
             arrived, vertical_window_used = self._arrival_ok(errs, tols)
-            if arrived and not vertical_window_used and (
-                step_move < 0.0025 or errs["position_error_m"] <= 0.5 * float(tols["position_tolerance_m"])
+
+            if upd.should_terminate_loop and upd.termination_reason in ("contact_stop", "rigid_stop", "arc_arrived"):
+                contact_accepted = bool(
+                    upd.arrival["arrived"]
+                    or arrived
+                    or compliance.mode in ("compliant_push", "articulated_arc")
+                )
+                if contact_accepted:
+                    T_preload_world = upd.T_hold_preload_world
+                    if T_preload_world is None and (
+                        stall_preset == "contact_stop"
+                        or compliance.retain_contact_preload_on_hold
+                    ):
+                        T_preload_world, _ = compute_hold_preload_target(
+                            T_after_world,
+                            x_ref_used,
+                            TaskComplianceSpec(
+                                mode=compliance.mode,
+                                contact_direction_world=compliance.contact_direction_world or (0.0, 0.0, -1.0),
+                                retain_contact_preload_on_hold=True,
+                                max_preload_hold_m=compliance.max_preload_hold_m,
+                            ),
+                        )
+                    T_preload_base = (
+                        transform_world_target_to_base(T_preload_world, T_wb_after)
+                        if T_preload_world is not None
+                        else None
+                    )
+                    if T_preload_base is not None:
+                        self._active_preload_T_hold = T_preload_base.copy()
+                    hold_conf = self.hold(run, settle_steps=2, target_T_base=T_preload_base)
+                    cur = self.read()
+                    errs = self._pose_errors(cur, T_target)
+                    summary = self._contact_summary(cur, T_target, errs, tols, steps_used, planned_steps)
+                    fields: dict[str, Any] = {
+                        **errs,
+                        "completed_steps": steps_used,
+                        "contact_stopped": bool(upd.contact_stopped),
+                        "contact_block_summary": summary,
+                        "compliance_summary": {
+                            "mode": compliance.mode,
+                            "axial_shortfall_m": round(float(upd.arrival["axial_shortfall_m"]), 6),
+                            "lateral_error_m": round(float(upd.arrival["lateral_error_m"]), 6),
+                            "preload_retained": self._active_preload_T_hold is not None,
+                        },
+                        "hold_confirmation": hold_conf,
+                    }
+                    if vertical_window_used or upd.arrival.get("compliant_arrival"):
+                        fields["vertical_compliance_accepted"] = True
+                    if during_jaw is not None:
+                        ok_j, r_j, j_info = self._gripper_stage(run, end_jaw, gripper_speed_scale)
+                        fields["gripper_execution"] = dict(j_info, finished_at_held_pose=True)
+                        if not ok_j:
+                            return False, r_j, fields
+                    return True, None, fields
+                if stall_preset != "off" and div_thresh is not None:
+                    hold_conf = self.hold(run, settle_steps=2)
+                    cur = self.read()
+                    errs = self._pose_errors(cur, T_target)
+                    summary = self._contact_summary(cur, T_target, errs, tols, steps_used, planned_steps)
+                    return False, "tracking_error", {
+                        **errs,
+                        "completed_steps": steps_used,
+                        "contact_block_summary": summary,
+                        "hold_confirmation": hold_conf,
+                    }
+
+            if (
+                upd.should_terminate_loop
+                and upd.termination_reason in ("blocked_before_arrival", "tracking_divergence")
+                and stall_preset != "off"
+                and div_thresh is not None
+                and step_idx >= 4
+            ):
+                hold_conf = self.hold(run, settle_steps=2)
+                cur = self.read()
+                errs = self._pose_errors(cur, T_target)
+                summary = self._contact_summary(cur, T_target, errs, tols, steps_used, planned_steps)
+                ok_contact, v_used = self._arrival_ok(errs, tols)
+                if stall_preset == "contact_stop" and (upd.arrival["arrived"] or ok_contact):
+                    fields = {
+                        **errs,
+                        "completed_steps": steps_used,
+                        "contact_stopped": True,
+                        "contact_block_summary": summary,
+                        "hold_confirmation": hold_conf,
+                    }
+                    if v_used:
+                        fields["vertical_compliance_accepted"] = True
+                    if during_jaw is not None:
+                        ok_j, r_j, j_info = self._gripper_stage(run, end_jaw, gripper_speed_scale)
+                        fields["gripper_execution"] = dict(j_info, finished_at_held_pose=True)
+                        if not ok_j:
+                            return False, r_j, fields
+                    return True, None, fields
+                return False, "tracking_error", {
+                    **errs,
+                    "completed_steps": steps_used,
+                    "contact_block_summary": summary,
+                    "hold_confirmation": hold_conf,
+                }
+
+            # In free_space mode (zero overdrive), exit once nominal trajectory completed and settled within tolerance
+            # (NO 0.5 * pos_tol Catch-22!)
+            if (
+                compliance.mode == "free_space"
+                and arrived
+                and not vertical_window_used
+                and steps_used >= planned_steps
+                and step_move < 0.0025
             ):
                 break
-
-            if div_thresh is not None and stall_preset != "off" and step_idx >= 4:
-                if errs["position_error_m"] > max(float(tols["position_tolerance_m"]), float(div_thresh)) and step_move < stall_vel_thresh:
-                    stall_streak += 1
-                    if stall_streak >= stall_needed:
-                        hold_conf = self.hold(run, settle_steps=2)
-                        cur = self.read()
-                        errs = self._pose_errors(cur, T_target)
-                        summary = self._contact_summary(cur, T_target, errs, tols, steps_used, planned_steps)
-                        if stall_preset == "contact_stop":
-                            ok_contact, v_used = self._arrival_ok(errs, tols)
-                            if ok_contact:
-                                contact_stopped = True
-                                vertical_window_used = v_used
-                                fields: dict[str, Any] = {
-                                    **errs,
-                                    "completed_steps": steps_used,
-                                    "contact_stopped": True,
-                                    "contact_block_summary": summary,
-                                    "hold_confirmation": hold_conf,
-                                }
-                                if vertical_window_used:
-                                    fields["vertical_compliance_accepted"] = True
-                                if during_jaw is not None:
-                                    ok_j, r_j, j_info = self._gripper_stage(run, end_jaw, gripper_speed_scale)
-                                    fields["gripper_execution"] = dict(j_info, finished_at_held_pose=True)
-                                    if not ok_j:
-                                        return False, r_j, fields
-                                return True, None, fields
-                        return False, "tracking_error", {
-                            **errs,
-                            "completed_steps": steps_used,
-                            "contact_block_summary": summary,
-                            "hold_confirmation": hold_conf,
-                        }
-                else:
-                    stall_streak = 0
 
         if slip_trigger is not None:
             errs = self._pose_errors(cur, T_target)
@@ -1857,7 +2494,6 @@ class LiberoAdapter:
                 errs = self._pose_errors(cur, T_target)
                 return False, r_j, {**errs, "completed_steps": steps_used, "gripper_execution": j_info}
         elif during_jaw is not None:
-            # Settle jaw briefly at arrival
             ok_j, r_j, j_info = self._gripper_stage(run, end_jaw, gripper_speed_scale)
             cur = self.read()
             if not ok_j:
@@ -1867,6 +2503,14 @@ class LiberoAdapter:
             j_info = None
 
         errs = self._pose_errors(cur, T_target)
+        T_meas_end = self.read_snapshot().base_transform(self.arm) @ np.asarray(cur["T_base_tcp"], dtype=np.float64)
+        arr_eval = evaluate_directional_arrival(
+            T_meas_world=T_meas_end,
+            T_nom_world=T_nom_world,
+            pos_tol_m=pos_tol,
+            ori_tol_rad=ori_tol,
+            compliance=compliance,
+        )
         arrived, vertical_window_used = self._arrival_ok(errs, tols)
         fields = {
             **errs,
@@ -1874,18 +2518,33 @@ class LiberoAdapter:
         }
         if j_info is not None:
             fields["gripper_execution"] = j_info
-        if arrived:
-            if vertical_window_used:
+        if compliance.mode != "free_space":
+            fields["compliance_summary"] = {
+                "mode": compliance.mode,
+                "axial_shortfall_m": round(float(arr_eval["axial_shortfall_m"]), 6),
+                "lateral_error_m": round(float(arr_eval["lateral_error_m"]), 6),
+                "preload_retained": self._active_preload_T_hold is not None,
+            }
+        if arrived or arr_eval["arrived"]:
+            if vertical_window_used or arr_eval.get("compliant_arrival"):
                 fields["vertical_compliance_accepted"] = True
             return True, None, fields
 
         hold_conf = self.hold(run, settle_steps=2)
         cur = self.read()
         errs = self._pose_errors(cur, T_target)
+        T_meas_end = self.read_snapshot().base_transform(self.arm) @ np.asarray(cur["T_base_tcp"], dtype=np.float64)
+        arr_eval_after = evaluate_directional_arrival(
+            T_meas_world=T_meas_end,
+            T_nom_world=T_nom_world,
+            pos_tol_m=pos_tol,
+            ori_tol_rad=ori_tol,
+            compliance=compliance,
+        )
         arrived_after_hold, vertical_window_used = self._arrival_ok(errs, tols)
         fields.update(errs)
-        if arrived_after_hold:
-            if vertical_window_used:
+        if arrived_after_hold or arr_eval_after["arrived"]:
+            if vertical_window_used or arr_eval_after.get("compliant_arrival"):
                 fields["vertical_compliance_accepted"] = True
             return True, None, fields
 
@@ -2143,6 +2802,10 @@ class LiberoAdapter:
             if ok:
                 receipt.update(status="completed", reason=None)
 
+        contact_fb = grasp_contact.contact_target_feedback(action, self.robot_state())
+        if contact_fb:
+            receipt["grasp_contact_feedback"] = contact_fb
+
         return self._close_receipt(receipt, run, start_step, start_native)
 
     def _execute_batch(
@@ -2226,10 +2889,11 @@ class LiberoAdapter:
             if record["kind"] == "move":
                 leaf = stage_obj["action"]
                 ramp = next(iter(leaf.get("gripper_events") or []), None)
+                eff_path = record.get("effective_path") or contract.effective_stage_path(stage_obj, action)
                 ok, reason, fields = self._move_stage(
                     run,
                     record["pose"],
-                    leaf["path"],
+                    eff_path,
                     speed_scale=float(leaf.get("speed_scale", 1.0)),
                     during_jaw=ramp,
                     gripper_speed_scale=float(leaf.get("gripper_speed_scale", 1.0)),
@@ -2238,6 +2902,9 @@ class LiberoAdapter:
                 )
                 slip_trig = fields.pop("_carry_slip_trigger", None)
                 result.update(ik=record["ik"], effective_tolerances=record["tolerances"], **fields)
+                stage_cfb = grasp_contact.contact_target_feedback(leaf, self.robot_state())
+                if stage_cfb:
+                    result["grasp_contact_feedback"] = stage_cfb
                 if slip_trig is not None:
                     result["carry_slip"] = slip_trig
                     return False, "carry_slip_aperture_below_min_m", begin, self.read()
@@ -2594,6 +3261,7 @@ class LiberoAdapter:
 
     def close_episode(self) -> dict[str, Any]:
         self._plans.clear()
+        self._active_preload_T_hold = None
         self.recording = False
         self.recorded_frames = []
         self.video_export = None
@@ -2613,189 +3281,14 @@ class LiberoAdapter:
 
 
 def _serve_socket_daemon(socket_path: Path, default_args: argparse.Namespace) -> None:
-    """Serve pooled RL episodes over a persistent Unix domain socket."""
-    socket_path = socket_path.expanduser().resolve()
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    if socket_path.exists():
-        socket_path.unlink()
-
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(socket_path))
-    os.chmod(socket_path, 0o600)
-    server.listen(16)
-
-    adapter: LiberoAdapter | None = None
-    episode_open = False
-    episodes_served = 0
-    raw_max_ep = default_args.max_episodes
-    if raw_max_ep is None:
-        try:
-            raw_max_ep = int(os.environ.get("EAI_SIM_MAX_EPISODES", "0") or 0)
-        except ValueError:
-            raw_max_ep = 0
-    max_episodes = max(0, int(raw_max_ep))
-    shutting_down = threading.Event()
-    work_queue: queue.Queue[tuple[dict[str, Any], Any, dict[str, threading.Event], threading.Lock]] = queue.Queue()
-
-    def _handle_client(conn: socket.socket) -> None:
-        write_lock = threading.Lock()
-        cancellations: dict[str, threading.Event] = {}
-        cancel_lock = threading.Lock()
-
-        def emit_conn(msg: dict[str, Any]) -> None:
-            raw = (WIRE_PREFIX + json.dumps(msg, allow_nan=False) + "\n").encode("utf-8")
-            with write_lock:
-                try:
-                    conn.sendall(raw)
-                except OSError:
-                    pass
-
-        try:
-            rfile = conn.makefile("r", encoding="utf-8", buffering=1)
-            for line in rfile:
-                line = line.strip()
-                if not line:
-                    continue
-                req: Any = None
-                try:
-                    req = json.loads(line)
-                    op = req["op"]
-                    req_id = req["id"]
-                    if op == "cancel":
-                        with cancel_lock:
-                            ev = cancellations.get(req.get("target"))
-                            if ev is not None:
-                                ev.set()
-                        emit_conn({"id": req_id, "result": {"stop_requested": ev is not None, "confirmed": False}})
-                    elif op == "hello":
-                        emit_conn(
-                            {
-                                "id": req_id,
-                                "result": {
-                                    "ok": True,
-                                    "status": "ok",
-                                    "pid": os.getpid(),
-                                    "backend": "libero_mujoco",
-                                    "simulation_only": True,
-                                    "episodes_served": episodes_served,
-                                    "max_episodes": max_episodes,
-                                    "needs_recycle": bool(max_episodes > 0 and episodes_served >= max_episodes),
-                                    "active_episode": episode_open,
-                                    "episode_open": episode_open,
-                                },
-                            }
-                        )
-                    else:
-                        if op == "execute":
-                            with cancel_lock:
-                                cancellations[req_id] = threading.Event()
-                        work_queue.put((req, emit_conn, cancellations, cancel_lock))
-                except Exception as err:
-                    if isinstance(req, dict) and "id" in req:
-                        emit_conn(_error_frame(req["id"], err, operation=req.get("op")))
-        except OSError:
-            pass
-        finally:
-            with cancel_lock:
-                for ev in cancellations.values():
-                    ev.set()
-
-    def _accept_loop() -> None:
-        while not shutting_down.is_set():
-            try:
-                conn, _ = server.accept()
-            except OSError:
-                break
-            threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=_accept_loop, daemon=True, name="libero-socket-accept").start()
-
-    try:
-        while not shutting_down.is_set():
-            req, emit_conn, cancellations, cancel_lock = work_queue.get()
-            req_id = req["id"]
-            op = req["op"]
-            payload = req.get("payload")
-            try:
-                if op == "shutdown":
-                    if adapter is not None:
-                        adapter.close()
-                        adapter = None
-                    episode_open = False
-                    emit_conn({"id": req_id, "result": {"ok": True, "closed": True, "shutting_down": True}})
-                    shutting_down.set()
-                    break
-                if op == "open_episode":
-                    merged = vars(default_args).copy()
-                    merged.update(payload or {})
-                    ns = SimpleNamespace(**merged)
-                    if adapter is None:
-                        adapter = LiberoAdapter(ns)
-                    else:
-                        adapter.open_episode(ns)
-                    episodes_served += 1
-                    episode_open = True
-                    emit_conn({"id": req_id, "result": adapter.capabilities()})
-                    continue
-                if op in ("close_episode", "close"):
-                    res = dict(adapter.close_episode()) if adapter is not None else {"closed": True}
-                    episode_open = False
-                    res["episodes_served"] = episodes_served
-                    res["max_episodes"] = max_episodes
-                    res["needs_recycle"] = bool(max_episodes > 0 and episodes_served >= max_episodes)
-                    emit_conn({"id": req_id, "result": res})
-                    continue
-
-                if adapter is None or not episode_open:
-                    raise RuntimeError("robot_worker_not_running: call open_episode first")
-
-                if op == "ready":
-                    result = adapter.capabilities()
-                elif op == "observe":
-                    result = adapter.observe()
-                elif op == "preview_batch":
-                    result = adapter.preview_batch(payload or {})
-                elif op == "reach_batch":
-                    result = adapter.reach_batch(payload or {})
-                elif op == "reset":
-                    result = adapter.reset(**(payload or {}))
-                elif op == "evaluate":
-                    result = adapter.evaluate(**(payload or {}))
-                elif op == "observer_snapshot":
-                    result = adapter.observer_snapshot()
-                elif op == "record":
-                    result = adapter.record(**(payload or {}))
-                elif op == "save_video":
-                    result = adapter.save_video()
-                elif op == "execute":
-                    with cancel_lock:
-                        cancel_ev = cancellations.setdefault(req_id, threading.Event())
-                    try:
-                        result = adapter.execute(
-                            payload or {},
-                            lambda upd: emit_conn({"id": req_id, "progress": upd}),
-                            cancel_ev,
-                        )
-                    finally:
-                        with cancel_lock:
-                            cancellations.pop(req_id, None)
-                else:
-                    raise ValueError("unsupported operation")
-                emit_conn({"id": req_id, "result": result})
-            except Exception as err:
-                traceback.print_exc(file=sys.stderr)
-                emit_conn(_error_frame(req_id, err, operation=op, bootstrap=(op == "open_episode")))
-    finally:
-        try:
-            server.close()
-        except OSError:
-            pass
-        if socket_path.exists():
-            try:
-                socket_path.unlink()
-            except OSError:
-                pass
-        os._exit(0)
+    """Serve pooled RL episodes over a persistent Unix domain socket via shared ``serve_socket_pool``."""
+    serve_socket_pool(
+        socket_path,
+        lambda ns: LiberoAdapter(ns),
+        default_args,
+        backend_name="libero_mujoco",
+        simulation_only=True,
+    )
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

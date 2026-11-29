@@ -13,19 +13,20 @@ from collections.abc import Callable
 import json
 import os
 from pathlib import Path
-import socket
-import threading
-import time
 from typing import Any
-import uuid
 
 from ....core.observation_policy import ACTOR_PROFILES
+from ....core.specs.controller_spec import ControllerCapabilities
+from ....core.specs.embodiment_spec import EmbodimentSpec
+from ....core.specs.run_contract import BackendExecutionSpec
+from ....core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
 from ...embodiments.libero_franka_panda.profile import (
     LIBERO_FRANKA_PANDA,
     joint_limits_rad as panda_joint_limits_rad,
     libero_franka_panda_profile,
+    libero_franka_panda_spec,
 )
-from ...ipc import WIRE_PREFIX, WorkerProcess
+from ...ipc import SocketWorkerClient, WIRE_PREFIX, WorkerProcess
 from ...ipc.process import _remote_error_from_wire
 from ...motion.batch_contract import validate_batch_action
 from ...motion.batch_scheduler import ArmLayout
@@ -35,149 +36,7 @@ ENVIRONMENT = "libero"
 DEFAULT_CAMERA_RESOLUTION = 512
 DEFAULT_MAX_EPISODE_STEPS = 1000
 
-
-class LiberoWorkerClient:
-    """Thread-safe JSONL RPC client over a Unix domain socket to a pooled ``libero.worker`` daemon."""
-
-    def __init__(self, socket_path: str | Path, *, connect_timeout: float = 30.0) -> None:
-        self.socket_path = str(Path(socket_path).expanduser())
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._sock.settimeout(connect_timeout)
-        self._sock.connect(self.socket_path)
-        self._sock.settimeout(None)
-        self._rfile = self._sock.makefile("r", encoding="utf-8", buffering=1)
-        self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._pending: dict[str, tuple[threading.Event, dict[str, Any], Callable[[Any], None] | None]] = {}
-        self._failure: str | None = None
-        self._closed = False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True, name="libero-socket-reader")
-        self._reader.start()
-
-    def _read_loop(self) -> None:
-        try:
-            for line in self._rfile:
-                if not line.startswith(WIRE_PREFIX):
-                    continue
-                try:
-                    message = json.loads(line[len(WIRE_PREFIX):])
-                except ValueError:
-                    continue
-                req_id = message.get("id")
-                is_progress = "progress" in message
-                with self._lock:
-                    entry = self._pending.get(req_id)
-                    if entry is not None and not is_progress:
-                        entry[1].update(message)
-                        entry[0].set()
-                if entry is not None and is_progress and entry[2] is not None:
-                    try:
-                        entry[2](message["progress"])
-                    except Exception:
-                        pass
-        except (OSError, ValueError):
-            pass
-        finally:
-            if not self._closed:
-                self._fail("robot_worker_disconnected: socket_eof")
-
-    def _fail(self, reason: str) -> None:
-        with self._lock:
-            self._failure = self._failure or reason
-            for event, result, _ in self._pending.values():
-                if not event.is_set():
-                    result.setdefault("error", self._failure)
-                    event.set()
-
-    def _send(self, message: dict[str, Any], deadline: float) -> None:
-        raw = (json.dumps(message, allow_nan=False) + "\n").encode("utf-8")
-        acquired = self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
-        if not acquired:
-            self._fail("robot status unknown: socket request write deadline")
-            raise TimeoutError("robot status unknown: socket request write deadline; do not replay action")
-        try:
-            self._sock.sendall(raw)
-        except OSError as error:
-            self._fail(f"robot_worker_disconnected: {error}")
-            raise
-        finally:
-            self._write_lock.release()
-
-    def request(
-        self,
-        operation: str,
-        payload: Any = None,
-        *,
-        timeout: float = 180.0,
-        progress: Callable[[dict[str, Any]], None] | None = None,
-        cancel: Any = None,
-    ) -> Any:
-        deadline = time.monotonic() + float(timeout)
-        request_id = str(uuid.uuid4())
-        done = threading.Event()
-        result: dict[str, Any] = {}
-        with self._lock:
-            if self._failure:
-                raise _remote_error_from_wire(self._failure, operation=operation)
-            if self._closed:
-                raise _remote_error_from_wire("robot_worker_not_running", operation=operation)
-            self._pending[request_id] = (done, result, progress)
-        try:
-            self._send({"id": request_id, "op": operation, "payload": payload}, deadline)
-            cancellation_sent = False
-            while not done.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
-                if cancel is not None and cancel.is_set() and not cancellation_sent:
-                    try:
-                        self._send({"id": str(uuid.uuid4()), "op": "cancel", "target": request_id}, deadline)
-                    except OSError:
-                        pass
-                    cancellation_sent = True
-                if time.monotonic() >= deadline:
-                    if not cancellation_sent:
-                        try:
-                            self._send({"id": str(uuid.uuid4()), "op": "cancel", "target": request_id}, deadline + 1.0)
-                        except OSError:
-                            pass
-                    raise TimeoutError("robot status unknown: worker response deadline; do not replay action")
-            if "error" in result:
-                detail = result.get("error_detail") if isinstance(result.get("error_detail"), dict) else None
-                raise _remote_error_from_wire(str(result["error"]), detail=detail, operation=operation)
-            return result.get("result")
-        finally:
-            with self._lock:
-                self._pending.pop(request_id, None)
-
-    def close(self) -> None:
-        self._closed = True
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)
-        except (OSError, ValueError):
-            pass
-        try:
-            self._rfile.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            self._sock.close()
-        except (OSError, ValueError):
-            pass
-        self._reader.join(timeout=2.0)
-
-    @classmethod
-    def hello(cls, socket_path: str | Path, *, timeout: float = 15.0) -> dict[str, Any]:
-        client = cls(socket_path, connect_timeout=timeout)
-        try:
-            return client.request("hello", timeout=timeout)
-        finally:
-            client.close()
-
-    @classmethod
-    def shutdown(cls, socket_path: str | Path, *, timeout: float = 15.0) -> dict[str, Any]:
-        client = cls(socket_path, connect_timeout=timeout)
-        try:
-            return client.request("shutdown", timeout=timeout)
-        finally:
-            client.close()
+LiberoWorkerClient = SocketWorkerClient
 
 
 def _load_optional_deployment(path: str | Path | None) -> dict[str, Any]:
@@ -280,13 +139,76 @@ class LiberoBackend(WorkerProcess):
         self.observation_profile = profile
 
         self.image_settings = image_settings(config.images.to_dict())
-        self.motion_thresholds = dict(config.embodiment.thresholds._overrides)
+        self.motion_thresholds = config.embodiment.thresholds.overrides
         self._socket_client: LiberoWorkerClient | None = None
         super().__init__(run_dir)
 
     # ---------------------------------------------------- pure hooks ---
     def embodiment_profile(self):
         return libero_franka_panda_profile(thresholds=self.motion_thresholds)
+
+    def embodiment_spec(self) -> EmbodimentSpec:
+        return libero_franka_panda_spec()
+
+    def controller_capabilities(self) -> ControllerCapabilities:
+        return contract.libero_controller_capabilities()
+
+    def backend_execution_spec(self) -> BackendExecutionSpec:
+        return contract.libero_execution_spec()
+
+    def scene_manifest(self) -> SceneArenaManifest:
+        caps = self.capabilities if isinstance(self.capabilities, dict) else {}
+        raw_manifest = caps.get("scene_manifest")
+        if isinstance(raw_manifest, dict):
+            surfaces = tuple(
+                SupportSurface3D(
+                    surface_id=str(s["surface_id"]),
+                    kind=s["kind"],
+                    origin_m=tuple(float(v) for v in s["origin_m"]),
+                    normal_world=tuple(float(v) for v in s["normal_world"]),
+                    axis_u_world=tuple(float(v) for v in s["axis_u_world"]),
+                    axis_v_world=tuple(float(v) for v in s["axis_v_world"]),
+                    polygon_uv_m=(
+                        None
+                        if s.get("polygon_uv_m") is None
+                        else tuple((float(p[0]), float(p[1])) for p in s["polygon_uv_m"])
+                    ),
+                    fit_rms_m=float(s.get("fit_rms_m", 0.0)),
+                    parent_entity_id=s.get("parent_entity_id"),
+                )
+                for s in raw_manifest.get("prior_support_surfaces", ())
+            )
+            return SceneArenaManifest(
+                environment_id=str(raw_manifest.get("environment_id", ENVIRONMENT)),
+                display_name=str(raw_manifest.get("display_name", "LIBERO (robosuite MuJoCo)")),
+                planning_frame_id=str(raw_manifest.get("planning_frame_id", contract.FRAME_ID)),
+                workspace_min_m=tuple(float(v) for v in raw_manifest.get("workspace_min_m", contract.WORKSPACE_MIN_M)),
+                workspace_max_m=tuple(float(v) for v in raw_manifest.get("workspace_max_m", contract.WORKSPACE_MAX_M)),
+                prior_support_surfaces=surfaces,
+                cameras=dict(raw_manifest.get("cameras") or {}),
+                clock="simulated_steps",
+                control_hz=float(raw_manifest.get("control_hz", 20.0)),
+                step_domain=str(raw_manifest.get("step_domain", "libero_control_step")),
+                per_request_step_limit=raw_manifest.get("per_request_step_limit"),
+                episode_horizon_steps=raw_manifest.get("episode_horizon_steps", self.max_episode_steps),
+            )
+        return SceneArenaManifest(
+            environment_id=ENVIRONMENT,
+            display_name="LIBERO (robosuite MuJoCo)",
+            planning_frame_id=contract.FRAME_ID,
+            workspace_min_m=contract.WORKSPACE_MIN_M,
+            workspace_max_m=contract.WORKSPACE_MAX_M,
+            prior_support_surfaces=(),
+            cameras={
+                "agentview": {"camera_id": "agentview", "mount": "fixed", "width": self.camera_resolution, "height": self.camera_resolution},
+                "wrist": {"camera_id": "wrist", "mount": "eye_in_hand", "arm": "arm0", "width": self.camera_resolution, "height": self.camera_resolution},
+            },
+            clock="simulated_steps",
+            control_hz=20.0,
+            step_domain="libero_control_step",
+            per_request_step_limit=None,
+            episode_horizon_steps=self.max_episode_steps,
+        )
 
     @property
     def arm_layout(self) -> ArmLayout:

@@ -85,6 +85,108 @@ class RobotBackend(RobotProcess):
         return arx_x5_profile(binding=self.robot_binding, thresholds=getattr(self, "motion_thresholds", None),
                               motion_execution_mode=getattr(self, "motion_execution_mode", "resampled"))
 
+    def embodiment_spec(self):
+        """Return intrinsic ``EmbodimentSpec`` for RoboDojo's ARX-X5 binding (pure, no worker)."""
+        from ...embodiments.arx_x5.profile import arx_x5_spec
+        return arx_x5_spec()
+
+    def controller_capabilities(self):
+        """Return ``ControllerCapabilities`` for RoboDojo's 250 Hz joint/resampled trajectory driver."""
+        from ....core.specs.controller_spec import ControllerCapabilities
+        return ControllerCapabilities(
+            control_mode="joint_position",
+            execution_semantics="cached_trajectory_replay" if self.motion_execution_mode == "resampled" else "direct_joint_servo",
+            supports_variable_stiffness=False,
+            nominal_translational_kp_n_per_m=None,
+            max_step_pos_delta_m=None,
+            max_step_ori_delta_rad=None,
+            has_gravity_sag=False,
+            native_action_hz=250.0,
+        )
+
+    def backend_execution_spec(self):
+        """Return ``BackendExecutionSpec`` for RoboDojo."""
+        from ....core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec
+        modes = ("preview", "preflight", "execute", "direct", *(["execute_if_clean"] if self.motion_execution_mode != "feedback" else []))
+        return BackendExecutionSpec(
+            environment_id="robodojo",
+            display_name="RoboDojo (Isaac Sim)",
+            controller=self.controller_capabilities(),
+            ik_capabilities=IkCapabilitySpec(
+                solver_kind="analytic_6r_plus_pinocchio",
+                supports_jaw_symmetry=True,
+                supports_approach_tilt=True,
+                reach_pose_forms=frozenset({"cartesian_quat", "grasp_angles"}),
+            ),
+            supported_modes=modes,
+            implemented_batch_fields=frozenset({
+                "mode", "image_delivery", "auto_execute_if_clean", "plan_update",
+                "observation_id", "action_id", "plan_id", "source_plan_id",
+                "start_from_stage_id", "stage_overrides", "skip_failed_stage",
+                "expected_cursor", "expected_revision", "trajectory_ref", "path_kind",
+                "stages", "checkpoint_after_gripper", "allow_jaw_symmetry", "allow_approach_tilt",
+                "grip_guard_preset", "min_grip_aperture_m", "max_grip_aperture_m",
+                "carry_slip_guard", "carry_slip_min_aperture_m",
+                "joint_travel_preset", "max_joint_travel_rad", "max_backtracking_rad",
+                "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
+                "max_upward_dz_m", "max_downward_dz_m", "stall_guard_preset", "max_tracking_divergence_m",
+                "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+                "review_proxies", "obstacle_policy", "ignore_obstacle_ids", "obstacle_object_ids",
+                "obstacles", "held_object", "timeout_s",
+            }),
+            implemented_stage_fields=frozenset({
+                "id", "kind", "arm", "reason", "position_m", "quaternion_xyzw",
+                "grasp_position_m", "angles_deg", "via_grasp_poses", "contact_region", "contact_depth_m",
+                "goal_normalized", "gripper_goal_normalized", "gripper_motion", "checkpoint_after_gripper",
+                "allow_jaw_symmetry", "allow_approach_tilt", "clearance_z_m",
+                "grip_guard_preset", "min_grip_aperture_m", "max_grip_aperture_m",
+                "carry_slip_guard", "carry_slip_min_aperture_m",
+                "joint_travel_preset", "max_joint_travel_rad", "max_backtracking_rad",
+                "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
+                "max_upward_dz_m", "max_downward_dz_m", "stall_guard_preset", "max_tracking_divergence_m",
+                "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+            }),
+            emitted_receipt_fields=frozenset({
+                "status", "reason", "physics_advanced", "executed_steps", "executed_native_steps",
+                "completed_native_steps", "executed_control_steps", "wall_clock_duration_s",
+                "execution_interval", "before_state", "before_observation", "terminal_observation",
+                "planned_trace", "dispatched_trace", "actual_trace", "episode_terminal",
+                "stage_results", "waypoint_results", "gripper_execution", "grip_facts",
+                "grasp_contact_feedback", "contact_stopped", "contact_block_summary",
+                "vertical_compliance_accepted", "stop_confirmation", "endpoint_residual_m",
+                "wait", "failed_stage_id", "failed_arm",
+            }),
+        )
+
+    def scene_manifest(self):
+        """Return ``SceneArenaManifest`` for RoboDojo."""
+        from ....core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
+        prof = self.embodiment_profile()
+        return SceneArenaManifest(
+            environment_id="robodojo",
+            display_name="RoboDojo (Isaac Sim)",
+            planning_frame_id=prof.frame_id,
+            workspace_min_m=(-1.0, -1.2, 0.0),
+            workspace_max_m=(1.4, 1.2, 1.8),
+            prior_support_surfaces=(
+                SupportSurface3D(
+                    surface_id="surf_main_table",
+                    kind="horizontal",
+                    origin_m=(0.35, 0.0, 0.75),
+                    normal_world=(0.0, 0.0, 1.0),
+                    axis_u_world=(1.0, 0.0, 0.0),
+                    axis_v_world=(0.0, 1.0, 0.0),
+                    polygon_uv_m=((-0.6, -0.8), (0.6, -0.8), (0.6, 0.8), (-0.6, 0.8)),
+                ),
+            ),
+            cameras={cid: {"camera_id": cid} for cid in prof.cameras},
+            clock="simulated_steps",
+            control_hz=float(prof.control_hz),
+            step_domain="robodojo_native_action",
+            per_request_step_limit=prof.per_request_step_limit,
+            episode_horizon_steps=None,
+        )
+
     @property
     def arm_layout(self) -> ArmLayout:
         """Command-row ``ArmLayout`` derived from this backend's ``EmbodimentProfile``."""
