@@ -100,37 +100,44 @@ def workspace_modules(runtime):
     return (WORKSPACE_MODULE,) if enabled(runtime) or bool(getattr(features, "scene3d_observe", False)) else ()
 
 
-def _ik_staging(profile):
-    """``(profile, takes grasp_angles, packaged kinematics facts or None)`` of ``profile`` (an EmbodimentProfile, or
-    a runtime / None resolved by ``embodiment_of``): the inputs of the ik_prefilter.py staging decision."""
+def _ik_staging(profile=None, *, contract=None):
+    """``(robot_model_id, takes grasp_angles, packaged kinematics facts or None)`` from ``contract`` or ``profile``."""
     from ...core.embodiment import EmbodimentProfile
     from ...robot.embodiments.arx_x5.profile import physical_facts
+    from ._embodiment_adapter import extract_run_contract
 
-    eff_profile = profile if isinstance(profile, EmbodimentProfile) else embodiment_of(profile)
+    eff_contract = contract if contract is not None else extract_run_contract(profile)
+    if eff_contract is not None and getattr(eff_contract, "embodiment", None) is not None:
+        emb = eff_contract.embodiment
+        robot_model_id = str(emb.robot_model_id)
+        pose_inputs = getattr(emb, "pose_input_forms", frozenset())
+    else:
+        eff_profile = profile if isinstance(profile, EmbodimentProfile) else embodiment_of(profile)
+        robot_model_id = str(eff_profile.robot_model_id)
+        pose_inputs = eff_profile.pose_inputs
+
     kin_facts = None
     try:
-        raw_facts = physical_facts(str(eff_profile.robot_model_id).replace("-", "_"))
+        raw_facts = physical_facts(robot_model_id.replace("-", "_"))
         if isinstance(raw_facts, dict) and isinstance(raw_facts.get("kinematics"), dict):
             kin_facts = raw_facts["kinematics"]
     except Exception:
         kin_facts = None
     supports_6r_ik = (
-        "grasp_angles" in eff_profile.pose_inputs
+        "grasp_angles" in pose_inputs
         and isinstance(kin_facts, dict)
         and len(kin_facts.get("arm_joint_order") or ()) == 6
     )
-    return eff_profile, supports_6r_ik, kin_facts
+    return robot_model_id, supports_6r_ik, kin_facts
 
 
-def ik_prefilter_staged(profile=None) -> bool:
-    """Whether ``copy_workspace_modules`` stages ik_prefilter.py with scene3d_helpers for ``profile``: it takes
-    grasp_angles (6R IK input) and has packaged kinematics. False = the helpers' IK functions raise there, so the
-    scene3d reply lists ``scene3d_helpers.api_for(False)``."""
-    _, supports_6r_ik, kin_facts = _ik_staging(profile)
+def ik_prefilter_staged(profile=None, *, contract=None) -> bool:
+    """Whether ``copy_workspace_modules`` stages ik_prefilter.py with scene3d_helpers for ``profile`` / ``contract``."""
+    _, supports_6r_ik, kin_facts = _ik_staging(profile, contract=contract)
     return supports_6r_ik and kin_facts is not None
 
 
-def stage_sandbox_contract(workspace, *, profile=None) -> tuple[str, dict]:
+def stage_sandbox_contract(workspace, *, profile=None, contract=None) -> tuple[str, dict]:
     """Write ``<workspace>/_embodiment_contract.json`` (mode ``0o444``) and return ``(contract_sha256, contract_dict)``."""
     import os
     from pathlib import Path
@@ -143,7 +150,8 @@ def stage_sandbox_contract(workspace, *, profile=None) -> tuple[str, dict]:
 
     ws = Path(workspace)
     contract_path = ws / SANDBOX_CONTRACT_FILENAME
-    contract_dict = build_sandbox_contract_dict(profile)
+    source = contract if contract is not None else profile
+    contract_dict = build_sandbox_contract_dict(source)
     json_text = serialize_canonical_json(contract_dict)
     if contract_path.exists():
         try:
@@ -174,7 +182,7 @@ def verify_sandbox_contract_integrity(workspace, expected_sha256: str) -> dict:
     return verified
 
 
-def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
+def copy_workspace_modules(modules, workspace, *, profile=None, contract=None) -> bool:
     """Copy requested perception helper modules, stage ``_embodiment_contract.json`` (``0o444``), and kinematics companions."""
     import os
     from pathlib import Path
@@ -184,9 +192,9 @@ def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
     ext_dir = Path(__file__).parent
     ni_rua_root = Path(__file__).resolve().parents[2]
     core_pose_math = ni_rua_root / "core" / "pose_math.py"
-    eff_profile, supports_6r_ik, kin_facts = _ik_staging(profile)
+    robot_model_id, supports_6r_ik, kin_facts = _ik_staging(profile, contract=contract)
     default_prof = embodiment_of(None)
-    is_default_emb = getattr(eff_profile, "robot_model_id", None) == getattr(default_prof, "robot_model_id", None)
+    is_default_emb = robot_model_id == getattr(default_prof, "robot_model_id", None)
     kin_json_name = "_x5_kinematics.json" if is_default_emb else "_kinematics.json"
     has_packaged_kinematics = kin_facts is not None
     copied_scene3d = False
@@ -200,7 +208,7 @@ def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
         shutil.copyfile(ext_dir / module, dest_mod)
         if module == WORKSPACE_MODULE:
             copied_scene3d = True
-            stage_sandbox_contract(workspace, profile=profile)
+            stage_sandbox_contract(workspace, profile=profile, contract=contract)
             for extra_mod in WORKSPACE_COMPANION_MODULES:
                 if (
                     extra_mod == "ik_prefilter.py"
@@ -234,7 +242,7 @@ def copy_workspace_modules(modules, workspace, *, profile=None) -> bool:
                         if kin_json_name != "_kinematics.json":
                             (workspace / "_kinematics.json").write_text(json.dumps(payload), encoding="utf-8")
     if not copied_scene3d and any(m in ("pose_math.py", "field_ops.py", "ik_prefilter.py") for m in modules):
-        stage_sandbox_contract(workspace, profile=profile)
+        stage_sandbox_contract(workspace, profile=profile, contract=contract)
     return copied_scene3d
 
 

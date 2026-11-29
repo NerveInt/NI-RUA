@@ -18,7 +18,12 @@ from scipy.spatial.transform import Rotation
 
 if __package__:
     from ...core.pose_math import (
+        TOP_DOWN_QUAT_WXYZ as _CORE_TOP_DOWN_QUAT_WXYZ,
+        _REFERENCE_QUAT as _CORE_REFERENCE_QUAT,
         _axis_quat,
+        angles_deg_to_matrices_batch as _core_angles_deg_to_matrices_batch,
+        angles_deg_to_quat_wxyz as _core_angles_deg_to_quat_wxyz,
+        angles_deg_to_quat_xyzw as _core_angles_deg_to_quat_xyzw,
         axis_difference,
         axis_difference_deg,
         closure_yaws,
@@ -34,8 +39,10 @@ if __package__:
         quat_multiply_batch,
         quat_normalize,
         quat_slerp_wxyz,
+        quat_wxyz_to_angles_deg as _core_quat_wxyz_to_angles_deg,
         quat_wxyz_to_matrix,
         quat_wxyz_to_xyzw,
+        quat_xyzw_to_angles_deg as _core_quat_xyzw_to_angles_deg,
         quat_xyzw_to_matrix,
         quat_xyzw_to_wxyz,
         se3_adjoint,
@@ -51,6 +58,13 @@ if __package__:
         wrap180,
     )
 else:
+    _CORE_TOP_DOWN_QUAT_WXYZ = None  # type: ignore[assignment]
+    _CORE_REFERENCE_QUAT = None  # type: ignore[assignment]
+    _core_angles_deg_to_matrices_batch = None  # type: ignore[assignment]
+    _core_angles_deg_to_quat_wxyz = None  # type: ignore[assignment]
+    _core_angles_deg_to_quat_xyzw = None  # type: ignore[assignment]
+    _core_quat_wxyz_to_angles_deg = None  # type: ignore[assignment]
+    _core_quat_xyzw_to_angles_deg = None  # type: ignore[assignment]
     try:
         from _pose_math_core import (  # type: ignore[no-redef, import-not-found]
             _axis_quat,
@@ -224,12 +238,22 @@ ROTATIONAL_SYMMETRY_ORDER: int = int(_PRIMARY_CHAIN.get("rotational_symmetry_ord
 _PRIMARY_REF_ROT_MAT = _top_down_rot_from_axes(APPROACH_AXIS_LOCAL, CLOSING_AXIS_LOCAL)
 _PRIMARY_REF_ROT = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT)
 _PRIMARY_REF_INV = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT.T)
-_REFERENCE_QUAT = _canonicalize_quat_wxyz(_PRIMARY_REF_ROT.as_quat(scalar_first=True))
-TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (
-    float(_REFERENCE_QUAT[0]),
-    float(_REFERENCE_QUAT[1]),
-    float(_REFERENCE_QUAT[2]),
-    float(_REFERENCE_QUAT[3]),
+_CONTRACT_REFERENCE_QUAT = _canonicalize_quat_wxyz(_PRIMARY_REF_ROT.as_quat(scalar_first=True))
+_CONTRACT_TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (
+    float(_CONTRACT_REFERENCE_QUAT[0]),
+    float(_CONTRACT_REFERENCE_QUAT[1]),
+    float(_CONTRACT_REFERENCE_QUAT[2]),
+    float(_CONTRACT_REFERENCE_QUAT[3]),
+)
+_REFERENCE_QUAT = (
+    _CONTRACT_REFERENCE_QUAT
+    if (LOADED_FROM_STAGED_CONTRACT or _CORE_REFERENCE_QUAT is None)
+    else _CORE_REFERENCE_QUAT
+)
+TOP_DOWN_QUAT_WXYZ = (
+    _CONTRACT_TOP_DOWN_QUAT_WXYZ
+    if (LOADED_FROM_STAGED_CONTRACT or _CORE_TOP_DOWN_QUAT_WXYZ is None)
+    else _CORE_TOP_DOWN_QUAT_WXYZ
 )
 
 # Physical gripper constants frozen from the active embodiment contract (units: m, deg)
@@ -265,7 +289,7 @@ def chain_contract(arm: str | None = None) -> dict[str, Any]:
     return CHAIN_CONTRACTS[arm]
 
 
-def angles_deg_to_quat_wxyz(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> np.ndarray:
+def _contract_angles_deg_to_quat_wxyz(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> np.ndarray:
     """Convert extrinsic world ``[pitch_deg, roll_deg, yaw_deg]`` relative to ``top_down_rot_world_tcp`` into ``(w, x, y, z)``."""
     ref_rot = _PRIMARY_REF_ROT
     if arm is not None and arm in CHAIN_CONTRACTS:
@@ -277,13 +301,13 @@ def angles_deg_to_quat_wxyz(pitch_deg: float, roll_deg: float, yaw_deg: float, *
     return _canonicalize_quat_wxyz((euler_rot * ref_rot).as_quat(scalar_first=True))
 
 
-def angles_deg_to_quat_xyzw(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> list[float]:
+def _contract_angles_deg_to_quat_xyzw(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> list[float]:
     """Convert extrinsic ``[pitch_deg, roll_deg, yaw_deg]`` into canonical ``[x, y, z, w]``."""
-    q_wxyz = angles_deg_to_quat_wxyz(pitch_deg, roll_deg, yaw_deg, arm=arm)
+    q_wxyz = _contract_angles_deg_to_quat_wxyz(pitch_deg, roll_deg, yaw_deg, arm=arm)
     return [float(q_wxyz[1]), float(q_wxyz[2]), float(q_wxyz[3]), float(q_wxyz[0])]
 
 
-def quat_wxyz_to_angles_deg(quat_wxyz: Any, *, arm: str | None = None) -> tuple[float, float, float]:
+def _contract_quat_wxyz_to_angles_deg(quat_wxyz: Any, *, arm: str | None = None) -> tuple[float, float, float]:
     """Recover extrinsic ``(pitch_deg, roll_deg, yaw_deg)`` relative to ``top_down_rot_world_tcp``."""
     q = _canonicalize_quat_wxyz(quat_wxyz)
     ref_inv = _PRIMARY_REF_INV
@@ -305,12 +329,12 @@ def quat_wxyz_to_angles_deg(quat_wxyz: Any, *, arm: str | None = None) -> tuple[
     return (math.degrees(pitch) + 0.0, math.degrees(roll) + 0.0, math.degrees(yaw) + 0.0)
 
 
-def quat_xyzw_to_angles_deg(quat_xyzw: Any, *, arm: str | None = None) -> tuple[float, float, float]:
+def _contract_quat_xyzw_to_angles_deg(quat_xyzw: Any, *, arm: str | None = None) -> tuple[float, float, float]:
     """Convert ``[x, y, z, w]`` unit quaternion into ``(pitch_deg, roll_deg, yaw_deg)``."""
-    return quat_wxyz_to_angles_deg(quat_xyzw_to_wxyz(quat_xyzw), arm=arm)
+    return _contract_quat_wxyz_to_angles_deg(quat_xyzw_to_wxyz(quat_xyzw), arm=arm)
 
 
-def angles_deg_to_matrices_batch(angles_deg: np.ndarray, *, arm: str | None = None) -> np.ndarray:
+def _contract_angles_deg_to_matrices_batch(angles_deg: np.ndarray, *, arm: str | None = None) -> np.ndarray:
     """Convert shape ``(N, 3)`` ``[pitch_deg, roll_deg, yaw_deg]`` into ``(N, 3, 3)`` ``R_world_tcp`` matrices."""
     ang = np.asarray(angles_deg, dtype=np.float64).reshape(-1, 3)
     if ang.shape[0] == 0:
@@ -322,6 +346,20 @@ def angles_deg_to_matrices_batch(angles_deg: np.ndarray, *, arm: str | None = No
             _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"]))  # type: ignore[arg-type]
         )
     return (Rotation.from_euler("xyz", ang, degrees=True) * ref_rot).as_matrix()
+
+
+if LOADED_FROM_STAGED_CONTRACT or _core_angles_deg_to_quat_wxyz is None:
+    angles_deg_to_quat_wxyz = _contract_angles_deg_to_quat_wxyz
+    angles_deg_to_quat_xyzw = _contract_angles_deg_to_quat_xyzw
+    quat_wxyz_to_angles_deg = _contract_quat_wxyz_to_angles_deg
+    quat_xyzw_to_angles_deg = _contract_quat_xyzw_to_angles_deg
+    angles_deg_to_matrices_batch = _contract_angles_deg_to_matrices_batch
+else:
+    angles_deg_to_quat_wxyz = _core_angles_deg_to_quat_wxyz  # type: ignore[assignment]
+    angles_deg_to_quat_xyzw = _core_angles_deg_to_quat_xyzw  # type: ignore[assignment]
+    quat_wxyz_to_angles_deg = _core_quat_wxyz_to_angles_deg  # type: ignore[assignment]
+    quat_xyzw_to_angles_deg = _core_quat_xyzw_to_angles_deg  # type: ignore[assignment]
+    angles_deg_to_matrices_batch = _core_angles_deg_to_matrices_batch  # type: ignore[assignment]
 
 
 def tcp_position_from_contact_point(
@@ -405,7 +443,7 @@ def flange_pose_to_grasp_pose(
         eff_ft = float(getattr(grip, "fingertip_beyond_reference_m", FINGERTIP_BELOW_PAD_M)) if fingertip_below_pad_m is None else float(fingertip_below_pad_m)
     else:
         ch = chain_contract(arm)
-        p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(quat_wxyz, arm=arm)
+        p_deg, r_deg, y_deg = _contract_quat_wxyz_to_angles_deg(quat_wxyz, arm=arm)
         a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
         eff_off = float(ch.get("grasp_point_offset_m") or 0.0) if grasp_point_offset_m is None else float(grasp_point_offset_m)
         cs = ch.get("contact_sections")
@@ -440,7 +478,7 @@ def gripper_frame(
     ch = chain_contract(arm)
     pos = np.asarray(position_m, dtype=np.float64).reshape(3)
     ang = np.asarray(angles_deg, dtype=np.float64).reshape(3)
-    quat = angles_deg_to_quat_wxyz(float(ang[0]), float(ang[1]), float(ang[2]), arm=arm)
+    quat = _contract_angles_deg_to_quat_wxyz(float(ang[0]), float(ang[1]), float(ang[2]), arm=arm)
     R = quat_wxyz_to_matrix(quat)
     a_loc = np.asarray(ch["approach_axis_local"], dtype=np.float64)
     c_loc = np.asarray(ch["closing_axis_local"], dtype=np.float64)

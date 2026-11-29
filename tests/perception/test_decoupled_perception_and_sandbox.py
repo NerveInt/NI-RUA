@@ -856,6 +856,108 @@ print(json.dumps({{"samples": results, "reg": reg, "screw_len": len(screw), "sta
                     self.assertNotEqual(bad_proc.returncode, 0)
                     self.assertIn("sandbox_contract_sha256_mismatch", bad_proc.stderr)
 
+    def test_copy_workspace_modules_honours_explicit_resolved_run_contract_sha256(self):
+        from ni_rua.core.specs.controller_spec import ControllerCapabilities
+        from ni_rua.core.specs.embodiment_spec import EmbodimentSpec, EndEffectorSpec, KinematicChainSpec, ToolFrameBasis
+        from ni_rua.core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec, load_sandbox_contract_dict, resolve_run_contract
+        from ni_rua.core.specs.scene_spec import SceneArenaManifest
+
+        tb = ToolFrameBasis(
+            tcp_link="gripper_frame_link",
+            tcp_config_id="rotary-tcp-v1",
+            approach_axis_local=(0.0, 0.0, 1.0),
+            closing_axis_local=(-1.0, 0.0, 0.0),
+            rotational_symmetry_order=1,
+            grasp_point_offset_m=0.0,
+        )
+        ee = EndEffectorSpec(
+            ee_id="right_jaw",
+            kind="rotary_linkage_jaw",
+            tool_basis=tb,
+            actuator_joint_names=("gripper",),
+            grasp_reference_mode="asymmetric_fixed_jaw",
+            empty_close_aperture_m=None,
+            full_open_aperture_m=0.068,
+        )
+        chain = KinematicChainSpec(
+            chain_id="right",
+            arm_joint_names=("j1", "j2", "j3", "j4", "j5"),
+            continuous_roll_joint_indices=(),
+            home_q_rad=(0.0,) * 5,
+            joint_lower_rad=(-3.14,) * 5,
+            joint_upper_rad=(3.14,) * 5,
+            velocity_limit_rad_s=(2.0,) * 5,
+            end_effector=ee,
+            collision_links=("base_link", "gripper_frame_link"),
+        )
+        emb = EmbodimentSpec(
+            robot_model_id="custom-rotary-arm",
+            display_name="Custom Rotary Arm",
+            urdf_package_dir="",
+            urdf_archive_member="arm.urdf",
+            base_mobility="fixed",
+            chains=(chain,),
+            max_simultaneous_chains=1,
+            pose_input_forms=frozenset({"tcp_quaternion", "jaw_grasp_centre"}),
+            speed_scale_bounds=(0.2, 2.0, 1.0),
+            gripper_speed_scale_bounds=(0.2, 2.0, 1.0),
+            tolerance_presets=(("normal", (0.01, 0.1, None)),),
+            default_tolerance_preset="normal",
+            max_position_tolerance_m=0.05,
+            max_orientation_tolerance_rad=1.57,
+            stall_guard_presets_m=(("off", None),),
+            tracking_divergence_range_m=(0.02, 0.10),
+            default_motion_thresholds=(("target_exemption_radius_m", 0.05),),
+        )
+        ctrl = ControllerCapabilities(
+            control_mode="joint_position",
+            execution_semantics="direct_joint_servo",
+            supports_variable_stiffness=False,
+            nominal_translational_kp_n_per_m=None,
+            max_step_pos_delta_m=None,
+            max_step_ori_delta_rad=None,
+            has_gravity_sag=True,
+            native_action_hz=30.0,
+        )
+        backend = BackendExecutionSpec(
+            environment_id="custom-bench",
+            display_name="Custom Bench",
+            controller=ctrl,
+            ik_capabilities=IkCapabilitySpec(
+                solver_kind="pinocchio_pink_dls",
+                supports_jaw_symmetry=False,
+                supports_approach_tilt=True,
+                reach_pose_forms=frozenset({"tcp_quaternion"}),
+            ),
+            supported_modes=("preview", "execute", "reach"),
+            implemented_batch_fields=frozenset(),
+            implemented_stage_fields=frozenset(),
+            emitted_receipt_fields=frozenset(),
+        )
+        scene = SceneArenaManifest(
+            environment_id="custom-bench",
+            display_name="Custom Bench",
+            planning_frame_id="bench_base",
+            workspace_min_m=(-0.5, -0.5, -0.05),
+            workspace_max_m=(0.5, 0.5, 0.60),
+            prior_support_surfaces=(),
+            cameras={},
+            clock="real_time",
+            control_hz=30.0,
+            step_domain="wall_tick",
+            per_request_step_limit=None,
+            episode_horizon_steps=None,
+        )
+        rc = resolve_run_contract(embodiment=emb, backend=backend, scene=scene)
+        tmp_root = "/dev/shm/eai_tmp" if Path("/dev/shm/eai_tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=tmp_root, prefix="w2_2_rc_") as ws_str:
+            ws = Path(ws_str)
+            copied = scene3d.copy_workspace_modules(["scene3d_helpers.py"], ws, profile=_so101_profile(), contract=rc)
+            self.assertTrue(copied)
+            loaded = load_sandbox_contract_dict(ws / "_embodiment_contract.json")
+            self.assertEqual(loaded["contract_sha256"], rc.sandbox_contract_sha256)
+            self.assertEqual(loaded, rc.to_sandbox_contract_dict())
+
 
 if __name__ == "__main__":
     unittest.main()
