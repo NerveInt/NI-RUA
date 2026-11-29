@@ -40,11 +40,11 @@ from ...robot.model.embodiments import (
     ORIENTATION_FREE_TOLERANCE_RAD,
     PREVIEW_REVIEW_CLEAN,
     PUBLISHED_STALL_GUARD_PRESETS,
-    ROBODOJO_REQUEST_DURATION_LIMIT_S,
     preview_reviews,
 )
 from ...robot.motion.batch_contract import IMAGE_DELIVERY_MODES
 from ...robot.motion.motion_tolerance import MAX_DOWNWARD_DZ_M, MAX_UPWARD_DZ_M
+from .contract_builders import build_resolved_run_contract
 
 
 _NUMBER = {'type': 'number'}
@@ -182,12 +182,11 @@ def _review_checks(profile):
     return [check for check, _ in preview_reviews(profile)]
 
 
-def _step_budget(profile):
-    """Native steps one simulated-clock request may consume: the worker's cap (RoboDojo: 10 s x control rate), or
-    None on a real-time clock (no native step budget)."""
-    if profile.clock != 'simulated_steps':
+def _step_budget(contract):
+    """Native steps one simulated-clock request may consume: ``contract.scene.per_request_step_limit``, or None when un-capped."""
+    if contract.scene.clock != 'simulated_steps':
         return None
-    return profile.per_request_step_limit or math.ceil(ROBODOJO_REQUEST_DURATION_LIMIT_S * profile.control_hz)
+    return contract.scene.per_request_step_limit
 
 
 def _absent(profile, presets):
@@ -225,33 +224,75 @@ def _row_box_help():
 
 
 # ---- builder ----------------------------------------------------------------------------------------------------
-def build(profile=None):
-    """The robot_action contract of ``profile`` (``EmbodimentProfile``; None = the default robot ARX-X5).
+_BUILD_CACHE: dict[tuple, SimpleNamespace] = {}
+
+
+def build(profile=None, *, contract=None):
+    """The robot_action contract compiled from ``contract`` (``ResolvedRunContract``) and ``profile`` (``EmbodimentProfile``).
 
     Returns a namespace with ``tool`` (published definition without the generated field guide), ``stage_schemas``
     (``{kind: JSON schema}`` the compiler admits stage fields against), ``stage_common``, ``stage`` (flattened stage
-    schema), ``stage_field_help`` and ``action_field_help``. Read-only: one cached build per profile."""
+    schema), ``stage_field_help`` and ``action_field_help``. Read-only: one cached build per ``(profile, contract)``."""
+    from ...core.specs import ResolvedRunContract
+    if isinstance(profile, ResolvedRunContract) and contract is None:
+        contract = profile
+        profile = None
     if profile is None:
-        from ...robot.model.embodiments import ARX_X5_PROFILE as profile
-    return _build(profile)
+        if contract is not None:
+            pkg_dir = contract.embodiment.urdf_package_dir
+            import importlib
+            prof_mod = importlib.import_module(f"ni_rua.robot.embodiments.{pkg_dir}.profile")
+            for fn_name in (f"{pkg_dir}_profile", "_default_profile", *[n for n in dir(prof_mod) if n.endswith("_profile")]):
+                fn = getattr(prof_mod, fn_name, None)
+                if callable(fn):
+                    try:
+                        profile = fn()
+                        break
+                    except TypeError:
+                        continue
+        if profile is None:
+            from ...robot.model.embodiments import ARX_X5_PROFILE as profile
+    if contract is None:
+        contract = build_resolved_run_contract(profile=profile, include_compliance=False)
+    cache_key = (
+        profile,
+        contract.contract_sha256,
+        contract.backend.supported_modes,
+        contract.backend.implemented_stage_fields,
+        contract.backend.implemented_batch_fields,
+        contract.scene.per_request_step_limit,
+    )
+    cached = _BUILD_CACHE.get(cache_key)
+    if cached is None:
+        cached = _build(profile, contract)
+        _BUILD_CACHE[cache_key] = cached
+    return cached
 
 
-@functools.lru_cache(maxsize=None)
-def _build(profile):
+def _build(profile, contract):
     from ...robot.motion.motion_tolerance import MAX_UPWARD_DZ_M, SPLIT_ORIENTATION_FIELDS, arrival_correction_bounds
-    arms = list(profile.arms)
+    emb = contract.embodiment
+    primary_chain = emb.chains[0]
+    primary_ee = primary_chain.end_effector
+    tb = primary_ee.tool_basis if primary_ee is not None else None
+    cs = primary_ee.contact_sections if primary_ee is not None else None
+
+    arms = list(emb.arm_ids)
     multi = len(arms) > 1
-    tcp, frame, gripper = profile.tcp_label, profile.frame_id, profile.gripper
-    supports, simulated = profile.supports, profile.clock == 'simulated_steps'
-    grasp_angles = 'grasp_angles' in profile.pose_inputs
-    sections = grasp_angles and gripper.contact_sections is not None
+    tcp, frame, gripper = profile.tcp_label, contract.scene.planning_frame_id, profile.gripper
+    supports, simulated = profile.supports, contract.scene.clock == 'simulated_steps'
+    grasp_angles = 'grasp_angles' in emb.pose_input_forms
+    sections = grasp_angles and cs is not None
     # jaw_grasp_centre: grasp_centre_m + object_width_m of a fixed-jaw / moving-jaw gripper (bounds: gripper.jaw_grasp).
-    jaw_grasp = gripper.jaw_grasp if 'jaw_grasp_centre' in profile.pose_inputs else None
-    jaw_motion = 'gripper_motion' in supports
-    vertical = 'max_upward_dz' in supports
-    downward = vertical and profile.robot_model_id in ('arx-x5', 'libero-franka-panda')
+    jaw_grasp = gripper.jaw_grasp if 'jaw_grasp_centre' in emb.pose_input_forms else None
+    jaw_motion = 'gripper_motion' in contract.backend.implemented_stage_fields
+    vertical = 'max_upward_dz_m' in contract.backend.implemented_stage_fields
+    downward = 'max_downward_dz_m' in contract.backend.implemented_stage_fields
+    has_compliance = 'compliance' in contract.backend.implemented_stage_fields
+    supported_modes_set = set(contract.backend.supported_modes)
     # reach: mode=reach (per-stage IK queries, no plan, no motion); approach_roll: the split orientation bounds.
-    reach, split = 'reach' in supports, 'approach_roll' in supports
+    reach = 'reach' in supported_modes_set
+    split = 'approach_tolerance_rad' in contract.backend.implemented_stage_fields
     # Who reads the batch-wide tolerance defaults and timeout_s (the X5 text is "Preview/direct only").
     batch_scope = 'Preview/direct' + ('/reach' if reach else '') + ' only'
     split_schema = {field: {'type': 'number', 'exclusiveMinimum': 0, 'maximum': math.pi}
@@ -269,11 +310,13 @@ def _build(profile):
     # Move stages one reach query admits: the batch limits (validate_batch_action: total and per arm).
     reach_limit = min(profile.max_stages, profile.stages_per_arm * len(arms))
     presets = _grip_presets(profile)
-    zero, full = gripper.empty_close_aperture_m, gripper.full_open_aperture_m
-    speed, jaw_speed = profile.speed_scale, profile.gripper_speed_scale
+    zero = primary_ee.empty_close_aperture_m if primary_ee is not None else gripper.empty_close_aperture_m
+    full = primary_ee.full_open_aperture_m if (primary_ee is not None and primary_ee.full_open_aperture_m is not None) else gripper.full_open_aperture_m
+    speed_min, speed_max, speed_def = emb.speed_scale_bounds
+    jaw_speed_min, jaw_speed_max, jaw_speed_def = emb.gripper_speed_scale_bounds
     tolerance_names = [name for name in SCHEMA_TOLERANCE_PRESETS if name in profile.tolerance_presets]
     stall_names = [name for name in SCHEMA_STALL_GUARD_PRESETS if name in profile.stall_guard_presets_m]
-    divergence_low, divergence_high = profile.tracking_divergence_range_m
+    divergence_low, divergence_high = emb.tracking_divergence_range_m
     default_name = _default_preset(profile)
     default_tolerance = profile.default_tolerance
 
@@ -286,7 +329,7 @@ def _build(profile):
             'Stage IDs that must finish before this stage starts. Same-arm order is automatic; add cross-arm dependencies only when physically needed. Independent left/right stages need none.'
             if multi else 'Stage IDs that must finish before this stage starts. Stages already run in list order on the one arm.')}}
     jaw_speed_schema = {
-        'gripper_speed_scale': {'type': 'number', 'minimum': _num(jaw_speed.min), 'maximum': _num(jaw_speed.max)},
+        'gripper_speed_scale': {'type': 'number', 'minimum': _num(jaw_speed_min), 'maximum': _num(jaw_speed_max)},
         'gripper_speed_preset': {'type': 'string', 'enum': list(profile.gripper_speed_presets)}}
     grip_guard_schema = {
         **({'grip_guard_preset': {'type': 'string', 'enum': ['none', *(name for name, _ in presets)]}} if presets else {}),
@@ -304,6 +347,52 @@ def _build(profile):
         'joint_travel_preset': {'type': 'string', 'enum': ['standard', 'extended', 'unconstrained']},
         'max_joint_travel_rad': {'type': 'number', 'exclusiveMinimum': 0},
         'max_backtracking_rad': {'type': 'number', 'exclusiveMinimum': 0}} if 'joint_travel' in supports else {}
+    compliance_props = {
+        'mode': {
+            'type': 'string',
+            'enum': ['free_space', 'directional_contact', 'compliant_push', 'articulated_arc'],
+            'description': '3D compliance regime: free_space (default, 0 overdrive), directional_contact (stops on axial contact inside window), compliant_push (runs through horizon while pushing), or articulated_arc (co-moving hinge tangent tracking).',
+        },
+        'contact_direction_world': dict(
+            _POSE,
+            description=f'Unit approach/push direction vector [dx,dy,dz] in {frame} (required for directional_contact and compliant_push; defaults to [0,0,-1] when omitted).',
+        ),
+        'max_overshoot_past_nominal_m': {
+            'type': 'number',
+            'minimum': 0,
+            'maximum': 0.15,
+            'description': 'Maximum accepted axial travel past nominal target along +contact_direction_world in metres [0, 0.15].',
+        },
+        'max_early_shortfall_m': {
+            'type': 'number',
+            'minimum': 0,
+            'maximum': 0.15,
+            'description': 'Maximum accepted early contact stop before nominal target along -contact_direction_world in metres [0, 0.15].',
+        },
+        'lateral_tolerance_m': {
+            'type': 'number',
+            'exclusiveMinimum': 0,
+            'maximum': _num(emb.max_position_tolerance_m),
+            'description': f'Orthogonal lateral error tolerance perpendicular to contact_direction_world in metres (0, {_g(emb.max_position_tolerance_m)}].',
+        },
+        'impedance_overdrive_m': {
+            'type': 'number',
+            'minimum': 0,
+            'maximum': 0.05,
+            'description': 'Virtual attractor extension past nominal along +contact_direction_world on impedance controllers in metres [0, 0.05] (must be 0 in free_space).',
+        },
+        'retain_contact_preload_on_hold': {
+            'type': 'boolean',
+            'description': 'When true, hold() and immediately following gripper stages retain bounded axial contact preload (<= 0.015 m) so spring-loaded latches stay seated.',
+        },
+    }
+    compliance_stage_schema = {
+        'compliance': {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': deepcopy(compliance_props),
+        }
+    } if has_compliance else {}
 
     def stage_schema(kind, properties, required=(), **constraints):
         return dict(type='object', additionalProperties=False,
@@ -329,13 +418,13 @@ def _build(profile):
             'grasp_depth_m': {'type': 'number', 'minimum': _num(jaw_grasp.min_grasp_depth_m),
                               'maximum': _num(jaw_grasp.max_grasp_depth_m)},
             'fixed_jaw_yaw_deg': {'type': 'number', 'minimum': -180, 'maximum': 180}})
-    if sections:
-        from ...robot.model.grasp_contact import MIN_CONTACT_DEPTH_M, MAX_CONTACT_DEPTH_M
+    if sections and cs is not None:
+        section_names = [name for name, _ in cs.presets_m]
         move.update({
-            'contact_region': {'type': 'string', 'enum': list(gripper.contact_sections)},
-            'contact_depth_m': {'type': 'number', 'minimum': MIN_CONTACT_DEPTH_M, 'maximum': MAX_CONTACT_DEPTH_M}})
+            'contact_region': {'type': 'string', 'enum': section_names},
+            'contact_depth_m': {'type': 'number', 'minimum': _num(cs.min_depth_m), 'maximum': _num(cs.max_depth_m)}})
     move.update({
-        'speed_scale': {'type': 'number', 'minimum': _num(speed.min), 'maximum': _num(speed.max)},
+        'speed_scale': {'type': 'number', 'minimum': _num(speed_min), 'maximum': _num(speed_max)},
         'speed_preset': {'type': 'string', 'enum': list(profile.speed_presets)},
         **jaw_speed_schema,
         'gripper_goal_normalized': {'type': 'number', 'minimum': 0, 'maximum': 1}})
@@ -351,13 +440,15 @@ def _build(profile):
         **deepcopy(squeeze_schema),
         **joint_travel_schema,
         'tolerance_preset': {'type': 'string', 'enum': list(tolerance_names)},
-        'position_tolerance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(profile.max_position_tolerance_m)},
-        'orientation_tolerance_rad': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(profile.max_orientation_tolerance_rad)},
+        'position_tolerance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(emb.max_position_tolerance_m)},
+        'orientation_tolerance_rad': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(emb.max_orientation_tolerance_rad)},
         **deepcopy(split_schema)})
     if vertical:
         move['max_upward_dz_m'] = {'type': 'number', 'minimum': 0, 'maximum': MAX_UPWARD_DZ_M}
     if downward:
         move['max_downward_dz_m'] = {'type': 'number', 'minimum': 0, 'maximum': MAX_DOWNWARD_DZ_M}
+    if has_compliance:
+        move.update(deepcopy(compliance_stage_schema))
     if 'stall_guard' in supports:
         move.update({
             'stall_guard_preset': {'type': 'string', 'enum': list(stall_names)},
@@ -465,20 +556,39 @@ def _build(profile):
                       'the same residual at receipt level as endpoint_residual_m, contact_block_summary, in_hand_tracking_error '
                       '(true when the jaw was commanded closed and still measures wider than an empty close, i.e. something '
                       'is between the fingers at the failed pose) and next_action')
+    tool_axis_txt = _axis(tb.approach_axis_local) if tb is not None else _axis(gripper.approach_axis_local)
+    if cs is not None:
+        presets_map = cs.presets_dict()
+        protrusion = cs.fingertip_protrusion_beyond_pad_m
+        mid_depth = presets_map.get('finger_middle', 0.0)
+        contact_region_help = (
+            f'Grasp move only: pad_center (default, fingertips {_mm(protrusion)} mm beyond target along tool {tool_axis_txt}), '
+            f'finger_middle ({_mm(mid_depth)} mm toward palm, fingertips {_mm(protrusion + mid_depth)} mm beyond target), '
+            'or fingertip (at target). Selects a longitudinal section, not a contacting finger or proof of object contact; '
+            'keep fingertips above rigid supports on top-down grasps. Choose this or contact_depth_m.'
+        )
+        contact_depth_help = (
+            f'Grasp move only: custom depth from pad_center in metres [{_metres(cs.min_depth_m)},{_metres(cs.max_depth_m)}], '
+            'positive toward palm; choose this or contact_region.'
+        )
+    else:
+        contact_region_help = ''
+        contact_depth_help = ''
+
     stage_field_help = {
         'id': 'Unique ID within this batch; referenced by depends_on and returned stage results.',
         'grasp_position_m': f'Move only: target center between fingers at the selected contact section [x,y,z] in {frame} metres, paired with angles_deg. This is not either individual finger surface. Tool offset is converted once; do not add a manual offset.',
-        'angles_deg': 'Move only: [pitch,roll,yaw] extrinsic world +x,+y,+z rotations from the top-down reference, in degrees; [0,0,0] points tool +x down world -z, jaw opening along world -x. Bounds [-180,180], [-90,90], [-180,180]; not absolute Euler angles. On open-jaw grasp moves (allow_jaw_symmetry=true by default), if the primary orientation hits IK/joint-travel limits, planning tries strictly the exact 180 deg parallel-jaw SO(3) twin (reporting resolved_angles_deg); approach tilts require explicit allow_approach_tilt=true.',
+        'angles_deg': f'Move only: [pitch,roll,yaw] extrinsic world +x,+y,+z rotations from the top-down reference, in degrees; [0,0,0] points tool {tool_axis_txt} down world -z, jaw opening along world -x. Bounds [-180,180], [-90,90], [-180,180]; not absolute Euler angles. On open-jaw grasp moves (allow_jaw_symmetry=true by default), if the primary orientation hits IK/joint-travel limits, planning tries strictly the exact 180 deg parallel-jaw SO(3) twin (reporting resolved_angles_deg); approach tilts require explicit allow_approach_tilt=true.',
         'position_m': f'Move only: target {tcp} [x,y,z] in {frame} metres, paired with quaternion_xyzw'
                       + ('; mutually exclusive with grasp pose/contact fields.' if grasp_angles else
                          '; mutually exclusive with grasp_centre_m and its fields.' if jaw_grasp is not None else '.'),
         'quaternion_xyzw': f'Move only: {tcp} orientation [x,y,z,w], a unit quaternion in {frame}; paired with position_m'
                            + (' or with grasp_centre_m.' if jaw_grasp is not None else '.'),
-        'contact_region': 'Grasp move only: pad_center (default, fingertips 7.5 mm beyond target along tool +x), finger_middle (27.5 mm toward palm, fingertips 35 mm beyond target), or fingertip (at target). Selects a longitudinal section, not a contacting finger or proof of object contact; keep fingertips above rigid supports on top-down grasps. Choose this or contact_depth_m.',
-        'contact_depth_m': 'Grasp move only: custom depth from pad_center in metres [-0.0075,0.0625], positive toward palm; choose this or contact_region.',
-        'speed_scale': f'Move only: arm trajectory speed multiplier [{_g(speed.min)},{_g(speed.max)}]; choose this or speed_preset. Omission uses run default.',
+        'contact_region': contact_region_help,
+        'contact_depth_m': contact_depth_help,
+        'speed_scale': f'Move only: arm trajectory speed multiplier [{_g(speed_min)},{_g(speed_max)}]; choose this or speed_preset. Omission uses run default.',
         'speed_preset': 'Move only: named arm speed; ' + ', '.join(f'{name}={_g(value)}' for name, value in profile.speed_presets.items()) + '. Choose this or speed_scale.',
-        'gripper_speed_scale': f'Jaw speed multiplier [{_g(jaw_speed.min)},{_g(jaw_speed.max)}], default {_g(jaw_speed.default)}; choose this or gripper_speed_preset. On move requires gripper_goal_normalized.',
+        'gripper_speed_scale': f'Jaw speed multiplier [{_g(jaw_speed_min)},{_g(jaw_speed_max)}], default {_g(jaw_speed_def)}; choose this or gripper_speed_preset. On move requires gripper_goal_normalized.',
         'gripper_speed_preset': 'Jaw speed: ' + _or_list(f'{name}={_g(value)}' for name, value in profile.gripper_speed_presets.items()) + '; choose this or gripper_speed_scale. On move requires gripper_goal_normalized.',
         'gripper_goal_normalized': 'Move only: jaw target [0,1], 0 closed and 1 open; omission preserves the last commanded goal, not the measured opening or a guaranteed grip force. Runs after measured arrival'
                                    + (' unless gripper_motion is supplied' if jaw_motion else '') + '. A tracking failure stops the batch before this after-arrival command.',
@@ -518,10 +628,11 @@ def _build(profile):
         'goal_normalized': 'Gripper stage only, required: jaw target [0,1], 0 closed and 1 open. Command completion and measured aperture do not establish object retention. Use this exact field, not gripper, goal, or gripper_goal_normalized.',
         'tolerance_preset': 'Move only: named arrival tolerance preset; ' + ', '.join(tolerance_entries)
                             + f'. Explicit {overrides} overrides the corresponding component.' + default_text,
-        'position_tolerance_m': f'Move only: measured {profile.tcp_link} arrival position tolerance in metres, positive and at most {profile.max_position_tolerance_m:.2f}. Overrides the position component of tolerance_preset (default {position_default}). Tracking failure stops later stages, including gripper commands, and returns {failure_fields}.',
+        'position_tolerance_m': f'Move only: measured {profile.tcp_link} arrival position tolerance in metres, positive and at most {emb.max_position_tolerance_m:.2f}. Overrides the position component of tolerance_preset (default {position_default}). Tracking failure stops later stages, including gripper commands, and returns {failure_fields}.',
         'orientation_tolerance_rad': f'Move only: measured {profile.tcp_link} arrival orientation tolerance in radians, in (0, {max_orientation}]. Overrides the orientation component of tolerance_preset (default {orientation_default}).',
         'max_upward_dz_m': profile.vertical_window_semantics,
         'max_downward_dz_m': 'Move only: optional downward -Z static payload-droop compliance window in metres [0, 0.15] when horizontal (dx, dy) and orientation are within tolerance and measured Z sags below target under held object weight (-max_downward_dz_m <= dz_m <= 0; default 0 m). Set e.g. max_downward_dz_m=0.020-0.060 m on loaded lift/transport/hover moves when held payload weight causes static joint-PD gravity sag while horizontal (dx, dy) stays aligned.',
+        **({'compliance': f'Move only: optional 3D TaskComplianceSpec object in {frame} (mode, contact_direction_world, max_overshoot_past_nominal_m, max_early_shortfall_m, lateral_tolerance_m, impedance_overdrive_m, retain_contact_preload_on_hold) for directional touchdown, horizontal pushing, drawer seating, and hinged-door arcs; overrides legacy vertical-only dz windows when supplied.'} if has_compliance else {}),
         'stall_guard_preset': 'Move only: real-time tracking divergence early-stop preset; '
                               + _series([stall_entries[name] if name in stall_entries
                                          else f'{name} ({profile.stall_guard_presets_m[name]:.3f} m)'
@@ -717,7 +828,7 @@ def _build(profile):
     else:
         stall_clause = (f' per stage; stall_guard_preset="contact_stop" {profile.stall_guard_semantics} '
                         '(keep batch default "off" for free-space transits). ')
-    budget = _step_budget(profile)
+    budget = _step_budget(contract)
     description = (
         'Unified bounded robot action. Default mode=preview plans the COMPLETE '
         + ('single/dual-arm ' if multi else '') + f'stage batch {preview_effect}, '
@@ -798,14 +909,11 @@ def _build(profile):
         + 'Gripper stage syntax: {"id":"open","kind":"gripper","arm":"' + arms[0] + '","goal_normalized":1}; choose the goal from the intended action.')
 
     # ---- batch-level fields ----
+    supported_modes = set(contract.backend.supported_modes)
     modes = [
-        'preview',
-        'preflight',
-        'execute',
+        *(m for m in ('preview', 'preflight', 'execute') if m in supported_modes),
         'inspect',
-        'direct',
-        *(['execute_if_clean'] if 'execute_if_clean' in supports else []),
-        *(['reach'] if reach else []),
+        *(m for m in ('direct', 'execute_if_clean', 'reach') if m in supported_modes),
     ]
     proxies = 'review_proxies' in supports
     # The per-episode obstacle registry (obstacle_policy, ignore_obstacle_ids) exists only with review proxies.
@@ -839,11 +947,13 @@ def _build(profile):
             'max_joint_travel_rad': {'type': 'number', 'exclusiveMinimum': 0},
             'max_backtracking_rad': {'type': 'number', 'exclusiveMinimum': 0}} if 'joint_travel' in supports else {}),
         'tolerance_preset': {'type': 'string', 'minLength': 1},
-        'position_tolerance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(profile.max_position_tolerance_m)},
-        'orientation_tolerance_rad': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(profile.max_orientation_tolerance_rad)},
+        'position_tolerance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(emb.max_position_tolerance_m)},
+        'orientation_tolerance_rad': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': _num(emb.max_orientation_tolerance_rad)},
         **deepcopy(split_schema),
         **({'max_upward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_UPWARD_DZ_M}} if vertical else {}),
         **({'max_downward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_DOWNWARD_DZ_M}} if downward else {}),
+        **({'compliance': dict(type='object', additionalProperties=False, properties=deepcopy(compliance_props))}
+           if has_compliance else {}),
         **({'stall_guard_preset': {'type': 'string', 'minLength': 1},
             'max_tracking_divergence_m': {'type': 'number', 'minimum': _num(divergence_low), 'maximum': _num(divergence_high)}}
            if 'stall_guard' in supports else {}),
@@ -952,12 +1062,13 @@ def _build(profile):
         'max_joint_travel_rad': 'Preview/direct only: optional batch-default per-joint total travel threshold in radians (>0); overridden by stage-level settings.',
         'max_backtracking_rad': 'Preview/direct only: optional batch-default per-joint backtracking/winding excess threshold in radians (>0); overridden by stage-level settings.',
         'tolerance_preset': f'{batch_scope}: batch-wide default move arrival tolerance preset ({", ".join(tolerance_names)}); overridden by stage-level tolerance settings.',
-        'position_tolerance_m': f'{batch_scope}: batch-wide default move arrival position tolerance in metres (0, {profile.max_position_tolerance_m:.2f}]; overrides batch tolerance_preset.',
+        'position_tolerance_m': f'{batch_scope}: batch-wide default move arrival position tolerance in metres (0, {emb.max_position_tolerance_m:.2f}]; overrides batch tolerance_preset.',
         'orientation_tolerance_rad': f'{batch_scope}: batch-wide default move arrival orientation tolerance in radians (0, {max_orientation}]; overrides batch tolerance_preset.',
         'approach_tolerance_rad': f'{batch_scope}: optional batch-wide default approach-axis tolerance in radians, in (0, pi] (>= 3.14159 = free), for every move stage that sets none; default unset (orientation judged as one angle). Same meaning as the stage field.',
         'roll_tolerance_rad': f'{batch_scope}: optional batch-wide default roll tolerance about the approach axis in radians, in (0, pi] (>= 3.14159 = free), for every move stage that sets none; default unset (orientation judged as one angle). Same meaning as the stage field.',
         'max_upward_dz_m': f'{batch_scope}: optional batch-wide default vertical Z compliance window in metres [0, 0.15]; overridden by stage-level max_upward_dz_m.',
         'max_downward_dz_m': 'Preview/direct only: optional batch-wide default downward -Z payload-droop compliance window in metres [0, 0.15] when horizontal (dx, dy) and orientation are within tolerance; overridden by stage-level max_downward_dz_m.',
+        **({'compliance': f'{batch_scope}: optional batch-wide default 3D TaskComplianceSpec object in {frame} (mode, contact_direction_world, max_overshoot_past_nominal_m, max_early_shortfall_m, lateral_tolerance_m, impedance_overdrive_m, retain_contact_preload_on_hold); overridden by stage-level compliance.'} if has_compliance else {}),
         'stall_guard_preset': f'Preview/direct only: batch-wide default move stall guard preset ({", ".join(stall_names)}); overridden by stage-level stall guard settings.',
         'max_tracking_divergence_m': f'Preview/direct only: optional batch-wide default real-time tracking divergence threshold in metres [{_g(divergence_low)}, {_g(divergence_high)}]; overrides batch stall_guard_preset.',
         'arrival_correction_rounds': f'Preview/direct only: optional batch-wide default of the move-stage field arrival_correction_rounds (integer count, 0..{max_rounds}; 0 = no goal shift after settling) for every move stage that sets none; omitted = {rounds_default}this robot\'s limit.',
@@ -1104,9 +1215,9 @@ def _build(profile):
                            action_field_help=MappingProxyType(action_field_help))
 
 
-def _validate_stage(stage, profile=None):
+def _validate_stage(stage, profile=None, *, contract=None):
     from ..tools.registry import validator_for
-    issue = next(validator_for(build(profile).stage_schemas[stage['kind']]).iter_errors(stage), None)
+    issue = next(validator_for(build(profile, contract=contract).stage_schemas[stage['kind']]).iter_errors(stage), None)
     if issue is not None:
         raise ValueError('invalid_robot_action_stage: ' + issue.message)
 

@@ -144,6 +144,8 @@ class ProgramServices:
     # The run's EmbodimentProfile (Harness.embodiment; None = the default robot ARX-X5): request deadlines that omitted
     # timeouts are capped from (default_action_timeout_s / default_wait_timeout_s, s) and the wait-review wording.
     embodiment: object = None
+    resolved_contract: object = None
+    shared_runtime: object = None
     current_identity: Callable[[], dict | None] | None = None
     action_admitted: Callable[[str, str | None], bool] | None = None
 
@@ -245,7 +247,7 @@ class ProgramRunner:
         self.last_activity_at = time.monotonic()
         self.lock = threading.RLock()
         self.runtime_lock = threading.Lock()
-        self.runtime = None
+        self.runtime = self.services.shared_runtime
         for job in self.store.states('program'):
             if job['status'] not in TERMINAL:
                 job.update(status='unknown', stop_confirmed=False,
@@ -1308,10 +1310,16 @@ class ProgramRunner:
         (workspace/'main.py').write_text(source)
         shutil.copyfile(Path(__file__).with_name('ni_rua_client.py'),workspace/'ni_rua_client.py')
         if self.services.workspace_modules:
+            import inspect as _inspect
             from ...core.presentation.actor_presentation import ActorPresentation
             from ...perception.external.scene3d import copy_workspace_modules
-            if copy_workspace_modules(self.services.workspace_modules, workspace, profile=self.services.embodiment):
+            copy_kwargs = {"profile": self.services.embodiment}
+            if "contract" in _inspect.signature(copy_workspace_modules).parameters:
+                copy_kwargs["contract"] = self.services.resolved_contract
+            if copy_workspace_modules(self.services.workspace_modules, workspace, **copy_kwargs):
                 self._write_spatial_snapshot(workspace, ActorPresentation(self.store))
+        if self.services.resolved_contract is not None:
+            self._stage_and_verify_sandbox_contract(workspace, stage=True)
         source_ref = self.store.put_artifact(source_bytes,'program_source','text/x-python')
         ident = self._current_identity()
         if not isinstance(ident, dict) and isinstance(correlation, dict) and ('run_id' in correlation or 'episode_id' in correlation):
@@ -1429,9 +1437,27 @@ class ProgramRunner:
                     }
                 self.entries.pop(entry['job_id'], None)
 
+    def _stage_and_verify_sandbox_contract(self, workspace: Path, *, stage: bool = False) -> None:
+        """Write (0o444) and/or verify ``_embodiment_contract.json`` SHA-256 against host ``ResolvedRunContract``."""
+        contract = self.services.resolved_contract
+        if contract is None:
+            return
+        from ...core.specs import SANDBOX_CONTRACT_FILENAME, load_sandbox_contract_dict
+        contract_path = workspace / SANDBOX_CONTRACT_FILENAME
+        if stage and not contract_path.exists():
+            contract_path.write_text(contract.to_sandbox_contract_json(), encoding="utf-8")
+            contract_path.chmod(0o444)
+        if not contract_path.is_file() or contract_path.is_symlink():
+            raise ValueError("sandbox_embodiment_contract_missing_or_tampered")
+        loaded = load_sandbox_contract_dict(contract_path)
+        if loaded.get("contract_sha256") != contract.sandbox_contract_sha256:
+            raise ValueError("sandbox_embodiment_contract_sha256_mismatch")
+
     def _execute(self, entry):
         """Own the subprocess until terminal acknowledgement, across review yields."""
         identifier, workspace, job = entry['job_id'], entry['workspace'], entry['job']
+        if self.services.resolved_contract is not None:
+            self._stage_and_verify_sandbox_contract(workspace, stage=True)
         correlation = entry['correlation']
         parent,child=socket.socketpair()
         entry['channel_sockets'] = (parent, child)
@@ -1533,6 +1559,8 @@ class ProgramRunner:
                 while self.services.action_active(identifier) and time.monotonic()<deadline: time.sleep(.05)
                 unknown=self.services.action_active(identifier) or not descendants_stopped
                 final_status='unknown' if unknown else ('cancelled' if entry['cancel'].is_set() else 'succeeded' if process.returncode==0 else 'failed')
+                if self.services.resolved_contract is not None and final_status == 'succeeded':
+                    self._stage_and_verify_sandbox_contract(workspace, stage=False)
                 job.update(returncode=process.returncode,stop_confirmed=not unknown,finished_at=utc_now())
                 if not descendants_stopped:
                     job.update(reason='program_descendant_stop_unconfirmed')

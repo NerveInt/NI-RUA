@@ -21,6 +21,11 @@ SOURCE_FILES = (
     "core/observation_policy.py",
     "core/pose_math.py",
     "core/schema_guide.py",
+    "core/specs/__init__.py",
+    "core/specs/controller_spec.py",
+    "core/specs/embodiment_spec.py",
+    "core/specs/run_contract.py",
+    "core/specs/scene_spec.py",
     "core/presentation/__init__.py",
     "core/presentation/actor_output.py",
     "core/presentation/actor_payload.py",
@@ -52,6 +57,11 @@ SOURCE_FILES = (
     "perception/depth/__init__.py",
     "perception/depth/depth_runtime.py",
     "perception/external/__init__.py",
+    *(
+        ("perception/external/_embodiment_adapter.py",)
+        if (Path(__file__).resolve().parents[2] / "perception/external/_embodiment_adapter.py").is_file()
+        else ()
+    ),
     "perception/external/_service_http.py",
     "perception/external/clearance_oracle.py",
     "perception/external/contact_height.py",
@@ -130,6 +140,7 @@ SOURCE_FILES = (
     "runtime/actions/__init__.py",
     "runtime/actions/action_state_ledger.py",
     "runtime/actions/batch_repair.py",
+    "runtime/actions/contract_builders.py",
     "runtime/actions/grasp_preview_3d.py",
     "runtime/actions/home_check.py",
     "runtime/actions/inspection.py",

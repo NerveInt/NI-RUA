@@ -27,7 +27,23 @@ async def wait_benchmark(workbench, shutdown):
     features = getattr(getattr(workbench, "config", None), "features", None)
     bounded = getattr(features, "bounded_continuation", False)
     evidence_aware = bounded and getattr(features, "recovery_evidence", False)
-    stall = ActorProgressTracker(evidence_aware=evidence_aware) if bounded else ActorStallTracker()
+    contract = getattr(workbench, "resolved_contract", None)
+    emb_clock = (
+        contract.scene.clock
+        if contract is not None
+        else getattr(getattr(harness, "embodiment", None), "clock", "simulated_steps")
+    )
+    prog_metric = (
+        contract.supervision.progress_metric
+        if contract is not None
+        else ("physical_action_count" if emb_clock == "real_time" else "native_steps")
+    )
+    ev_modes = contract.supervision.evidence_producing_modes if contract is not None else None
+    stall = (
+        ActorProgressTracker(evidence_aware=evidence_aware, clock=emb_clock, progress_metric=prog_metric)
+        if bounded
+        else ActorStallTracker()
+    )
     def program_state():
         inspect = getattr(workbench, 'program_continuation_state', None)
         return inspect() if inspect is not None else dict(blocked=workbench.has_active_programs(), pending_reviews=[])
@@ -67,6 +83,7 @@ async def wait_benchmark(workbench, shutdown):
             previous_turn = session.turn_id
             context = dict(thread_id=session.thread_id, turn_id=previous_turn,
                            episode_id=workbench.identity.get("episode_id"))
+            phys_count = getattr(harness, "action_count", None)
             if bounded:
                 activity = completed_turn_activity(workbench.store, **context)
                 evidence_args = {}
@@ -79,14 +96,34 @@ async def wait_benchmark(workbench, shutdown):
                     remaining = budget.get('native_steps_remaining') if isinstance(budget, dict) else None
                     if type(remaining) is not int or remaining < 0:
                         remaining = None
-                    evidence_args['evidence'] = completed_turn_evidence(workbench.store, **context,
-                        native_action_count=harness.native_action_count, native_steps_remaining=remaining)
-                observation = stall.observe(**context, native_action_count=harness.native_action_count,
-                    activity=activity, **evidence_args)
+                    evidence_args['evidence'] = completed_turn_evidence(
+                        workbench.store,
+                        **context,
+                        native_action_count=harness.native_action_count,
+                        native_steps_remaining=remaining,
+                        physical_action_count=phys_count,
+                        progress_metric=prog_metric,
+                        evidence_modes=ev_modes,
+                    )
+                observation = stall.observe(
+                    **context,
+                    native_action_count=harness.native_action_count,
+                    physical_action_count=phys_count,
+                    clock=emb_clock,
+                    progress_metric=prog_metric,
+                    activity=activity,
+                    **evidence_args,
+                )
             else:
                 final_answer = getattr(session, "completed_final_answer", lambda: None)()
-                observation = stall.observe(**context,
-                    native_action_count=harness.native_action_count, text=final_answer)
+                observation = stall.observe(
+                    **context,
+                    native_action_count=harness.native_action_count,
+                    physical_action_count=phys_count,
+                    clock=emb_clock,
+                    progress_metric=prog_metric,
+                    text=final_answer,
+                )
             if observation:
                 harness.actor_stall = observation
                 if bounded or observation["matched_reason"] or observation["triggered"]:

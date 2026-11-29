@@ -62,17 +62,24 @@ class ActorStallTracker:
     last_turn_id: str | None = None
     seen_turns: set = field(default_factory=set)
 
-    def observe(self, *, thread_id, turn_id, episode_id, native_action_count, text):
+    def observe(self, *, thread_id, turn_id, episode_id, native_action_count, text,
+                physical_action_count=None, clock=None, progress_metric=None):
         if not thread_id or not turn_id or not episode_id:
             return None
+        use_physical = (
+            progress_metric == "physical_action_count"
+            or clock == "real_time"
+            or (native_action_count is None and type(physical_action_count) is int)
+        )
+        eff_count = physical_action_count if (use_physical and physical_action_count is not None) else native_action_count
         context = (thread_id, episode_id)
         if context != self.context:
             self.context, self.count, self.last_turn_id = context, 0, None
             self.seen_turns.clear()
-            self.native_action_count = native_action_count
-        if native_action_count != self.native_action_count:
+            self.native_action_count = eff_count
+        if eff_count != self.native_action_count:
             self.count = 0
-            self.native_action_count = native_action_count
+            self.native_action_count = eff_count
         if turn_id in self.seen_turns:
             return None
         self.seen_turns.add(turn_id)
@@ -82,7 +89,8 @@ class ActorStallTracker:
         return dict(count=self.count, limit=ACTOR_STALL_LIMIT, triggered=self.count >= ACTOR_STALL_LIMIT,
                     matched_reason=matched, answer_excerpt=text[:2048] if isinstance(text, str) else None,
                     thread_id=thread_id, turn_id=turn_id, episode_id=episode_id,
-                    native_action_count=native_action_count)
+                    native_action_count=native_action_count,
+                    **({"physical_action_count": physical_action_count} if physical_action_count is not None else {}))
 
 
 # This policy does not interpret prose or infer physical task completion. A
@@ -354,10 +362,21 @@ class ActorProgressTracker:
     tested_candidates: dict = field(default_factory=dict)
     budget_rejected_turns: int = 0
     last_evidence: dict | None = None
+    clock: str = "simulated_steps"
+    progress_metric: str = "native_steps"
 
-    def observe(self, *, thread_id, turn_id, episode_id, native_action_count, activity=(), evidence=None):
+    def observe(self, *, thread_id, turn_id, episode_id, native_action_count=None, activity=(), evidence=None,
+                physical_action_count=None, clock=None, progress_metric=None):
         if not thread_id or not turn_id or not episode_id:
             return None
+        eff_clock = clock or self.clock
+        eff_metric = progress_metric or self.progress_metric
+        use_physical = (
+            eff_metric == "physical_action_count"
+            or eff_clock == "real_time"
+            or (native_action_count is None and type(physical_action_count) is int)
+        )
+        eff_count = physical_action_count if (use_physical and physical_action_count is not None) else native_action_count
         context = (thread_id, episode_id)
         context_changed = context != self.context
         if context_changed:
@@ -373,10 +392,17 @@ class ActorProgressTracker:
             return None
         self.seen_turns.add(turn_id)
         activity = set(activity)
+        ev_count_match = (
+            isinstance(evidence, dict)
+            and (
+                evidence.get("native_action_count") == eff_count
+                or (use_physical and evidence.get("physical_action_count") == eff_count)
+            )
+        )
         evidence_valid = (self.evidence_aware and isinstance(evidence, dict)
                           and evidence.get("version") == "recovery-evidence-v1"
                           and evidence.get("status") == "available"
-                          and evidence.get("native_action_count") == native_action_count)
+                          and ev_count_match)
         policy = ACTOR_EVIDENCE_POLICY if evidence_valid else ACTOR_PROGRESS_POLICY
         idle_limit = policy["idle_final_limit"]
         if evidence_valid:
@@ -392,16 +418,18 @@ class ActorProgressTracker:
                         and candidate.get("trajectory_available") is True
                         and candidate.get("exceeds_episode_budget") is True):
                     activity.add("preview_trajectory:" + repr(key))
-        known = type(native_action_count) is int and native_action_count >= 0
-        if not known or (self.native_action_count is not None and native_action_count < self.native_action_count):
+        known = type(eff_count) is int and eff_count >= 0
+        if not known or (self.native_action_count is not None and eff_count < self.native_action_count):
             self.last_evidence = None
             return dict(version=policy["version"], triggered=False,
                 status="unknown", reason="native_action_count_unknown_or_regressed",
                 thread_id=thread_id, turn_id=turn_id, episode_id=episode_id,
-                native_action_count=native_action_count)
-        baseline = self.native_action_count is None or native_action_count > self.native_action_count
+                native_action_count=native_action_count,
+                **({"physical_action_count": physical_action_count, "progress_metric": eff_metric}
+                   if use_physical else {}))
+        baseline = self.native_action_count is None or eff_count > self.native_action_count
         if baseline:
-            self.native_action_count = native_action_count
+            self.native_action_count = eff_count
             self.no_native_finals = self.idle_finals = 0
             self.seen_activity = activity
             self.tested_candidates.clear()
@@ -436,7 +464,9 @@ class ActorProgressTracker:
             idle_limit=idle_limit, recovery_limit=ACTOR_PROGRESS_RECOVERY_LIMIT,
             new_activity_count=len(novel), new_activity=sorted(novel),
             thread_id=thread_id, turn_id=turn_id, episode_id=episode_id,
-            native_action_count=native_action_count,
+            native_action_count=eff_count if native_action_count is None else native_action_count,
+            **({"physical_action_count": physical_action_count, "progress_metric": eff_metric}
+               if use_physical else {}),
             **({"recovery_evidence": self.recovery_context()} if evidence_valid else {}))
 
     def recovery_context(self):

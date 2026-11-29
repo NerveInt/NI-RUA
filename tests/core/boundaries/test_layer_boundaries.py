@@ -138,8 +138,15 @@ class CoreLayerBoundaryTests(unittest.TestCase):
         with patch.dict(sys.modules, {"scipy.spatial.transform": older}):
             spec.loader.exec_module(module)
             rotated = module.quat_wxyz_to_matrix(module.quat_multiply((1.0, 0.0, 0.0, 0.0), module.TOP_DOWN_QUAT_WXYZ))
-            with self.assertRaises(ImportError):
-                module.se3_exp([0.0, 0.0, 0.1, 0.0, 0.0, 0.2])
+            twist = [0.0, 0.0, 0.1, 0.0, 0.0, 0.2]
+            if hasattr(module, "_rigid_transform"):
+                with self.assertRaises(ImportError):
+                    module.se3_exp(twist)
+            else:
+                import numpy as np
+
+                recovered = module.se3_log(module.se3_exp(twist))
+                self.assertTrue(np.allclose(recovered, twist, atol=1e-9))
         self.assertEqual(rotated.shape, (3, 3))
         self.assertAlmostEqual(float(rotated[2, 0]), -1.0, places=9)
 
@@ -230,10 +237,77 @@ class CoreLayerBoundaryTests(unittest.TestCase):
 
         self.assertIn("core/embodiment.py", SOURCE_FILES)
         self.assertIn("core/pose_math.py", SOURCE_FILES)
+        self.assertIn("core/specs/__init__.py", SOURCE_FILES)
+        self.assertIn("core/specs/run_contract.py", SOURCE_FILES)
+        self.assertIn("runtime/actions/contract_builders.py", SOURCE_FILES)
         for entry in SOURCE_FILES:
             self.assertFalse(entry.startswith("robot/backends/"), entry)
             self.assertFalse(entry.startswith("apps/"), entry)
             self.assertNotIn("profiles.py", entry)
+
+    def test_core_specs_and_config_sections_py310_ast_and_heavy_import_free(self):
+        specs_dir = CORE_ROOT / "specs"
+        target_files = [
+            *sorted(specs_dir.glob("*.py")),
+            CORE_ROOT / "config" / "sections.py",
+            CORE_ROOT / "schema_guide.py",
+        ]
+        forbidden_heavy = {"pinocchio", "coal", "pink", "ruckig", "torch", "cv2", "mujoco"}
+        for path in target_files:
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path), feature_version=(3, 10))
+            self.assertEqual(_upward_imports(tree, path), [], str(path))
+            top_modules = _imported_top_modules(tree, path)
+            self.assertEqual(top_modules & forbidden_heavy, set(), f"{path}: {top_modules & forbidden_heavy}")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotEqual(node.id, "RigidTransform", str(path))
+                elif isinstance(node, ast.Attribute):
+                    self.assertNotEqual(node.attr, "RigidTransform", str(path))
+                elif isinstance(node, ast.alias):
+                    self.assertNotEqual(node.name, "RigidTransform", str(path))
+
+    def test_generic_contract_compilers_have_zero_concrete_robot_id_literals(self):
+        generic_compilers = (
+            REPO_ROOT / "ni_rua" / "core" / "schema_guide.py",
+            REPO_ROOT / "ni_rua" / "runtime" / "actions" / "contract_builders.py",
+            REPO_ROOT / "ni_rua" / "runtime" / "actions" / "robot_action_schema.py",
+            REPO_ROOT / "ni_rua" / "runtime" / "actions" / "unified_actions.py",
+            REPO_ROOT / "ni_rua" / "runtime" / "actions" / "action_state_ledger.py",
+            REPO_ROOT / "ni_rua" / "runtime" / "tools" / "catalog_guide.py",
+            REPO_ROOT / "ni_rua" / "cortex" / "supervision" / "actor_stall.py",
+            REPO_ROOT / "ni_rua" / "cortex" / "supervision" / "recovery_evidence.py",
+        )
+        forbidden_ids = frozenset({
+            "arx-x5",
+            "libero-franka-panda",
+            "so101",
+            "libero",
+            "so101_real",
+        })
+        violations: list[str] = []
+        for path in generic_compilers:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            # Strip module and function/class docstrings before scanning string constants.
+            docstring_nodes: set[int] = set()
+            for parent in ast.walk(tree):
+                if isinstance(parent, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if (
+                        parent.body
+                        and isinstance(parent.body[0], ast.Expr)
+                        and isinstance(parent.body[0].value, ast.Constant)
+                        and isinstance(parent.body[0].value.value, str)
+                    ):
+                        docstring_nodes.add(id(parent.body[0].value))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and id(node) not in docstring_nodes
+                    and node.value.strip().lower() in forbidden_ids
+                ):
+                    violations.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}: {node.value!r}")
+        self.assertEqual(violations, [])
 
 
 if __name__ == "__main__":

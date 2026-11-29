@@ -295,7 +295,10 @@ class ObservationPipeline:
             cameras=cameras,
             robot_state_ref=state_ref,
             last_action_id=last_action_id,
-            data_origin=raw.get("data_origin", "robodojo_runtime"),
+            data_origin=raw.get(
+                "data_origin",
+                f"{getattr(getattr(getattr(h, 'resolved_contract', None), 'scene', None), 'environment_id', 'robodojo')}_runtime",
+            ),
         )
         bundle["action_budget"] = h.action_budget()
         if calibrated:
@@ -408,19 +411,32 @@ class ObservationPipeline:
             ):
                 continue
             x, y, z, w = pose["quaternion_xyzw"]
-            if h.embodiment.robot_model_id == "arx-x5":
-                values = roboprobe_pose.pose_to_values([*pose["position_m"], w, x, y, z])
-                source_kind = "derived_from_measured_link6"
-                contact_meaning = "center_between_fingers_at_distal_15mm_pad_center"
+            contract = getattr(h, "resolved_contract", None)
+            primary_ee = (
+                contract.embodiment.chains[0].end_effector
+                if contract is not None and contract.embodiment.chains
+                else None
+            )
+            tb = primary_ee.tool_basis if primary_ee is not None else None
+            cs = primary_ee.contact_sections if primary_ee is not None else None
+            if tb is not None:
+                contact_pos = tb.contact_point_from_tcp_pose(pose["position_m"], (w, x, y, z), contact_depth_m=0.0)
+                angles = tb.quat_wxyz_to_angles_deg((w, x, y, z))
+                pos_list = [float(v) for v in contact_pos]
+                ang_list = [float(v) for v in angles]
             else:
-                from ..robot.embodiments.libero_franka_panda import pose_convention as panda_pose
-
-                values = panda_pose.pose_to_values([*pose["position_m"], w, x, y, z])
-                source_kind = f"derived_from_measured_{h.embodiment.tcp_link}"
-                contact_meaning = "center_between_fingers_at_pad_center"
+                values = roboprobe_pose.pose_to_values([*pose["position_m"], w, x, y, z])
+                pos_list = [values[key] for key in ("x", "y", "z")]
+                ang_list = [values[key] for key in ("pitch_deg", "roll_deg", "yaw_deg")]
+            source_kind = f"derived_from_measured_{h.embodiment.tcp_link}"
+            contact_meaning = (
+                "center_between_fingers_at_distal_15mm_pad_center"
+                if cs is not None and abs(cs.fingertip_protrusion_beyond_pad_m - 0.0075) < 1e-6
+                else "center_between_fingers_at_pad_center"
+            )
             state["grasp_pose"] = dict(
-                position_m=[values[key] for key in ("x", "y", "z")],
-                angles_deg=[values[key] for key in ("pitch_deg", "roll_deg", "yaw_deg")],
+                position_m=pos_list,
+                angles_deg=ang_list,
                 frame_id=pose["frame_id"],
                 source_kind=source_kind,
                 convention="robot_move_grasp",

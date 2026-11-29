@@ -75,8 +75,29 @@ def compile_request(harness, args, *, obstacle_report=None):
     stages = args.get('stages')
     if not isinstance(stages, list) or not stages:
         raise ValueError('robot_action_requires_stages')
-    profile = embodiment_of(harness)  # the run's EmbodimentProfile (ARX_X5_PROFILE for a harness without one)
-    contract = robot_action_contract(profile)
+    profile = embodiment_of(harness)  # the run's EmbodimentProfile
+    resolved_contract = getattr(harness, 'resolved_contract', None)
+    contract = robot_action_contract(profile, contract=resolved_contract)
+    has_compliance = 'compliance' in contract.tool['inputSchema']['properties']
+    if 'compliance' in args:
+        if not has_compliance:
+            raise ValueError('unsupported_robot_action_batch_compliance')
+        if not isinstance(args['compliance'], dict):
+            raise ValueError('invalid_compliance_spec')
+        from ...core.specs import TaskComplianceSpec
+        from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+        ctrl_mode = (
+            resolved_contract.backend.controller.control_mode
+            if resolved_contract is not None
+            else 'cartesian_impedance'
+        )
+        batch_compliance_obj = TaskComplianceSpec.from_stage_tolerances(
+            pos_tol_m=float(profile.default_tolerance.position_m),
+            control_mode=ctrl_mode,
+            explicit_compliance=args['compliance'],
+        )
+    else:
+        batch_compliance_obj = None
     # Request deadline when the caller omits timeout_s (s): the embodiment's (X5 120, SO-101 deployment default).
     timeout_s = args.get('timeout_s', profile.default_action_timeout_s)
     original_ids = [stage.get('id') if isinstance(stage, dict) else None for stage in stages]
@@ -101,7 +122,7 @@ def compile_request(harness, args, *, obstacle_report=None):
                 raise ValueError('observe_requires_only_reason')
             if not isinstance(fields['reason'], str) or not fields['reason'].strip():
                 raise ValueError('batch_observe_requires_reason')
-            _validate_stage(stage, profile)
+            _validate_stage(stage, profile, contract=resolved_contract)
             output.append(dict(common, reason=fields['reason']))
             continue
         if arm not in capability_arms(getattr(harness, 'capabilities', None), profile):
@@ -121,19 +142,19 @@ def compile_request(harness, args, *, obstacle_report=None):
             if not isinstance(checkpoint_after_gripper, bool):
                 raise ValueError('invalid_checkpoint_after_gripper')
             if kind == 'move' and not jaw_after and 'gripper_goal_normalized' not in fields:
-                _validate_stage(stage, profile)
+                _validate_stage(stage, profile, contract=resolved_contract)
                 raise ValueError('checkpoint_after_gripper_requires_gripper_event')
         allow_jaw_symmetry = fields.pop('allow_jaw_symmetry', None)
         if allow_jaw_symmetry is not None:
             if kind != 'move' or not isinstance(allow_jaw_symmetry, bool):
-                _validate_stage(stage, profile)
+                _validate_stage(stage, profile, contract=resolved_contract)
                 raise ValueError('invalid_allow_jaw_symmetry')
         elif kind == 'move' and 'allow_jaw_symmetry' in args:
             allow_jaw_symmetry = args['allow_jaw_symmetry']
         allow_approach_tilt = fields.pop('allow_approach_tilt', None)
         if allow_approach_tilt is not None:
             if kind != 'move' or not isinstance(allow_approach_tilt, bool):
-                _validate_stage(stage, profile)
+                _validate_stage(stage, profile, contract=resolved_contract)
                 raise ValueError('invalid_allow_approach_tilt')
         elif kind == 'move' and 'allow_approach_tilt' in args:
             allow_approach_tilt = args['allow_approach_tilt']
@@ -153,12 +174,34 @@ def compile_request(harness, args, *, obstacle_report=None):
         if joint_travel_fields:
             extract_joint_travel_options(joint_travel_fields)
         stage_tol_fields = {key: fields.pop(key) for key in TOLERANCE_FIELDS if key in fields}
+        stage_compliance_raw = fields.pop('compliance', None)
         stage_guard_fields = {key: fields.pop(key) for key in STALL_GUARD_FIELDS if key in fields}
         stage_correction_fields = {key: fields.pop(key) for key in ARRIVAL_CORRECTION_FIELDS if key in fields}
         stage_clearance_fields = {key: fields.pop(key) for key in STAGE_CLEARANCE_FIELDS if key in fields}
+        resolved_compliance = None
         if kind == 'move':
             resolved_tol = resolve_stage_tolerance(stage_tol_fields, args, profile=profile)
             resolved_guard = resolve_stall_guard(stage_guard_fields, args, profile=profile)
+            eff_comp_raw = stage_compliance_raw if stage_compliance_raw is not None else args.get('compliance')
+            if eff_comp_raw is not None:
+                if not isinstance(eff_comp_raw, dict):
+                    _validate_stage(stage, profile, contract=resolved_contract)
+                    raise ValueError('invalid_compliance_spec')
+                from ...core.specs import TaskComplianceSpec
+                from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+                ctrl_mode = (
+                    resolved_contract.backend.controller.control_mode
+                    if resolved_contract is not None
+                    else 'cartesian_impedance'
+                )
+                resolved_compliance = TaskComplianceSpec.from_stage_tolerances(
+                    pos_tol_m=float(resolved_tol['position_tolerance_m']),
+                    max_upward_dz_m=float(resolved_tol.get('max_upward_dz_m') or 0.0),
+                    max_downward_dz_m=float(resolved_tol.get('max_downward_dz_m') or 0.0),
+                    stall_guard_preset=str(resolved_guard['stall_guard_preset']),
+                    control_mode=ctrl_mode,
+                    explicit_compliance=eff_comp_raw,
+                )
             resolved_clearance = None
             if stage_clearance_fields or batch_clearance is not None:
                 resolved_clearance = resolve_stage_clearance(
@@ -172,7 +215,7 @@ def compile_request(harness, args, *, obstacle_report=None):
         grasp = 'grasp_position_m' in fields or 'angles_deg' in fields
         if kind == 'move' and (grasp and ('position_m' in fields or 'quaternion_xyzw' in fields)):
             raise ValueError('batch_move_requires_one_pose_convention')
-        if allow_jaw_symmetry is None and kind == 'move' and grasp and uses_arx_actions(harness.capabilities):
+        if allow_jaw_symmetry is None and kind == 'move' and grasp and 'grasp_angles' in profile.pose_inputs:
             allow_jaw_symmetry = True
         sym_field = {'allow_jaw_symmetry': allow_jaw_symmetry} if allow_jaw_symmetry is not None else {}
         name = ('grasp' if grasp else 'move') if kind == 'move' else 'gripper'
@@ -182,11 +225,13 @@ def compile_request(harness, args, *, obstacle_report=None):
         except KeyError:
             # Missing public pose/goal fields must be input errors, while valid
             # stages still retain unrelated caller/runtime KeyError behavior.
-            _validate_stage(stage, profile)
+            _validate_stage(stage, profile, contract=resolved_contract)
             raise
         own = resolve_action_speed(own, harness.config.features.default_motion_speed_scale, profile=profile)
         if kind == 'move':
             own['path'].update(resolved_tol, stall_guard_preset=resolved_guard['stall_guard_preset'])
+            if resolved_compliance is not None:
+                own['path']['compliance'] = _spec_to_dict(resolved_compliance)
             if resolved_guard['max_tracking_divergence_m'] is not None:
                 own['path']['max_tracking_divergence_m'] = resolved_guard['max_tracking_divergence_m']
             # Arrival-correction bounds (arrival_correction tag): only what the stage or the batch sets.
@@ -202,12 +247,12 @@ def compile_request(harness, args, *, obstacle_report=None):
                 observation_id=args['observation_id'], timeout_s=timeout_s), harness.identity, harness.capabilities)
             jaw_action = resolve_action_speed(jaw_action, harness.config.features.default_motion_speed_scale,
                                               profile=profile)
-            _validate_stage(stage, profile)
+            _validate_stage(stage, profile, contract=resolved_contract)
             output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields))
             output.append(dict(id=common['id'], arm=arm, kind='gripper', depends_on=[internal],
                 action=jaw_action, **chk_field, **grip_guard_fields))
         else:
-            _validate_stage(stage, profile)
+            _validate_stage(stage, profile, contract=resolved_contract)
             output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields))
     action = dict(schema_version='0.1', **harness.identity, world_kind='observed', type='BatchAction',
         action_id=args.get('action_id') or _next(harness, 'action'), based_on_observation_id=args['observation_id'],
@@ -260,7 +305,17 @@ def compile_request(harness, args, *, obstacle_report=None):
         action['review_proxies']=validate_proxies(proxies)
     validate_batch_action(action, harness.capabilities, profile=profile)
     if not uses_arx_actions(harness.capabilities):
-        validate_backend_action(harness.robot, action, harness.capabilities)
+        try:
+            validate_backend_action(harness.robot, action, harness.capabilities)
+        except ValueError as exc:
+            if has_compliance and str(exc).startswith('unsupported_capability: compliance'):
+                stripped = deepcopy(action)
+                for st in stripped.get('stages') or ():
+                    if isinstance(st, dict) and isinstance(st.get('action'), dict) and isinstance(st['action'].get('path'), dict):
+                        st['action']['path'].pop('compliance', None)
+                validate_backend_action(harness.robot, stripped, harness.capabilities)
+            else:
+                raise
     return action
 
 
@@ -306,7 +361,7 @@ def _summarize_effective_tolerances(harness, action, raw=None):
         if resolved_tol.get('max_upward_dz_m') is not None:
             raw_up = float(resolved_tol['max_upward_dz_m'])
             eff_dz = raw_up if raw_up > 0.0 else 0.0
-        elif stall_preset == 'contact_stop' and profile.robot_model_id in ('arx-x5', 'libero-franka-panda'):
+        elif stall_preset == 'contact_stop' and 'max_upward_dz' in profile.supports and profile.clock == 'simulated_steps':
             eff_dz = max(pos_tol, 0.040)
         else:
             eff_dz = 0.0
@@ -320,16 +375,18 @@ def _summarize_effective_tolerances(harness, action, raw=None):
         if resolved_tol.get('max_downward_dz_m') is not None:
             raw_down = float(resolved_tol['max_downward_dz_m'])
             entry['max_downward_dz_m'] = round(raw_down if raw_down > 0.0 else 0.0, 5)
+        if isinstance(path.get('compliance'), dict):
+            entry['compliance'] = deepcopy(path['compliance'])
         if resolved_guard['max_tracking_divergence_m'] is not None:
             entry['max_tracking_divergence_m'] = round(float(resolved_guard['max_tracking_divergence_m']), 5)
         summary[user_id] = entry
     return summary
 
 
-def _sample_ee_pos_m(arm_sample, tcp='link6'):
+def _sample_ee_pos_m(arm_sample, tcp=None):
     if not isinstance(arm_sample, dict):
         return None
-    keys = (f'{tcp}_pose', 'link6_pose', 'measured_ee_pose', 'ee_pose') if tcp != 'link6' else ('link6_pose', 'measured_ee_pose', 'ee_pose')
+    keys = (*( (f'{tcp}_pose',) if tcp else () ), 'measured_ee_pose', 'ee_pose')
     for key in keys:
         pose = arm_sample.get(key)
         if isinstance(pose, dict) and isinstance(pose.get('position_m'), list) and len(pose['position_m']) == 3:
@@ -339,8 +396,9 @@ def _sample_ee_pos_m(arm_sample, tcp='link6'):
 
 def _summarize_candidate_trajectory(trajectory, action, raw, *, profile=None):
     """提取零图像 preflight / preview 所需的紧凑数值关节与末端轨迹摘要。"""
-    arms_order = profile.arms if profile is not None else ('left', 'right')
-    tcp = profile.tcp_link if profile is not None else 'link6'
+    eff_profile = profile if profile is not None else embodiment_or_default(None)
+    arms_order = eff_profile.arms
+    tcp = eff_profile.tcp_link
     samples = trajectory.get('samples') if isinstance(trajectory, dict) and isinstance(trajectory.get('samples'), list) else []
     stages = (action or {}).get('stages') or []
     active_arms = [
@@ -953,7 +1011,7 @@ def _reach_stage_fields(profile):
     return REACH_STAGE_FIELDS | extra
 
 
-def _reach(harness, args):
+def _reach(harness, args, correlation=None):
     """robot_action ``mode=reach``: inverse kinematics of every move stage pose; read-only.
 
     ``args``: ``REACH_REQUEST_FIELDS`` with 1..N move stages of ``_reach_stage_fields(profile)``. The stages are compiled exactly
@@ -995,7 +1053,27 @@ def _reach(harness, args):
     if not isinstance(raw, dict) or raw.get('status') != 'solved':
         reason = raw.get('reason') if isinstance(raw, dict) else None
         raise ValueError(reason if isinstance(reason, str) and reason else 'robot_action_reach_failed')
-    return dict(deepcopy(raw), observation_id=observation['observation_id'])
+    out = dict(deepcopy(raw), observation_id=observation['observation_id'])
+    store_event = getattr(getattr(harness, 'store', None), 'event', None)
+    if callable(store_event):
+        budget_fn = getattr(harness, 'action_budget', None)
+        budget = budget_fn() if callable(budget_fn) else {}
+        store_event(
+            'action.batch_preview',
+            dict(
+                mode='reach',
+                status='solved',
+                observation_id=observation['observation_id'],
+                physics_advanced=False,
+                executed_native_steps=0,
+                stage_count=out.get('stage_count'),
+                reachable_stage_count=out.get('reachable_stage_count'),
+                action_budget=budget if isinstance(budget, dict) else {},
+            ),
+            correlation or {},
+            world_kind='internal',
+        )
+    return out
 
 
 def _lookup(harness, identifier):
@@ -1247,7 +1325,7 @@ _PLANNING_ALLOWED_FIELDS = frozenset({
     'stages', 'source_plan_id', 'start_from_stage_id', 'stage_overrides',
     'checkpoint_after_gripper', 'allow_jaw_symmetry', 'allow_approach_tilt', 'timeout_s', 'camera_id', 'detail', 'settle',
     'obstacles', 'held_object', 'held_objects', 'contact_entity_id', 'initial_contact', 'placement_contact',
-    'plan_update', 'auto_execute_if_clean',
+    'plan_update', 'auto_execute_if_clean', 'compliance',
     *TOLERANCE_FIELDS, *STALL_GUARD_FIELDS, *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS,
     *OBSTACLE_CLEARANCE_FIELDS, *ARRIVAL_CORRECTION_FIELDS,
 })
@@ -1303,19 +1381,22 @@ def _check_preset_value(mapping, field, path_parts, *, profile, allow_legacy_ali
                 actual=val,
                 suggestion='stall_guard_preset is not supported on this robot; omit stall_guard_preset.',
             )
+        is_default_robot = profile.robot_model_id == embodiment_or_default(None).robot_model_id
         published = [name for name in SCHEMA_STALL_GUARD_PRESETS if name in profile.stall_guard_presets_m]
         accepted = (
             set(profile.stall_guard_presets_m)
-            if (allow_legacy_aliases and profile.robot_model_id == 'arx-x5')
+            if (allow_legacy_aliases and is_default_robot)
             else set(published)
         )
         if (
             isinstance(val, str)
             and val not in accepted
-            and profile.robot_model_id != 'arx-x5'
+            and not is_default_robot
             and val in profile.stall_guard_presets_m
         ):
-            robot_label = 'SO-101' if profile.robot_model_id == 'so101' else profile.robot_model_id
+            from .contract_builders import build_resolved_run_contract
+
+            robot_label = build_resolved_run_contract(profile=profile).scene.display_name
             err = ToolInputError(
                 f"unsupported_capability: stall_guard_preset {val} (presets on this {robot_label}: {', '.join(published)})",
                 field_path=field_path,
@@ -1334,10 +1415,11 @@ def _check_preset_value(mapping, field, path_parts, *, profile, allow_legacy_ali
                 actual=val,
                 suggestion='Named grip_guard_preset values require a measured empty-close reading on this robot; use min_aperture_m / max_aperture_m.',
             )
+        is_default_robot = profile.robot_model_id == embodiment_or_default(None).robot_model_id
         published = ['none', *(name for name in SCHEMA_GRIP_GUARD_PRESETS if name in profile.gripper.preset_margins_m)]
         accepted = (
             set(profile.gripper.preset_margins_m)
-            if (allow_legacy_aliases and profile.robot_model_id == 'arx-x5')
+            if (allow_legacy_aliases and is_default_robot)
             else set(published)
         )
         code = 'invalid_grip_guard_preset'
@@ -1602,7 +1684,8 @@ def _render_downgraded_overlay(harness, summary, camera_id=None):
     import json
     from .inspection import _trajectory_image
     _, raw_traj = harness.store.resolve_artifact(summary['trajectory_ref'], allowed_scopes=('actor',))
-    fallback_cam = embodiment_of(harness).overview_camera or 'cam_head'
+    prof = embodiment_of(harness)
+    fallback_cam = prof.overview_camera or (prof.cameras[0] if prof.cameras else 'cam_head')
     overlay_meta, images = _trajectory_image(
         harness, json.loads(raw_traj), camera_id or fallback_cam
     )
@@ -1613,16 +1696,17 @@ def _render_downgraded_overlay(harness, summary, camera_id=None):
 def _dispatch(harness, args, correlation=None):
     from jsonschema import validate
     profile = embodiment_of(harness)
-    # The run's contract: the same build(profile) the registry publishes (fields this embodiment cannot honour are
-    # absent, so they fail here instead of being accepted and rejected or ignored later).
-    validate(args, robot_action_contract(profile).tool['inputSchema'])
+    resolved_contract = getattr(harness, 'resolved_contract', None)
+    # The run's contract: the same build(profile, contract=...) the registry publishes (fields this embodiment cannot
+    # honour are absent, so they fail here instead of being accepted and rejected or ignored later).
+    validate(args, robot_action_contract(profile, contract=resolved_contract).tool['inputSchema'])
     correlation = correlation or {}
     args = dict(args)
     if args.get('mode') == 'reach':
         # Read-only IK query: refused with plan_update / auto_execute_if_clean before either could act.
         if callable(getattr(getattr(harness, 'robot', None), 'reach_batch', None)):
             validate_raw_action_presets(args, profile)
-        return ToolOutput(_reach(harness, args), kind="data").response()
+        return ToolOutput(_reach(harness, args, correlation), kind="data").response()
     validate_raw_action_presets(args, profile)
     if 'image_delivery' in args and args.get('mode', 'preview') != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
         raise ValueError('invalid_image_delivery')

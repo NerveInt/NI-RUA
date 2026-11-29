@@ -92,16 +92,22 @@ _DEFAULT_PROMPT_HEAD = ("Development acceptance: inspect robot_capabilities and 
 _DEFAULT_PROMPT_MOTION = (" a small safe distance of at most 10 mm in free space, preserving orientation and gripper. "
                           "Set timeout_s=60 for this one movement. Execute at most one movement. Inspect the actual "
                           "final feedback and RGB. Report request versus measurement, errors, and any uncertainty. ")
-# The tail per EmbodimentProfile.clock: a simulated RoboDojo world, or real hardware that keeps moving.
+def _simulated_prompt_tail(scene_display_name: str = "RoboDojo") -> str:
+    return (
+        f"This is an interface smoke test, not completion of the {scene_display_name} task. Do not inspect "
+        "simulator task files or evaluation state."
+    )
+
+
+# The tail per EmbodimentProfile.clock: a simulated world, or real hardware that keeps moving.
 _DEFAULT_PROMPT_TAILS = {
-    "simulated_steps": ("This is an interface smoke test, not completion of the RoboDojo task. Do not inspect "
-                        "simulator task files or evaluation state."),
+    "simulated_steps": _simulated_prompt_tail("RoboDojo"),
     "real_time": ("This is an interface smoke test on real hardware, not a task. The world keeps moving in real time: "
                   "re-observe before acting on an old image."),
 }
 
 
-def default_prompt(profile=None):
+def default_prompt(profile=None, *, scene_display_name: str | None = None):
     """First actor turn of an interactive run started without a prompt, for ``profile`` (``EmbodimentProfile``;
     None = ARX-X5): one movement of at most 10 mm of one arm's TCP (the only arm is named when there is one), and the
     clock-specific tail (``profile.clock``). The ARX-X5 rendering is ``DEFAULT_PROMPT``."""
@@ -110,7 +116,11 @@ def default_prompt(profile=None):
     arms = profile.arms
     motion = ("choose one arm and move its EE" if len(arms) > 1
               else f'move the TCP of the only arm "{arms[0]}"')
-    return _DEFAULT_PROMPT_HEAD + motion + _DEFAULT_PROMPT_MOTION + _DEFAULT_PROMPT_TAILS[profile.clock]
+    if profile.clock == "simulated_steps" and scene_display_name:
+        tail = _simulated_prompt_tail(scene_display_name)
+    else:
+        tail = _DEFAULT_PROMPT_TAILS[profile.clock]
+    return _DEFAULT_PROMPT_HEAD + motion + _DEFAULT_PROMPT_MOTION + tail
 
 
 #: ARX-X5 / RoboDojo rendering of ``default_prompt``. ``Workbench.start`` resolves this value (what
@@ -176,7 +186,8 @@ class Workbench:
                  enable_wait=_UNSET, tracking_guard=_UNSET, joint_replan=_UNSET, completion_guidance=_UNSET,
                  motion_review=_UNSET, default_task_notes=_UNSET, vision_compare=_UNSET,
                  robotic_view=_UNSET, stereo_guide=_UNSET,
-                 depth_skills=_UNSET, depth_auto_feedback=_UNSET, depth_event_payload=_UNSET, config=None, tool_specs=()):
+                 depth_skills=_UNSET, depth_auto_feedback=_UNSET, depth_event_payload=_UNSET, config=None, tool_specs=(),
+                 *, actor_workspace_root=None, shared_program_runtime=None):
         if observation_profile is not _UNSET and replay is not True:
             actor_policy(observation_profile)
         supplied = {key: value for key, value in locals().copy().items()
@@ -396,14 +407,30 @@ class Workbench:
         if not replay:
             memory_path = Path(self.config.features.grasp_memory_dir).expanduser().resolve()
             self.grasp_memory_store = Store(memory_path, self.identity)
+        self.actor_workspace_root = Path(actor_workspace_root).resolve() if actor_workspace_root is not None else None
+        self.shared_program_runtime = shared_program_runtime
         self.harness = Harness(self.store, self.robot, max_actions, actor_payload_profile=actor_payload_profile, enable_wait=enable_wait,
                                observation_profile=observation_profile, motion_review=self.motion_review,
                                grasp_memory_store=self.grasp_memory_store, vision_compare=vision_compare, config=self.config,
                                task_plan_required=True, tool_specs=configured_specs)
+        self.harness.shared_program_runtime = shared_program_runtime
         self.embodiment = self.harness.embodiment
         if resume: self.harness.accepting=True  # Fresh environment generation; old unknown receipts remain immutable.
         self.session = create_session(self.config, self.root, self.store, self.harness.handle_tool,
                                       price_card=price_card, task_planning=self.harness.task_planning)
+        if self.actor_workspace_root is not None and self.session is not None:
+            iso_session_root = (self.actor_workspace_root / "session").resolve()
+            iso_actor_dir = (iso_session_root / "actor").resolve()
+            iso_private_dir = (iso_session_root / "private").resolve()
+            iso_session_root.mkdir(parents=True, exist_ok=True)
+            iso_actor_dir.mkdir(parents=True, exist_ok=True)
+            iso_private_dir.mkdir(mode=0o700, exist_ok=True)
+            if hasattr(self.session, "root"):
+                self.session.root = iso_session_root
+            if hasattr(self.session, "actor_dir"):
+                self.session.actor_dir = iso_actor_dir
+            if hasattr(self.session, "private"):
+                self.session.private = iso_private_dir
         self._router = GatewayRouter(self)
         self._console_ext = OperatorConsoleExtension(self)
         self._calibration_ext = CalibrationExtension(self)
@@ -455,6 +482,127 @@ class Workbench:
         self.loop = None
         self.closed = False
 
+    @property
+    def resolved_contract(self):
+        """Immutable ``ResolvedRunContract`` negotiated for this Workbench run."""
+        harness = getattr(self, "harness", None)
+        existing = getattr(harness, "resolved_contract", None)
+        if existing is not None:
+            return existing
+        from ...runtime.actions.contract_builders import build_resolved_run_contract
+        return build_resolved_run_contract(
+            profile=self._embodiment(),
+            robot=getattr(self, "robot", None),
+            config=getattr(self, "config", None),
+            capabilities=getattr(harness, "capabilities", None),
+        )
+
+    def collect_infra_diagnostics(self) -> list[str]:
+        """Collect infrastructure/internal tool errors from live Harness/MCP servers and ``events.sqlite``."""
+        import os as _os
+        import sqlite3 as _sqlite3
+        from collections.abc import Mapping as _Mapping
+
+        def _has_infra_cat(val, depth=0):
+            if depth > 8:
+                return False
+            if isinstance(val, _Mapping):
+                if val.get("error_category") in ("infrastructure_error", "unknown_execution"):
+                    return True
+                return any(_has_infra_cat(v, depth + 1) for v in val.values())
+            if isinstance(val, (list, tuple)):
+                return any(_has_infra_cat(x, depth + 1) for x in val)
+            if isinstance(val, str) and ("infrastructure_error" in val or "unknown_execution" in val):
+                try:
+                    parsed = json.loads(val)
+                except ValueError:
+                    return False
+                if not isinstance(parsed, str):
+                    return _has_infra_cat(parsed, depth + 1)
+            return False
+
+        errs: list[str] = [
+            str(e)[:300]
+            for e in (getattr(getattr(self, "harness", None), "internal_runtime_errors", None) or ())
+        ]
+        session = getattr(self, "session", None)
+        for srv in (
+            getattr(session, "server", None),
+            getattr(getattr(session, "bridge", None), "server", None),
+        ):
+            srv_errs = getattr(srv, "errors", None)
+            if srv_errs:
+                for item in list(srv_errs):
+                    if isinstance(item, tuple) and len(item) >= 2:
+                        errs.append(f"{item[0]}:{item[1]}"[:300])
+                    else:
+                        errs.append(repr(item)[:300])
+
+        db_file = self.root / "events.sqlite"
+        blobs_dir = self.root / "blobs"
+        if db_file.is_file():
+            try:
+                conn = _sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    ev_rows = conn.execute(
+                        "SELECT body FROM events "
+                        "WHERE body LIKE '%\"agent.tool_internal_error\"%' "
+                        "   OR body LIKE '%\"tool.internal_runtime_error\"%' "
+                        "LIMIT 5"
+                    ).fetchall()
+                    for (raw_body,) in ev_rows:
+                        try:
+                            ev = json.loads(raw_body)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, _Mapping) and ev.get("type") in (
+                            "agent.tool_internal_error",
+                            "tool.internal_runtime_error",
+                        ):
+                            errs.append(str(raw_body)[:300])
+                            return errs
+
+                    rec_rows = conn.execute(
+                        "SELECT kind, body FROM records WHERE kind IN ('tool_result', 'internal_tool_error')"
+                    ).fetchall()
+                    for rec_kind, rec_body in rec_rows:
+                        if not isinstance(rec_body, str):
+                            continue
+                        if rec_kind == "internal_tool_error":
+                            errs.append(rec_body[:300])
+                            return errs
+                        try:
+                            rec = json.loads(rec_body)
+                        except ValueError:
+                            continue
+                        if not isinstance(rec, _Mapping):
+                            continue
+                        if _has_infra_cat(rec):
+                            errs.append(rec_body[:300])
+                            return errs
+                        raw_ref = rec.get("raw_ref")
+                        if not isinstance(raw_ref, str) or not raw_ref.startswith("artifact:"):
+                            continue
+                        sha = raw_ref.removeprefix("artifact:").split("-", 1)[0]
+                        blob_path = blobs_dir / sha
+                        if not blob_path.is_file():
+                            continue
+                        blob_bytes = blob_path.read_bytes()
+                        if b"infrastructure_error" not in blob_bytes and b"unknown_execution" not in blob_bytes:
+                            continue
+                        try:
+                            blob_doc = json.loads(blob_bytes.decode("utf-8", errors="replace"))
+                        except ValueError:
+                            continue
+                        if _has_infra_cat(blob_doc):
+                            errs.append(rec_body[:300])
+                            return errs
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+        return errs
+
     def _embodiment(self):
         """This run's ``EmbodimentProfile``: ``harness.embodiment`` (resolved once by ``Harness.__init__``).
         Process-free harness doubles without it get the profile of the Harness this Workbench built, else ARX-X5."""
@@ -481,7 +629,14 @@ class Workbench:
             # The archived task, or the resume invocation's --prompt that replaced it in __init__.
             prompt = self.config.run.prompt
         elif prompt is None or prompt == DEFAULT_PROMPT:
-            prompt = None if external else default_prompt(self._embodiment())
+            prompt = (
+                None
+                if external
+                else default_prompt(
+                    self._embodiment(),
+                    scene_display_name=self.resolved_contract.scene.display_name,
+                )
+            )
         if self.resume and hasattr(self, 'config'):
             benchmark = self.config.run.benchmark
             task_notes, task_notes_source = self.config.run.task_notes, self.config.run.task_notes_source
@@ -529,7 +684,7 @@ class Workbench:
         embodiment = self._embodiment()
         from ...cortex.context.actor_instructions import task_notes as current_task_notes
         if not self.resume:
-            notes = current_task_notes(notes, profile=embodiment)
+            notes = current_task_notes(notes, profile=embodiment, contract=self.resolved_contract)
         task_notes, task_notes_source = notes["text"], notes["source"]
         # None for an embodiment without a cross-arm handoff: no section, prompt-record or manifest policy.
         handoff = embodiment_handoff_policy(embodiment, self.config.features.airborne_handoff,
@@ -565,12 +720,7 @@ class Workbench:
                 instruction = self.harness.latest.get("task_instruction")
                 if not instruction: raise ValueError("native_task_instruction_missing")
                 instruction, rules_text = apply_task_instruction_override(instruction, rules, instruction_override)
-                env_name = (
-                    "LIBERO"
-                    if getattr(getattr(self, "config", None), "backend", None) is not None
-                    and self.config.backend.environment == "libero"
-                    else "RoboDojo"
-                )
+                env_name = self.resolved_contract.scene.display_name
                 prompt = (f"Complete the following native {env_name} task: {instruction}\n"
                           "Use permitted RGB, measured state and tools; inspect actual feedback. "
                           "The environment ends execution automatically on its terminal condition. "
@@ -641,7 +791,27 @@ class Workbench:
             # the instructions below otherwise. CodexSession._prepare refreshes the same copy.
             from ...cortex.session.actor_source import snapshot_actor_source
             (self.root / "private").mkdir(mode=0o700, exist_ok=True)
-            snapshot_actor_source(self.root / "private" / "actor-source")
+            if getattr(self, "actor_workspace_root", None) is not None and getattr(self.session, "actor_dir", None) is not None:
+                actor_source_root = (Path(self.session.actor_dir) / "actor-source").resolve()
+                if actor_source_root.exists():
+                    for p in [actor_source_root, *actor_source_root.rglob("*")]:
+                        try:
+                            p.chmod(0o755 if p.is_dir() else 0o644)
+                        except OSError:
+                            pass
+                snapshot_actor_source(actor_source_root)
+                for p in sorted(actor_source_root.rglob("*"), reverse=True):
+                    try:
+                        p.chmod(0o555 if p.is_dir() else 0o444)
+                    except OSError:
+                        pass
+                try:
+                    actor_source_root.chmod(0o555)
+                except OSError:
+                    pass
+            else:
+                actor_source_root = self.root / "private" / "actor-source"
+                snapshot_actor_source(actor_source_root)
             from ...cortex.context.actor_instructions import instructions as actor_instructions
             observation_contract = (DEPTH_INSTRUCTIONS if allows_depth(self.observation_profile) else
                 CALIBRATED_OBSERVATION_INSTRUCTIONS if has_calibration(self.observation_profile)
@@ -653,12 +823,13 @@ class Workbench:
                 bool(getattr(oc_cfg, "allow_external_read", True)) if backend_kind == "opencode" and oc_cfg is not None else True
             )
             instructions = actor_instructions(observation_contract, handoff["text"] if handoff else None,
-                source_root=None if self.config.features.sandbox_enabled else self.root / "private" / "actor-source",
+                source_root=None if self.config.features.sandbox_enabled else actor_source_root,
                 operation_memory="operation_memory" not in self.config.features.disabled_tools,
                 embodiment_motion=(self.robot.actor_motion_instructions()
                                    if callable(getattr(self.robot, "actor_motion_instructions", None)) else None),
                 profile=embodiment, external_agent=backend_kind == EXTERNAL_BACKEND,
-                allow_shell=allow_shell, allow_external_read=allow_external_read)
+                allow_shell=allow_shell, allow_external_read=allow_external_read,
+                contract=self.resolved_contract)
             if self.visual_review_model and not {"vision_review", "operation_verify"}.intersection(self.config.features.disabled_tools):
                 from ...cortex.context.operation_verification import INSTRUCTIONS as verification_instructions
                 instructions += "\n" + verification_instructions.replace("operation_verify", "vision_review(evidence_mode='operation')")

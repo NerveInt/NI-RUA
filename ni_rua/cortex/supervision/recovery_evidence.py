@@ -59,14 +59,25 @@ def _batch_budget_rejected(payload, remaining):
     return False
 
 
+DEFAULT_EVIDENCE_MODES = frozenset({"preview", "preflight", "reach", "execute_if_clean", "direct"})
+
+
 def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
-                            native_action_count, native_steps_remaining=None):
+                            native_action_count, native_steps_remaining=None,
+                            physical_action_count=None, progress_metric="native_steps",
+                            evidence_modes=None):
     """Return bounded credit and a candidate ledger, scoped to this completed turn.
 
     Missing or stale preview results never cancel normal investigation credit.
     SQL selects the public preview event type before decoding: evaluator events
     are not scanned into Python. Delivery metadata verifies actual RGB delivery.
     """
+    allowed_modes = frozenset(evidence_modes) if evidence_modes is not None else DEFAULT_EVIDENCE_MODES
+    use_physical = (
+        progress_metric == "physical_action_count"
+        or (native_action_count is None and type(physical_action_count) is int)
+    )
+    eff_count = physical_action_count if (use_physical and physical_action_count is not None) else native_action_count
     context = dict(thread_id=thread_id, turn_id=turn_id, episode_id=episode_id)
     observations = {value["observation_id"]: value for value in store.records("observation")
                     if value.get("episode_id") == episode_id and value.get("observation_id")}
@@ -90,7 +101,8 @@ def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
     result = dict(version=VERSION, status="available", activity=sorted(activity), candidates=[],
                   budget_rejected_count=0, delivered_rgb_count=0,
                   native_action_count=native_action_count,
-                  native_steps_remaining=native_steps_remaining)
+                  native_steps_remaining=native_steps_remaining,
+                  **({"physical_action_count": physical_action_count} if physical_action_count is not None else {}))
     candidate_results = set()
     budget_rejected_ids = set()
     try:
@@ -110,9 +122,11 @@ def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
         if event.get("type") == "action.batch_preview":
             params = calls.get(call_key, {})
             arguments = params.get("arguments") or {}
-            budget = payload.get("action_budget", {})
+            budget = payload.get("action_budget") if isinstance(payload.get("action_budget"), dict) else {}
             observation = observations.get(payload.get("observation_id"), {})
             status = payload.get("status")
+            if status == "solved":
+                status = "planned"
             failed = status == "failed"
             binding = payload.get("state_binding")
             state_bound = (isinstance(binding, dict)
@@ -121,15 +135,25 @@ def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
                 and binding.get("robot_state_ref") == observation.get("robot_state_ref")
                 and binding.get("sim_step") == observation.get("sim_step")
                 and binding.get("step_domain") == observation.get("step_domain"))
+            req_mode = arguments.get("mode", "preview") if isinstance(arguments, dict) else None
+            if use_physical or budget.get("clock") == "real_time" or ("native_steps_used" not in budget and type(eff_count) is int):
+                budget_count_ok = (
+                    type(eff_count) is int and eff_count >= 0
+                    and (budget.get("actions_used") in (None, eff_count))
+                )
+            else:
+                budget_count_ok = (
+                    type(native_action_count) is int and native_action_count >= 0
+                    and type(budget.get("native_steps_used")) is int
+                    and budget["native_steps_used"] == native_action_count
+                )
             if (params.get("tool") != "robot_action" or not isinstance(arguments, dict)
-                    or arguments.get("mode", "preview") not in ("preview", "direct")
+                    or req_mode not in allowed_modes
                     or arguments.get("observation_id") != payload.get("observation_id")
                     or status not in ("planned", "failed") or payload.get("physics_advanced") is not False
                     or type(payload.get("executed_native_steps")) is not int or payload["executed_native_steps"] != 0
-                    or not observation or type(native_action_count) is not int or native_action_count < 0
-                    or type(budget.get("native_steps_used")) is not int
-                    or budget["native_steps_used"] != native_action_count
-                    or not (payload.get("status") == "planned" or (failed
+                    or not observation or not budget_count_ok
+                    or not (status == "planned" or (failed
                         and payload.get("zero_step_check_passed") is True and state_bound))):
                 continue
             fingerprints = recovery_fingerprints("robot_action", arguments,
@@ -144,9 +168,9 @@ def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
             candidate_id = _digest(sorted(fingerprints))
             state_reference = observation.get("robot_state_ref")
             evidence = dict(candidate_id=candidate_id,
-                label=str(payload.get("plan_id", "batch"))[:80], observation_id=payload.get("observation_id"),
+                label=str(payload.get("plan_id", req_mode or "batch"))[:80], observation_id=payload.get("observation_id"),
                 measured_state_sha256=_digest(state_reference) if isinstance(state_reference, str) else None,
-                native_action_count=native_action_count,
+                native_action_count=native_action_count if native_action_count is not None else eff_count,
                 native_steps_remaining=native_steps_remaining if budget_known else None,
                 nominal_native_steps=cost if known_cost else None,
                 status=status,
@@ -155,7 +179,12 @@ def completed_turn_evidence(store, *, thread_id, turn_id, episode_id,
                 reason=payload.get("reason"), exceeds_episode_budget=rejected,
                 cost_scope="complete_submitted_batch_excluding_optional_settle",
                 trajectory_available=isinstance(payload.get("trajectory_ref"), str)
-                    and payload["trajectory_ref"].startswith("artifact:"))
+                    and payload["trajectory_ref"].startswith("artifact:"),
+                **({"mode": req_mode} if req_mode not in ("preview", "direct") else {}),
+                **({"reachable_stage_count": payload["reachable_stage_count"]}
+                   if type(payload.get("reachable_stage_count")) is int else {}),
+                **({"downgrade_reasons": list(payload["downgrade_reasons"])}
+                   if isinstance(payload.get("downgrade_reasons"), (list, tuple)) and payload["downgrade_reasons"] else {}))
             result_id = _digest({key: value for key, value in evidence.items()
                                  if key not in ("label", "observation_id")})
             if (candidate_id, result_id) in candidate_results:

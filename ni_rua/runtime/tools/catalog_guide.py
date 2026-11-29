@@ -25,8 +25,12 @@ of another robot, a new field or a plugin tool is always described in full. No f
 validation is the same in every profile.
 """
 from copy import deepcopy
+import functools
+import json
+from pathlib import Path
 import re
 
+from ...core.action_validation import embodiment_or_default
 from ...core.contracts import canonical
 
 #: Values of ``features.tool_catalog_profile``; ``full_v1`` and ``guide_only_v1`` publish the prose guide.
@@ -50,8 +54,33 @@ LAYERS = {
 }
 REFERENCE_NAME = 'tool_reference.md'
 #: Robot model (``EmbodimentProfile.robot_model_id``) whose archived episodes the cold selection below was made from.
-EVIDENCE_ROBOT = 'arx-x5'
-EVIDENCE_ROBOTS = frozenset({EVIDENCE_ROBOT, 'libero-franka-panda'})
+EVIDENCE_ROBOT = embodiment_or_default(None).robot_model_id
+
+
+@functools.lru_cache(maxsize=32)
+def _robot_id_supports_grasp_angles_evidence(robot_id: str) -> bool:
+    pkg = str(robot_id).strip().replace('-', '_')
+    if not pkg:
+        return False
+    phys_path = Path(__file__).resolve().parents[2] / 'robot' / 'model' / 'robot_information_data' / pkg / 'physical.json'
+    if not phys_path.is_file():
+        return False
+    try:
+        doc = json.loads(phys_path.read_text(encoding='utf-8'))
+    except Exception:
+        return False
+    ident = doc.get('identity')
+    return isinstance(ident, dict) and int(ident.get('prismatic_finger_joints_per_arm') or 0) >= 2
+
+
+def _has_evidence(robot) -> bool:
+    if robot is None:
+        return False
+    if hasattr(robot, 'pose_inputs'):
+        return 'grasp_angles' in getattr(robot, 'pose_inputs', ())
+    if isinstance(robot, str):
+        return _robot_id_supports_grasp_angles_evidence(robot)
+    return False
 
 # Starts like the prose guide ("Input field guide"): text that is placed before a tool's guide finds either form.
 _INTRO = 'Input field guide (use only fields applicable to the selected mode/kind).'
@@ -76,10 +105,17 @@ _COLD_MARK = 'Rarely needed '
 COLD_HEADER = (_COLD_MARK + 'fields, listed with type and bounds only. Their meaning, units, defaults and rules are '
                'in {name} in your working directory: read the line of a field (for example grep -n "^{example}:" '
                '{name}) before first using it.')
+COLD_NO_SHELL_HEADER = (_COLD_MARK + 'fields, listed with type and bounds only. Their meaning, units, defaults and rules are '
+                        'in {name} in your working directory: read the line of a field with your native read or grep '
+                        'file tool (for example pattern "^{example}:" in {name}) before first using it.')
 COLD_GIST_HEADER = (_COLD_MARK + 'fields: type, bounds and the description, cut where it ends in "...". The complete '
                     'line of a field, its rules and its nested fields are in {name} in your working directory; read '
                     'them (for example grep -n "^{example}" {name}) before first using a field whose line is cut or '
                     'that has nested fields.')
+COLD_NO_SHELL_GIST_HEADER = (_COLD_MARK + 'fields: type, bounds and the description, cut where it ends in "...". The complete '
+                             'line of a field, its rules and its nested fields are in {name} in your working directory; read '
+                             'them with your native read or grep file tool (pattern "^{example}" in {name}) before first using '
+                             'a field whose line is cut or that has nested fields.')
 COLD_LINE_HEADER = (_COLD_MARK + 'fields: type, bounds and the description, cut where it ends in "...". The file {name} '
                     'in your working directory has one complete line per field, starting with the field path and a '
                     'colon, with its rules, and lines for its nested fields; read them before first using a field '
@@ -150,12 +186,12 @@ def _listed(path, names):
 
 def cold_fields(tool, robot=EVIDENCE_ROBOT):
     """The cold predicate of ``tool`` for ``robot``, or None (no evidence for that robot or tool: nothing is cold)."""
-    return COLD.get(tool) if robot in EVIDENCE_ROBOTS else None
+    return COLD.get(tool) if _has_evidence(robot) else None
 
 
 def cold_forms(tool, robot=EVIDENCE_ROBOT):
     """``{union path: labels of its rarely used forms}`` of ``tool`` for ``robot`` (empty without evidence)."""
-    return COLD_FORMS.get(tool, {}) if robot in EVIDENCE_ROBOTS else {}
+    return COLD_FORMS.get(tool, {}) if _has_evidence(robot) else {}
 
 
 def gist(text, limit=GIST_LIMIT):
@@ -171,7 +207,7 @@ def cold_tools(robot=EVIDENCE_ROBOT, profile='layered_v1'):
     """Names of the tools ``profile`` publishes for on-demand discovery for ``robot``: ``COLD_TOOLS`` for a layered
     profile that defers (``LAYERS[...]['defer']``) and the robot with evidence, else none."""
     defers = LAYERS.get(profile, {}).get('defer', False)
-    return COLD_TOOLS if defers and robot in EVIDENCE_ROBOTS else frozenset()
+    return COLD_TOOLS if defers and _has_evidence(robot) else frozenset()
 
 
 # ---- signatures ------------------------------------------------------------------------------------------------------
@@ -792,7 +828,7 @@ def _grep_example(path):
     return path.replace('[', '\\[').replace(']', '\\]')
 
 
-def with_guide(item, profile, robot=EVIDENCE_ROBOT):
+def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True):
     """Append the guide of ``item['inputSchema']`` to ``item['description']`` (``compact_v1`` or a ``LAYERS`` profile).
 
     ``robot``: the run's robot model; a layered profile lists cold fields only for ``EVIDENCE_ROBOT``. Raises
@@ -808,13 +844,17 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT):
         text += '\n' + COLD_FORMS_HEADER.format(name=REFERENCE_NAME, path=union, forms='; '.join(
             selector for path, selector in cold_form_items if path == union))
     if cold_entries and layer['gist']:
-        header = COLD_GIST_HEADER if layer['command'] else COLD_LINE_HEADER
+        if layer['command']:
+            header = COLD_GIST_HEADER if allow_shell else COLD_NO_SHELL_GIST_HEADER
+        else:
+            header = COLD_LINE_HEADER
         text += '\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0]))
         for path, head, body in cold_entries:
             start = gist(body)[0] if body else ''
             text += '\n' + path + ':' + (' ' + head if head else '') + (' -- ' + start if start else '')
     elif cold_entries:
-        text += ('\n' + COLD_HEADER.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0])) + '\n'
+        header = COLD_HEADER if allow_shell else COLD_NO_SHELL_HEADER
+        text += ('\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0])) + '\n'
                  + '; '.join(path + (': ' + head if head else '') for path, head, _ in cold_entries))
     item['description'] += text
     return item
