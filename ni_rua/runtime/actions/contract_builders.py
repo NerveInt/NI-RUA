@@ -677,6 +677,7 @@ def _derive_backend_execution_spec(
 
     if "grasp_angles" in embodiment.pose_input_forms:
         stage_fields.update({"grasp_position_m", "angles_deg", "allow_jaw_symmetry", "allow_approach_tilt"})
+        batch_fields.update({"allow_jaw_symmetry", "allow_approach_tilt"})
     if "jaw_grasp_centre" in embodiment.pose_input_forms:
         stage_fields.update({
             "grasp_centre_m",
@@ -726,13 +727,17 @@ def _derive_backend_execution_spec(
     if "clearance" in supports:
         stage_fields.update({"clearance_preset", "clearance_height_m"})
         batch_fields.update({"clearance_preset", "clearance_height_m", "target_exemption_preset", "target_exemption_radius_m"})
+    if "execute_if_clean" in cap_modes:
+        batch_fields.add("auto_execute_if_clean")
     if "settle" in supports:
         stage_fields.add("settle_steps")
+        batch_fields.add("settle")
     if "review_proxies" in supports:
         batch_fields.update({
             "obstacles",
             "obstacle_object_ids",
             "obstacle_policy",
+            "ignore_obstacle_ids",
             "held_object",
             "held_objects",
             "contact_entity_id",
@@ -749,6 +754,8 @@ def _derive_backend_execution_spec(
         batch_fields.update({"obstacles", "obstacle_policy", "held_object"})
         if "obstacle_object_ids" in supports:
             batch_fields.add("obstacle_object_ids")
+    elif "obstacle_object_ids" in supports:
+        batch_fields.update({"obstacle_object_ids", "obstacle_policy", "ignore_obstacle_ids"})
     if "arrival_correction" in supports:
         receipt_fields.update({
             "endpoint_residual_m",

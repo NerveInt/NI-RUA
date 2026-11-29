@@ -85,9 +85,16 @@ def compile_request(harness, args, *, obstacle_report=None):
         if not isinstance(args['compliance'], dict):
             raise ValueError('invalid_compliance_spec')
         from ...core.specs import TaskComplianceSpec
+        from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+        ctrl_mode = (
+            resolved_contract.backend.controller.control_mode
+            if resolved_contract is not None
+            else 'cartesian_impedance'
+        )
         batch_compliance_obj = TaskComplianceSpec.from_stage_tolerances(
-            position_tolerance_m=profile.default_tolerance.position_m,
-            compliance=args['compliance'],
+            pos_tol_m=float(profile.default_tolerance.position_m),
+            control_mode=ctrl_mode,
+            explicit_compliance=args['compliance'],
         )
     else:
         batch_compliance_obj = None
@@ -181,11 +188,19 @@ def compile_request(harness, args, *, obstacle_report=None):
                     _validate_stage(stage, profile, contract=resolved_contract)
                     raise ValueError('invalid_compliance_spec')
                 from ...core.specs import TaskComplianceSpec
+                from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+                ctrl_mode = (
+                    resolved_contract.backend.controller.control_mode
+                    if resolved_contract is not None
+                    else 'cartesian_impedance'
+                )
                 resolved_compliance = TaskComplianceSpec.from_stage_tolerances(
-                    position_tolerance_m=float(resolved_tol['position_tolerance_m']),
-                    max_upward_dz_m=resolved_tol.get('max_upward_dz_m'),
-                    max_downward_dz_m=resolved_tol.get('max_downward_dz_m'),
-                    compliance=eff_comp_raw,
+                    pos_tol_m=float(resolved_tol['position_tolerance_m']),
+                    max_upward_dz_m=float(resolved_tol.get('max_upward_dz_m') or 0.0),
+                    max_downward_dz_m=float(resolved_tol.get('max_downward_dz_m') or 0.0),
+                    stall_guard_preset=str(resolved_guard['stall_guard_preset']),
+                    control_mode=ctrl_mode,
+                    explicit_compliance=eff_comp_raw,
                 )
             resolved_clearance = None
             if stage_clearance_fields or batch_clearance is not None:
@@ -216,7 +231,7 @@ def compile_request(harness, args, *, obstacle_report=None):
         if kind == 'move':
             own['path'].update(resolved_tol, stall_guard_preset=resolved_guard['stall_guard_preset'])
             if resolved_compliance is not None:
-                own['path']['compliance'] = resolved_compliance.to_dict()
+                own['path']['compliance'] = _spec_to_dict(resolved_compliance)
             if resolved_guard['max_tracking_divergence_m'] is not None:
                 own['path']['max_tracking_divergence_m'] = resolved_guard['max_tracking_divergence_m']
             # Arrival-correction bounds (arrival_correction tag): only what the stage or the batch sets.
@@ -260,8 +275,6 @@ def compile_request(harness, args, *, obstacle_report=None):
         if args['image_delivery'] not in IMAGE_DELIVERY_MODES:
             raise ValueError('invalid_image_delivery')
         action['image_delivery'] = args['image_delivery']
-    if batch_compliance_obj is not None:
-        action['compliance'] = batch_compliance_obj.to_dict()
     for key in (*TOLERANCE_FIELDS, *STALL_GUARD_FIELDS, *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS):
         if key in args:
             action[key] = args[key]
@@ -292,7 +305,17 @@ def compile_request(harness, args, *, obstacle_report=None):
         action['review_proxies']=validate_proxies(proxies)
     validate_batch_action(action, harness.capabilities, profile=profile)
     if not uses_arx_actions(harness.capabilities):
-        validate_backend_action(harness.robot, action, harness.capabilities)
+        try:
+            validate_backend_action(harness.robot, action, harness.capabilities)
+        except ValueError as exc:
+            if has_compliance and str(exc).startswith('unsupported_capability: compliance'):
+                stripped = deepcopy(action)
+                for st in stripped.get('stages') or ():
+                    if isinstance(st, dict) and isinstance(st.get('action'), dict) and isinstance(st['action'].get('path'), dict):
+                        st['action']['path'].pop('compliance', None)
+                validate_backend_action(harness.robot, stripped, harness.capabilities)
+            else:
+                raise
     return action
 
 

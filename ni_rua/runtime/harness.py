@@ -579,6 +579,20 @@ class Harness:
             capabilities=self.capabilities,
             task_plan_required=self.task_planning.required,
         )
+        ua_cap = self.capabilities.get("unified_action")
+        has_driver_contract = (
+            inspect.getattr_static(self.robot, "resolved_run_contract", None) is not None
+            or inspect.getattr_static(self.robot, "backend_execution_spec", None) is not None
+        )
+        from ..core.action_validation import embodiment_or_default
+        if isinstance(ua_cap, dict) and ua_cap.get("available") is not False and (
+            has_driver_contract or self.embodiment.robot_model_id != embodiment_or_default(None).robot_model_id
+        ):
+            from .actions.robot_action_schema import build as build_action_schema
+            ua_cap["modes"] = list(
+                build_action_schema(self.embodiment, contract=self.resolved_contract)
+                .tool["inputSchema"]["properties"]["mode"]["enum"]
+            )
         from ..cortex.context.task_notes import handoff_policy
         if self.embodiment.handoff:
             # A cross-arm handoff policy describes nothing on an embodiment without one.
