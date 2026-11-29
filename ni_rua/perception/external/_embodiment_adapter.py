@@ -43,10 +43,12 @@ def extract_spatial_proxy(runtime: Any) -> Any | None:
 
 
 def extract_run_contract(runtime: Any) -> Any | None:
-    """Return ``runtime.run_contract`` if attached, else None."""
+    """Return ``runtime.resolved_contract`` (or ``runtime.run_contract``) if attached, else None."""
     if hasattr(runtime, "to_sandbox_contract_dict") and hasattr(runtime, "embodiment"):
         return runtime
-    return getattr(runtime, "run_contract", None) if runtime is not None else None
+    if runtime is None:
+        return None
+    return getattr(runtime, "resolved_contract", None) or getattr(runtime, "run_contract", None)
 
 
 def extract_embodiment_spec(runtime_or_spec: Any) -> EmbodimentSpec | None:

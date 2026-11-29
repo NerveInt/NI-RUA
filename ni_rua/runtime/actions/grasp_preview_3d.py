@@ -768,10 +768,12 @@ def _distal_fingertip_support_clearance(
         for pt in (tip_plus, tip_minus):
             surf = support_graph.local_support_under((float(pt[0]), float(pt[1]), float(pt[2]) + 0.04))
             if surf is not None:
-                clearances.append(float(surf.signed_distance_m(pt)))
-                nz = float(surf.normal_world[2])
-                if abs(nz) > 1e-6:
-                    eff_zs.append(float(-(surf.normal_world[0] * pt[0] + surf.normal_world[1] * pt[1] + surf.plane_offset_d) / nz))
+                n_w = np.asarray(surf.normal_world, dtype=np.float64)
+                o_w = np.asarray(surf.origin_m, dtype=np.float64)
+                clearances.append(float((pt - o_w) @ n_w))
+                z_at = surf.plane_z_at_xy(float(pt[0]), float(pt[1]))
+                if z_at is not None:
+                    eff_zs.append(float(z_at))
         if clearances:
             return min(clearances), min_tip_z, (max(eff_zs) if eff_zs else fallback_support_z)
 
@@ -898,28 +900,30 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
         )
         if eff_support_graph is None and isinstance(table.get("support_surfaces"), list) and table["support_surfaces"]:
             try:
-                from ...core.specs.scene_spec import SupportSurface, SupportSurfaceGraph
+                from ...core.specs.scene_spec import SupportSurface3D, SupportSurfaceGraph
 
                 surfs = []
                 for idx_s, sd in enumerate(table["support_surfaces"]):
-                    if isinstance(sd, dict) and "normal_world" in sd and "plane_offset_d" in sd:
-                        poly = tuple((float(p[0]), float(p[1])) for p in (sd.get("polygon_xy_world") or ()))
-                        if len(poly) >= 3:
-                            surfs.append(
-                                SupportSurface(
-                                    surface_id=str(sd.get("surface_id") or f"s{idx_s}"),
-                                    frame_id=str(sd.get("frame_id") or profile.frame_id),
-                                    normal_world=tuple(float(v) for v in sd["normal_world"]),  # type: ignore[arg-type]
-                                    plane_offset_d=float(sd["plane_offset_d"]),
-                                    polygon_xy_world=poly,
-                                )
+                    if isinstance(sd, dict) and "normal_world" in sd and "origin_m" in sd:
+                        poly_raw = sd.get("polygon_uv_m")
+                        poly = (
+                            tuple((float(p[0]), float(p[1])) for p in poly_raw)
+                            if isinstance(poly_raw, (list, tuple)) and len(poly_raw) >= 3
+                            else None
+                        )
+                        surfs.append(
+                            SupportSurface3D(
+                                surface_id=str(sd.get("surface_id") or f"s{idx_s}"),
+                                kind=str(sd.get("kind") or "horizontal"),  # type: ignore[arg-type]
+                                origin_m=tuple(float(v) for v in sd["origin_m"]),  # type: ignore[arg-type]
+                                normal_world=tuple(float(v) for v in sd["normal_world"]),  # type: ignore[arg-type]
+                                axis_u_world=tuple(float(v) for v in sd.get("axis_u_world", (1.0, 0.0, 0.0))),  # type: ignore[arg-type]
+                                axis_v_world=tuple(float(v) for v in sd.get("axis_v_world", (0.0, 1.0, 0.0))),  # type: ignore[arg-type]
+                                polygon_uv_m=poly,
                             )
+                        )
                 if surfs:
-                    eff_support_graph = SupportSurfaceGraph(
-                        frame_id=profile.frame_id,
-                        surfaces=tuple(surfs),
-                        primary_surface_id=surfs[0].surface_id,
-                    )
+                    eff_support_graph = SupportSurfaceGraph(surfaces=tuple(surfs))
             except Exception:
                 eff_support_graph = None
 

@@ -401,8 +401,14 @@ def solve_multi_surface_scale_and_graph(
     """
     cam = np.asarray(cam_pos, dtype=np.float64).reshape(3)
     conf_f = np.asarray(conf, dtype=np.float64)
-    conf_thr = float(np.percentile(conf_f, 10))
-    valid = (conf_f > conf_thr) & np.isfinite(X1).all(axis=-1)
+    finite_c = conf_f[np.isfinite(conf_f)]
+    if finite_c.size == 0 or float(finite_c.max()) <= 0.0:
+        return {"ok": False, "reason": "no_support_plane_inliers", "surfaces": []}
+    conf_thr = float(np.percentile(finite_c, 10))
+    if float(finite_c.max()) <= conf_thr + 1e-9:
+        valid = (conf_f >= conf_thr) & (conf_f > 0.0) & np.isfinite(X1).all(axis=-1)
+    else:
+        valid = (conf_f > conf_thr) & np.isfinite(X1).all(axis=-1)
 
     priors = [
         p for idx, raw in enumerate(prior_support_surfaces or ())
@@ -427,7 +433,7 @@ def solve_multi_surface_scale_and_graph(
         if abs(dz_sup) > 1e-6:
             valid = valid & ((X1[..., 2] * dz_sup) > 0.0)
 
-    max_tilt = 60.0 if (len(priors) > 1 or any(p["normal_world"][2] < math.cos(math.radians(25.0)) for p in priors)) else 25.0
+    max_tilt = 60.0
     eff_min_inl = min(int(min_plane_pixels), max(12, int(0.01 * valid.size))) if valid.size < 4096 else int(min_plane_pixels)
     unit_planes = extract_sequential_planes_ransac(
         X1,

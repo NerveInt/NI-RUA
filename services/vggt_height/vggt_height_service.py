@@ -258,7 +258,9 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
     dz_support = float(support_z - cam_z)
     if not math.isfinite(dz_support) or abs(dz_support) <= 1e-6:
         raise ValueError("invalid_support_scale")
-    valid = (conf > np.percentile(conf, 10)) & ((X1[..., 2] * dz_support) > 0)
+    p10 = float(np.percentile(conf, 10))
+    conf_ok = ((conf >= p10) & (conf > 0)) if float(np.max(conf)) <= p10 + 1e-6 else (conf > p10)
+    valid = conf_ok & ((X1[..., 2] * dz_support) > 0)
     idx = np.flatnonzero(valid.reshape(-1))
     if len(idx) < 3:
         raise ValueError("no_horizontal_support_plane")
@@ -488,7 +490,9 @@ def _reconstruct_from_depth(
         try:
             s, table = fit_table(X1, conf, T[2, 3], support_z, rng)
             Xw_tmp = T[:3, 3] + s * X1
-            valid_c = (conf > np.percentile(conf, 10)) & np.isfinite(Xw_tmp).all(axis=-1)
+            p10_c = float(np.percentile(conf, 10))
+            conf_ok_c = ((conf >= p10_c) & (conf > 0)) if float(np.max(conf)) <= p10_c + 1e-6 else (conf > p10_c)
+            valid_c = conf_ok_c & np.isfinite(Xw_tmp).all(axis=-1)
             planes = extract_sequential_planes_ransac(
                 Xw_tmp,
                 valid_c,
@@ -518,10 +522,12 @@ def _reconstruct_from_depth(
             else:
                 raise
     X = T[:3, 3] + s * X1
+    p10_raw = float(np.percentile(conf, 10))
+    eff_p10 = min(p10_raw, float(np.max(conf)) - 1e-6) if float(np.max(conf)) > 0.0 else p10_raw
     return dict(
         X=X.astype(np.float32),
         conf=conf.astype(np.float32),
-        conf_p10=float(np.percentile(conf, 10)),
+        conf_p10=eff_p10,
         s=s,
         scale_source=scale_source,
         scale_uncertainty_rel=scale_unc_rel,
@@ -871,7 +877,7 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     if len(P) < 5:
         return None
     shape = _shape(P)
-    # In-place camera-ray rescaling (floating_rescaled_to_table) is abolished (§1.4.2):
+    # In-place camera-ray stretching to the support plane is permanently abolished (§1.4.2):
     # raw measured coordinates are always preserved; local support contact hypotheses are computed non-destructively.
     _ = floating
     reanchored = None

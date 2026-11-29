@@ -36,13 +36,21 @@ def allows_depth(profile):
 
 
 def allows_metric_rgbd_perception(profile, camera=None):
-    """Return True when the observation profile permits calibrated/simulated metric RGB-D in 3D perception."""
-    if not allows_depth(profile):
+    """Return True when the observation profile or calibrated camera permits metric RGB-D in 3D perception."""
+    has_cal_metric = bool(
+        has_calibration(profile)
+        and isinstance(camera, dict)
+        and isinstance(camera.get("calibration"), dict)
+        and camera["calibration"].get("has_metric_depth") is True
+    )
+    if not (allows_depth(profile) or has_cal_metric):
         return False
     if camera is None:
         return True
     if not isinstance(camera, dict):
         return False
+    if has_cal_metric and "frame" not in camera and "depth_ref" not in camera and "depth_path" not in camera:
+        return True
     frame = camera.get("frame") if isinstance(camera.get("frame"), dict) else camera
     has_ref = bool(frame.get("depth_ref") or frame.get("depth_path"))
     if not has_ref:
