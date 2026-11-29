@@ -101,7 +101,7 @@ def workspace_modules(runtime):
 
 
 def _ik_staging(profile=None, *, contract=None):
-    """``(robot_model_id, takes grasp_angles, packaged kinematics facts or None)`` from ``contract`` or ``profile``."""
+    """``(effective_profile_or_embodiment, takes grasp_angles, packaged kinematics facts or None)``."""
     from ...core.embodiment import EmbodimentProfile
     from ...robot.embodiments.arx_x5.profile import physical_facts
     from ._embodiment_adapter import extract_run_contract
@@ -109,12 +109,13 @@ def _ik_staging(profile=None, *, contract=None):
     eff_contract = contract if contract is not None else extract_run_contract(profile)
     if eff_contract is not None and getattr(eff_contract, "embodiment", None) is not None:
         emb = eff_contract.embodiment
+        eff_target = profile if isinstance(profile, EmbodimentProfile) else emb
         robot_model_id = str(emb.robot_model_id)
         pose_inputs = getattr(emb, "pose_input_forms", frozenset())
     else:
-        eff_profile = profile if isinstance(profile, EmbodimentProfile) else embodiment_of(profile)
-        robot_model_id = str(eff_profile.robot_model_id)
-        pose_inputs = eff_profile.pose_inputs
+        eff_target = profile if isinstance(profile, EmbodimentProfile) else embodiment_of(profile)
+        robot_model_id = str(eff_target.robot_model_id)
+        pose_inputs = eff_target.pose_inputs
 
     kin_facts = None
     try:
@@ -128,7 +129,7 @@ def _ik_staging(profile=None, *, contract=None):
         and isinstance(kin_facts, dict)
         and len(kin_facts.get("arm_joint_order") or ()) == 6
     )
-    return robot_model_id, supports_6r_ik, kin_facts
+    return eff_target, supports_6r_ik, kin_facts
 
 
 def ik_prefilter_staged(profile=None, *, contract=None) -> bool:
@@ -192,7 +193,8 @@ def copy_workspace_modules(modules, workspace, *, profile=None, contract=None) -
     ext_dir = Path(__file__).parent
     ni_rua_root = Path(__file__).resolve().parents[2]
     core_pose_math = ni_rua_root / "core" / "pose_math.py"
-    robot_model_id, supports_6r_ik, kin_facts = _ik_staging(profile, contract=contract)
+    eff_target, supports_6r_ik, kin_facts = _ik_staging(profile, contract=contract)
+    robot_model_id = str(getattr(eff_target, "robot_model_id", eff_target))
     default_prof = embodiment_of(None)
     is_default_emb = robot_model_id == getattr(default_prof, "robot_model_id", None)
     kin_json_name = "_x5_kinematics.json" if is_default_emb else "_kinematics.json"
