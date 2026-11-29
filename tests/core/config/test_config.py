@@ -1714,3 +1714,23 @@ class ConfigV2AndDeclarativeCliTests(unittest.TestCase):
         self.assertEqual(Config.from_dict(ext_full.to_dict()), ext_full)
         with self.assertRaisesRegex(ConfigError, "invalid_config_choice:ExternalConfig.context_delivery"):
             Config.from_dict({"agent": {"external": {"context_delivery": "both"}}})
+
+    def test_model_verbosity_supports_none_override_and_cli_unset(self):
+        # Default stays 'high' (byte-identical with configs/ni-rua.json); explicit None / --no-verbosity cleanly unsets it.
+        default_cfg = Config()
+        self.assertEqual(default_cfg.model.verbosity, "high")
+        unset_cfg = default_cfg.with_overrides({"model": {"verbosity": None}})
+        self.assertIsNone(unset_cfg.model.verbosity)
+        self.assertIsNone(unset_cfg.to_dict()["model"]["verbosity"])
+        self.assertEqual(Config.from_dict(unset_cfg.to_dict()), unset_cfg)
+
+        out = io.StringIO()
+        with patch("sys.argv", ["ni-rua", "--no-local-config", "--no-verbosity", "--print-config"]), \
+                contextlib.redirect_stdout(out):
+            main()
+        self.assertIsNone(json.loads(out.getvalue())["model"]["verbosity"])
+
+        with self.assertRaisesRegex(ConfigError, "invalid_config_choice:ModelConfig.verbosity"):
+            Config.from_dict({"model": {"verbosity": "verbose"}})
+        with self.assertRaisesRegex(ConfigError, "invalid_config_type:ModelConfig.verbosity"):
+            Config.from_dict({"model": {"verbosity": 1}})

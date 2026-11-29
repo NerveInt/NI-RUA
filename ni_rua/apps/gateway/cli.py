@@ -46,12 +46,17 @@ def _add_cli_option(parser: argparse.ArgumentParser, spec: CliOptionSpec) -> Non
         parser.add_argument(spec.flag, nargs='*', **help_kw)
     elif spec.kind == 'nullable_choice':
         parser.add_argument(spec.flag, choices=list(spec.choices or ()), **help_kw)
+        no_help = (
+            'Disable the optional visual helper'
+            if spec.dest == 'visual_review_model'
+            else f'Unset {spec.flag} (omit from provider requests)'
+        )
         parser.add_argument(
             '--no-' + spec.flag[2:],
             action='store_const',
             const=None,
             dest=spec.dest,
-            help='Disable the optional visual helper',
+            help=no_help,
         )
     elif spec.kind == 'support_z':
         parser.add_argument(spec.flag, type=_parse_vggt_support_z_m, **help_kw)

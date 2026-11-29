@@ -518,7 +518,7 @@ class ModelConfig(Section):
         'high', choices=('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'),
         cli=True, queue_case=True, cli_help='Actor reasoning effort',
     )
-    verbosity: str = option(
+    verbosity: str | None = option(
         'high', choices=('low', 'medium', 'high'),
         cli=True, queue_case=True, cli_help='Actor output verbosity',
     )

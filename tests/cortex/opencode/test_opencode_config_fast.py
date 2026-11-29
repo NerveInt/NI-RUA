@@ -116,6 +116,15 @@ class EffortVariantsTests(unittest.TestCase):
         )
         self.assertNotIn("settings", cfg_anthro["providers"]["relay"]["models"]["gpt-a"])
 
+        cfg_unset = build_config(
+            models=[spec_a],
+            wire_api="openai_responses",
+            relay_base_url="http://127.0.0.1:1",
+            instructions_path="/x/NI-RUA.md",
+            verbosity=None,
+        )
+        self.assertNotIn("settings", cfg_unset["providers"]["relay"]["models"]["gpt-a"])
+
 
 class EffortGateTests(unittest.TestCase):
     def requirements(self, effort, upstream):
