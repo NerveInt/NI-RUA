@@ -301,3 +301,62 @@ def run_validation(directory, *, gpu, task='stack_bowls', displacement_m=.005, j
             cleanup_errors.append(dict(step='finish_run', error=f'{type(error).__name__}: {error}'))
             save()
     return report
+
+
+REGISTERED_CONTRACT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("robodojo", "arx-x5"),
+    ("libero", "libero-franka-panda"),
+    ("so101_real", "so101"),
+)
+
+
+def build_registered_run_contracts(
+    *,
+    allow_shell: bool = False,
+    include_compliance: bool = True,
+) -> dict[tuple[str, str], tuple[object, object]]:
+    """Return ``{(environment_id, robot_model_id): (EmbodimentProfile, ResolvedRunContract)}`` for all built-in pairs."""
+    from ni_rua.core.config import bundled_config_path
+    from ni_rua.robot.backends.so101.deployment import embodiment_profile as so101_embodiment_profile, validate_deployment
+    from ni_rua.robot.embodiments.arx_x5.profile import arx_x5_profile, get_robodojo_robot
+    from ni_rua.robot.embodiments.libero_franka_panda.profile import libero_franka_panda_profile
+    from ni_rua.runtime.actions.contract_builders import build_resolved_run_contract
+
+    so101_template = bundled_config_path("so101.example.json")
+    so101_doc = json.loads(so101_template.read_text(encoding="utf-8"))
+    so101_doc["gripper"]["empty_close_aperture_m"] = 0.0045
+    so101_dep = validate_deployment(so101_doc, base=so101_template.parent)
+
+    class _DeploymentCarrier:
+        deployment = so101_dep
+
+    entries = {
+        ("robodojo", "arx-x5"): (
+            arx_x5_profile(binding=get_robodojo_robot("arx-x5")),
+            None,
+        ),
+        ("libero", "libero-franka-panda"): (
+            libero_franka_panda_profile(),
+            None,
+        ),
+        ("so101_real", "so101"): (
+            so101_embodiment_profile(so101_dep),
+            _DeploymentCarrier(),
+        ),
+    }
+
+    resolved: dict[tuple[str, str], tuple[object, object]] = {}
+    for (env_id, robot_id), (prof, carrier) in entries.items():
+        cfg = Config.from_dict({
+            "backend": {"environment": env_id, "robot_model_id": robot_id},
+            "agent": {"backend": "opencode", "opencode": {"allow_shell": bool(allow_shell)}},
+        })
+        contract = build_resolved_run_contract(
+            profile=prof,
+            robot=carrier,
+            config=cfg,
+            allow_shell=allow_shell,
+            include_compliance=include_compliance,
+        )
+        resolved[(env_id, robot_id)] = (prof, contract)
+    return resolved

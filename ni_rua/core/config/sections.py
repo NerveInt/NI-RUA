@@ -164,7 +164,7 @@ EXTERNAL_PERCEPTION_FIELDS = (
 
 @dataclass(frozen=True)
 class EmbodimentConfig(Section):
-    """Sparse threshold overrides overlaid onto ARX-X5 packaged defaults (`arx_x5/defaults.json`)."""
+    """Sparse user threshold overrides resolved against the active embodiment's default thresholds."""
 
     thresholds: dict = field(default_factory=dict)
 
@@ -189,6 +189,22 @@ class EmbodimentConfig(Section):
             if resolved[name] > resolved['max_gripper_aperture_m']:
                 raise ConfigError(f'config_above_maximum:EmbodimentConfig.thresholds.{name}')
         object.__setattr__(self, 'thresholds', ThresholdMap(resolved, overrides=overrides))
+
+    def resolve_for_embodiment(self, default_thresholds=None) -> ThresholdMap:
+        """Overlay ONLY explicit user overrides onto ``default_thresholds`` (eliminating cross-embodiment bleed)."""
+        base = dict(_DEFAULT_MOTION_THRESHOLDS)
+        if default_thresholds is not None:
+            base.update(dict(default_thresholds))
+        overrides = dict(self.thresholds._overrides)
+        resolved = {**base, **overrides}
+        max_ap = resolved.get('max_gripper_aperture_m')
+        if type(max_ap) in (int, float) and math.isfinite(max_ap):
+            for name in _GRIP_MARGIN_FIELDS:
+                if name not in overrides and resolved.get(name, 0.0) > max_ap:
+                    resolved[name] = max_ap
+                elif resolved.get(name, 0.0) > max_ap:
+                    raise ConfigError(f'config_above_maximum:EmbodimentConfig.thresholds.{name}')
+        return ThresholdMap(resolved, overrides=overrides)
 
     def to_dict(self):
         return {'thresholds': json.loads(json.dumps(dict(self.thresholds._overrides)))}
@@ -380,18 +396,18 @@ class FeaturesConfig(Section):
     vggt_endpoint: str = option('http://127.0.0.1:8331', cli=True, queue_case=True)
     vggt_support_z_m: float | str | None = option(
         SUPPORT_Z_FROM_PROFILE, cli=True, queue_case=True,
-        cli_help="Support-plane z in observation-frame m [-3,3]; 'profile' (default) for the embodiment's support height (ARX-X5 0.765, SO-101 the observation's); or 'observation' to require that frozen observation's calibrated table height; no fallback",
+        cli_help="Support-plane z in observation-frame m [-3,3]; 'profile' (default) for the embodiment's support height; or None to use calibrated scene/camera support surfaces; no fallback",
     )
-    vggt_camera_id: str = 'cam_head'
+    vggt_camera_id: str | None = 'cam_head'
     vggt_timeout_s: float = option(60.0, minimum=1.0, maximum=300.0, cli=True, queue_case=True)
     object_table: bool = option(True, cli=True, queue_case=True)
     object_table_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
-    object_table_max_height_m: float = option(0.30, minimum=0.05, maximum=1.0, cli=True, queue_case=True)
-    object_table_head_exclude_px: str = option('200,405,440,480', cli=True, queue_case=True)
+    object_table_max_height_m: float | None = option(0.30, minimum=0.05, maximum=2.0, cli=True, queue_case=True)
+    object_table_head_exclude_px: str | None = option('200,405,440,480', cli=True, queue_case=True)
     scene3d: bool = option(True, cli=True, queue_case=True)
     scene3d_voxel_m: float = option(0.01, minimum=0.002, maximum=0.05, cli=True, queue_case=True)
-    scene3d_z_above_m: float = option(0.60, minimum=0.05, maximum=2.0, cli=True, queue_case=True)
-    scene3d_z_below_m: float = option(0.05, minimum=0.0, maximum=1.0, cli=True, queue_case=True)
+    scene3d_z_above_m: float | None = option(0.60, minimum=0.05, maximum=3.0, cli=True, queue_case=True)
+    scene3d_z_below_m: float | None = option(0.05, minimum=0.0, maximum=2.0, cli=True, queue_case=True)
     object_table_observe: bool = option(True, cli=True, queue_case=True)
     scene3d_observe: bool = option(True, cli=True, queue_case=True)
     persistent_object_tracking: bool = option(False, cli=True, queue_case=True)
@@ -494,6 +510,57 @@ class FeaturesConfig(Section):
         if not value.get('programs_dir'):
             value.pop('programs_dir', None)
         return value
+
+    def resolve_for_contract(self, contract, embodiment_cfg: EmbodimentConfig | None = None):
+        """Return a contract-bound ``FeaturesConfig`` free of legacy tabletop/camera/threshold bleed."""
+        from dataclasses import replace
+
+        emb_spec = contract.embodiment
+        scene_spec = contract.scene
+        cameras = scene_spec.cameras or {}
+        updates = {}
+
+        # 1. Overview camera: replace legacy fallback camera ID when absent from the active scene manifest.
+        if self.vggt_camera_id is None or (cameras and self.vggt_camera_id not in cameras and self.vggt_camera_id == 'cam_head'):
+            overview = None
+            for cam_id, cam_meta in cameras.items():
+                if not isinstance(cam_meta, dict) or not cam_meta.get('parent_link'):
+                    overview = str(cam_id)
+                    break
+            if overview is None and cameras:
+                overview = str(next(iter(cameras)))
+            if overview is not None:
+                updates['vggt_camera_id'] = overview
+
+        active_cam = updates.get('vggt_camera_id', self.vggt_camera_id)
+
+        # 2. Self-occlusion pixel box: apply only masks declared by EmbodimentSpec for the active camera.
+        mask_map = {str(cid): box for cid, box in emb_spec.self_occlusion_masks_px}
+        if self.object_table_head_exclude_px == '200,405,440,480' and active_cam != 'cam_head':
+            if active_cam in mask_map:
+                x0, y0, x1, y1 = mask_map[active_cam]
+                updates['object_table_head_exclude_px'] = f'{x0},{y0},{x1},{y1}'
+            else:
+                updates['object_table_head_exclude_px'] = None
+
+        # 3. Workspace vertical envelope: derive from SceneArenaManifest when holding legacy tabletop defaults on taller scenes.
+        z_span = max(0.05, float(scene_spec.workspace_max_m[2]) - float(scene_spec.workspace_min_m[2]))
+        if self.object_table_max_height_m is None or (
+            self.object_table_max_height_m == 0.30 and z_span > 0.65 and active_cam != 'cam_head'
+        ):
+            updates['object_table_max_height_m'] = round(min(2.0, max(0.30, z_span)), 4)
+        if self.scene3d_z_above_m is None or (
+            self.scene3d_z_above_m == 0.60 and z_span > 0.65 and active_cam != 'cam_head'
+        ):
+            updates['scene3d_z_above_m'] = round(min(3.0, max(0.60, z_span)), 4)
+        if self.scene3d_z_below_m is None:
+            updates['scene3d_z_below_m'] = round(min(2.0, max(0.05, abs(min(0.0, float(scene_spec.workspace_min_m[2]))))), 4)
+
+        bound_features = replace(self, **updates) if updates else replace(self)
+        eff_emb = embodiment_cfg if embodiment_cfg is not None else EmbodimentConfig()
+        resolved_thr = eff_emb.resolve_for_embodiment(emb_spec.default_motion_thresholds)
+        object.__setattr__(bound_features, '_embodiment_thresholds', resolved_thr)
+        return bound_features
 
 
 @dataclass(frozen=True)

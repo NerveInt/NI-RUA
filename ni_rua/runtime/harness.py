@@ -397,6 +397,28 @@ class Harness:
         # ``embodiment_record_id`` (observer data; never model context).
         self.embodiment = resolve_embodiment_profile(robot, self.config)
         self.embodiment_record_id = None
+        from .actions.contract_builders import build_resolved_run_contract
+        self.resolved_contract = build_resolved_run_contract(
+            profile=self.embodiment,
+            robot=robot,
+            config=self.config,
+            task_plan_required=task_plan_required,
+        )
+        from dataclasses import replace as _dc_replace
+        bound_features = self.config.features.resolve_for_contract(
+            self.resolved_contract,
+            embodiment_cfg=self.config.embodiment,
+        )
+        if bound_features != self.config.features or (
+            bound_features.__dict__.get("_embodiment_thresholds")
+            != self.config.features.__dict__.get("_embodiment_thresholds")
+        ):
+            self.config = _dc_replace(self.config, features=bound_features)
+            object.__setattr__(
+                self.config.features,
+                "_embodiment_thresholds",
+                bound_features.__dict__.get("_embodiment_thresholds"),
+            )
         # finding C6: the configured default speed must lie in this embodiment's range (SO-101 [0.25, 1.0]), so a
         # wrong value fails at start instead of on every move.
         scale = self.embodiment.speed_scale
@@ -549,6 +571,14 @@ class Harness:
     def start(self):
         self._wire_late_reply_hook()
         self.capabilities = deepcopy(self.robot.start())
+        from .actions.contract_builders import build_resolved_run_contract
+        self.resolved_contract = build_resolved_run_contract(
+            profile=self.embodiment,
+            robot=self.robot,
+            config=self.config,
+            capabilities=self.capabilities,
+            task_plan_required=self.task_planning.required,
+        )
         from ..cortex.context.task_notes import handoff_policy
         if self.embodiment.handoff:
             # A cross-arm handoff policy describes nothing on an embodiment without one.
@@ -1823,6 +1853,8 @@ class Harness:
             seccomp_enabled=getattr(self.config.features, "program_seccomp_enabled", False),
             programs_dir=getattr(self.config.features, "programs_dir", None),
             workspace_modules=scene3d_workspace_modules(self), embodiment=self.embodiment,
+            resolved_contract=getattr(self, "resolved_contract", None),
+            shared_runtime=getattr(self, "shared_program_runtime", None),
             current_identity=lambda: deepcopy(self.identity) if isinstance(self.identity, dict) else None,
             action_admitted=self._action_admitted_for_call)
 
