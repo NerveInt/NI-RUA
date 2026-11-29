@@ -138,8 +138,15 @@ class CoreLayerBoundaryTests(unittest.TestCase):
         with patch.dict(sys.modules, {"scipy.spatial.transform": older}):
             spec.loader.exec_module(module)
             rotated = module.quat_wxyz_to_matrix(module.quat_multiply((1.0, 0.0, 0.0, 0.0), module.TOP_DOWN_QUAT_WXYZ))
-            with self.assertRaises(ImportError):
-                module.se3_exp([0.0, 0.0, 0.1, 0.0, 0.0, 0.2])
+            twist = [0.0, 0.0, 0.1, 0.0, 0.0, 0.2]
+            if hasattr(module, "_rigid_transform"):
+                with self.assertRaises(ImportError):
+                    module.se3_exp(twist)
+            else:
+                import numpy as np
+
+                recovered = module.se3_log(module.se3_exp(twist))
+                self.assertTrue(np.allclose(recovered, twist, atol=1e-9))
         self.assertEqual(rotated.shape, (3, 3))
         self.assertAlmostEqual(float(rotated[2, 0]), -1.0, places=9)
 
