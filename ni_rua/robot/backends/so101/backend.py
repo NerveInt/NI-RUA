@@ -90,6 +90,171 @@ class RobotBackend(WorkerProcess):
         ``Harness.__init__``."""
         return embodiment_profile(self.deployment)
 
+    def embodiment_spec(self):
+        """Return ``EmbodimentSpec`` for SO-101 overlaid with deployment ``embodiment_profile()`` (pure, no worker)."""
+        from ..driver_protocol import overlay_profile_onto_spec
+        from ...embodiments.so101.profile import so101_spec
+        return overlay_profile_onto_spec(so101_spec(), self.embodiment_profile())
+
+    def controller_capabilities(self):
+        """Return ``ControllerCapabilities`` for real SO-101 Feetech STS3215 servos."""
+        from ....core.specs.controller_spec import ControllerCapabilities
+        prof = self.embodiment_profile()
+        return ControllerCapabilities(
+            control_mode="joint_position",
+            execution_semantics="direct_joint_servo",
+            supports_variable_stiffness=False,
+            nominal_translational_kp_n_per_m=None,
+            max_step_pos_delta_m=None,
+            max_step_ori_delta_rad=None,
+            has_gravity_sag=True,
+            native_action_hz=float(prof.control_hz),
+        )
+
+    def backend_execution_spec(self):
+        """Return ``BackendExecutionSpec`` for ``so101_real``, gated strictly on ``self.embodiment_profile()``."""
+        from ....core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec
+        prof = self.embodiment_profile()
+        emb_spec = self.embodiment_spec()
+        supports = set(prof.supports)
+        modes = (
+            "preview",
+            "preflight",
+            "execute",
+            *(["execute_if_clean"] if "execute_if_clean" in supports else []),
+            "direct",
+            *(["reach"] if "reach" in supports else []),
+        )
+        stage_fields: set[str] = {
+            "id", "kind", "arm", "depends_on", "reason",
+            "position_m", "quaternion_xyzw",
+            "goal_normalized", "gripper_goal_normalized", "checkpoint_after_gripper",
+            "min_aperture_m", "max_aperture_m",
+            "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
+            "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
+            "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+        }
+        batch_fields: set[str] = {
+            "mode", "image_delivery", "camera_id", "detail", "plan_update",
+            "observation_id", "action_id", "plan_id", "source_plan_id",
+            "start_from_stage_id", "stage_overrides", "skip_failed_stage",
+            "expected_cursor", "expected_revision", "trajectory_ref", "path_kind",
+            "stages", "checkpoint_after_gripper",
+            "min_aperture_m", "max_aperture_m",
+            "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
+            "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
+            "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
+            "timeout_s",
+        }
+        receipt_fields: set[str] = {
+            "status", "reason", "batch_status", "action_id",
+            "batch_plan_id", "batch_cursor", "batch_revision",
+            "completed_stage_ids", "failed_stage_id", "failed_arm", "pending_stage_ids",
+            "physics_advanced", "executed_steps", "executed_native_steps",
+            "completed_native_steps", "executed_control_steps", "wall_clock_duration_s",
+            "execution_interval", "before_state", "before_observation", "terminal_observation",
+            "result_observation_id", "stop_confirmed", "stop_confirmation",
+            "checkpoint_reason", "checkpoint_reason_code", "actual_trace_ref",
+            "planned_trace", "dispatched_trace", "actual_trace", "episode_terminal",
+            "stage_results", "arm_results", "waypoint_results", "gripper_execution", "grip_facts",
+            "contact_stopped", "vertical_compliance_accepted", "wait",
+        }
+        if "jaw_grasp_centre" in emb_spec.pose_input_forms:
+            stage_fields.update({
+                "grasp_centre_m", "object_width_m", "fixed_jaw_clearance_m",
+                "grasp_depth_m", "fixed_jaw_yaw_deg",
+            })
+            receipt_fields.add("grasp_centre")
+        if "gripper_motion" in supports:
+            stage_fields.add("gripper_motion")
+        if prof.gripper.empty_close_aperture_m is not None and bool(prof.gripper.preset_margins_m):
+            stage_fields.add("grip_guard_preset")
+            batch_fields.add("grip_guard_preset")
+        if prof.gripper.hold_squeeze is not None:
+            stage_fields.add("grip_squeeze_rad")
+        if "approach_roll" in supports:
+            stage_fields.update({"approach_tolerance_rad", "roll_tolerance_rad"})
+            batch_fields.update({"approach_tolerance_rad", "roll_tolerance_rad"})
+        if "arrival_correction" in supports:
+            stage_fields.update({"arrival_correction_rounds", "arrival_correction_max_offset_rad"})
+            batch_fields.update({"arrival_correction_rounds", "arrival_correction_max_offset_rad"})
+            receipt_fields.update({"endpoint_residual_m", "contact_block_summary", "in_hand_tracking_error"})
+        if "max_upward_dz" in supports:
+            stage_fields.add("max_upward_dz_m")
+            batch_fields.add("max_upward_dz_m")
+        if "stall_guard" in supports:
+            stage_fields.update({"stall_guard_preset", "max_tracking_divergence_m"})
+            batch_fields.update({"stall_guard_preset", "max_tracking_divergence_m"})
+        if "execute_if_clean" in modes:
+            batch_fields.add("auto_execute_if_clean")
+        if "settle" in supports:
+            stage_fields.add("settle_steps")
+            batch_fields.add("settle")
+        if "collision_world" in supports:
+            batch_fields.update({"obstacles", "obstacle_policy", "held_object"})
+            if "obstacle_object_ids" in supports:
+                batch_fields.add("obstacle_object_ids")
+        elif "obstacle_object_ids" in supports:
+            batch_fields.update({"obstacle_object_ids", "obstacle_policy", "ignore_obstacle_ids"})
+        if "path_check" in supports:
+            receipt_fields.add("path_check")
+        return BackendExecutionSpec(
+            environment_id=ENVIRONMENT,
+            display_name="SO-101",
+            controller=self.controller_capabilities(),
+            ik_capabilities=IkCapabilitySpec(
+                solver_kind="curobo_batch",
+                supports_jaw_symmetry=False,
+                supports_approach_tilt=False,
+                reach_pose_forms=emb_spec.pose_input_forms if "reach" in modes else frozenset(),
+            ),
+            supported_modes=modes,
+            implemented_batch_fields=frozenset(batch_fields),
+            implemented_stage_fields=frozenset(stage_fields),
+            emitted_receipt_fields=frozenset(receipt_fields),
+        )
+
+    def scene_manifest(self):
+        """Return ``SceneArenaManifest`` for ``so101_real``."""
+        from ....core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
+        prof = self.embodiment_profile()
+        ws = self.deployment.get("workspace_m") or {}
+        w_min = tuple(float(ws.get(k, d)[0]) for k, d in (("x", (-0.5, 0.6)), ("y", (-0.5, 0.5)), ("z", (-0.1, 0.6))))
+        w_max = tuple(float(ws.get(k, d)[1]) for k, d in (("x", (-0.5, 0.6)), ("y", (-0.5, 0.5)), ("z", (-0.1, 0.6))))
+        cal_path = self.deployment.get("camera_calibration_file")
+        surfaces = ()
+        if cal_path and Path(cal_path).is_file():
+            try:
+                tz = json.loads(Path(cal_path).read_text(encoding="utf-8")).get("joint_calibration", {}).get("table_z_m")
+                if isinstance(tz, (int, float)):
+                    surfaces = (
+                        SupportSurface3D(
+                            surface_id="surf_main_table",
+                            kind="horizontal",
+                            origin_m=(0.20, 0.0, float(tz)),
+                            normal_world=(0.0, 0.0, 1.0),
+                            axis_u_world=(1.0, 0.0, 0.0),
+                            axis_v_world=(0.0, 1.0, 0.0),
+                            polygon_uv_m=((-0.4, -0.4), (0.4, -0.4), (0.4, 0.4), (-0.4, 0.4)),
+                        ),
+                    )
+            except Exception:
+                pass
+        return SceneArenaManifest(
+            environment_id=ENVIRONMENT,
+            display_name="SO-101",
+            planning_frame_id=prof.frame_id,
+            workspace_min_m=w_min,
+            workspace_max_m=w_max,
+            prior_support_surfaces=surfaces,
+            cameras={cid: {"camera_id": cid} for cid in prof.cameras},
+            clock="real_time",
+            control_hz=float(prof.control_hz),
+            step_domain="so101_control_step",
+            per_request_step_limit=prof.per_request_step_limit,
+            episode_horizon_steps=None,
+        )
+
     # ----------------------------------------------------- lifecycle ---
     def start(self):
         if self.process is not None and self.capabilities is not None and self.process.poll() is None:

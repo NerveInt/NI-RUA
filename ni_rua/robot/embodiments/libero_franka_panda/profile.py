@@ -28,6 +28,8 @@ from ....core.embodiment import (
     ScaleRange,
     grip_guard_preset_margins,
     presets_within,
+    register_embodiment_profile,
+    register_embodiment_spec,
     stall_guard_presets,
     tolerance_presets,
 )
@@ -150,21 +152,11 @@ def joint_limits_rad(model=None) -> dict[str, tuple[float, float]]:
 
 def libero_franka_panda_profile(*, thresholds=None, per_request_step_limit: int | None = None) -> EmbodimentProfile:
     """Build the simulation-only ``libero-franka-panda`` ``EmbodimentProfile``."""
+    from ....core.config import motion_thresholds
     from . import grasp_contact, pose_convention
 
     defaults = panda_defaults()
-    t = dict(defaults["thresholds"])
-    if thresholds is not None:
-        from ....core.config import ThresholdMap
-
-        if isinstance(thresholds, ThresholdMap):
-            t.update(thresholds._overrides)
-        elif isinstance(thresholds, dict):
-            t.update(thresholds)
-        else:
-            overrides = getattr(getattr(thresholds, "_embodiment_thresholds", None), "_overrides", None)
-            if isinstance(overrides, dict):
-                t.update(overrides)
+    t = motion_thresholds(thresholds, base_thresholds=defaults["thresholds"])
     facts = panda_facts()
     kinematics = facts["kinematics"]
     harness = facts["control"]["default_harness"]
@@ -243,6 +235,157 @@ def libero_franka_panda_profile(*, thresholds=None, per_request_step_limit: int 
 @functools.lru_cache(maxsize=1)
 def _default_panda_profile() -> EmbodimentProfile:
     return libero_franka_panda_profile()
+
+
+@functools.lru_cache(maxsize=1)
+def libero_franka_panda_spec():
+    """Return the canonical intrinsic ``EmbodimentSpec`` for 7-DoF ``libero-franka-panda``."""
+    from ....core.config import motion_thresholds
+    from ....core.specs.embodiment_spec import (
+        ContactSectionSpec,
+        EmbodimentSpec,
+        EndEffectorSpec as CoreEndEffectorSpec,
+        KinematicChainSpec as CoreKinematicChainSpec,
+        PrimitiveBoxLocal,
+        ToolFrameBasis,
+    )
+    from . import grasp_contact
+
+    defaults = panda_defaults()
+    t = motion_thresholds(None, base_thresholds=defaults["thresholds"])
+    facts = panda_facts()
+    kin = facts["kinematics"]
+    harness = facts["control"]["default_harness"]
+    joints = {joint["name"]: joint for joint in kin["joints"]}
+    low_scale, high_scale = harness["speed_scale_range"]
+
+    tool_basis = ToolFrameBasis(
+        tcp_link=TCP_LINK,
+        tcp_config_id=LIBERO_FRANKA_PANDA.tcp_config_id,
+        approach_axis_local=(0.0, 0.0, 1.0),
+        closing_axis_local=(1.0, 0.0, 0.0),
+        rotational_symmetry_order=2,
+        grasp_point_offset_m=0.0,
+    )
+    contact_sections = ContactSectionSpec(
+        default_region="pad_center",
+        presets_m=tuple((k, float(v)) for k, v in grasp_contact.CONTACT_DEPTH_PRESETS_M.items()),
+        min_depth_m=float(grasp_contact.MIN_CONTACT_DEPTH_M),
+        max_depth_m=float(grasp_contact.MAX_CONTACT_DEPTH_M),
+        fingertip_protrusion_beyond_pad_m=float(-grasp_contact.CONTACT_DEPTH_PRESETS_M["fingertip"]),
+    )
+    collision_boxes = (
+        PrimitiveBoxLocal(
+            name="panda_palm",
+            role="palm",
+            center_at_zero_aperture_m=(0.0, 0.0, -0.068),
+            extents_xyz_m=(0.200, 0.064, 0.056),
+            aperture_shift_coeff=(0.0, 0.0, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="panda_leftfinger_pad",
+            role="finger_left",
+            center_at_zero_aperture_m=(-0.0085, 0.0, -0.012),
+            extents_xyz_m=(0.017, 0.022, 0.045),
+            aperture_shift_coeff=(-0.5, 0.0, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="panda_rightfinger_pad",
+            role="finger_right",
+            center_at_zero_aperture_m=(0.0085, 0.0, -0.012),
+            extents_xyz_m=(0.017, 0.022, 0.045),
+            aperture_shift_coeff=(0.5, 0.0, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="panda_wrist_camera",
+            role="camera_mount",
+            center_at_zero_aperture_m=(0.0, 0.050, -0.097),
+            extents_xyz_m=(0.036, 0.036, 0.036),
+            aperture_shift_coeff=(0.0, 0.0, 0.0),
+        ),
+    )
+    ee_spec = CoreEndEffectorSpec(
+        ee_id="libero-panda-gripper",
+        kind="parallel_jaw_opposite_sign",
+        tool_basis=tool_basis,
+        actuator_joint_names=GRIPPER_JOINTS,
+        grasp_reference_mode="tcp_offset",
+        empty_close_aperture_m=PANDA_EMPTY_CLOSE_APERTURE_M,
+        full_open_aperture_m=float(t["max_gripper_aperture_m"]),
+        actuator_closed_rad_or_m=(0.0, 0.0),
+        actuator_open_rad_or_m=(0.04, -0.04),
+        contact_sections=contact_sections,
+        grip_guard_margins_m=tuple(
+            (str(k), (None if v[0] is None else float(v[0]), None if v[1] is None else float(v[1])))
+            for k, v in grip_guard_preset_margins(t).items()
+        ),
+        collision_boxes_local=collision_boxes,
+        gripper_exclusion_links=(
+            "panda_hand",
+            "panda_right_hand",
+            "panda_leftfinger",
+            "panda_rightfinger",
+            "gripper0_grip_site",
+            "panda_wrist_camera_optical_link",
+        ),
+    )
+    chain = CoreKinematicChainSpec(
+        chain_id=ARM_ID,
+        arm_joint_names=ARM_JOINTS,
+        continuous_roll_joint_indices=(),
+        home_q_rad=tuple(float(v) for v in kin["nominal_init_qpos_rad"]),
+        joint_lower_rad=tuple(float(joints[name]["declared_limits"]["lower"]) for name in ARM_JOINTS),
+        joint_upper_rad=tuple(float(joints[name]["declared_limits"]["upper"]) for name in ARM_JOINTS),
+        velocity_limit_rad_s=tuple(float(joints[name]["declared_limits"]["velocity"]) for name in ARM_JOINTS),
+        end_effector=ee_spec,
+        collision_links=(
+            "panda_link0",
+            "panda_link1",
+            "panda_link2",
+            "panda_link3",
+            "panda_link4",
+            "panda_link5",
+            "panda_link6",
+            "panda_link7",
+            "panda_right_hand",
+            "panda_hand",
+            "panda_leftfinger",
+            "panda_rightfinger",
+        ),
+    )
+    tol_presets = tolerance_presets(t, upward_dz_m=defaults["preset_upward_dz_m"])
+    return EmbodimentSpec(
+        robot_model_id=LIBERO_FRANKA_PANDA.robot_model_id,
+        display_name="LIBERO Franka Emika Panda",
+        urdf_package_dir="libero_franka_panda",
+        urdf_archive_member="panda.urdf",
+        base_mobility="fixed",
+        chains=(chain,),
+        max_simultaneous_chains=1,
+        pose_input_forms=frozenset({"tcp_quaternion", "cartesian_quat", "grasp_angles", "joint_rad"}),
+        speed_scale_bounds=(float(low_scale), float(high_scale), 1.0),
+        gripper_speed_scale_bounds=(float(PANDA_GRIPPER_SPEED_SCALE[0]), float(PANDA_GRIPPER_SPEED_SCALE[1]), 1.0),
+        tolerance_presets=tuple(
+            (name, (float(val.position_m), float(val.orientation_rad), val.max_upward_dz_m))
+            for name, val in tol_presets.items()
+        ),
+        default_tolerance_preset="normal",
+        max_position_tolerance_m=float(t["max_position_tolerance_m"]),
+        max_orientation_tolerance_rad=float(t["max_orientation_tolerance_rad"]),
+        stall_guard_presets_m=tuple(
+            (name, None if val is None else float(val))
+            for name, val in stall_guard_presets(t).items()
+        ),
+        tracking_divergence_range_m=(
+            float(t["stall_guard_min_divergence_m"]),
+            float(t["stall_guard_max_divergence_m"]),
+        ),
+        default_motion_thresholds=tuple((str(k), float(v)) for k, v in t.items()),
+    )
+
+
+register_embodiment_profile(LIBERO_FRANKA_PANDA.robot_model_id, _default_panda_profile)
+register_embodiment_spec(LIBERO_FRANKA_PANDA.robot_model_id, libero_franka_panda_spec)
 
 
 @functools.lru_cache(maxsize=1)

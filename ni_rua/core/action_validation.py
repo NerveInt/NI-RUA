@@ -1,44 +1,39 @@
-"""Pure motion data checks and arm projection, with no runtime dependencies.
+"""Pure motion data checks and multi-chain arm projection, with zero concrete robot assumptions.
 
-Robot facts (arm ids, speed-scale ranges) come from the run's ``EmbodimentProfile``
-(``core/embodiment.py``; the Harness holds it as ``harness.embodiment``). Every validator takes it as
-``profile``; ``None`` means the default robot returned by ``embodiment.default_embodiment()``
-(ARX-X5 at code-default thresholds), the single definition of "default robot" (``embodiment_or_default``).
+Robot facts (arm IDs, speed-scale ranges) come from the run's ``EmbodimentProfile`` or ``EmbodimentSpec``.
 """
+from __future__ import annotations
+
 import math
 
 MAX_HOLD_NATIVE_STEPS = 50
 
 
-def embodiment_or_default(profile=None):
-    """``profile`` (an ``EmbodimentProfile``), or the default robot ``default_embodiment()`` when None.
-
-    None is what legacy callers, archives without an embodiment record and the ARX-X5 worker's own checks pass;
-    run-time callers pass ``harness.embodiment`` so configured thresholds and the run's robot apply.
-    Example: ``embodiment_or_default().arms`` -> ``("left", "right")``.
-    """
+def embodiment_or_default(profile=None, *, robot_model_id: str | None = None):
+    """Return ``profile`` when provided, or resolve by ``robot_model_id`` / legacy fallback."""
     if profile is not None:
         return profile
     from .embodiment import default_embodiment
-    return default_embodiment()
+    return default_embodiment(robot_model_id)
+
+
+def _profile_arms(profile) -> tuple[str, ...]:
+    if hasattr(profile, "arm_ids"):
+        return tuple(profile.arm_ids)
+    return tuple(profile.arms)
 
 
 def __getattr__(name):
-    """``DEFAULT_ARMS``: arm ids of the default robot (``embodiment_or_default().arms``), kept for old imports."""
+    """``DEFAULT_ARMS``: arm IDs of the registered fallback robot, kept for legacy imports."""
     if name == "DEFAULT_ARMS":
-        return embodiment_or_default().arms
+        return _profile_arms(embodiment_or_default())
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def capability_arms(capabilities=None, profile=None):
-    """Arm ids a backend declares in ``capabilities["arms"]``.
-
-    Absent (or no capabilities): the arms of ``profile`` (the run's ``EmbodimentProfile``; None = the default
-    robot, ARX-X5 ``("left", "right")``), so existing ARX X5 backends and archives are unchanged. A single-arm
-    backend declares e.g. ``["right"]`` and every generic validator then rejects the other id instead of guessing.
-    """
+    """Arm IDs declared in ``capabilities["arms"]``, else ``profile.arms``."""
     capabilities = capabilities or {}
-    arms = capabilities["arms"] if "arms" in capabilities else embodiment_or_default(profile).arms
+    arms = capabilities["arms"] if "arms" in capabilities else _profile_arms(embodiment_or_default(profile))
     if (not isinstance(arms, (list, tuple)) or not arms
             or any(not isinstance(arm, str) or not arm for arm in arms) or len(set(arms)) != len(arms)):
         raise ValueError("invalid_capability:arms")
@@ -46,18 +41,12 @@ def capability_arms(capabilities=None, profile=None):
 
 
 def arm_action(action, arm):
-    """Project a validated dual action to its complete own route without mutation.
-
-    Per-arm speed fields override shared fields. Shared jaw speed only applies
-    to arms with a jaw event; an explicit per-arm jaw speed still needs an event.
-    """
+    """Project a validated multi-arm action to its complete single-arm route without mutation."""
     result = {key: value for key, value in action.items()
               if key not in ("arm_options", "dual_arm_progression")}
     path = action["path"]
     indices = [index for index, point in enumerate(path["waypoints"]) if arm in point]
     result["path"] = {**path, "waypoints": [{arm: path["waypoints"][index][arm]} for index in indices]}
-    # Shared timing refers to the common index space. Per-arm timing below
-    # already refers to that arm's shorter route and must not be padded.
     for name in ("waypoint_speed_presets", "waypoint_speed_scales"):
         if isinstance(result.get(name), list) and len(result[name]) == len(path["waypoints"]):
             result[name] = [result[name][index] for index in indices]
@@ -97,18 +86,15 @@ def validate_gripper_motion(value):
     return value
 
 
-def dual_path_shape(action):
-    """Recognize paired routes or independent routes with trailing arm endings.
-
-    Independent indices are local to each arm. Both routes start at index zero;
-    after an arm ends it cannot reappear. Missing targets are not hold waypoints.
-    """
+def dual_path_shape(action, capabilities=None, profile=None):
+    """Recognize paired multi-arm routes or independent routes with trailing arm endings."""
     path = action.get("path")
     points = path.get("waypoints") if isinstance(path, dict) else None
     if not isinstance(points, list) or not points or not isinstance(points[0], dict):
         return False
-    previous = {"left", "right"}
-    if set(points[0]) != previous:
+    allowed = set(capability_arms(capabilities, profile))
+    previous = set(points[0])
+    if len(previous) < 2 or not previous <= allowed:
         return False
     independent = action.get("dual_arm_progression") == "independent"
     for point in points:
@@ -123,7 +109,7 @@ def dual_path_shape(action):
 
 
 def validate_gripper_events(action, capabilities=None, profile=None):
-    """Jaw events of one leaf action; event arms must be the backend's (``capability_arms(capabilities, profile)``)."""
+    """Jaw events of one leaf action; event arms must belong to ``capability_arms(capabilities, profile)``."""
     events = action.get("gripper_events", [])
     path = action.get("path", {})
     if not isinstance(path, dict):
@@ -131,11 +117,13 @@ def validate_gripper_events(action, capabilities=None, profile=None):
     points = path.get("waypoints", [])
     if not isinstance(points, list):
         raise ValueError("invalid_action: waypoints must be a list")
-    paired = dual_path_shape(action)
+    paired = dual_path_shape(action, capabilities=capabilities, profile=profile)
     if paired and capabilities is not None and not capabilities.get("dual_arm", False):
         raise ValueError("unsupported_capability:arms")
-    if not isinstance(events, list) or len(events) > (2 if paired else 1):
+    max_events = len(points[0]) if paired and points else 1
+    if not isinstance(events, list) or len(events) > max_events:
         raise ValueError("unsupported_capability: at most one gripper event per moving arm")
+    allowed = capability_arms(capabilities, profile)
     seen = set()
     for event in events:
         if not isinstance(event, dict):
@@ -146,7 +134,7 @@ def validate_gripper_events(action, capabilities=None, profile=None):
             fields |= {"start_fraction", "end_fraction"}
         if phase not in ("after_motion", "during_motion") or set(event) != fields:
             raise ValueError("unsupported_capability: gripper phase or event fields")
-        if event["arm"] not in capability_arms(capabilities, profile):
+        if event["arm"] not in allowed:
             raise ValueError("invalid_gripper: arm must be one of the backend arms")
         if event["arm"] in seen:
             raise ValueError("invalid_gripper: duplicate arm event")
@@ -186,26 +174,27 @@ def validate_hold_native_steps(value, maximum=MAX_HOLD_NATIVE_STEPS):
     return steps
 
 
-def validate_arm_options(action, allowed_fields, capabilities=None):
+def validate_arm_options(action, allowed_fields, capabilities=None, profile=None):
     """Per-arm speeds apply to each complete own route, paired or independent."""
     options = action.get("arm_options")
     path = action.get("path")
     if (action.get("type") == "JointPrefixAction" or "hold_native_steps" in action
             or not isinstance(path, dict) or path.get("kind") != "backend_free"):
         raise ValueError("arm_options_requires_dual_arm_motion")
-    if not dual_path_shape(action):
+    if not dual_path_shape(action, capabilities=capabilities, profile=profile):
         raise ValueError("arm_options_requires_dual_arm_motion")
     if capabilities is not None and not capabilities.get("dual_arm", False):
         raise ValueError("unsupported_capability:arms")
-    if not isinstance(options, dict) or set(options) - {"left", "right"}:
-        raise ValueError("invalid_arm_options: expected left/right speed selections")
+    moving_arms = set(path["waypoints"][0])
+    if not isinstance(options, dict) or set(options) - moving_arms:
+        raise ValueError("invalid_arm_options: expected moving arm speed selections")
     for selection in options.values():
         if not isinstance(selection, dict) or set(selection) - set(allowed_fields):
             raise ValueError("invalid_arm_options: unsupported speed selection fields")
     return options
 
 
-def validate_dual_arm_progression(action, capabilities=None):
+def validate_dual_arm_progression(action, capabilities=None, profile=None):
     """Explicit synchronization semantics apply only to resampled dual paths."""
     if "dual_arm_progression" not in action:
         return "paired"
@@ -216,7 +205,7 @@ def validate_dual_arm_progression(action, capabilities=None):
     if (action.get("type", "EEAction") != "EEAction" or "hold_native_steps" in action
             or not isinstance(path, dict) or path.get("kind") != "backend_free"):
         raise ValueError("dual_arm_progression_requires_dual_arm_motion")
-    if not dual_path_shape(action):
+    if not dual_path_shape(action, capabilities=capabilities, profile=profile):
         raise ValueError("dual_arm_progression_requires_dual_arm_motion")
     if capabilities is not None:
         support = capabilities.get("dual_arm_progression", {})
@@ -226,23 +215,31 @@ def validate_dual_arm_progression(action, capabilities=None):
     return mode
 
 
-def validate_action_speed(value, capabilities=None, profile=None):
-    """Request/waypoint command timing; never silently retime waits or policy rows.
+def _speed_bounds(profile):
+    if hasattr(profile, "speed_scale_bounds"):
+        arm_lo, arm_hi, _ = profile.speed_scale_bounds
+        jaw_lo, jaw_hi, _ = profile.gripper_speed_scale_bounds
+        return (float(arm_lo), float(arm_hi)), (float(jaw_lo), float(jaw_hi))
+    return (profile.speed_scale.min, profile.speed_scale.max), (profile.gripper_speed_scale.min, profile.gripper_speed_scale.max)
 
-    Accepted multipliers (dimensionless, 1 = the backend's nominal speed) are the run embodiment's ranges:
-    ``speed_scale`` and every ``waypoint_speed_scales`` entry in ``profile.speed_scale`` [min, max] (ARX-X5
-    [0.25, 2.0]), ``gripper_speed_scale`` in ``profile.gripper_speed_scale`` (ARX-X5 [0.25, 1.0]).
-    ``profile``: the run's ``EmbodimentProfile``; None = the default robot (``embodiment_or_default``).
-    """
+
+def validate_action_speed(value, capabilities=None, profile=None):
+    """Request/waypoint command timing; never silently retime waits or policy rows."""
     profile = embodiment_or_default(profile)
     if {"speed_preset", "gripper_speed_preset", "waypoint_speed_presets"}.intersection(value):
         raise ValueError("unresolved_action_speed_preset: resolve presets before the numeric action boundary")
     if "arm_options" in value:
-        validate_arm_options(value, ("speed_scale", "gripper_speed_scale", "waypoint_speed_scales"), capabilities)
-        for arm in ("left", "right"):
+        validate_arm_options(
+            value,
+            ("speed_scale", "gripper_speed_scale", "waypoint_speed_scales"),
+            capabilities,
+            profile=profile,
+        )
+        moving_arms = tuple(value["path"]["waypoints"][0])
+        for arm in moving_arms:
             validate_action_speed(arm_action(value, arm), capabilities, profile)
-    arm_scale, jaw_scale = profile.speed_scale, profile.gripper_speed_scale
-    fields = {"speed_scale": (arm_scale.min, arm_scale.max), "gripper_speed_scale": (jaw_scale.min, jaw_scale.max)}
+    arm_bounds, jaw_bounds = _speed_bounds(profile)
+    fields = {"speed_scale": arm_bounds, "gripper_speed_scale": jaw_bounds}
     present = set(fields).intersection(value)
     has_waypoint_speeds = "waypoint_speed_scales" in value
     if (present or has_waypoint_speeds) and (value.get("type") == "JointPrefixAction" or "hold_native_steps" in value):
@@ -270,9 +267,9 @@ def validate_action_speed(value, capabilities=None, profile=None):
         if not isinstance(points, list) or not isinstance(scales, list) or not scales or len(scales) != len(points):
             raise ValueError("invalid_waypoint_speed_scales: expected one numeric entry per waypoint")
         for scale in scales:
-            if type(scale) not in (int, float) or not math.isfinite(scale) or not arm_scale.min <= scale <= arm_scale.max:
+            if type(scale) not in (int, float) or not math.isfinite(scale) or not arm_bounds[0] <= scale <= arm_bounds[1]:
                 raise ValueError("invalid_waypoint_speed_scales: expected finite numbers in "
-                                 f"[{arm_scale.min}, {arm_scale.max}]")
+                                 f"[{arm_bounds[0]}, {arm_bounds[1]}]")
         if capabilities is not None:
             settings = capabilities.get("action_speed", {})
             if (settings.get("available") is not True

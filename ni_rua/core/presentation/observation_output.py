@@ -50,10 +50,23 @@ def same_frame_robot_state(observation, state, *, arms=None):
         return dict(result, status="unavailable", reason="robot_measurements_unavailable")
     resolved_arms = arms
     if resolved_arms is None:
+        from ..embodiment import try_resolve_embodiment_arms
+
+        obs_model_id = observation.get("robot_model_id")
+        resolved_arms = try_resolve_embodiment_arms(
+            robot_model_id=obs_model_id if isinstance(obs_model_id, str) else None,
+            frame_id=state.get("frame_id") if isinstance(state.get("frame_id"), str) else None,
+            tcp_config_id=state.get("tcp_config_id") if isinstance(state.get("tcp_config_id"), str) else None,
+        )
         if (
-            (observation.get("robot_model_id") == "so101" or state.get("frame_id") == "so101_base")
-            and len(raw_arms) == 1
-            and set(raw_arms) <= {"right", "left", "arm"}
+            (resolved_arms is None and isinstance(obs_model_id, str) and obs_model_id)
+            or (resolved_arms is not None and not (set(resolved_arms) <= set(raw_arms)))
+        ) and all(
+            isinstance(arm_key, str)
+            and arm_key
+            and isinstance(arm_val, dict)
+            and "ee_pose" in arm_val
+            for arm_key, arm_val in raw_arms.items()
         ):
             resolved_arms = tuple(raw_arms)
     try:
@@ -93,14 +106,12 @@ def _fields(value, names):
             and value[key] is not None and value[key] != "" and value[key] != [] and value[key] != {}}
 
 
-def known_conventions(profile=None):
+def known_conventions(profile=None, *, robot_model_id=None):
     """Identity conventions of the run's embodiment that may be referenced once delivered: ``robot_model_id``,
-    ``step_domain`` (the ``sim_step`` counter domain) and ``frame_id`` (camera pose reference frame) of ``profile``
-    (EmbodimentProfile; None = ``ARX_X5_PROFILE``: arx-x5, adapter_control_step, env_origin). A value that differs
-    from these stays inline."""
+    ``step_domain`` and ``frame_id`` of ``profile`` (resolved via ``default_embodiment`` when ``None``)."""
     if profile is None:
         from ..embodiment import default_embodiment
-        profile = default_embodiment()
+        profile = default_embodiment(robot_model_id)
     return dict(robot_model_id=profile.robot_model_id, step_domain=profile.step_domain, frame_id=profile.frame_id)
 
 

@@ -318,21 +318,35 @@ def opening_width_for_goal_m(goal_normalized, jaw_closed_rad, jaw_open_rad, *, a
     return opening_width_m(_jaw_rad(goal_normalized, jaw_closed_rad, jaw_open_rad), archive_path=archive_path)
 
 
-def jaw_rad_for_opening(width_m, *, archive_path=None):
+def jaw_rad_for_opening(width_m, *, archive_path=None, strict: bool = False):
     """Smallest URDF jaw angle (rad) whose fingertip opening reaches ``width_m`` (m).
 
-    Returns ``None`` when ``width_m`` is outside the opening range over the
-    declared jaw limits.
+    When ``strict=True``, raises ``ValueError`` if ``width_m`` is non-finite or outside
+    ``[min_opening_m, max_opening_m]``; when ``strict=False`` (legacy default), returns ``None``
+    when outside the declared jaw limits.
     """
     geometry = _geometry(archive_path)
     width = float(width_m)
-    if not geometry.openings[0] <= width <= geometry.openings[-1]:
+    lo_open = float(geometry.openings[0])
+    hi_open = float(geometry.openings[-1])
+    if not math.isfinite(width) or not lo_open <= width <= hi_open:
+        if strict:
+            raise ValueError(
+                f"so101_opening_width_out_of_range: width_m={width!r} outside [{lo_open:.6f}, {hi_open:.6f}]"
+            )
         return None
     lo, hi = geometry.jaw_limits
     for _ in range(60):
         mid = 0.5*(lo + hi)
         lo, hi = (mid, hi) if geometry.opening(mid) < width else (lo, mid)
     return 0.5*(lo + hi)
+
+
+def jaw_rad_for_opening_strict(width_m, *, archive_path=None) -> float:
+    """Strict compile-time inverse of ``opening_width_m`` raising ``ValueError`` out of range."""
+    ans = jaw_rad_for_opening(width_m, archive_path=archive_path, strict=True)
+    assert ans is not None
+    return float(ans)
 
 
 def goal_normalized_for_opening(width_m, jaw_closed_rad, jaw_open_rad, *, archive_path=None):

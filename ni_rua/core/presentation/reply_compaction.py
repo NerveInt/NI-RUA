@@ -22,6 +22,7 @@ module (it is applied in ``Harness.handle_tool`` only).
 """
 from __future__ import annotations
 
+import functools
 import json
 import struct
 from typing import NamedTuple
@@ -303,10 +304,10 @@ _SEGMENTS = (
                  ("calibration_scope", "Declared common measured frame; inferred base fit is not independent calibration validation."),
                  ("image_scope", "Measured route; planned joint samples and tracking comparison included. Planned image is available on demand."),
                  ("limitations", "No object/contact truth or replanning. RGB/camera pose belongs to action start; scene changes, held objects and swept-volume collision are unknown."))),
-    _Segment("trajectory_link6", ("link6",), feature="trajectory_preview", note=
+    _Segment("trajectory_tcp", ("{tcp_link}", "native step"), feature="trajectory_preview", note=
              "trajectory_feedback.geometry includes measured jaws only where retained, and command geometry stops at "
-             "link6. ",
-             strings=(("jaw_scope", "Measured jaws included only where retained; command geometry stops at link6."),)),
+             "{tcp_link}. ",
+             strings=(("jaw_scope", "Measured jaws included only where retained; command geometry stops at {tcp_link}."),)),
     # Stated by the program_run description itself (no sentence added): applies when that tool is in the catalogue.
     _Segment("program", (), "", strings=(
         ("result_semantics", "Program status describes process execution only; stdout/stderr are program-authored text, not verified robot or task outcomes. action_summary and final_observation come from broker tool replies. awaiting_review retains the paused program; approve or reject with program_run resume, without executing the plan separately."),
@@ -333,6 +334,19 @@ class StaticOncePlan(NamedTuple):
     flags: frozenset
 
 
+def _resolve_tcp_link(capabilities=None) -> str:
+    caps = capabilities if isinstance(capabilities, dict) else {}
+    tool_geom = caps.get("tool_geometry")
+    raw_tcp = caps.get("tcp_link") or (tool_geom.get("tcp_link") if isinstance(tool_geom, dict) else None)
+    if isinstance(raw_tcp, str) and raw_tcp:
+        return raw_tcp
+    from ..embodiment import default_embodiment
+    try:
+        return default_embodiment(caps.get("robot_model_id")).tcp_link
+    except KeyError:
+        return default_embodiment(None).tcp_link
+
+
 def static_once_plan(tools=None, capabilities=None, features=None):
     """The ``StaticOncePlan`` of a run.
 
@@ -340,13 +354,13 @@ def static_once_plan(tools=None, capabilities=None, features=None):
     (``trajectory_preview``) applies only while it is on. None = on.
 
     tools: the actor catalogue before any reply note (``ToolRegistry`` definitions), or None for the plan with every
-    group (ARX-X5 / RoboDojo wording; what the module constants below hold). A group applies when every ``requires``
-    substring occurs in the ``robot_action`` description; the program group when ``program_run`` is in the catalogue
-    and its description carries the sentence the two program notes repeat.
+    group. A group applies when every ``requires`` substring occurs in the ``robot_action`` description; the program
+    group when ``program_run`` is in the catalogue and its description carries the sentence the two program notes
+    repeat.
     capabilities: the robot backend's published capabilities; ``collision_scope`` (a string) is the text the
-    collision group states and leaves out. Without it the group does not apply (None with ``tools=None``: the
-    RoboDojo text).
+    collision group states and leaves out. Without it the group does not apply.
     """
+    tcp_link = _resolve_tcp_link(capabilities)
     if tools is None:
         action, program, collision = None, True, _COLLISION_NOTE
     else:
@@ -356,17 +370,24 @@ def static_once_plan(tools=None, capabilities=None, features=None):
         collision = collision if isinstance(collision, str) and collision else None
     applied, note, strings, lists, flags = [], "", set(), set(), set()
     for segment in _SEGMENTS:
+        seg_name = f"trajectory_{tcp_link}" if segment.name == "trajectory_tcp" else segment.name
+        req_tokens = tuple(tok.replace("{tcp_link}", tcp_link) for tok in segment.requires)
         if segment.name == "program":
             if not program:
                 continue
-        elif tools is not None and (action is None or not all(token in action for token in segment.requires)):
+        elif tools is not None and (action is None or not all(token in action for token in req_tokens)):
             continue
         if segment.feature is not None and features is not None and not getattr(features, segment.feature, True):
             continue
         if segment.name == "collision" and collision is None:
             continue
-        fill = (lambda text: text.replace("{collision_scope}", collision)) if segment.name == "collision" else (lambda text: text)
-        applied.append(segment.name)
+        if segment.name == "collision":
+            fill = lambda text, _c=collision: text.replace("{collision_scope}", _c)
+        elif segment.name == "trajectory_tcp":
+            fill = lambda text, _t=tcp_link: text.replace("{tcp_link}", _t)
+        else:
+            fill = lambda text: text
+        applied.append(seg_name)
         note += fill(segment.note)
         strings.update((key, fill(text)) for key, text in segment.strings)
         lists.update(segment.lists)
@@ -375,12 +396,23 @@ def static_once_plan(tools=None, capabilities=None, features=None):
     return StaticOncePlan(note, tuple(applied), frozenset(strings), frozenset(lists), frozenset(flags))
 
 
-_FULL_PLAN = static_once_plan()
-# The plan with every group: (key, exact value) of the strings / lists / flags left out, and the full note.
-STATIC_ONCE_STRINGS = _FULL_PLAN.strings
-STATIC_ONCE_LISTS = _FULL_PLAN.lists
-STATIC_ONCE_FLAGS = _FULL_PLAN.flags
-STATIC_ONCE_CATALOGUE_NOTE = _FULL_PLAN.note
+@functools.lru_cache(maxsize=1)
+def _full_plan() -> StaticOncePlan:
+    return static_once_plan()
+
+
+def __getattr__(name: str):
+    if name == "_FULL_PLAN":
+        return _full_plan()
+    if name == "STATIC_ONCE_STRINGS":
+        return _full_plan().strings
+    if name == "STATIC_ONCE_LISTS":
+        return _full_plan().lists
+    if name == "STATIC_ONCE_FLAGS":
+        return _full_plan().flags
+    if name == "STATIC_ONCE_CATALOGUE_NOTE":
+        return _full_plan().note
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _TEXT_ITEM_TYPES = ("inputText", "input_text")
 _RECEIPT_KEYS = ("completed_native_steps", "executed_steps", "completed_steps", "batch_status")
@@ -470,7 +502,7 @@ def drop_static_once_report(items, *, routine_only=True, plan=None):
     {key: count}}`` (``exception`` True: the reply reports a non-routine outcome and, with ``routine_only``, was
     returned unchanged). ``routine_only=False`` is for measuring which listed notes a reply carries; delivery never
     uses it."""
-    plan = _FULL_PLAN if plan is None else plan
+    plan = _full_plan() if plan is None else plan
     values = [_parsed(item) for item in items]
     report = dict(exception=any(value is not _MISSING and reports_exception(value) for value in values), dropped={})
     if report["exception"] and routine_only:
@@ -666,4 +698,4 @@ def reply_catalogue_notes(features, tools=None, capabilities=None):
 
 def static_once_catalogue(tools):
     """``catalogue_with_reply_notes`` with ``STATIC_ONCE_CATALOGUE_NOTE`` alone."""
-    return catalogue_with_reply_notes(tools, [STATIC_ONCE_CATALOGUE_NOTE])
+    return catalogue_with_reply_notes(tools, [_full_plan().note])

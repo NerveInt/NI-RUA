@@ -21,6 +21,7 @@ from .profile import (
     arx_x5_chain,
     arx_x5_default_mounts,
     arx_x5_profile,
+    arx_x5_spec,
     get_robodojo_robot,
     physical_facts,
 )
@@ -38,6 +39,8 @@ _register_arx_x5_end_effector()
 def __getattr__(name: str):
     if name == "ARX_X5_PROFILE":
         return _default_profile()
+    if name == "ARX_X5_SPEC":
+        return arx_x5_spec()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -62,6 +65,7 @@ __all__ = [
     "arx_x5_chain",
     "arx_x5_default_mounts",
     "arx_x5_profile",
+    "arx_x5_spec",
     "get_robodojo_robot",
     "physical_facts",
 ]

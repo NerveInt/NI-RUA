@@ -16,12 +16,15 @@ from ....core.action_validation import (
 )
 from ....core.contracts import new_id
 from ....core.embodiment import EmbodimentProfile, PUBLISHED_STALL_GUARD_PRESETS
+from ....core.specs.controller_spec import ControllerCapabilities, TaskComplianceSpec
+from ....core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec
 from ...embodiments.libero_franka_panda import grasp_contact, pose_convention
 from ...embodiments.libero_franka_panda.profile import (
     ARM_ID,
     LIBERO_FRANKA_PANDA,
     PANDA_LIMITS_PROFILES,
     libero_franka_panda_profile,
+    libero_franka_panda_spec,
 )
 from ...motion.grip_guard import (
     CARRY_SLIP_GUARD_FIELDS,
@@ -89,8 +92,189 @@ PATH_FIELDS: tuple[str, ...] = (
     "tolerance_preset",
     "stall_guard_preset",
     "max_tracking_divergence_m",
+    "compliance",
+    "allow_jaw_symmetry",
+    "allow_approach_tilt",
+)
+INHERITABLE_MOVE_STAGE_FIELDS: tuple[str, ...] = (
+    "tolerance_preset",
+    "position_tolerance_m",
+    "orientation_tolerance_rad",
+    "max_upward_dz_m",
+    "max_downward_dz_m",
+    "stall_guard_preset",
+    "max_tracking_divergence_m",
+    "compliance",
+    "allow_jaw_symmetry",
+    "allow_approach_tilt",
 )
 DURING_MOTION_EVENT_FIELDS = frozenset({"arm", "phase", "goal_normalized", "start_fraction", "end_fraction"})
+
+
+def libero_controller_capabilities() -> ControllerCapabilities:
+    """Return closed-loop 20 Hz ``OSC_POSE`` controller capabilities for LIBERO."""
+    return ControllerCapabilities(
+        control_mode="cartesian_impedance",
+        execution_semantics="closed_loop_cartesian_servo",
+        supports_variable_stiffness=False,
+        nominal_translational_kp_n_per_m=150.0,
+        max_step_pos_delta_m=0.05,
+        max_step_ori_delta_rad=0.50,
+        has_gravity_sag=False,
+        native_action_hz=20.0,
+    )
+
+
+def libero_execution_spec() -> BackendExecutionSpec:
+    """Return canonical ``BackendExecutionSpec`` for simulation-only ``libero``."""
+    return BackendExecutionSpec(
+        environment_id=ENVIRONMENT,
+        display_name="LIBERO",
+        controller=libero_controller_capabilities(),
+        ik_capabilities=IkCapabilitySpec(
+            solver_kind="pinocchio_pink_dls",
+            supports_jaw_symmetry=True,
+            supports_approach_tilt=True,
+            reach_pose_forms=frozenset({"cartesian_quat", "grasp_angles"}),
+        ),
+        supported_modes=("preview", "preflight", "execute", "execute_if_clean", "direct", "reach"),
+        implemented_batch_fields=frozenset({
+            "mode",
+            "image_delivery",
+            "camera_id",
+            "detail",
+            "auto_execute_if_clean",
+            "plan_update",
+            "observation_id",
+            "action_id",
+            "plan_id",
+            "source_plan_id",
+            "start_from_stage_id",
+            "stage_overrides",
+            "skip_failed_stage",
+            "expected_cursor",
+            "expected_revision",
+            "trajectory_ref",
+            "path_kind",
+            "stages",
+            "checkpoint_after_gripper",
+            "allow_jaw_symmetry",
+            "allow_approach_tilt",
+            *GRIP_GUARD_FIELDS,
+            *CARRY_SLIP_GUARD_FIELDS,
+            "tolerance_preset",
+            "position_tolerance_m",
+            "orientation_tolerance_rad",
+            "max_upward_dz_m",
+            "max_downward_dz_m",
+            "stall_guard_preset",
+            "max_tracking_divergence_m",
+            "compliance",
+            *SPEED_INPUT_FIELDS,
+            "timeout_s",
+        }),
+        implemented_stage_fields=frozenset({
+            "id",
+            "kind",
+            "arm",
+            "depends_on",
+            "reason",
+            "position_m",
+            "quaternion_xyzw",
+            "grasp_position_m",
+            "angles_deg",
+            "via_grasp_poses",
+            "contact_region",
+            "contact_depth_m",
+            "goal_normalized",
+            "gripper_goal_normalized",
+            "gripper_motion",
+            "checkpoint_after_gripper",
+            "allow_jaw_symmetry",
+            "allow_approach_tilt",
+            *GRIP_GUARD_FIELDS,
+            *CARRY_SLIP_GUARD_FIELDS,
+            "tolerance_preset",
+            "position_tolerance_m",
+            "orientation_tolerance_rad",
+            "max_upward_dz_m",
+            "max_downward_dz_m",
+            "stall_guard_preset",
+            "max_tracking_divergence_m",
+            "compliance",
+            *SPEED_INPUT_FIELDS,
+        }),
+        emitted_receipt_fields=frozenset({
+            "status",
+            "reason",
+            "batch_status",
+            "action_id",
+            "batch_plan_id",
+            "batch_cursor",
+            "batch_revision",
+            "completed_stage_ids",
+            "pending_stage_ids",
+            "physics_advanced",
+            "executed_steps",
+            "executed_native_steps",
+            "completed_native_steps",
+            "executed_control_steps",
+            "wall_clock_duration_s",
+            "execution_interval",
+            "before_state",
+            "before_observation",
+            "terminal_observation",
+            "result_observation_id",
+            "stop_confirmed",
+            "checkpoint_reason",
+            "checkpoint_reason_code",
+            "actual_trace_ref",
+            "planned_trace",
+            "dispatched_trace",
+            "actual_trace",
+            "episode_terminal",
+            "waypoint_results",
+            "stage_results",
+            "arm_results",
+            "effective_tolerances",
+            "position_error_m",
+            "orientation_error_rad",
+            "gripper_execution",
+            "grip_facts",
+            "grasp_contact_feedback",
+            "contact_stopped",
+            "contact_block_summary",
+            "vertical_compliance_accepted",
+            "compliance_summary",
+            "stop_confirmation",
+            "endpoint_residual_m",
+            "wait",
+            "failed_stage_id",
+            "failed_arm",
+            "failed_waypoint_index",
+            "ik_result",
+        }),
+    )
+
+
+def effective_stage_path(
+    stage: dict[str, Any],
+    batch_action: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge batch-level parent tolerances/compliance/symmetry flags into a move stage's ``path``."""
+    leaf = stage.get("action") or {}
+    merged = dict(leaf.get("path") or {})
+    if isinstance(batch_action, dict):
+        for key in INHERITABLE_MOVE_STAGE_FIELDS:
+            if key not in merged and key in stage and stage[key] is not None:
+                merged[key] = stage[key]
+            elif key not in merged and key in batch_action and batch_action[key] is not None:
+                merged[key] = batch_action[key]
+    else:
+        for key in INHERITABLE_MOVE_STAGE_FIELDS:
+            if key not in merged and key in stage and stage[key] is not None:
+                merged[key] = stage[key]
+    return merged
 
 
 def _profile(profile: EmbodimentProfile | None = None) -> EmbodimentProfile:
@@ -296,6 +480,9 @@ def compile_action(
             "max_downward_dz_m",
             "stall_guard_preset",
             "max_tracking_divergence_m",
+            "compliance",
+            "allow_jaw_symmetry",
+            "allow_approach_tilt",
         ):
             if extra_key in args:
                 path[extra_key] = args[extra_key]
@@ -357,6 +544,20 @@ def _validate_path_fields(path: dict[str, Any], profile: EmbodimentProfile) -> N
         raise ValueError(f"unsupported_capability: stall_guard_preset {stall}")
     if divergence is not None:
         _number(divergence, *profile.tracking_divergence_range_m, "max_tracking_divergence_m", low_open=False)
+    for bkey in ("allow_jaw_symmetry", "allow_approach_tilt"):
+        if bkey in path and path[bkey] is not None and not isinstance(path[bkey], bool):
+            raise ValueError(f"invalid_action: {bkey} must be a boolean")
+    if path.get("compliance") is not None:
+        if not isinstance(path["compliance"], dict):
+            raise ValueError("invalid_action: compliance must be an object")
+        pos_tol = float(path.get("position_tolerance_m", profile.default_tolerance.position_m))
+        TaskComplianceSpec.from_stage_tolerances(
+            pos_tol_m=pos_tol,
+            max_upward_dz_m=float(path.get("max_upward_dz_m") or 0.0),
+            max_downward_dz_m=float(path.get("max_downward_dz_m") or 0.0),
+            stall_guard_preset=str(path.get("stall_guard_preset") or "off"),
+            explicit_compliance=path["compliance"],
+        )
 
 
 def validate_grip_guard(mapping: dict[str, Any], profile: EmbodimentProfile | None = None) -> dict[str, Any] | None:
@@ -479,6 +680,19 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
             _number(action["max_downward_dz_m"], 0.0, MAX_DOWNWARD_DZ_M, "max_downward_dz_m", low_open=False)
         if "checkpoint_after_gripper" in action and not isinstance(action["checkpoint_after_gripper"], bool):
             raise ValueError("invalid_checkpoint_after_gripper")
+        for bkey in ("allow_jaw_symmetry", "allow_approach_tilt"):
+            if bkey in action and action[bkey] is not None and not isinstance(action[bkey], bool):
+                raise ValueError(f"invalid_action: {bkey} must be a boolean")
+        if action.get("compliance") is not None:
+            if not isinstance(action["compliance"], dict):
+                raise ValueError("invalid_action: compliance must be an object")
+            TaskComplianceSpec.from_stage_tolerances(
+                pos_tol_m=float(action.get("position_tolerance_m", prof.default_tolerance.position_m)),
+                max_upward_dz_m=float(action.get("max_upward_dz_m") or 0.0),
+                max_downward_dz_m=float(action.get("max_downward_dz_m") or 0.0),
+                stall_guard_preset=str(action.get("stall_guard_preset") or "off"),
+                explicit_compliance=action["compliance"],
+            )
         validate_grip_guard(action, prof)
         validate_batch_carry_slip_guard(action, **guard_parameters(prof))
         for stage in stages:
@@ -522,6 +736,21 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
                 )
             if "checkpoint_after_gripper" in stage and not isinstance(stage["checkpoint_after_gripper"], bool):
                 raise ValueError("invalid_checkpoint_after_gripper")
+            for bkey in ("allow_jaw_symmetry", "allow_approach_tilt"):
+                if bkey in stage and stage[bkey] is not None and not isinstance(stage[bkey], bool):
+                    raise ValueError(f"invalid_action: {bkey} must be a boolean")
+            if stage.get("compliance") is not None:
+                if not isinstance(stage["compliance"], dict):
+                    raise ValueError("invalid_action: compliance must be an object")
+                TaskComplianceSpec.from_stage_tolerances(
+                    pos_tol_m=float(
+                        leaf["path"].get("position_tolerance_m", prof.default_tolerance.position_m)
+                    ),
+                    max_upward_dz_m=float(leaf["path"].get("max_upward_dz_m") or 0.0),
+                    max_downward_dz_m=float(leaf["path"].get("max_downward_dz_m") or 0.0),
+                    stall_guard_preset=str(leaf["path"].get("stall_guard_preset") or "off"),
+                    explicit_compliance=stage["compliance"],
+                )
             validate_grip_guard(stage, prof)
             validate_grip_squeeze(stage, profile=prof)
         return arms[0], None
@@ -544,9 +773,9 @@ def actor_motion_instructions(
         f"In this episode's scene, the measured primary support/table surface is at z={table_z_m:.3f} m in {prof.frame_id}."
         if table_z_m is not None
         else (
-            f"Scene support surface height table_z_m varies across LIBERO arenas (-0.012 m on standard tabletop arenas, "
-            f"-0.010 m on living-room tables, 0.000 m on floor arenas in {prof.frame_id}); read "
-            "camera_calibration.joint_calibration.table_z_m or object_table bottom_z rather than assuming z=0."
+            f"Scene support surface elevations vary across LIBERO arenas (-0.012 m on standard tabletop arenas, "
+            f"-0.010 m on living-room tables, 0.000 m on floor arenas, plus elevated stove/cabinet/rack fixtures in {prof.frame_id}); "
+            "read scene_manifest.prior_support_surfaces or object_table bottom_z rather than assuming z=0."
         )
     )
     return f"""## Motion planning

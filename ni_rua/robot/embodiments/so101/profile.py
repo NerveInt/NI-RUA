@@ -14,7 +14,11 @@ from pathlib import Path
 import tempfile
 import zipfile
 
-from ....core.embodiment import RobotDescription
+from ....core.embodiment import (
+    RobotDescription,
+    register_embodiment_profile,
+    register_embodiment_spec,
+)
 from ...model.robot_model import urdf_manifest
 
 SO101 = RobotDescription(
@@ -218,3 +222,131 @@ def ik_position_priority(
         damping="adaptive_lm",
     )
     return solve_ik(chain, IKTarget(T_base_tip=target), seed, options).as_dict()
+
+
+@functools.lru_cache(maxsize=1)
+def _default_so101_profile():
+    from ...backends.so101.deployment import embodiment_profile, validate_deployment
+
+    cfg_path = Path(__file__).resolve().parents[4] / "configs" / "so101.example.json"
+    if cfg_path.is_file():
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return embodiment_profile(validate_deployment(doc, base=cfg_path.parent))
+    bundled = Path(__file__).resolve().parents[3] / "core" / "so101_standalone.json"
+    doc = json.loads(bundled.read_text(encoding="utf-8"))
+    return embodiment_profile(validate_deployment(doc, base=bundled.parent))
+
+
+@functools.lru_cache(maxsize=1)
+def so101_spec():
+    """Return the canonical intrinsic ``EmbodimentSpec`` for 5-DoF ``so101``."""
+    from ....core.config import motion_thresholds
+    from ....core.embodiment import stall_guard_presets, tolerance_presets
+    from ....core.specs.embodiment_spec import (
+        EmbodimentSpec,
+        EndEffectorSpec as CoreEndEffectorSpec,
+        KinematicChainSpec as CoreKinematicChainSpec,
+        ToolFrameBasis,
+    )
+    from . import gripper_cad as cad
+
+    facts = json.loads((_PACKAGE / "physical.json").read_text(encoding="utf-8"))
+    kin = facts["kinematics"]
+    joints = {joint["name"]: joint for joint in kin["joints"]}
+    t = motion_thresholds()
+
+    tool_basis = ToolFrameBasis(
+        tcp_link=TCP_LINK,
+        tcp_config_id=SO101.tcp_config_id,
+        approach_axis_local=(0.0, 0.0, 1.0),
+        closing_axis_local=(-1.0, 0.0, 0.0),
+        rotational_symmetry_order=1,
+        grasp_point_offset_m=0.0,
+    )
+    jaw_limits = joints[GRIPPER_JOINT]["declared_limits_rad"]
+    closed_rad, open_rad = float(jaw_limits[0]), float(jaw_limits[1])
+    full_open_m = round(float(cad.opening_width_m(open_rad)), 4)
+
+    ee_spec = CoreEndEffectorSpec(
+        ee_id="so101-rotary-jaw",
+        kind="rotary_linkage_jaw",
+        tool_basis=tool_basis,
+        actuator_joint_names=(GRIPPER_JOINT,),
+        grasp_reference_mode="asymmetric_fixed_jaw",
+        empty_close_aperture_m=None,
+        full_open_aperture_m=full_open_m,
+        actuator_closed_rad_or_m=(closed_rad,),
+        actuator_open_rad_or_m=(open_rad,),
+        contact_sections=None,
+        jaw_grasp_cad=cad.jaw_grasp_facts(open_rad),
+        hold_squeeze_rad=(0.02, 0.08),
+        grip_guard_margins_m=(
+            ("none", (None, None)),
+            ("non_empty", (0.0015, None)),
+            ("thin_object", (0.0005, None)),
+            ("rigid_object", (0.0020, None)),
+            ("wide_object", (0.0030, None)),
+        ),
+        collision_boxes_local=(),
+        gripper_exclusion_links=(
+            "gripper_link",
+            "moving_jaw_so101_v1_link",
+            "wrist_camera_mount_link",
+            "wrist_camera_link",
+            "gripper_frame_link",
+        ),
+    )
+    chain = CoreKinematicChainSpec(
+        chain_id="right",
+        arm_joint_names=ARM_JOINTS,
+        continuous_roll_joint_indices=(),
+        home_q_rad=(0.0,) * len(ARM_JOINTS),
+        joint_lower_rad=tuple(float(joints[name]["declared_limits_rad"][0]) for name in ARM_JOINTS),
+        joint_upper_rad=tuple(float(joints[name]["declared_limits_rad"][1]) for name in ARM_JOINTS),
+        velocity_limit_rad_s=(10.0,) * len(ARM_JOINTS),
+        end_effector=ee_spec,
+        collision_links=(
+            "base_link",
+            "shoulder_link",
+            "upper_arm_link",
+            "lower_arm_link",
+            "wrist_link",
+            "gripper_link",
+            "moving_jaw_so101_v1_link",
+            "wrist_camera_mount_link",
+            "wrist_camera_link",
+        ),
+    )
+    tol_presets = tolerance_presets(t)
+    return EmbodimentSpec(
+        robot_model_id=SO101.robot_model_id,
+        display_name="SO-101",
+        urdf_package_dir="so101",
+        urdf_archive_member="so101_new_calib_camera.urdf",
+        base_mobility="fixed",
+        chains=(chain,),
+        max_simultaneous_chains=1,
+        pose_input_forms=frozenset({"tcp_quaternion", "cartesian_quat", "jaw_grasp_centre", "joint_rad"}),
+        speed_scale_bounds=(0.25, 1.0, 1.0),
+        gripper_speed_scale_bounds=(0.25, 1.0, 1.0),
+        tolerance_presets=tuple(
+            (name, (float(val.position_m), float(val.orientation_rad), val.max_upward_dz_m))
+            for name, val in tol_presets.items()
+        ),
+        default_tolerance_preset="normal",
+        max_position_tolerance_m=0.10,
+        max_orientation_tolerance_rad=math.pi,
+        stall_guard_presets_m=tuple(
+            (name, None if val is None else float(val))
+            for name, val in stall_guard_presets(t).items()
+        ),
+        tracking_divergence_range_m=(
+            float(t["stall_guard_min_divergence_m"]),
+            float(t["stall_guard_max_divergence_m"]),
+        ),
+        default_motion_thresholds=tuple((str(k), float(v)) for k, v in t.items()),
+    )
+
+
+register_embodiment_profile(SO101.robot_model_id, _default_so101_profile)
+register_embodiment_spec(SO101.robot_model_id, so101_spec)

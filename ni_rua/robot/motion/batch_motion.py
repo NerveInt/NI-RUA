@@ -73,17 +73,18 @@ def motion_digest(action):
 
 
 def _arm_grip_state(adapter, state, arm):
-    """提取用于计算 grip_facts 的单臂状态，优先使用真实夹爪物理测量开度。"""
-    q = list(state['arms'][arm].get('q_rad', [0.0] * 6))
-    q_six = q[:6] if len(q) >= 6 else [*q, *([0.0] * (6 - len(q)))]
+    """Extract single-arm state for ``grip_facts`` across arbitrary ``N``-DoF ``ArmLayout`` / ``ChainLayout``."""
+    dof = _layout(adapter).dof(arm)
+    q = list(state['arms'][arm].get('q_rad', [0.0] * dof))
+    q_arm = q[:dof] if len(q) >= dof else [*q, *([0.0] * (dof - len(q)))]
     jaw = _extract_jaw(state, adapter=adapter, arm=arm)
     if jaw is not None:
-        return [*q_six, float(jaw)]
+        return [*q_arm, float(jaw)]
     arm_state = deepcopy(state['arms'][arm])
     if 'gripper' not in arm_state and hasattr(adapter, 'last_dispatched_goals'):
         goal = adapter.last_dispatched_goals.get(arm)
         if goal is not None:
-            return [*q_six, float(goal)]
+            return [*q_arm, float(goal)]
     return arm_state
 
 
@@ -155,7 +156,7 @@ def _populate_planned_positions(adapter, before, records, full):
     if isinstance(model, dict) and model.get('joints'):
         try:
             from ..model.geometry import array, fk, transform
-            from ..model.roboprobe_pose import quat_to_matrix
+            from ...core.pose_math import quat_wxyz_to_matrix as quat_to_matrix
             fk_fn = fk
             for arm in _layout(adapter).arms:
                 if arm not in before.get('arms', {}):
@@ -238,9 +239,51 @@ def _check_pose_arrival(measured_pose, target_pose, pos_tol, ori_tol, *,
     return False, position, orientation, residual, False
 
 
-def _open_jaw_symmetric_grasp_twin(own, arm, target):
-    """构造开爪状态下绕局部接近轴 `+X_local` 旋转 180° 的精确 SO(3) 平行双指对称等价动作副本（零三维位置与轴向偏差）。"""
-    from ..model import roboprobe_pose
+def _resolve_tool_basis_for_action(own, arm=None, adapter=None, tool_basis=None):
+    """Resolve ``ToolFrameBasis`` for ``own`` / ``adapter`` without hardcoding ``+X`` ``[0, 1, 0, 0]``."""
+    from ...core.specs.embodiment_spec import ToolFrameBasis
+    from ...core.embodiment import get_embodiment_spec, registered_robot_model_ids
+
+    if tool_basis is not None:
+        return tool_basis
+    if adapter is not None:
+        emb_spec = getattr(adapter, "embodiment_spec", None)
+        if emb_spec is not None and hasattr(emb_spec, "chain"):
+            try:
+                ee = emb_spec.chain(arm).end_effector if arm else emb_spec.chains[0].end_effector
+                if ee is not None:
+                    return ee.tool_basis
+            except KeyError:
+                pass
+    tcp_id = own.get("tcp_config_id") if isinstance(own, dict) else None
+    if isinstance(tcp_id, str) and tcp_id:
+        from ..embodiments import arx_x5, libero_franka_panda, so101  # noqa: F401
+        for rid in registered_robot_model_ids():
+            try:
+                spec = get_embodiment_spec(rid)
+            except KeyError:
+                continue
+            for ch in spec.chains:
+                if ch.end_effector is not None and ch.end_effector.tool_basis.tcp_config_id == tcp_id:
+                    return ch.end_effector.tool_basis
+    return ToolFrameBasis(
+        tcp_link="link6",
+        tcp_config_id="arx-x5-link6-v1",
+        approach_axis_local=(1.0, 0.0, 0.0),
+        closing_axis_local=(0.0, 1.0, 0.0),
+        rotational_symmetry_order=2,
+        grasp_point_offset_m=0.1501,
+    )
+
+
+def _open_jaw_symmetric_grasp_twin(own, arm, target, *, adapter=None, tool_basis=None):
+    """Construct exact 180-deg jaw-symmetry twin via ``ToolFrameBasis`` pivoting at ``p_contact``."""
+    tb = _resolve_tool_basis_for_action(own, arm=arm, adapter=adapter, tool_basis=tool_basis)
+    if tb.rotational_symmetry_order < 2:
+        return None
+    sym_quats = tb.symmetry_quats_local_wxyz()
+    if len(sym_quats) < 2:
+        return None
 
     gp_meta = own.get('input_grasp_pose')
     gp_arm = gp_meta.get(arm) if isinstance(gp_meta, dict) and arm in gp_meta else gp_meta
@@ -256,10 +299,29 @@ def _open_jaw_symmetric_grasp_twin(own, arm, target):
     ):
         return None
     qx, qy, qz, qw = (float(v) for v in quat)
-    twin_quat_xyzw = [qw, qz, -qy, -qx]
-    p_deg, r_deg, y_deg = roboprobe_pose.quat_to_angles(np.asarray([-qx, qw, qz, -qy], dtype=float))
+    q0_wxyz = np.asarray([qw, qx, qy, qz], dtype=np.float64)
+    offset_raw = gp_arm.get('offset_m')
+    contact_depth = float(tb.grasp_point_offset_m) - float(offset_raw) if isinstance(offset_raw, (int, float)) and not isinstance(offset_raw, bool) else 0.0
+    if isinstance(gp_arm.get('position_m'), (list, tuple)) and len(gp_arm['position_m']) == 3:
+        p_contact = np.asarray(gp_arm['position_m'], dtype=np.float64)
+    elif isinstance(target.get('position_m'), (list, tuple)) and len(target['position_m']) == 3:
+        p_contact = tb.contact_point_from_tcp_pose(target['position_m'], q0_wxyz, contact_depth_m=contact_depth)
+    else:
+        p_contact = np.zeros(3, dtype=np.float64)
+
+    cand_tcp, q_twin_wxyz = tb.compose_candidate_pose(
+        p_contact,
+        q0_wxyz,
+        tilt_deg=0.0,
+        symmetry_quat_local_wxyz=sym_quats[1],
+        contact_depth_m=contact_depth,
+    )
+    twin_quat_xyzw = [float(q_twin_wxyz[1]), float(q_twin_wxyz[2]), float(q_twin_wxyz[3]), float(q_twin_wxyz[0])]
+    p_deg, r_deg, y_deg = tb.quat_wxyz_to_angles_deg(q_twin_wxyz)
     twin_angles = [round(float(p_deg), 4), round(float(r_deg), 4), round(float(y_deg), 4)]
     twin_target = {**deepcopy(target), 'quaternion_xyzw': twin_quat_xyzw}
+    if isinstance(target.get('position_m'), (list, tuple)) and len(target['position_m']) == 3:
+        twin_target['position_m'] = [float(cand_tcp[0]), float(cand_tcp[1]), float(cand_tcp[2])]
     twin_own = deepcopy(own)
     twin_own['path']['waypoints'][0][arm] = deepcopy(twin_target)
     twin_gp = twin_own['input_grasp_pose'][arm] if arm in twin_own['input_grasp_pose'] else twin_own['input_grasp_pose']
@@ -276,11 +338,13 @@ def _open_jaw_tilted_grasp_candidates(
     tilt_offsets_deg=(-15.0, 15.0, -30.0, 30.0),
     *,
     include_symmetric_twin=True,
+    adapter=None,
+    tool_basis=None,
 ):
-    """构造开爪状态下固定三维接触点 `grasp_position_m` 不变、绕夹爪闭合轴微倾的候选动作序列（默认每档倾角含主分支与 180° 平行双指孪生）。"""
-    from ..model import roboprobe_pose
-    from ...core.pose_math import quat_multiply, quat_wxyz_to_matrix
+    """Construct candidate poses via ``q_0 * q_tilt(c_local) * q_sym(a_local)`` pivoting strictly at ``p_contact``."""
+    from ...core.pose_math import quat_wxyz_to_matrix
 
+    tb = _resolve_tool_basis_for_action(own, arm=arm, adapter=adapter, tool_basis=tool_basis)
     gp_meta = own.get('input_grasp_pose')
     gp_arm = gp_meta.get(arm) if isinstance(gp_meta, dict) and arm in gp_meta else gp_meta
     waypoints = (own.get('path') or {}).get('waypoints') or []
@@ -303,33 +367,34 @@ def _open_jaw_tilted_grasp_candidates(
     ):
         return []
     offset_m = float(offset_raw)
+    contact_depth = float(tb.grasp_point_offset_m) - offset_m
     qx, qy, qz, qw = (float(v) for v in quat)
     q0_wxyz = np.asarray([qw, qx, qy, qz], dtype=np.float64)
     r0 = quat_wxyz_to_matrix(q0_wxyz)
+    a_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
     p_contact = np.asarray(gp_arm['position_m'], dtype=np.float64)
     p_flange0 = np.asarray(flange_pos, dtype=np.float64)
-    if float(np.linalg.norm((p_flange0 + offset_m * r0[:, 0]) - p_contact)) > 0.005:
+    if float(np.linalg.norm((p_flange0 + offset_m * (r0 @ a_local)) - p_contact)) > 0.005:
         return []
 
-    q_flip_180 = np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
-    twin_choices = (False, True) if include_symmetric_twin else (False,)
+    sym_quats = tb.symmetry_quats_local_wxyz()
+    use_twins = sym_quats if (include_symmetric_twin and tb.rotational_symmetry_order >= 2) else (sym_quats[0],)
+    angle_bounds = ((-180.0, 180.0), (-90.0, 90.0), (-180.0, 180.0))
     candidates = []
     for tilt_deg in tilt_offsets_deg:
-        half = 0.5 * math.radians(float(tilt_deg))
-        q_tilt = np.asarray([math.cos(half), 0.0, math.sin(half), 0.0], dtype=np.float64)
-        q_tilted = quat_multiply(q0_wxyz, q_tilt)
-        for is_twin in twin_choices:
-            q_cand = quat_multiply(q_tilted, q_flip_180) if is_twin else q_tilted
-            r_cand = quat_wxyz_to_matrix(q_cand)
-            cand_flange = p_contact - offset_m * r_cand[:, 0]
+        for q_sym in use_twins:
+            cand_flange, q_cand = tb.compose_candidate_pose(
+                p_contact,
+                q0_wxyz,
+                tilt_deg=float(tilt_deg),
+                symmetry_quat_local_wxyz=q_sym,
+                contact_depth_m=contact_depth,
+            )
             if float(cand_flange[2]) < float(p_contact[2]) - 0.01:
                 continue
-            p_deg, r_deg, y_deg = roboprobe_pose.quat_to_angles(q_cand)
+            p_deg, r_deg, y_deg = tb.quat_wxyz_to_angles_deg(q_cand)
             cand_angles = [round(float(p_deg), 4), round(float(r_deg), 4), round(float(y_deg), 4)]
-            if not all(
-                lo <= val <= hi
-                for val, (lo, hi) in zip(cand_angles, roboprobe_pose.ANGLE_BOUNDS.values())
-            ):
+            if not all(lo <= val <= hi for val, (lo, hi) in zip(cand_angles, angle_bounds)):
                 continue
             cand_quat_xyzw = [float(q_cand[1]), float(q_cand[2]), float(q_cand[3]), float(q_cand[0])]
             cand_target = {

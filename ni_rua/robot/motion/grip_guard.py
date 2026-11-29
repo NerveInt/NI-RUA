@@ -26,37 +26,51 @@ CARRY_SLIP_REASON = "carry_slip_aperture_below_min_m"
 GRIP_SQUEEZE_FIELD = "grip_squeeze_rad"
 
 
-def validate_grip_squeeze(mapping, *, profile=None):
-    """The ``grip_squeeze_rad`` of one stage (rad of the jaw joint, float), or None when the stage sets none.
+def _ee_spec_from_profile_or_adapter(profile=None, adapter=None, arm=None):
+    for src in (profile, getattr(adapter, "embodiment_spec", None), getattr(adapter, "embodiment", None)):
+        if src is None:
+            continue
+        chains = getattr(src, "chains", None)
+        if chains is not None:
+            if arm is not None:
+                try:
+                    return src.chain(arm).end_effector
+                except KeyError:
+                    pass
+            if chains:
+                return chains[0].end_effector
+    return None
 
-    ``profile``: the run's ``EmbodimentProfile`` (None = the default robot, ARX-X5, which has no holding squeeze).
-    Refused, never clamped: ``unsupported_capability`` on a gripper without ``gripper.hold_squeeze``, and
-    ``invalid_grip_squeeze_rad`` for a value that is not a finite number in ``[0, hold_squeeze.max_rad]``.
-    Example: ``validate_grip_squeeze({"grip_squeeze_rad": 0.02}, profile=so101_profile)`` -> ``0.02``."""
+
+def validate_grip_squeeze(mapping, *, profile=None, arm=None):
+    """The ``grip_squeeze_rad`` of one stage (rad of the jaw joint, float), or None when the stage sets none."""
     if not isinstance(mapping, dict) or GRIP_SQUEEZE_FIELD not in mapping:
         return None
-    squeeze = embodiment_or_default(profile).gripper.hold_squeeze
-    if squeeze is None:
+    ee_spec = _ee_spec_from_profile_or_adapter(profile=profile, arm=arm)
+    if ee_spec is not None:
+        hs = ee_spec.hold_squeeze_rad
+        max_rad = hs[1] if hs is not None else None
+    else:
+        squeeze = embodiment_or_default(profile).gripper.hold_squeeze
+        max_rad = squeeze.max_rad if squeeze is not None else None
+    if max_rad is None:
         raise ValueError("unsupported_capability: grip_squeeze_rad (this gripper applies no holding squeeze; SO-101: "
                          "deployment gripper.hold_squeeze_rad is not set)")
     value = mapping[GRIP_SQUEEZE_FIELD]
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= value <= squeeze.max_rad:
-        raise ValueError(f"invalid_grip_squeeze_rad: must be a number in [0, {squeeze.max_rad:g}] rad of the jaw joint "
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= value <= max_rad:
+        raise ValueError(f"invalid_grip_squeeze_rad: must be a number in [0, {max_rad:g}] rad of the jaw joint "
                          "(refused, never clamped)")
     return float(value)
 
 
-def guard_gripper(profile=None, *, empty_close_aperture_m=None, max_aperture_m=None):
-    """``(preset_margins_m, empty_close_aperture_m, max_aperture_m)`` of the guarded gripper.
-
-    ``preset_margins_m``: ``{preset: (min_margin_m or None, max_margin_m or None)}`` above the zero point
-    (``profile.gripper.preset_margins_m``; its keys are the accepted ``grip_guard_preset`` names).
-    ``empty_close_aperture_m`` (m, or None = not measured, presets then cannot resolve): the explicit argument,
-    else ``profile.gripper.empty_close_aperture_m``. ``max_aperture_m`` (m): the explicit argument, else
-    ``profile.gripper.full_open_aperture_m``, the upper bound of explicit ``min_aperture_m`` / ``max_aperture_m``.
-    ``profile``: the run's ``EmbodimentProfile``; None = the default robot.
-    Example: ``guard_gripper()[1:]`` -> ``(0.0, 0.088)``.
-    """
+def guard_gripper(profile=None, *, empty_close_aperture_m=None, max_aperture_m=None, arm=None):
+    """``(preset_margins_m, empty_close_aperture_m, max_aperture_m)`` of the guarded gripper."""
+    ee_spec = _ee_spec_from_profile_or_adapter(profile=profile, arm=arm)
+    if ee_spec is not None:
+        margins = dict(ee_spec.grip_guard_margins_m)
+        zero = ee_spec.empty_close_aperture_m if empty_close_aperture_m is None else empty_close_aperture_m
+        maximum = ee_spec.full_open_aperture_m if max_aperture_m is None else max_aperture_m
+        return margins, zero, maximum
     gripper = embodiment_or_default(profile).gripper
     zero = gripper.empty_close_aperture_m if empty_close_aperture_m is None else empty_close_aperture_m
     maximum = gripper.full_open_aperture_m if max_aperture_m is None else max_aperture_m
@@ -162,26 +176,71 @@ def _measured_physical_jaw(adapter, state, arm):
     return None
 
 
-def _extract_jaw(state, adapter=None, arm=None):
-    """从 7 维向量、标量或机器人状态字典中提取真实物理归一化夹爪开度 [0, 1]。"""
+def _extract_jaw(state, adapter=None, arm=None, *, layout=None):
+    """Extract physical normalized jaw opening ``[0, 1]`` from an N-DoF state vector, scalar, or state dict."""
     if state is None:
         return None
     if type(state) in (int, float) and math.isfinite(state):
         return float(np.clip(state, 0.0, 1.0))
     if isinstance(state, (list, tuple, np.ndarray)):
         arr = np.asarray(state, dtype=float)
-        if arr.ndim == 1 and arr.size >= 7 and math.isfinite(arr[6]):
-            return float(np.clip(arr[6], 0.0, 1.0))
+        if arr.ndim != 1 or arr.size < 2:
+            return None
+        # Resolve ChainLayout / ArmSlot jaw column when available (never hardcode arr[6] on 5-DoF/7-DoF!)
+        jaw_idx: int | None = None
+        if layout is not None:
+            if hasattr(layout, "dof") and arr.size == int(layout.dof) + 1:
+                jaw_idx = int(layout.dof)
+            elif hasattr(layout, "packed_ee_slice") and layout.packed_ee_slice is not None and layout.packed_ee_slice.start < arr.size:
+                jaw_idx = int(layout.packed_ee_slice.start)
+            elif arm is not None and hasattr(layout, "jaw_index"):
+                jaw_idx = layout.jaw_index(arm)
+        if jaw_idx is None and adapter is not None and arm is not None:
+            arm_layout = getattr(adapter, "arm_layout", None)
+            if arm_layout is not None and hasattr(arm_layout, "slot"):
+                try:
+                    sl = arm_layout.slot(arm)
+                    if arr.size == sl.dof + 1:
+                        jaw_idx = sl.dof
+                    elif sl.jaw is not None and sl.jaw < arr.size:
+                        jaw_idx = sl.jaw
+                except ValueError:
+                    pass
+            emb_spec = getattr(adapter, "embodiment_spec", None)
+            if jaw_idx is None and emb_spec is not None and hasattr(emb_spec, "chain"):
+                try:
+                    ch = emb_spec.chain(arm)
+                    if arr.size == ch.dof + 1:
+                        jaw_idx = ch.dof
+                except KeyError:
+                    pass
+        if jaw_idx is None:
+            # Single-arm [q_1..q_dof, jaw] vector for any dof in 4..10 puts jaw at arr[-1]; packed 14D uses arr[6].
+            jaw_idx = 6 if arr.size == 14 else (arr.size - 1 if arr.size >= 5 else None)
+        if jaw_idx is not None and 0 <= jaw_idx < arr.size and math.isfinite(arr[jaw_idx]):
+            return float(np.clip(arr[jaw_idx], 0.0, 1.0))
         return None
     if isinstance(state, dict):
         if "arms" in state and isinstance(state["arms"], dict):
             if arm in state["arms"]:
+                ee_spec = _ee_spec_from_profile_or_adapter(adapter=adapter, arm=arm)
+                if ee_spec is not None:
+                    gripper = state["arms"][arm].get("gripper")
+                    if isinstance(gripper, dict) and isinstance(gripper.get("position_m"), (list, tuple, np.ndarray)) and len(gripper["position_m"]) > 0:
+                        from ..model.ee_models import build_end_effector_model
+                        return build_end_effector_model(ee_spec).measure_grip_state(gripper["position_m"]).normalized_opening
                 phys = _measured_physical_jaw(adapter, state, arm)
                 if phys is not None:
                     return phys
-                return _extract_jaw(state["arms"][arm], adapter=adapter, arm=arm)
+                return _extract_jaw(state["arms"][arm], adapter=adapter, arm=arm, layout=layout)
             return None
         if arm is not None:
+            ee_spec = _ee_spec_from_profile_or_adapter(adapter=adapter, arm=arm)
+            if ee_spec is not None:
+                gripper = state.get("gripper")
+                if isinstance(gripper, dict) and isinstance(gripper.get("position_m"), (list, tuple, np.ndarray)) and len(gripper["position_m"]) > 0:
+                    from ..model.ee_models import build_end_effector_model
+                    return build_end_effector_model(ee_spec).measure_grip_state(gripper["position_m"]).normalized_opening
             phys = _measured_physical_jaw(adapter, {"arms": {arm: state}}, arm)
             if phys is not None:
                 return phys
@@ -191,6 +250,15 @@ def _extract_jaw(state, adapter=None, arm=None):
         if isinstance(gripper, dict):
             pos = gripper.get("position_m")
             if isinstance(pos, (list, tuple, np.ndarray)) and len(pos) > 0:
+                ee_spec = _ee_spec_from_profile_or_adapter(adapter=adapter, arm=arm)
+                if ee_spec is not None:
+                    from ..model.ee_models import build_end_effector_model
+                    return build_end_effector_model(ee_spec).measure_grip_state(pos).normalized_opening
+                if len(pos) == 2 and float(pos[0]) >= 0.0 and float(pos[1]) < 0.0:
+                    # Opposite-sign prismatic jaw (e.g. Franka Panda q1 >= 0, q2 <= 0)
+                    ap = float(pos[0]) - float(pos[1])
+                    max_ap = _max_aperture_m(adapter, arm)
+                    return float(np.clip(ap / max_ap if max_ap > 0 else 0.0, 0.0, 1.0))
                 val = float(pos[0])
                 if math.isfinite(val):
                     half_max = _max_aperture_m(adapter, arm) / 2.0
