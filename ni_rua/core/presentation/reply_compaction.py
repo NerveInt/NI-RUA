@@ -303,10 +303,10 @@ _SEGMENTS = (
                  ("calibration_scope", "Declared common measured frame; inferred base fit is not independent calibration validation."),
                  ("image_scope", "Measured route; planned joint samples and tracking comparison included. Planned image is available on demand."),
                  ("limitations", "No object/contact truth or replanning. RGB/camera pose belongs to action start; scene changes, held objects and swept-volume collision are unknown."))),
-    _Segment("trajectory_link6", ("link6",), feature="trajectory_preview", note=
+    _Segment("trajectory_tcp", ("{tcp_link}",), feature="trajectory_preview", note=
              "trajectory_feedback.geometry includes measured jaws only where retained, and command geometry stops at "
-             "link6. ",
-             strings=(("jaw_scope", "Measured jaws included only where retained; command geometry stops at link6."),)),
+             "{tcp_link}. ",
+             strings=(("jaw_scope", "Measured jaws included only where retained; command geometry stops at {tcp_link}."),)),
     # Stated by the program_run description itself (no sentence added): applies when that tool is in the catalogue.
     _Segment("program", (), "", strings=(
         ("result_semantics", "Program status describes process execution only; stdout/stderr are program-authored text, not verified robot or task outcomes. action_summary and final_observation come from broker tool replies. awaiting_review retains the paused program; approve or reject with program_run resume, without executing the plan separately."),
@@ -348,25 +348,34 @@ def static_once_plan(tools=None, capabilities=None, features=None):
     RoboDojo text).
     """
     if tools is None:
-        action, program, collision = None, True, _COLLISION_NOTE
+        action, program, collision, tcp_link = None, True, _COLLISION_NOTE, "link6"
     else:
         by_name = {tool.get("name"): tool.get("description") or "" for tool in tools}
         action, program = by_name.get(STATIC_ONCE_NOTE_TOOL), _PROGRAM_STATED in by_name.get("program_run", "")
         collision = (capabilities or {}).get("collision_scope")
         collision = collision if isinstance(collision, str) and collision else None
+        raw_tcp = (capabilities or {}).get("tcp_link")
+        tcp_link = raw_tcp if isinstance(raw_tcp, str) and raw_tcp else "link6"
     applied, note, strings, lists, flags = [], "", set(), set(), set()
     for segment in _SEGMENTS:
+        seg_name = "trajectory_link6" if (segment.name == "trajectory_tcp" and tcp_link == "link6") else segment.name
+        req_tokens = tuple(tok.replace("{tcp_link}", tcp_link) for tok in segment.requires)
         if segment.name == "program":
             if not program:
                 continue
-        elif tools is not None and (action is None or not all(token in action for token in segment.requires)):
+        elif tools is not None and (action is None or not all(token in action for token in req_tokens)):
             continue
         if segment.feature is not None and features is not None and not getattr(features, segment.feature, True):
             continue
         if segment.name == "collision" and collision is None:
             continue
-        fill = (lambda text: text.replace("{collision_scope}", collision)) if segment.name == "collision" else (lambda text: text)
-        applied.append(segment.name)
+        if segment.name == "collision":
+            fill = lambda text, _c=collision: text.replace("{collision_scope}", _c)
+        elif segment.name == "trajectory_tcp":
+            fill = lambda text, _t=tcp_link: text.replace("{tcp_link}", _t)
+        else:
+            fill = lambda text: text
+        applied.append(seg_name)
         note += fill(segment.note)
         strings.update((key, fill(text)) for key, text in segment.strings)
         lists.update(segment.lists)

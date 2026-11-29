@@ -306,7 +306,7 @@ def preview_reviews(profile):
 
 PUBLISHED_STALL_GUARD_PRESETS = ("off", "contact_stop", "strict")
 CLOCKS = ("simulated_steps", "real_time")
-GRASP_REFERENCES = ("tcp_offset", "jaw_fingertip_midpoint")
+GRASP_REFERENCES = ("tcp_offset", "jaw_fingertip_midpoint", "asymmetric_fixed_jaw")
 
 
 @dataclass(frozen=True)
@@ -425,7 +425,7 @@ class EmbodimentProfile:
         require(("grasp_angles" in self.pose_inputs) <= (gripper.grasp_reference == "tcp_offset"), "pose_inputs")
         jaw_grasp = gripper.jaw_grasp
         require(("jaw_grasp_centre" in self.pose_inputs) == (jaw_grasp is not None)
-                and (jaw_grasp is None or gripper.grasp_reference == "jaw_fingertip_midpoint"), "pose_inputs")
+                and (jaw_grasp is None or gripper.grasp_reference in ("jaw_fingertip_midpoint", "asymmetric_fixed_jaw")), "pose_inputs")
         require(jaw_grasp is None or (isinstance(jaw_grasp, JawGraspGeometry)
                                       and jaw_grasp.min_grasp_depth_m <= 0 <= jaw_grasp.max_grasp_depth_m
                                       and 0 < jaw_grasp.tcp_plane_gap_m <= jaw_grasp.max_gap_m), "gripper.jaw_grasp")
@@ -544,21 +544,107 @@ def presets_within(presets, scale):
     return FrozenDict((name, value) for name, value in presets.items() if scale.min <= value <= scale.max)
 
 
-# ---- default embodiment registration hook -----------------------------------------------------------------------
-_default_embodiment_fn = None
+# ---- keyed embodiment registration & compatibility bridge -------------------------------------------------------
+_EMBODIMENT_PROFILES = {}
+_EMBODIMENT_SPECS = {}
+_FALLBACK_ROBOT_MODEL_ID = None
+_FALLBACK_EMBODIMENT_FN = None
 
 
-def register_default_embodiment(fn):
-    """Register the callable ``() -> EmbodimentProfile`` returning the default embodiment profile."""
-    global _default_embodiment_fn
-    _default_embodiment_fn = fn
+def register_embodiment_profile(robot_model_id: str, fn, *, is_fallback: bool = False):
+    """Register ``() -> EmbodimentProfile`` keyed by ``robot_model_id``."""
+    global _FALLBACK_ROBOT_MODEL_ID, _FALLBACK_EMBODIMENT_FN
+    if not isinstance(robot_model_id, str) or not robot_model_id:
+        raise ValueError("invalid_robot_model_id")
+    if not callable(fn):
+        raise TypeError("embodiment_profile_factory_must_be_callable")
+    _EMBODIMENT_PROFILES[robot_model_id] = fn
+    if is_fallback:
+        _FALLBACK_ROBOT_MODEL_ID = robot_model_id
+        _FALLBACK_EMBODIMENT_FN = fn
 
 
-def default_embodiment() -> EmbodimentProfile:
-    """Return the registered default ``EmbodimentProfile``."""
-    if _default_embodiment_fn is None:
-        raise RuntimeError("default_embodiment_not_registered")
-    return _default_embodiment_fn()
+def register_embodiment_spec(robot_model_id: str, fn):
+    """Register ``() -> EmbodimentSpec`` keyed by ``robot_model_id``."""
+    if not isinstance(robot_model_id, str) or not robot_model_id:
+        raise ValueError("invalid_robot_model_id")
+    if not callable(fn):
+        raise TypeError("embodiment_spec_factory_must_be_callable")
+    _EMBODIMENT_SPECS[robot_model_id] = fn
+
+
+def get_embodiment_profile(robot_model_id: str) -> EmbodimentProfile:
+    """Resolve an ``EmbodimentProfile`` strictly by ``robot_model_id`` (zero silent fallback)."""
+    if not isinstance(robot_model_id, str) or not robot_model_id:
+        raise ValueError("invalid_robot_model_id")
+    fn = _EMBODIMENT_PROFILES.get(robot_model_id)
+    if fn is None:
+        raise KeyError(f"unknown_robot_model_id:{robot_model_id}")
+    return fn()
+
+
+def get_embodiment_spec(robot_model_id: str):
+    """Resolve an ``EmbodimentSpec`` strictly by ``robot_model_id`` (zero silent fallback)."""
+    if not isinstance(robot_model_id, str) or not robot_model_id:
+        raise ValueError("invalid_robot_model_id")
+    fn = _EMBODIMENT_SPECS.get(robot_model_id)
+    if fn is None:
+        raise KeyError(f"unknown_robot_model_id:{robot_model_id}")
+    return fn()
+
+
+def registered_robot_model_ids() -> tuple:
+    """Return all registered ``robot_model_id`` keys in deterministic order."""
+    return tuple(sorted(set(_EMBODIMENT_PROFILES) | set(_EMBODIMENT_SPECS)))
+
+
+def try_resolve_embodiment_arms(
+    *,
+    robot_model_id: str | None = None,
+    frame_id: str | None = None,
+    tcp_config_id: str | None = None,
+) -> tuple | None:
+    """Resolve arm IDs by explicit ``robot_model_id`` / ``tcp_config_id`` / ``frame_id`` without silent fallback."""
+    if isinstance(robot_model_id, str) and robot_model_id:
+        if robot_model_id in _EMBODIMENT_SPECS:
+            return _EMBODIMENT_SPECS[robot_model_id]().arm_ids
+        if robot_model_id in _EMBODIMENT_PROFILES:
+            return _EMBODIMENT_PROFILES[robot_model_id]().arms
+        return None
+    for rid in tuple(_EMBODIMENT_SPECS):
+        spec = _EMBODIMENT_SPECS[rid]()
+        for ch in spec.chains:
+            if ch.end_effector is not None and tcp_config_id and ch.end_effector.tool_basis.tcp_config_id == tcp_config_id:
+                return spec.arm_ids
+    for rid in tuple(_EMBODIMENT_PROFILES):
+        prof = _EMBODIMENT_PROFILES[rid]()
+        if tcp_config_id and prof.tcp_config_id == tcp_config_id:
+            return prof.arms
+        if frame_id and prof.frame_id == frame_id:
+            return prof.arms
+    return None
+
+
+def register_default_embodiment(fn, *, robot_model_id: str | None = None):
+    """Compatibility registration hook for legacy standalone callers."""
+    global _FALLBACK_EMBODIMENT_FN, _FALLBACK_ROBOT_MODEL_ID
+    if not callable(fn):
+        raise TypeError("embodiment_profile_factory_must_be_callable")
+    _FALLBACK_EMBODIMENT_FN = fn
+    if isinstance(robot_model_id, str) and robot_model_id:
+        _FALLBACK_ROBOT_MODEL_ID = robot_model_id
+        _EMBODIMENT_PROFILES.setdefault(robot_model_id, fn)
+
+
+def default_embodiment(robot_model_id: str | None = None) -> EmbodimentProfile:
+    """Return ``get_embodiment_profile(robot_model_id)`` when specified, or the registered legacy fallback."""
+    if robot_model_id is not None:
+        return get_embodiment_profile(robot_model_id)
+    if _FALLBACK_ROBOT_MODEL_ID is not None and _FALLBACK_ROBOT_MODEL_ID in _EMBODIMENT_PROFILES:
+        return _EMBODIMENT_PROFILES[_FALLBACK_ROBOT_MODEL_ID]()
+    if _FALLBACK_EMBODIMENT_FN is not None:
+        return _FALLBACK_EMBODIMENT_FN()
+    raise RuntimeError("default_embodiment_not_registered")
 
 
 # ---- archive record ---------------------------------------------------------------------------------------------
@@ -566,7 +652,16 @@ PROFILE_RECORD_SCHEMA = "ni_rua.embodiment_profile.v1"
 PROFILE_RECORD_SCHEMA_V2 = "ni_rua.embodiment_profile.v2"
 EMBODIMENT_RECORD_PREFIX = "embodiment_profile-"
 _LATER_RECORD_FIELDS = ("jaw_grasp", "arrival_correction_limits", "hold_squeeze", "max_upward_dz_m")
-_LEGACY_V1_ARX_X5_UPWARD_DZ_M = {"compliant": 0.04, "seating": 0.04}
+_V1_RECORD_UPWARD_DZ_DEFAULTS = {}
+
+
+def register_v1_record_upward_dz_defaults(robot_model_id: str, upward_dz_m: dict):
+    """Register legacy v1 archive migration upward-dz preset defaults for ``robot_model_id``."""
+    if not isinstance(robot_model_id, str) or not robot_model_id:
+        raise ValueError("invalid_robot_model_id")
+    _V1_RECORD_UPWARD_DZ_DEFAULTS[robot_model_id] = FrozenDict(
+        (str(k), float(v)) for k, v in upward_dz_m.items()
+    )
 _V1_PROFILE_FIELDS = frozenset(name for name in EmbodimentProfile.__dataclass_fields__ if name != "arm_profiles")
 _V2_PROFILE_FIELDS = frozenset(EmbodimentProfile.__dataclass_fields__)
 
@@ -700,15 +795,16 @@ def profile_from_record(record):
         raw_presets = fields["tolerance_presets"]
         if not isinstance(raw_presets, dict):
             raise TypeError("tolerance_presets")
+        legacy_dz = _V1_RECORD_UPWARD_DZ_DEFAULTS.get(robot.robot_model_id)
         if (
             schema == PROFILE_RECORD_SCHEMA
-            and robot.robot_model_id == "arx-x5"
+            and legacy_dz is not None
             and not any(isinstance(item, dict) and "max_upward_dz_m" in item for item in raw_presets.values())
         ):
             raw_presets = {
                 name: (
-                    dict(item, max_upward_dz_m=_LEGACY_V1_ARX_X5_UPWARD_DZ_M[name])
-                    if name in _LEGACY_V1_ARX_X5_UPWARD_DZ_M and isinstance(item, dict)
+                    dict(item, max_upward_dz_m=legacy_dz[name])
+                    if name in legacy_dz and isinstance(item, dict)
                     else item
                 )
                 for name, item in raw_presets.items()

@@ -29,6 +29,7 @@ from .profile import (
     ik_position_priority,
     joint_limits_rad,
     libero_franka_panda_profile,
+    libero_franka_panda_spec,
     load_model,
     panda_chain,
     panda_defaults,
@@ -51,6 +52,8 @@ _register_libero_panda_end_effector()
 def __getattr__(name: str):
     if name == "LIBERO_FRANKA_PANDA_PROFILE":
         return _default_panda_profile()
+    if name == "LIBERO_FRANKA_PANDA_SPEC":
+        return libero_franka_panda_spec()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -83,6 +86,7 @@ __all__ = [
     "ik_position_priority",
     "joint_limits_rad",
     "libero_franka_panda_profile",
+    "libero_franka_panda_spec",
     "load_model",
     "panda_chain",
     "panda_defaults",

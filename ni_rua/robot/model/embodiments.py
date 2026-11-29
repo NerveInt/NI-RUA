@@ -1,10 +1,12 @@
 """Robot control identities, explicit environment asset bindings and resolved embodiment profiles.
 
 Leaf data contracts live in ``ni_rua/core/embodiment.py`` and robot-specific definitions
-live under ``ni_rua/robot/embodiments/{arx_x5,so101}/``. Everything is re-exported here
-for 100% caller compatibility, keeping ``ARX_X5_PROFILE`` lazy so importing this module
-stays free of NumPy.
+live under ``ni_rua/robot/embodiments/{arx_x5,libero_franka_panda,so101}/``. Everything is re-exported
+here for 100% caller compatibility, keeping ``ARX_X5_PROFILE`` and ``*_SPEC`` lazy so importing this
+module stays free of NumPy.
 """
+from __future__ import annotations
+
 from ...core.embodiment import (
     ArmProfile,
     ArrivalCorrectionLimits,
@@ -44,6 +46,9 @@ from ...core.embodiment import (
     Tolerance,
     _LATER_RECORD_FIELDS,
     archived_embodiment_record,
+    default_embodiment,
+    get_embodiment_profile,
+    get_embodiment_spec,
     grip_guard_preset_margins,
     presets_within,
     preview_reviews,
@@ -51,6 +56,9 @@ from ...core.embodiment import (
     profile_record,
     profile_to_record,
     register_default_embodiment,
+    register_embodiment_profile,
+    register_embodiment_spec,
+    registered_robot_model_ids,
     stall_guard_presets,
     tolerance_presets,
 )
@@ -74,6 +82,7 @@ from ..embodiments.arx_x5.profile import (
     _ROBODOJO_ROBOTS,
     _default_profile,
     arx_x5_profile,
+    arx_x5_spec,
     get_robodojo_robot,
     physical_facts,
 )
@@ -81,13 +90,22 @@ from ..embodiments.libero_franka_panda.profile import (
     LIBERO_FRANKA_PANDA,
     _default_panda_profile,
     libero_franka_panda_profile,
+    libero_franka_panda_spec,
 )
-from ..embodiments.so101.profile import SO101
+from ..embodiments.so101.profile import SO101, _default_so101_profile, so101_spec
 
 
-def __getattr__(name):
+def __getattr__(name: str):
     if name == "ARX_X5_PROFILE":
         return _default_profile()
+    if name == "ARX_X5_SPEC":
+        return arx_x5_spec()
     if name == "LIBERO_FRANKA_PANDA_PROFILE":
         return _default_panda_profile()
+    if name == "LIBERO_FRANKA_PANDA_SPEC":
+        return libero_franka_panda_spec()
+    if name == "SO101_PROFILE":
+        return _default_so101_profile()
+    if name == "SO101_SPEC":
+        return so101_spec()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

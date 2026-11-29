@@ -24,6 +24,9 @@ from ....core.embodiment import (
     grip_guard_preset_margins,
     presets_within,
     register_default_embodiment,
+    register_embodiment_profile,
+    register_embodiment_spec,
+    register_v1_record_upward_dz_defaults,
     stall_guard_presets,
     tolerance_presets,
 )
@@ -130,7 +133,8 @@ def arx_x5_profile(*, binding=None, thresholds=None, motion_execution_mode: str 
         raise ValueError("invalid_motion_execution_mode")
     if binding is not None and (not isinstance(binding, RoboDojoRobotBinding) or binding.robot != ARX_X5):
         raise ValueError("unsupported_embodiment_binding")
-    t = motion_thresholds(thresholds)
+    defaults = arx_x5_defaults()
+    t = motion_thresholds(thresholds, base_thresholds=defaults["thresholds"])
     facts = physical_facts("arx_x5")
     kinematics, harness = facts["kinematics"], facts["control"]["default_harness"]
     joints = {joint["name"]: joint for joint in kinematics["joints"]}
@@ -241,9 +245,148 @@ def arx_x5_default_mounts() -> dict[str, "object"]:
     return mounts
 
 
+@functools.lru_cache(maxsize=1)
+def arx_x5_spec():
+    """Return the canonical intrinsic ``EmbodimentSpec`` for dual-arm 6-DoF ``arx-x5``."""
+    from ....core.specs.embodiment_spec import (
+        ContactSectionSpec,
+        EmbodimentSpec,
+        EndEffectorSpec as CoreEndEffectorSpec,
+        KinematicChainSpec as CoreKinematicChainSpec,
+        PrimitiveBoxLocal,
+        ToolFrameBasis,
+    )
+    from . import grasp_contact
+
+    defaults = arx_x5_defaults()
+    t = defaults["thresholds"]
+    facts = physical_facts("arx_x5")
+    kin = facts["kinematics"]
+    harness = facts["control"]["default_harness"]
+    joints = {joint["name"]: joint for joint in kin["joints"]}
+    arm_names = tuple(kin["arm_joint_order"])
+    jaw_names = tuple(kin["gripper_joint_order"])
+    low_scale, high_scale = harness["speed_scale_range"]
+
+    tool_basis = ToolFrameBasis(
+        tcp_link=str(kin["end_effector_link"]),
+        tcp_config_id=ARX_X5.tcp_config_id,
+        approach_axis_local=(1.0, 0.0, 0.0),
+        closing_axis_local=(0.0, 1.0, 0.0),
+        rotational_symmetry_order=2,
+        grasp_point_offset_m=0.1501,
+    )
+    contact_sections = ContactSectionSpec(
+        default_region="pad_center",
+        presets_m=tuple((k, float(v)) for k, v in grasp_contact.CONTACT_DEPTH_PRESETS_M.items()),
+        min_depth_m=float(grasp_contact.MIN_CONTACT_DEPTH_M),
+        max_depth_m=float(grasp_contact.MAX_CONTACT_DEPTH_M),
+        fingertip_protrusion_beyond_pad_m=float(-grasp_contact.CONTACT_DEPTH_PRESETS_M["fingertip"]),
+    )
+    collision_boxes = (
+        PrimitiveBoxLocal(
+            name="x5_palm",
+            role="palm",
+            center_at_zero_aperture_m=(0.044, 0.0, 0.0),
+            extents_xyz_m=(0.088, 0.072, 0.044),
+            aperture_shift_coeff=(0.0, 0.0, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="x5_finger_left",
+            role="finger_left",
+            center_at_zero_aperture_m=(0.122, 0.008, 0.0),
+            extents_xyz_m=(0.071, 0.016, 0.022),
+            aperture_shift_coeff=(0.0, 0.5, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="x5_finger_right",
+            role="finger_right",
+            center_at_zero_aperture_m=(0.122, -0.008, 0.0),
+            extents_xyz_m=(0.071, 0.016, 0.022),
+            aperture_shift_coeff=(0.0, -0.5, 0.0),
+        ),
+        PrimitiveBoxLocal(
+            name="x5_wrist_camera",
+            role="camera_mount",
+            center_at_zero_aperture_m=(0.068, 0.0, 0.045),
+            extents_xyz_m=(0.045, 0.036, 0.042),
+            aperture_shift_coeff=(0.0, 0.0, 0.0),
+        ),
+    )
+    ee_spec = CoreEndEffectorSpec(
+        ee_id="arx-x5-parallel-jaw",
+        kind="parallel_jaw_symmetric",
+        tool_basis=tool_basis,
+        actuator_joint_names=jaw_names,
+        grasp_reference_mode="tcp_offset",
+        empty_close_aperture_m=0.0,
+        full_open_aperture_m=float(t["max_gripper_aperture_m"]),
+        actuator_closed_rad_or_m=(0.0, 0.0),
+        actuator_open_rad_or_m=(0.044, 0.044),
+        contact_sections=contact_sections,
+        grip_guard_margins_m=tuple(
+            (str(k), (None if v[0] is None else float(v[0]), None if v[1] is None else float(v[1])))
+            for k, v in grip_guard_preset_margins(t).items()
+        ),
+        collision_boxes_local=collision_boxes,
+        gripper_exclusion_links=("link6", "link7", "link8", "camera_base", "camera"),
+    )
+
+    lower_rad = tuple(float(joints[name]["declared_limits"]["lower"]) for name in arm_names)
+    upper_rad = tuple(float(joints[name]["declared_limits"]["upper"]) for name in arm_names)
+    vel_rad_s = tuple(float(joints[name]["declared_limits"]["velocity"]) for name in arm_names)
+    col_links = ("base_link", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "link8", "camera_base", "camera")
+    chains = tuple(
+        CoreKinematicChainSpec(
+            chain_id=str(mount["arm"]),
+            arm_joint_names=arm_names,
+            continuous_roll_joint_indices=(),
+            home_q_rad=(0.0,) * len(arm_names),
+            joint_lower_rad=lower_rad,
+            joint_upper_rad=upper_rad,
+            velocity_limit_rad_s=vel_rad_s,
+            end_effector=ee_spec,
+            collision_links=col_links,
+        )
+        for mount in kin["default_mounts"]
+    )
+    tol_presets = tolerance_presets(t, upward_dz_m=defaults["preset_upward_dz_m"])
+    return EmbodimentSpec(
+        robot_model_id=ARX_X5.robot_model_id,
+        display_name="ARX-X5",
+        urdf_package_dir="arx_x5",
+        urdf_archive_member="X5A.urdf",
+        base_mobility="fixed",
+        chains=chains,
+        max_simultaneous_chains=len(chains),
+        pose_input_forms=frozenset({"tcp_quaternion", "cartesian_quat", "grasp_angles", "joint_rad"}),
+        speed_scale_bounds=(float(low_scale), float(high_scale), 1.0),
+        gripper_speed_scale_bounds=(float(X5_GRIPPER_SPEED_SCALE[0]), float(X5_GRIPPER_SPEED_SCALE[1]), 1.0),
+        tolerance_presets=tuple(
+            (name, (float(val.position_m), float(val.orientation_rad), val.max_upward_dz_m))
+            for name, val in tol_presets.items()
+        ),
+        default_tolerance_preset="normal",
+        max_position_tolerance_m=float(t["max_position_tolerance_m"]),
+        max_orientation_tolerance_rad=float(t["max_orientation_tolerance_rad"]),
+        stall_guard_presets_m=tuple(
+            (name, None if val is None else float(val))
+            for name, val in stall_guard_presets(t).items()
+        ),
+        tracking_divergence_range_m=(
+            float(t["stall_guard_min_divergence_m"]),
+            float(t["stall_guard_max_divergence_m"]),
+        ),
+        default_motion_thresholds=tuple((str(k), float(v)) for k, v in t.items()),
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _default_profile() -> EmbodimentProfile:
     return arx_x5_profile()
 
 
-register_default_embodiment(_default_profile)
+register_v1_record_upward_dz_defaults(ARX_X5.robot_model_id, arx_x5_defaults()["preset_upward_dz_m"])
+register_embodiment_profile(ARX_X5.robot_model_id, _default_profile, is_fallback=True)
+register_embodiment_spec(ARX_X5.robot_model_id, arx_x5_spec)
+register_default_embodiment(_default_profile, robot_model_id=ARX_X5.robot_model_id)
