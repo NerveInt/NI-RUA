@@ -885,8 +885,10 @@ def evaluate_rim_safe_hollow_cavity(
         else DEFAULT_SIGMA_RIM_M
     )
     jg = getattr(field, "jaw_geometry", None) or DEFAULT_JAW_GEOMETRY
-    eff_r_finger = float(r_finger_m) if r_finger_m is not None else 0.5 * float(jg.finger_thickness_m)
-    min_req_r = max(MIN_RIM_SAFE_CAVITY_RADIUS_M, 0.5 * max(0.0, float(r_held_m)))
+    raw_r_finger = float(r_finger_m) if _num(r_finger_m) else 0.5 * float(jg.finger_thickness_m)
+    eff_r_finger = raw_r_finger if math.isfinite(raw_r_finger) and raw_r_finger >= 0.0 else 0.5 * FINGER_THICKNESS_M
+    safe_r_held = float(r_held_m) if _num(r_held_m) and float(r_held_m) > 0.0 else 0.0
+    min_req_r = max(MIN_RIM_SAFE_CAVITY_RADIUS_M, 0.5 * safe_r_held)
 
     pts, has_cav_hint = _candidate_hollow_points(field, obj)
     if len(pts) == 0:
@@ -951,7 +953,7 @@ def evaluate_rim_safe_hollow_cavity(
     if n_interior < int(min_interior_points):
         reason = "insufficient_interior_points"
         carved = False
-    elif r_cav < min_req_r:
+    elif not (math.isfinite(r_cav) and math.isfinite(min_req_r) and r_cav >= min_req_r):
         reason = "narrow_cavity_guard"
         carved = False
     else:

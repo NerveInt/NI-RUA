@@ -344,7 +344,10 @@ def sanitize_detected_surfaces(
     from dataclasses import replace as _dc_replace
 
     eff_min = max(1, int(min_inliers))
-    kept = [s for s in surfaces if int(s.inlier_count) >= eff_min]
+    kept = [
+        s for s in surfaces
+        if int(s.inlier_count) >= eff_min and np.isfinite(np.asarray(s.origin_m, dtype=np.float64)).all()
+    ]
     if not kept:
         return [], {}
 
@@ -363,7 +366,7 @@ def sanitize_detected_surfaces(
         ]
         if near_sup:
             table_idx = max(near_sup, key=lambda idx: int(kept[idx].inlier_count))
-    else:
+    if table_idx is None:
         horiz = [idx for idx, s in enumerate(kept) if float(s.tilt_deg) <= 10.0]
         if horiz:
             table_idx = min(
@@ -377,6 +380,8 @@ def sanitize_detected_surfaces(
             round(-float(kept[idx].origin_m[2]), 5),
             round(float(kept[idx].origin_m[0]), 5),
             round(float(kept[idx].origin_m[1]), 5),
+            -int(kept[idx].inlier_count),
+            round(float(kept[idx].tilt_deg), 4),
         ),
     )
 

@@ -1569,12 +1569,17 @@ def compute_placement_candidates(
             memo_entry = {}
             try:
                 from ..world_model import get_world_observation
-                from .obs3d import _memo
 
                 wobs = get_world_observation(rt, obs_id)
                 wobs_tbl = getattr(wobs, "raw_table_dict", None) or getattr(wobs, "table_dict", None) if wobs is not None else None
                 if isinstance(wobs_tbl, dict):
                     ot_dict = dict(wobs_tbl)
+            except Exception:
+                wobs = None
+
+            try:
+                from .obs3d import _memo
+
                 memo_entry = _memo(rt, obs_id) or {}
                 if ot_dict is None and isinstance(memo_entry.get("object_table"), tuple) and memo_entry["object_table"]:
                     if isinstance(memo_entry["object_table"][0], dict):

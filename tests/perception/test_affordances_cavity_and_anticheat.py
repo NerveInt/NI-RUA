@@ -322,19 +322,50 @@ class AffordancesCavityAndAntiCheatTests(unittest.TestCase):
         self.assertEqual([s["origin_m"][2] for s in clean], [0.96, 0.84, 0.78])
         self.assertIsNone(MUJOCO_LEAK_RE.search(canonical(clean)))
 
-        # suppressed_parts parent_entity_id maps raw IDs to public o1..oN and strips MuJoCo IDs
+        # suppressed_parts parent_entity_id maps raw IDs to public o1..oN, enforces role/reason allowlists, and sorts by (-z, x, y)
         raw_parts = [
-            {"entity_role": "part_knob", "parent_entity_id": "raw_stove", "centre_m": [0.12, -0.05, 0.83], "length_m": 0.02, "width_m": 0.02},
-            {"entity_role": "part_handle", "parent_entity_id": "surf_wooden_cabinet_1", "centre_m": [-0.10, 0.15, 0.90]},
+            {
+                "entity_role": "part_knob",
+                "submask_reason": "surf_stove_burner_knob_geom",
+                "parent_entity_id": "raw_stove",
+                "centre_m": [0.12, -0.05, 0.83],
+                "length_m": 0.02,
+                "width_m": 0.02,
+            },
+            {
+                "entity_role": "surf_wooden_cabinet_1_handle",
+                "submask_reason": "quadratic_collar_step",
+                "parent_entity_id": "surf_wooden_cabinet_1",
+                "centre_m": [-0.10, 0.15, 0.90],
+            },
         ]
         clean_parts = object_table.sanitize_suppressed_parts_payload(
             raw_parts,
             valid_public_ids={"o4", "o7"},
             parent_id_map={"raw_stove": "o7", "surf_wooden_cabinet_1": "o4"},
         )
-        self.assertEqual(clean_parts[0]["parent_entity_id"], "o7")
-        self.assertEqual(clean_parts[1]["parent_entity_id"], "o4")
+        # Sorted deterministically by (-z, x, y): z=0.90 (o4) first, z=0.83 (o7) second
+        self.assertEqual([p["parent_entity_id"] for p in clean_parts], ["o4", "o7"])
+        self.assertEqual(clean_parts[0]["entity_role"], "articulated_part")
+        self.assertEqual(clean_parts[0]["submask_reason"], "quadratic_collar_step")
+        self.assertEqual(clean_parts[1]["entity_role"], "part_knob")
+        self.assertEqual(clean_parts[1]["submask_reason"], "control_element")
         self.assertIsNone(MUJOCO_LEAK_RE.search(canonical(clean_parts)))
+
+        # NaN origin_m filtering + support_z_m miss fallback to horiz + (-inlier_count, tilt_deg) tie-break
+        s_nan = svc_surfaces.DetectedSupportPlane("surf_bad", "horizontal", (float("nan"), 0.0, 0.8), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), None, 0.001, 50, 0.5, 0.0)
+        s_tie_low = svc_surfaces.DetectedSupportPlane("surf_a", "horizontal", (0.10, 0.00, 0.92), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), None, 0.001, 30, 0.3, 2.0)
+        s_tie_high = svc_surfaces.DetectedSupportPlane("surf_b", "horizontal", (0.10, 0.00, 0.92), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), None, 0.001, 80, 0.5, 1.0)
+        s_tbl = svc_surfaces.DetectedSupportPlane("surf_c", "horizontal", (0.00, 0.00, 0.78), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), None, 0.001, 120, 0.6, 0.5)
+        san_list, san_map = svc_surfaces.sanitize_detected_surfaces(
+            [s_nan, s_tie_low, s_tie_high, s_tbl],
+            min_inliers=24,
+            support_z_m=0.20,  # deliberately far from 0.78m to verify fallback to `if table_idx is None:`
+        )
+        self.assertEqual([s.surface_id for s in san_list], ["surf_1", "surf_2", "table"])
+        self.assertEqual(san_map["surf_b"], "surf_1")
+        self.assertEqual(san_map["surf_a"], "surf_2")
+        self.assertEqual(san_map["surf_c"], "table")
 
     def test_2_wide_bowl_rim_grasp_anchors_across_7dof_6dof_5dof_and_4dof(self):
         """Kill `too_wide` blackout: `>80 mm` hollow container emits embodiment-valid `rim_grasp_anchors` + `cavity_aabb_m`."""
@@ -584,7 +615,7 @@ class AffordancesCavityAndAntiCheatTests(unittest.TestCase):
         # Oversized held item (`r_held = 0.110 m` -> `0.5 * r_held = 0.055 m > r_cav`) triggers guard!
         self.assertFalse(vf_wide.evaluate_hollow_cavity("o2", r_held_m=0.115)["carved"])
 
-        # B. Narrow cup/mug (outer=42mm, wall=7mm -> r_rim_inner=14mm -> r_cav < 15mm) stays SOLID OBB!
+        # B. Narrow cup/mug (outer=42mm, wall=7mm -> r_rim_inner=14mm -> r_cav < 15mm) stays SOLID OBB (including under NaN r_held_m)!
         narrow_npz = _make_vessel_cloud_npz(center_xy=(0.22, 0.00), outer_size_m=0.042, wall_thickness_m=0.007, track_num=2)
         ot_narrow = deepcopy(ot_wide)
         ot_narrow["rows"][1] = ["o2", [0.22, 0.00, 0.795], 0.830, 0.760, 0.042, 0.042, 0.0, None, "table", "ok", [150, 128]]
@@ -592,6 +623,7 @@ class AffordancesCavityAndAntiCheatTests(unittest.TestCase):
         cav_narrow = pc_narrow.evaluate_hollow_cavity("o2", r_held_m=0.010)
         self.assertFalse(cav_narrow["carved"])
         self.assertEqual(cav_narrow["reason"], "narrow_cavity_guard")
+        self.assertFalse(pc_narrow.evaluate_hollow_cavity("o2", r_held_m=float("nan"))["carved"])
         self.assertEqual(pc_narrow.simulate_stages(descent_into_bowl)["status"], "risk_detected")
 
         # Placement into narrow cup returns 0 candidates with `narrow_cavity_guard`

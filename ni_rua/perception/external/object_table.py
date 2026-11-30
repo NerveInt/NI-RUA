@@ -718,7 +718,7 @@ def sanitize_support_surfaces_payload(
         ]
         if near_sup:
             table_idx = max(near_sup, key=lambda i: kept[i]["inlier_count"])
-    else:
+    if table_idx is None:
         horiz = [i for i, s in enumerate(kept) if float(s["tilt_deg"]) <= 10.0]
         if horiz:
             table_idx = min(horiz, key=lambda i: (round(float(kept[i]["origin_m"][2]), 3), -kept[i]["inlier_count"]))
@@ -729,6 +729,8 @@ def sanitize_support_surfaces_payload(
             round(-float(kept[i]["origin_m"][2]), 5),
             round(float(kept[i]["origin_m"][0]), 5),
             round(float(kept[i]["origin_m"][1]), 5),
+            -int(kept[i]["inlier_count"]),
+            round(float(kept[i]["tilt_deg"]), 4),
         ),
     )
     sanitized: list[dict] = []
@@ -753,6 +755,26 @@ def sanitize_support_surfaces_payload(
     return sanitized, id_map
 
 
+_ALLOWED_SUPPRESSED_ENTITY_ROLES: frozenset[str] = frozenset({
+    "articulated_part",
+    "manipuland",
+    "fixture_container",
+    "part_knob",
+    "part_button",
+    "part_handle",
+    "part_lid",
+    "control_element",
+})
+_ALLOWED_SUBMASK_REASONS: frozenset[str] = frozenset({
+    "control_element",
+    "control_element_lab_contrast",
+    "quadratic_collar_step",
+    "concave_containment",
+    "explicit_semantic_match",
+    "suppressed_subpart",
+})
+
+
 def sanitize_suppressed_parts_payload(
     raw_parts,
     *,
@@ -760,7 +782,7 @@ def sanitize_suppressed_parts_payload(
     parent_id_map: dict | None = None,
     rectified: Rectified | None = None,
 ) -> list[dict]:
-    """Sanitize ``suppressed_parts`` (knobs/buttons/handles) and map ``parent_entity_id`` to public ``o1..oN``."""
+    """Sanitize ``suppressed_parts`` (knobs/buttons/handles) with strict role/reason allowlists and ``(-z, x, y)`` order."""
     if not isinstance(raw_parts, (list, tuple)) or not raw_parts:
         return []
     out: list[dict] = []
@@ -770,10 +792,14 @@ def sanitize_suppressed_parts_payload(
         cm = sp.get("centre_m")
         if not isinstance(cm, (list, tuple)) or len(cm) != 3 or not all(_finite_num(v) for v in cm):
             continue
+        raw_role = str(sp.get("entity_role") or "").strip()
+        safe_role = raw_role if raw_role in _ALLOWED_SUPPRESSED_ENTITY_ROLES else "articulated_part"
+        raw_reason = str(sp.get("submask_reason") or "").strip()
+        safe_reason = raw_reason if raw_reason in _ALLOWED_SUBMASK_REASONS else "control_element"
         entry: dict = {
             "centre_m": [_r(v, 4) for v in cm],
-            "entity_role": str(sp.get("entity_role") or "articulated_part"),
-            "submask_reason": str(sp.get("submask_reason") or "control_element"),
+            "entity_role": safe_role,
+            "submask_reason": safe_reason,
             "parent_entity_id": _map_public_parent_id(sp.get("parent_entity_id"), valid_public_ids, parent_id_map),
         }
         if _finite_num(sp.get("delta_e_lab")):
@@ -798,6 +824,15 @@ def sanitize_suppressed_parts_payload(
                 p0, p1 = list(mapped[0]), list(mapped[1])
             entry["bbox_px"] = [int(round(p0[0])), int(round(p0[1])), int(round(p1[0])), int(round(p1[1]))]
         out.append(entry)
+    out.sort(
+        key=lambda e: (
+            round(-float(e["centre_m"][2]), 5),
+            round(float(e["centre_m"][0]), 5),
+            round(float(e["centre_m"][1]), 5),
+            str(e["entity_role"]),
+            str(e.get("parent_entity_id") or ""),
+        )
+    )
     return out
 
 
