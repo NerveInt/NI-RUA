@@ -725,7 +725,7 @@ class NiRuaMcpServer:
     def __init__(self, *, tools, presentation, call_tool, raw_log, on_delivery_failure, parallel_hints=None,
                  server_name="ni_rua", keepalive_s=5.0, peer_check_s=0.25, max_request_bytes=16 * 1024 * 1024,
                  io_timeout_s=30.0, result_size_hint_chars=None, schema_max_depth=None, port=0, require_bearer=True,
-                 instructions=None, on_initialize=None, on_call_settled=None):
+                 instructions=None, on_initialize=None, on_call_settled=None, on_notification=None):
         for name, value in (("keepalive_s", keepalive_s), ("peer_check_s", peer_check_s),
                             ("io_timeout_s", io_timeout_s)):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
@@ -744,8 +744,11 @@ class NiRuaMcpServer:
             raise ValueError("invalid_mcp_on_initialize")
         if on_call_settled is not None and not callable(on_call_settled):
             raise ValueError("invalid_mcp_on_call_settled")
+        if on_notification is not None and not callable(on_notification):
+            raise ValueError("invalid_mcp_on_notification")
         self.port, self.require_bearer = port, require_bearer
         self.instructions, self.on_initialize, self.on_call_settled = instructions, on_initialize, on_call_settled
+        self.on_notification = on_notification
         self.server_name = server_name
         self.catalog, self.folded_schemas = fold_catalog_schemas(
             mcp_tool_catalog(tools, presentation, parallel_hints=parallel_hints,
@@ -962,6 +965,11 @@ class NiRuaMcpServer:
             if method == "notifications/cancelled":
                 self._cancelled(message.get("params"), session_id=_client_session_id(handler.headers))
             handler.send_empty(202)
+            if isinstance(method, str) and self.on_notification is not None:
+                try:
+                    self.on_notification(method, message.get("params"))
+                except Exception as error:  # noqa: BLE001 - an observer callback must not stop the endpoint
+                    self.errors.append(("on_notification", repr(error)))
             return
         request_id = message["id"]
         if not isinstance(method, str) or not isinstance(request_id, (str, int)) or isinstance(request_id, bool):

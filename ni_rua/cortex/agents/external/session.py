@@ -69,6 +69,8 @@ INFORMATION_BOUNDARY = "mcp_boundary_only"
 RUN_FINISH_ORIGIN = "run_finish_summary"
 # Longest self-reported clientInfo name / version kept in records (characters); longer values are cut.
 CLIENT_FIELD_MAX_CHARS = 256
+# Observer-only MCP notification method for external drivers to report model usage and cache stats.
+EXTERNAL_USAGE_NOTIFICATION = "notifications/ni_rua/usage"
 # 外部宿主工具输出截断保守阈值（clientInfo.name -> (max_bytes, max_lines, text_only_without_images)）
 _HOST_TRUNCATION_LIMITS = {
     "claude-code": (500_000, None, True),
@@ -376,7 +378,8 @@ class ExternalSession(McpSessionMixin, AgentSession):
         self.bridge = ExternalToolBridge(self, tools, parallel_hints=self.tool_parallel_hints, server_options=dict(
             port=self.mcp_port, require_bearer=False,
             instructions=self.presentation.present_text(EXTERNAL_MCP_INSTRUCTIONS),
-            on_initialize=self._client_initialized))
+            on_initialize=self._client_initialized,
+            on_notification=self._client_notification))
         try:
             self.bridge.start()
         except OSError as error:
@@ -621,6 +624,70 @@ class ExternalSession(McpSessionMixin, AgentSession):
         self.transcript.event("agent.client_attached", dict(
             client_info=dict(client), protocol_version=bounded(params.get("protocolVersion")) if isinstance(
                 params, dict) else None, via="http"))
+
+    def _client_notification(self, method, params):
+        """``NiRuaMcpServer.on_notification``: record observer-only self-reported external usage notifications."""
+        if method != EXTERNAL_USAGE_NOTIFICATION or not isinstance(params, dict):
+            return
+
+        def bounded(value):
+            return value.strip()[:CLIENT_FIELD_MAX_CHARS] if isinstance(value, str) and value.strip() else None
+
+        def nonneg_int(value):
+            return value if type(value) is int and value >= 0 else None
+
+        def nonneg_float(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            parsed = float(value)
+            return parsed if parsed >= 0.0 and parsed == parsed and parsed != float("inf") else None
+
+        input_tokens = nonneg_int(params.get("input_tokens"))
+        cached_raw = params.get("cached_input_tokens", params.get("cached_tokens"))
+        cached_input_tokens = nonneg_int(cached_raw)
+        cache_write_raw = params.get("cache_write_input_tokens", params.get("cache_write_tokens"))
+        cache_write_input_tokens = nonneg_int(cache_write_raw)
+        output_tokens = nonneg_int(params.get("output_tokens"))
+        reasoning_raw = params.get("reasoning_output_tokens", params.get("reasoning_tokens"))
+        reasoning_output_tokens = nonneg_int(reasoning_raw)
+        total_tokens = nonneg_int(params.get("total_tokens"))
+        if total_tokens is None and input_tokens is not None and output_tokens is not None:
+            total_tokens = input_tokens + output_tokens
+        max_req_in = nonneg_int(params.get("max_request_input_tokens"))
+        uncached_input_tokens = (
+            input_tokens - cached_input_tokens
+            if input_tokens is not None and cached_input_tokens is not None and cached_input_tokens <= input_tokens
+            else None
+        )
+        cache_hit_rate = (
+            round(cached_input_tokens / input_tokens, 6)
+            if input_tokens and uncached_input_tokens is not None
+            else None
+        )
+        scope = bounded(params.get("scope"))
+        if scope not in ("turn", "cumulative"):
+            scope = "turn"
+        payload = dict(
+            self_reported=True,
+            scope=scope,
+            model=bounded(params.get("model")),
+            provider=bounded(params.get("provider")),
+            effort=bounded(params.get("effort")),
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_input_tokens=cache_write_input_tokens,
+            uncached_input_tokens=uncached_input_tokens,
+            output_tokens=output_tokens,
+            reasoning_output_tokens=reasoning_output_tokens,
+            total_tokens=total_tokens,
+            max_request_input_tokens=max_req_in,
+            cache_hit_rate=cache_hit_rate,
+            cost_usd=nonneg_float(params.get("cost_usd")),
+            currency=bounded(params.get("currency")),
+        )
+        with self.lock:
+            turn_id = self.turn_id
+        self.transcript.event("agent.external_usage_reported", payload, turn_id=turn_id)
 
     def client_view(self):
         """The console's read-only Agent bar data (operator data): ``{"endpoint": the MCP URL or None before start,

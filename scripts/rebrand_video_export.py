@@ -87,10 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"export failed: {result.get('error') or result.get('status')}")
 
     header = result.get("header_summary") or {}
+    cache_part = (
+        f" cache_hit={header['cache_hit_rate'] * 100:.1f}%"
+        if isinstance(header.get("cache_hit_rate"), (int, float))
+        else ""
+    )
     info = (
         f"{result['width']}x{result['height']} fps={result['fps']:.5f} frames={result['frames']} "
         f"tokens={fmt_tokens(header.get('total_tokens'))} "
-        f"cost={fmt_cost(header.get('cost_usd'), header.get('currency'))}"
+        f"cost={fmt_cost(header.get('cost_usd'), header.get('currency'))}{cache_part}"
     )
     if args.preview_frame is not None:
         print(f"preview {result['preview_path']}: {info}")
