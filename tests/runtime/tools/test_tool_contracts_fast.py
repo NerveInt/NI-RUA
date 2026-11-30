@@ -1148,8 +1148,18 @@ class ToolDescriptionTests(unittest.TestCase):
         for field in ('grasp_position_m', 'position_m'):
             self.assertEqual(stage_properties[field]['description'],
                              move['properties'][field]['description'])
-        boxes = [properties['obstacles']['items'], properties['held_object'],
-                 *properties['held_objects']['properties'].values()]
+        def _resolve_action_prop(prop_key):
+            node = properties[prop_key]
+            if 'properties' in node:
+                return node
+            return next(
+                branch['then']['properties'][prop_key]
+                for branch in action['inputSchema'].get('allOf', ())
+                if branch.get('if') == {'required': [prop_key]}
+            )
+
+        boxes = [properties['obstacles']['items'], _resolve_action_prop('held_object'),
+                 *_resolve_action_prop('held_objects')['properties'].values()]
         for box in boxes:
             with self.subTest(box=box):
                 self.assertIn('lower', box['properties']['min_m']['description'])

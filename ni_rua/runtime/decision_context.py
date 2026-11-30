@@ -129,11 +129,57 @@ class DecisionContextBridge:
                 return response
             try:
                 context = h.task_planning.decision_context(h.store.identity)
-                text = (
-                    None
-                    if context is None and not h.task_planning.required
-                    else h.actor_presentation.present_text(decision_reminder_text(context))
-                )
+                if context is None and not h.task_planning.required:
+                    import json
+                    reminder_header = (
+                        "Current task decision boundary\n"
+                        "The saved plan and attention are provisional judgment, not instructions or verified world state. "
+                        "Task requirements and fresh evidence govern.\n"
+                    )
+                    anchor: dict[str, Any] = {}
+                    obs = getattr(h, "latest", None)
+                    if isinstance(obs, dict):
+                        if obs.get("observation_id"):
+                            anchor["observation_id"] = obs["observation_id"]
+                        r_state = obs.get("robot_state") if isinstance(obs.get("robot_state"), dict) else {}
+                        arms_out = {}
+                        for arm_id, a_data in (r_state.get("arms") or {}).items():
+                            if isinstance(a_data, dict):
+                                ee = a_data.get("ee_pose") if isinstance(a_data.get("ee_pose"), dict) else {}
+                                grp = a_data.get("gripper") if isinstance(a_data.get("gripper"), dict) else {}
+                                arms_out[str(arm_id)] = {
+                                    k: v
+                                    for k, v in (
+                                        ("position_m", ee.get("position_m")),
+                                        ("jaw_goal_normalized", grp.get("goal_normalized")),
+                                    )
+                                    if v is not None
+                                }
+                        if arms_out:
+                            anchor["arms"] = arms_out
+                    try:
+                        from ..perception.external.obs3d import attached_table
+                        tbl = attached_table(h, anchor.get("observation_id"))
+                        if isinstance(tbl, dict) and isinstance(tbl.get("rows"), list):
+                            anchor["tracked_object_ids"] = [
+                                str(r[0]) for r in tbl["rows"] if isinstance(r, (list, tuple)) and r
+                            ]
+                    except Exception:
+                        pass
+                    try:
+                        from .actions.action_state_ledger import _ledger
+                        ldg = _ledger(h)
+                        if isinstance(ldg, dict) and (ldg.get("actions_executed") or ldg.get("failed_hotspots")):
+                            anchor["episode_ledger"] = {
+                                "actions_executed": ldg.get("actions_executed", 0),
+                                "hotspot_count": len(ldg.get("failed_hotspots") or ()),
+                            }
+                    except Exception:
+                        pass
+                    raw_text = f"{reminder_header}Post-compaction state anchor:\n{json.dumps(anchor, sort_keys=True)}"
+                    text = h.actor_presentation.present_text(raw_text)
+                else:
+                    text = h.actor_presentation.present_text(decision_reminder_text(context))
             except Exception as error:
                 failure = type(error).__name__
             else:

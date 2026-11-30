@@ -58,6 +58,7 @@ _BOX = dict(type='object', properties={
 SCHEMA_GRIP_GUARD_PRESETS = ('non_empty', 'thin_object', 'rigid_object', 'wide_object')
 SCHEMA_TOLERANCE_PRESETS = ('tight', 'normal', 'relaxed', 'compliant', 'seating', 'coarse', 'unconstrained_orientation')
 SCHEMA_STALL_GUARD_PRESETS = PUBLISHED_STALL_GUARD_PRESETS
+SCHEMA_COMPLIANCE_PRESETS = ('none', 'touchdown', 'push_planar', 'slide_hinge', 'insert_seat')
 # Usage note of each tolerance preset (equal tolerances with equal notes are published as one group, e.g. relaxed/compliant).
 _TOLERANCE_USE = {
     'tight': 'strictly for final millimeter-clearance pin/slot insertion',
@@ -289,6 +290,10 @@ def _build(profile, contract):
     vertical = 'max_upward_dz_m' in contract.backend.implemented_stage_fields
     downward = 'max_downward_dz_m' in contract.backend.implemented_stage_fields
     has_compliance = 'compliance' in contract.backend.implemented_stage_fields
+    has_compliance_preset = 'compliance_preset' in contract.backend.implemented_stage_fields
+    has_batch_compliance_preset = 'compliance_preset' in contract.backend.implemented_batch_fields
+    has_sugar = 'target_ref' in contract.backend.implemented_stage_fields
+    has_wrist_cam = has_sugar and bool(contract.perception.wrist_cameras or profile.wrist_cameras)
     supported_modes_set = set(contract.backend.supported_modes)
     # reach: mode=reach (per-stage IK queries, no plan, no motion); approach_roll: the split orientation bounds.
     reach = 'reach' in supported_modes_set
@@ -391,8 +396,42 @@ def _build(profile, contract):
             'type': 'object',
             'additionalProperties': False,
             'properties': deepcopy(compliance_props),
-        }
-    } if has_compliance else {}
+        },
+        **({'compliance_preset': {'type': 'string', 'enum': list(SCHEMA_COMPLIANCE_PRESETS)}} if has_compliance_preset else {}),
+    } if has_compliance else (
+        {'compliance_preset': {'type': 'string', 'enum': list(SCHEMA_COMPLIANCE_PRESETS)}} if has_compliance_preset else {}
+    )
+    target_ref_props = {
+        'id': {
+            'type': 'string',
+            'minLength': 1,
+            'maxLength': 80,
+            'description': 'Tracked entity ID (e.g. "o1") or RANSAC support surface ID ("table", "surf_1") from current observation_id.',
+        },
+        'anchor': {
+            'type': 'string',
+            'enum': ['grasp_center', 'rim_nearest', 'part_handle', 'top_surface'],
+            'description': 'Affordance anchor on id: grasp_center (default for move/grasp_at), rim_nearest (IK-feasible container rim), part_handle (suppressed_parts handle/knob), or top_surface (default for place_at).',
+        },
+        'offset_m': dict(
+            _POSE,
+            description=f'Optional [dx,dy,dz] world offset in {frame} metres added to the resolved anchor.',
+        ),
+        'approach_axis_world': dict(
+            _POSE,
+            description=f'Optional desired approach axis [ax,ay,az] in {frame} (Gram-Schmidt orthonormalized).',
+        ),
+        'closing_axis_world': dict(
+            _POSE,
+            description=f'Optional desired jaw-closing axis [cx,cy,cz] in {frame} (Gram-Schmidt orthonormalized against approach_axis_world).',
+        ),
+    }
+    target_ref_schema = {
+        'type': 'object',
+        'additionalProperties': False,
+        'required': ['id'],
+        'properties': target_ref_props,
+    }
 
     def stage_schema(kind, properties, required=(), **constraints):
         return dict(type='object', additionalProperties=False,
@@ -449,7 +488,7 @@ def _build(profile, contract):
         move['max_upward_dz_m'] = {'type': 'number', 'minimum': 0, 'maximum': MAX_UPWARD_DZ_M}
     if downward:
         move['max_downward_dz_m'] = {'type': 'number', 'minimum': 0, 'maximum': MAX_DOWNWARD_DZ_M}
-    if has_compliance:
+    if has_compliance or has_compliance_preset:
         move.update(deepcopy(compliance_stage_schema))
     if 'stall_guard' in supports:
         move.update({
@@ -461,25 +500,58 @@ def _build(profile, contract):
             'clearance_preset': {'type': 'string', 'enum': ['none', 'low', 'normal', 'high']},
             'clearance_height_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25}})
     move.update(deepcopy(carry_slip_schema))
+    if has_sugar:
+        move.update({
+            'target_ref': deepcopy(target_ref_schema),
+            'align_held_center_to_m': _POSE,
+            'preserve_held_yaw': {'type': 'boolean'},
+        })
     move['reason'] = {'type': 'string'}
     req_arm = ['arm'] if multi else []
+    sugar_excl = ({'required': ['target_ref']}, {'required': ['align_held_center_to_m']}) if has_sugar else ()
     if grasp_angles:
         grasp_fields = ('grasp_position_m', 'angles_deg', *(('contact_region', 'contact_depth_m') if sections else ()))
-        pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=[
+        move_branches = [
             {'required': ['grasp_position_m', 'angles_deg'],
-                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}]}},
+                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}, *sugar_excl]}},
             {'required': ['position_m', 'quaternion_xyzw'],
-                'not': {'anyOf': [{'required': [field]} for field in grasp_fields]}}])
+                'not': {'anyOf': [*({'required': [field]} for field in grasp_fields), *sugar_excl]}},
+        ]
+        if has_sugar:
+            move_branches.extend([
+                {'required': ['target_ref'],
+                    'not': {'anyOf': [{'required': ['position_m']}, {'required': ['grasp_position_m']}, {'required': ['align_held_center_to_m']}]}},
+                {'required': ['align_held_center_to_m'],
+                    'not': {'anyOf': [{'required': ['position_m']}, {'required': ['grasp_position_m']}, {'required': ['target_ref']}]}},
+            ])
+        pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=move_branches)
     elif jaw_grasp is not None:
         # One complete pose: the TCP pair, or the grasp centre with its width and exactly one orientation input
         # (three flat alternatives, so a schema error can name the complete field groups).
+        move_branches = [
+            {'required': ['position_m', 'quaternion_xyzw'],
+                'not': {'anyOf': [*({'required': [field]} for field in JAW_GRASP_CENTRE_FIELDS), *sugar_excl]}},
+            {'required': ['grasp_centre_m', 'object_width_m', 'quaternion_xyzw'],
+                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['fixed_jaw_yaw_deg']}, *sugar_excl]}},
+            {'required': ['grasp_centre_m', 'object_width_m', 'fixed_jaw_yaw_deg'],
+                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}, *sugar_excl]}},
+        ]
+        if has_sugar:
+            move_branches.extend([
+                {'required': ['target_ref'],
+                    'not': {'anyOf': [{'required': ['position_m']}, {'required': ['grasp_centre_m']}, {'required': ['align_held_center_to_m']}]}},
+                {'required': ['align_held_center_to_m'],
+                    'not': {'anyOf': [{'required': ['position_m']}, {'required': ['grasp_centre_m']}, {'required': ['target_ref']}]}},
+            ])
+        pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=move_branches)
+    elif has_sugar:
         pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=[
             {'required': ['position_m', 'quaternion_xyzw'],
-                'not': {'anyOf': [{'required': [field]} for field in JAW_GRASP_CENTRE_FIELDS]}},
-            {'required': ['grasp_centre_m', 'object_width_m', 'quaternion_xyzw'],
-                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['fixed_jaw_yaw_deg']}]}},
-            {'required': ['grasp_centre_m', 'object_width_m', 'fixed_jaw_yaw_deg'],
-                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}]}}])
+                'not': {'anyOf': [{'required': ['target_ref']}, {'required': ['align_held_center_to_m']}]}},
+            {'required': ['target_ref'],
+                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['align_held_center_to_m']}]}},
+            {'required': ['align_held_center_to_m'],
+                'not': {'anyOf': [{'required': ['position_m']}, {'required': ['target_ref']}]}}])
     else:
         pose_rules = dict(required=[*req_arm, 'position_m', 'quaternion_xyzw'])
     exclusive = ([_exclusive_fields('contact_region', 'contact_depth_m')] if sections else []) + [
@@ -503,6 +575,104 @@ def _build(profile, contract):
             allOf=[_exclusive_fields('gripper_speed_scale', 'gripper_speed_preset')]),
         'observe': stage_schema('observe', {
             'reason': {'type': 'string', 'minLength': 1, 'pattern': r'\S'}}, required=['reason'])}
+    if has_sugar:
+        pose_props_for_template = {}
+        if grasp_angles:
+            pose_props_for_template['grasp_position_m'] = _POSE
+            pose_props_for_template['angles_deg'] = deepcopy(move['angles_deg'])
+            if sections and cs is not None:
+                pose_props_for_template['contact_region'] = deepcopy(move['contact_region'])
+                pose_props_for_template['contact_depth_m'] = deepcopy(move['contact_depth_m'])
+        pose_props_for_template['position_m'] = _POSE
+        pose_props_for_template['quaternion_xyzw'] = deepcopy(move['quaternion_xyzw'])
+        if jaw_grasp is not None:
+            for jfield in JAW_GRASP_CENTRE_FIELDS:
+                if jfield in move:
+                    pose_props_for_template[jfield] = deepcopy(move[jfield])
+        template_common_motion = {
+            'speed_scale': deepcopy(move['speed_scale']),
+            'speed_preset': deepcopy(move['speed_preset']),
+            **deepcopy(joint_travel_schema),
+            'tolerance_preset': deepcopy(move['tolerance_preset']),
+            'position_tolerance_m': deepcopy(move['position_tolerance_m']),
+            'orientation_tolerance_rad': deepcopy(move['orientation_tolerance_rad']),
+            **deepcopy(split_schema),
+            'reason': {'type': 'string'},
+        }
+        template_excl = ([_exclusive_fields('contact_region', 'contact_depth_m')] if sections else []) + [
+            _exclusive_fields('speed_scale', 'speed_preset'),
+            _exclusive_fields('gripper_speed_scale', 'gripper_speed_preset'),
+        ]
+        grasp_at_props = {
+            'target_ref': deepcopy(target_ref_schema),
+            **deepcopy(pose_props_for_template),
+            'hover_dz_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25},
+            'lift_dz_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25},
+            'goal_normalized': {'type': 'number', 'minimum': 0, 'maximum': 1},
+            **jaw_speed_schema,
+            'checkpoint_after_gripper': {'type': 'boolean'},
+            **({'allow_jaw_symmetry': {'type': 'boolean'}} if has_jaw_symmetry else {}),
+            **({'allow_approach_tilt': {'type': 'boolean'}} if has_approach_tilt else {}),
+            **grip_guard_schema,
+            **deepcopy(squeeze_schema),
+            **deepcopy(carry_slip_schema),
+            **deepcopy(compliance_stage_schema),
+            **deepcopy(template_common_motion),
+        }
+        stage_schemas['grasp_at'] = stage_schema(
+            'grasp_at',
+            grasp_at_props,
+            required=req_arm,
+            anyOf=[
+                {'required': ['target_ref']},
+                {'required': ['position_m']},
+                *(({'required': ['grasp_position_m']},) if grasp_angles else ()),
+                *(({'required': ['grasp_centre_m']},) if jaw_grasp is not None else ()),
+            ],
+            allOf=template_excl,
+        )
+        place_at_props = {
+            'target_ref': deepcopy(target_ref_schema),
+            'align_held_center_to_m': _POSE,
+            'preserve_held_yaw': {'type': 'boolean'},
+            'release_clearance_m': {'type': 'number', 'minimum': 0, 'maximum': 0.1},
+            **deepcopy(pose_props_for_template),
+            'hover_dz_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25},
+            'lift_dz_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25},
+            'goal_normalized': {'type': 'number', 'minimum': 0, 'maximum': 1},
+            **jaw_speed_schema,
+            'checkpoint_after_gripper': {'type': 'boolean'},
+            **deepcopy(compliance_stage_schema),
+            **deepcopy(template_common_motion),
+        }
+        stage_schemas['place_at'] = stage_schema(
+            'place_at',
+            place_at_props,
+            required=req_arm,
+            anyOf=[
+                {'required': ['target_ref']},
+                {'required': ['align_held_center_to_m']},
+                {'required': ['position_m']},
+                *(({'required': ['grasp_position_m']},) if grasp_angles else ()),
+                *(({'required': ['grasp_centre_m']},) if jaw_grasp is not None else ()),
+            ],
+            allOf=template_excl,
+        )
+        if has_wrist_cam:
+            look_at_props = {
+                'target_ref': deepcopy(target_ref_schema),
+                'position_m': _POSE,
+                'standoff_m': {'type': 'number', 'minimum': 0.05, 'maximum': 0.5},
+                'camera_id': {'type': 'string', 'minLength': 1, 'maxLength': 80},
+                **deepcopy(template_common_motion),
+            }
+            stage_schemas['look_at'] = stage_schema(
+                'look_at',
+                look_at_props,
+                required=req_arm,
+                anyOf=[{'required': ['target_ref']}, {'required': ['position_m']}],
+                allOf=[_exclusive_fields('speed_scale', 'speed_preset')],
+            )
 
     # ---- stage field help ----
     closed = f'closed {_metres(zero)}m' if zero is not None else 'empty-close reading not measured'
@@ -644,7 +814,20 @@ def _build(profile, contract):
         'max_tracking_divergence_m': f'Move only: custom real-time tracking divergence threshold in metres [{_g(divergence_low)}, {_g(divergence_high)}]; overrides stall_guard_preset.',
         'clearance_preset': 'Move only: optional obstacle-crossing vertical clearance preset (none=0 m, low=0.09 m, normal=0.13 m default, high=0.18 m) when obstacles are supplied; mutually exclusive with clearance_height_m.',
         'clearance_height_m': 'Move only: optional custom obstacle-crossing vertical clearance height in metres [0, 0.25] above obstacle top when obstacles are supplied; mutually exclusive with clearance_preset.',
-        'reason': 'Required nonblank checkpoint note on observe; optional rationale note on move/gripper stages.'}
+        **({'compliance_preset': 'Move/grasp_at/place_at: compact intent-level 3D compliance preset (none, touchdown along -support_normal, push_planar in support tangent plane, slide_hinge for co-moving hinge arcs, insert_seat with axial preload retention).'} if has_compliance_preset else {}),
+        **({
+            'target_ref': f'Compile-time affordance reference {{id, anchor?, offset_m?, approach_axis_world?, closing_axis_world?}} pinned to current observation_id (anchors: grasp_center, rim_nearest, part_handle, top_surface in {frame}).',
+            'align_held_center_to_m': f'Move/place_at: target [x,y,z] support point in {frame} metres where the held object centre/bottom lands using coupled in-hand SE(3) offset compensation.',
+            'preserve_held_yaw': 'Move/place_at with align_held_center_to_m: optional boolean (default true) preserving held object yaw and blocking 180 deg wrist flips.',
+            'hover_dz_m': 'grasp_at/place_at: pre-grasp hover or transit vertical clearance in metres [0, 0.25] (default 0.08 m, auto-raised over chord obstacles).',
+            'lift_dz_m': 'grasp_at/place_at: post-grasp lift or post-release retract height in metres [0, 0.25] (default 0.08 m).',
+            'release_clearance_m': 'place_at: gentle release clearance along outward support surface normal in metres [0, 0.1] (default 0.005 m).',
+            **({
+                'standoff_m': 'look_at: optical standoff distance from target to wrist camera in metres [0.05, 0.5] (default 0.18 m).',
+                'camera_id': 'look_at: optional wrist camera ID to aim at target (defaults to the arm\'s wrist camera).',
+            } if has_wrist_cam else {}),
+        } if has_sugar else {}),
+        'reason': 'Required nonblank checkpoint note on observe; optional rationale note on move/gripper/template stages.'}
     if jaw_grasp is not None:
         approach_axis = _axis(gripper.approach_axis_local)
         fixed_axis = _axis(tuple(-value for value in gripper.jaw_opening_axis_local))
@@ -754,27 +937,43 @@ def _build(profile, contract):
     # Discoverable fields are flat; the same conditional branches still enforce kind-specific admission.
     enum_omit = frozenset({
         'tolerance_preset', 'grip_guard_preset', 'stall_guard_preset', 'joint_travel_preset',
-        'clearance_preset', 'speed_preset', 'gripper_speed_preset', 'contact_region', 'carry_slip_scope',
+        'clearance_preset', 'compliance_preset', 'speed_preset', 'gripper_speed_preset', 'contact_region', 'carry_slip_scope',
     })
-    min_items_omit = frozenset({'angles_deg', 'grasp_position_m', 'position_m', 'quaternion_xyzw', 'grasp_centre_m'})
+    min_items_omit = frozenset({
+        'angles_deg', 'grasp_position_m', 'position_m', 'quaternion_xyzw', 'grasp_centre_m', 'align_held_center_to_m',
+    })
+    nested_props_omit = frozenset({'target_ref', 'compliance'})
     stage_flat_props = {
         field: {k: deepcopy(v) for k, v in value.items()
                 if not (k == 'enum' and field in enum_omit)
                 and not (k == 'minItems' and field in min_items_omit)
+                and not (k == 'properties' and field in nested_props_omit)
+                and not (k == 'pattern' and field == 'reason')
                 and k not in {'minLength', 'required', 'additionalProperties'}}
         for schema in stage_schemas.values()
         for field, value in schema['properties'].items()
     }
     carry_flat_props = {k: stage_flat_props.pop(k) for k in carry_slip_schema if k in stage_flat_props}
+    sugar_kinds_desc = (
+        '; compile-time templates grasp_at (hover+descend+close+lift), place_at (transit+lower+open+retract)'
+        + (', and look_at (wrist camera inspect move+observe)' if has_wrist_cam else '')
+        + ' expand to primitive stages'
+        if has_sugar else ''
+    )
     stage = dict(type='object', required=['kind'],
         properties={**stage_flat_props,
             'kind': {'type': 'string', 'enum': list(stage_schemas),
-                'description': ('move requires arm and one complete pose pair' if grasp_angles
-                                else 'move requires arm and one complete pose (position_m + quaternion_xyzw, or '
-                                     'grasp_centre_m + object_width_m with quaternion_xyzw or fixed_jaw_yaw_deg)'
+                'description': ('move requires arm and one complete pose pair (or target_ref / align_held_center_to_m)' if (grasp_angles and has_sugar)
+                                else 'move requires arm and one complete pose pair' if grasp_angles
+                                else 'move requires arm and one complete pose (position_m + quaternion_xyzw, '
+                                     'grasp_centre_m + object_width_m with quaternion_xyzw or fixed_jaw_yaw_deg'
+                                     + (', or target_ref / align_held_center_to_m)' if has_sugar else ')')
                                 if jaw_grasp is not None
-                                else 'move requires arm, position_m and quaternion_xyzw')
-                               + '; gripper requires arm and goal_normalized; observe requires reason. joint/home/reset are not supported kinds.'},
+                                else 'move requires arm, position_m and quaternion_xyzw'
+                                     + (' (or target_ref / align_held_center_to_m)' if has_sugar else ''))
+                               + '; gripper requires arm and goal_normalized; observe requires reason'
+                               + sugar_kinds_desc
+                               + '. joint/home/reset are not supported kinds.'},
             **carry_flat_props},
         allOf=[{'if': {'properties': {'kind': {'const': kind}}, 'required': ['kind']},
             'then': schema} for kind, schema in stage_schemas.items()])
@@ -968,8 +1167,8 @@ def _build(profile, contract):
         **deepcopy(split_schema),
         **({'max_upward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_UPWARD_DZ_M}} if vertical else {}),
         **({'max_downward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_DOWNWARD_DZ_M}} if downward else {}),
-        **({'compliance': dict(type='object', additionalProperties=False, properties=deepcopy(compliance_props))}
-           if has_compliance else {}),
+        **({'compliance': {'type': 'object'}} if has_compliance else {}),
+        **({'compliance_preset': {'type': 'string', 'minLength': 1}} if has_batch_compliance_preset else {}),
         **({'stall_guard_preset': {'type': 'string', 'minLength': 1},
             'max_tracking_divergence_m': {'type': 'number', 'minimum': _num(divergence_low), 'maximum': _num(divergence_high)}}
            if 'stall_guard' in supports else {}),
@@ -988,7 +1187,7 @@ def _build(profile, contract):
         **({'clearance_preset': {'type': 'string', 'minLength': 1},
             'clearance_height_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25}} if 'clearance' in supports else {}),
         **({'held_objects': {'type': 'object'},
-            'held_object': dict(_BOX,properties=dict(_BOX['properties'],arm={'type':'string','minLength':1})),
+            'held_object': {'type': 'object'},
             'contact_entity_id': {'type':'string'},
             'initial_contact': {'type': 'object'},
             'placement_contact': {'type': 'object'}} if proxies else {}),
@@ -1090,6 +1289,7 @@ def _build(profile, contract):
         'max_upward_dz_m': f'{batch_scope}: optional batch-wide default vertical Z compliance window in metres [0, 0.15]; overridden by stage-level max_upward_dz_m.',
         'max_downward_dz_m': 'Preview/direct only: optional batch-wide default downward -Z payload-droop compliance window in metres [0, 0.15] when horizontal (dx, dy) and orientation are within tolerance; overridden by stage-level max_downward_dz_m.',
         **({'compliance': f'{batch_scope}: optional batch-wide default 3D TaskComplianceSpec object in {frame} (mode, contact_direction_world, max_overshoot_past_nominal_m, max_early_shortfall_m, lateral_tolerance_m, impedance_overdrive_m, retain_contact_preload_on_hold); overridden by stage-level compliance.'} if has_compliance else {}),
+        **({'compliance_preset': f'{batch_scope}: optional batch-wide default 3D compliance preset ({", ".join(SCHEMA_COMPLIANCE_PRESETS)}); overridden by stage-level compliance_preset or compliance.'} if has_batch_compliance_preset else {}),
         'stall_guard_preset': f'Preview/direct only: batch-wide default move stall guard preset ({", ".join(stall_names)}); overridden by stage-level stall guard settings.',
         'max_tracking_divergence_m': f'Preview/direct only: optional batch-wide default real-time tracking divergence threshold in metres [{_g(divergence_low)}, {_g(divergence_high)}]; overrides batch stall_guard_preset.',
         'arrival_correction_rounds': f'Preview/direct only: optional batch-wide default of the move-stage field arrival_correction_rounds (integer count, 0..{max_rounds}; 0 = no goal shift after settling) for every move stage that sets none; omitted = {rounds_default}this robot\'s limit.',
@@ -1159,10 +1359,26 @@ def _build(profile, contract):
             'carry_slip_scope': {'type': 'string', 'enum': ['next_move', 'until_release'],
                                  'description': action_field_help['carry_slip_scope']}}}},
     ]
+    if has_compliance:
+        all_of.append({'if': {'required': ['compliance']}, 'then': {'properties': {
+            'compliance': dict(type='object', additionalProperties=False,
+                               description=action_field_help['compliance'], properties=deepcopy(compliance_props))}}})
+    if has_batch_compliance_preset:
+        all_of.append({'if': {'required': ['compliance_preset']}, 'then': {'properties': {
+            'compliance_preset': {'type': 'string', 'enum': list(SCHEMA_COMPLIANCE_PRESETS),
+                                  'description': action_field_help['compliance_preset']}}}})
     held_objects_props = {arm: deepcopy(_BOX) for arm in arms} if proxies else {}
+    proxy_held_object = (
+        dict(_BOX, properties=dict(_BOX['properties'], arm={'type': 'string', 'enum': list(arms)}))
+        if proxies else None
+    )
     if proxies or world:
-        for box in (properties['obstacles']['items'],
-                    *held_objects_props.values(), properties['held_object']):
+        boxes_to_describe = [
+            properties['obstacles']['items'],
+            *held_objects_props.values(),
+            proxy_held_object if proxies else properties['held_object'],
+        ]
+        for box in boxes_to_describe:
             box['properties'] = {field: deepcopy(value) for field, value in box['properties'].items()}
             for field, text in {'min_m': 'World AABB lower [x,y,z] corner in metres.',
                     'max_m': 'World AABB upper [x,y,z] corner in metres; each coordinate must exceed min_m. Both corners must lie in [-3,3] metres.',
@@ -1195,9 +1411,7 @@ def _build(profile, contract):
                 'held_objects': dict(type='object', additionalProperties=False,
                                      description=action_field_help['held_objects'], properties=held_objects_props)}}},
             {'if': {'required': ['held_object']}, 'then': {'properties': {
-                'held_object': {'type': 'object', 'description': action_field_help['held_object'], 'properties': {
-                    'arm': {'type': 'string', 'enum': list(arms),
-                            'description': properties['held_object']['properties']['arm']['description']}}}}}},
+                'held_object': dict(proxy_held_object, description=action_field_help['held_object'])}}},
             {'if': {'required': ['initial_contact']}, 'then': {'properties': {
                 'initial_contact': dict(type='object', description=action_field_help['initial_contact'],
                                         properties=initial_contact_props)}}},

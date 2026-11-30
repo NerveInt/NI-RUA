@@ -49,6 +49,17 @@ _CANONICAL_MODES_ORDER: tuple[ActionRunMode, ...] = (
     "reach",
 )
 
+_COMPILE_TIME_STAGE_FIELDS: frozenset[str] = frozenset({
+    "target_ref",
+    "align_held_center_to_m",
+    "preserve_held_yaw",
+    "hover_dz_m",
+    "lift_dz_m",
+    "release_clearance_m",
+    "standoff_m",
+    "camera_id",
+})
+
 # Baseline stage & batch fields implemented by every unified_actions / batch_motion backend.
 _BASE_STAGE_FIELDS: frozenset[str] = frozenset({
     "id",
@@ -73,6 +84,7 @@ _BASE_STAGE_FIELDS: frozenset[str] = frozenset({
     "orientation_tolerance_rad",
     "goal_normalized",
     "reason",
+    *_COMPILE_TIME_STAGE_FIELDS,
 })
 
 _BASE_BATCH_FIELDS: frozenset[str] = frozenset({
@@ -632,6 +644,21 @@ def _derive_scene_manifest(
     )
 
 
+def _augment_compile_time_backend_fields(cand: BackendExecutionSpec) -> BackendExecutionSpec:
+    extra_stage = set(_COMPILE_TIME_STAGE_FIELDS)
+    extra_batch: set[str] = set()
+    if "compliance" in cand.implemented_stage_fields:
+        extra_stage.add("compliance_preset")
+        extra_batch.add("compliance_preset")
+    if extra_stage <= cand.implemented_stage_fields and extra_batch <= cand.implemented_batch_fields:
+        return cand
+    return dataclasses.replace(
+        cand,
+        implemented_stage_fields=frozenset(cand.implemented_stage_fields | extra_stage),
+        implemented_batch_fields=frozenset(cand.implemented_batch_fields | extra_batch),
+    )
+
+
 def _derive_backend_execution_spec(
     profile: Any,
     embodiment: EmbodimentSpec,
@@ -648,7 +675,7 @@ def _derive_backend_execution_spec(
         live_be = getattr(robot, "backend_execution_spec", None)
         cand = live_be() if callable(live_be) else live_be
         if isinstance(cand, BackendExecutionSpec):
-            return cand
+            return _augment_compile_time_backend_fields(cand)
 
     supports = set(profile.supports)
     # Determine supported modes: Harness always provides preflight & execute_if_clean (when supported) over preview+execute.
@@ -789,8 +816,8 @@ def _derive_backend_execution_spec(
         or (robot is not None and inspect.getattr_static(robot, "controller_capabilities", None) is not None)
     )
     if driver_has_compliance and include_compliance is not False:
-        stage_fields.add("compliance")
-        batch_fields.add("compliance")
+        stage_fields.update({"compliance", "compliance_preset"})
+        batch_fields.update({"compliance", "compliance_preset"})
 
     return BackendExecutionSpec(
         environment_id=environment_id,
@@ -858,6 +885,7 @@ def build_resolved_run_contract(
                     for cid, meta in cand_scene.cameras.items()
                 }
                 cand_scene = dataclasses.replace(cand_scene, cameras=patched_cams)
+            cand_backend = _augment_compile_time_backend_fields(cand.backend)
             sup = _derive_supervision_spec(
                 config,
                 scene=cand_scene,
@@ -866,11 +894,16 @@ def build_resolved_run_contract(
                 allow_shell=allow_shell,
             )
             eff_tools_sha = tools_sha256 or cand.tools_sha256
-            if sup == cand.supervision and cand_scene == cand.scene and eff_tools_sha == cand.tools_sha256:
+            if (
+                sup == cand.supervision
+                and cand_scene == cand.scene
+                and cand_backend == cand.backend
+                and eff_tools_sha == cand.tools_sha256
+            ):
                 return cand
             return resolve_run_contract(
                 embodiment=cand.embodiment,
-                backend=cand.backend,
+                backend=cand_backend,
                 scene=cand_scene,
                 supervision=sup,
                 tools_sha256=eff_tools_sha,

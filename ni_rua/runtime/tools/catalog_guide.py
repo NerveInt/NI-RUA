@@ -888,7 +888,7 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True, strip_s
         text += ('\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0])) + '\n'
                  + '; '.join(path + (': ' + head if head else '') for path, head, _ in cold_entries))
     item['description'] += text
-    if text and layer and strip_schema_descriptions:
+    if text and strip_schema_descriptions:
         stripped = strip_guided_schema_descriptions(raw_schema, item['description'])
         _remember_full_schema(stripped, raw_schema)
         item['inputSchema'] = stripped

@@ -206,7 +206,7 @@ def _is_exploratory_contact_exempt_stage(harness, action, stage) -> bool:
     )
     comp_mode = comp.get("mode") if isinstance(comp, dict) else None
     is_compliant_probe = (stall_preset == "contact_stop") or (
-        comp_mode in ("directional_contact", "compliant_push", "hinged_arc")
+        comp_mode in ("directional_contact", "compliant_push", "articulated_arc", "hinged_arc")
     )
     if not is_compliant_probe:
         return False
@@ -223,8 +223,167 @@ def _is_exploratory_contact_exempt_stage(harness, action, stage) -> bool:
     return bool(
         explicit_exempt is True
         or regime in ("articulated_manipulation", "non_prehensile_pushing")
-        or comp_mode in ("directional_contact", "compliant_push", "hinged_arc")
+        or comp_mode in ("directional_contact", "compliant_push", "articulated_arc", "hinged_arc")
     )
+
+
+def compute_empty_grasp_wiener_diagnosis(harness, action, receipt, *, object_table=None, fallback_pos=None):
+    """Compute NaN-safe Wiener/Stein ray-shrunk empty_grasp_diagnosis in planning_frame_id (Roadmap §1.2.6)."""
+    if not isinstance(receipt, dict):
+        return None
+    stop_code = str(receipt.get("checkpoint_reason_code") or receipt.get("stop_reason") or receipt.get("reason") or "")
+    failed_sid = receipt.get("failed_stage_id")
+    failed_arm = receipt.get("failed_arm")
+    sr_map = receipt.get("stage_results") if isinstance(receipt.get("stage_results"), dict) else {}
+    sr = sr_map.get(str(failed_sid or "")) if isinstance(sr_map, dict) else {}
+    if not isinstance(sr, dict):
+        sr = {}
+    gx = sr.get("gripper_execution") if isinstance(sr.get("gripper_execution"), dict) else (
+        receipt.get("gripper_execution") if isinstance(receipt.get("gripper_execution"), dict) else {}
+    )
+    is_empty_grasp = (
+        stop_code in ("aperture_below_min_m", "grasp_missed", "empty_grasp")
+        or str(sr.get("reason") or "") in ("aperture_below_min_m", "grasp_missed")
+        or gx.get("guard_status") == "aperture_below_min_m"
+    )
+    if not is_empty_grasp:
+        return None
+
+    obs_id = (action or {}).get("based_on_observation_id")
+    table = object_table
+    if table is None and obs_id:
+        from ...perception.external.obs3d import attached_table
+        table = attached_table(harness, obs_id)
+
+    closed_mid = None
+    cf = (((sr.get("grasp_contact_feedback") or {}).get("arms") or {}).get(failed_arm or "")) or {}
+    if isinstance(cf, dict) and isinstance(cf.get("actual_contact_position_m"), (list, tuple)) and len(cf["actual_contact_position_m"]) == 3:
+        closed_mid = [float(v) for v in cf["actual_contact_position_m"]]
+    if closed_mid is None and isinstance(fallback_pos, (list, tuple)) and len(fallback_pos) == 3:
+        closed_mid = [float(v) for v in fallback_pos]
+    if closed_mid is None:
+        return None
+
+    target_pos = None
+    matched_oid = None
+    if isinstance(table, dict) and table.get("rows"):
+        cols = list(table.get("columns") or [])
+        best_d = math.inf
+        for raw in table.get("rows") or []:
+            if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+                continue
+            row = dict(zip(cols, raw))
+            c = row.get("centre_m")
+            if not isinstance(c, (list, tuple)) or len(c) != 3 or not row.get("id"):
+                continue
+            try:
+                cand = [float(c[0]), float(c[1]), float(c[2])]
+                if not all(math.isfinite(x) for x in cand):
+                    matched_oid = str(row["id"])
+                    target_pos = cand
+                    break
+                d = math.hypot(cand[0] - closed_mid[0], cand[1] - closed_mid[1])
+            except (TypeError, ValueError):
+                continue
+            if d < best_d and d <= 0.12:
+                best_d = d
+                target_pos = cand
+                matched_oid = str(row["id"])
+
+    if target_pos is None:
+        return None
+
+    ledger = _ledger(harness)
+    streaks = ledger.setdefault("empty_grasp_streaks", {})
+    prev_cam_map = ledger.setdefault("empty_grasp_prev_cam_delta", {})
+    obj_key = matched_oid or "unknown"
+    consec = int(streaks.get(obj_key, 0)) + 1
+    streaks[obj_key] = consec
+    prev_cam_delta = prev_cam_map.get(obj_key)
+
+    R_wc = None
+    obs = getattr(harness, "latest", None)
+    if isinstance(obs, dict):
+        pose_sample = obs.get("camera_pose_sample")
+        cams_map = pose_sample.get("cameras") if isinstance(pose_sample, dict) else None
+        if isinstance(cams_map, dict):
+            from .inspection import embodiment_of
+            prof = embodiment_of(harness)
+            ov_cam = prof.overview_camera
+            cam_entry = cams_map.get(ov_cam) or next(iter(cams_map.values()), None)
+            if isinstance(cam_entry, dict) and isinstance(cam_entry.get("T_world_camera"), list):
+                try:
+                    T_wc = np.asarray(cam_entry["T_world_camera"], dtype=np.float64).reshape(4, 4)
+                    R_wc = T_wc[:3, :3]
+                except Exception:
+                    R_wc = None
+
+    tier = table.get("depth_scale_source") if isinstance(table, dict) else None
+    try:
+        from ...robot.motion.contact_diagnostics import compute_wiener_shrunk_directional_nudge
+        diag = compute_wiener_shrunk_directional_nudge(
+            target_pos,
+            closed_mid,
+            R_world_camera=R_wc,
+            depth_scale_source=tier,
+            consecutive_misses_on_object=consec,
+            prev_camera_delta_m=prev_cam_delta,
+        )
+    except Exception:
+        t_arr = np.asarray(target_pos, dtype=np.float64).reshape(3)
+        m_arr = np.asarray(closed_mid, dtype=np.float64).reshape(3)
+        R_mat = np.eye(3, dtype=np.float64) if R_wc is None else np.asarray(R_wc, dtype=np.float64).reshape(3, 3)
+        d_w = t_arr - m_arr
+        if not (np.isfinite(d_w).all() and np.isfinite(R_mat).all()):
+            diag = {
+                "raw_offset_in_planning_frame_m": [0.0, 0.0, 0.0],
+                "offset_in_planning_frame_m": [0.0, 0.0, 0.0],
+                "shrinkage_gains_camera": [0.0, 0.0, 0.0],
+                "recommend_wrist_zoom": True,
+            }
+        else:
+            d_c = R_mat.T @ d_w
+            s_arr = np.array([0.008, 0.008, 0.018], dtype=np.float64)
+            gains = np.zeros(3, dtype=np.float64)
+            sign_flip = False
+            prev_arr = (
+                np.asarray(prev_cam_delta, dtype=np.float64).reshape(3)
+                if isinstance(prev_cam_delta, (list, tuple)) and len(prev_cam_delta) == 3
+                else None
+            )
+            for j in range(3):
+                dc_j = float(d_c[j])
+                sj = float(s_arr[j])
+                if not math.isfinite(dc_j) or abs(dc_j) <= sj or (j == 2 and tier == "unscaled_relative"):
+                    gains[j] = 0.0
+                else:
+                    gains[j] = max(0.0, 1.0 - (sj / dc_j) ** 2)
+                if prev_arr is not None and math.isfinite(prev_arr[j]) and abs(dc_j) > sj and abs(float(prev_arr[j])) > sj:
+                    if dc_j * float(prev_arr[j]) < 0.0:
+                        sign_flip = True
+            prev_cam_map[obj_key] = [round(float(v), 5) for v in d_c]
+            nudge_w = R_mat @ (gains * d_c)
+            diag = {
+                "raw_offset_in_planning_frame_m": [round(float(v), 5) + 0.0 for v in d_w],
+                "offset_in_planning_frame_m": [round(float(v), 5) + 0.0 for v in nudge_w],
+                "shrinkage_gains_camera": [round(float(v), 4) + 0.0 for v in gains],
+                "recommend_wrist_zoom": bool(consec >= 2 or sign_flip),
+            }
+    if obj_key not in prev_cam_map and isinstance(diag.get("raw_offset_in_planning_frame_m"), list):
+        R_mat = np.eye(3, dtype=np.float64) if R_wc is None else np.asarray(R_wc, dtype=np.float64).reshape(3, 3)
+        raw_vec = np.asarray(diag["raw_offset_in_planning_frame_m"], dtype=np.float64)
+        if np.isfinite(raw_vec).all() and np.isfinite(R_mat).all():
+            prev_cam_map[obj_key] = [round(float(v), 5) for v in (R_mat.T @ raw_vec)]
+
+    frame_id = str((action or {}).get("frame_id") or getattr(getattr(harness, "embodiment", None), "frame_id", "world"))
+    out = dict(
+        object_id=matched_oid,
+        planning_frame_id=frame_id,
+        consecutive_misses=consec,
+        **diag,
+    )
+    receipt["empty_grasp_diagnosis"] = deepcopy(out)
+    return out
 
 
 def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=None):
@@ -261,6 +420,11 @@ def record_execution_outcome(harness, plan_id, action, receipt, *, object_table=
             attr_3d = attribute_contact_block_3d(harness, action, receipt, fallback_pos=fpos, object_table=object_table)
             if attr_3d is not None:
                 fail_telemetry["contact_object_3d"] = attr_3d
+            wiener_diag = compute_empty_grasp_wiener_diagnosis(
+                harness, action, receipt, object_table=object_table, fallback_pos=fpos
+            )
+            if wiener_diag is not None:
+                fail_telemetry["empty_grasp_diagnosis"] = wiener_diag
             exploratory_exempt = _is_exploratory_contact_exempt_stage(harness, action, s)
             if arm and fpos is not None and not exploratory_exempt:
                 _upsert_hotspot(

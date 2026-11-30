@@ -18,19 +18,60 @@ CHECKPOINT_TRIGGER_COUNT = 2
 
 def _stage_family(stage):
     if not isinstance(stage, dict):
-        return ("unknown", "unknown", "unknown", "unknown", 0)
+        return ("unknown", "unknown", "unknown", "unknown", 0, "no_jaw", "free_space")
     action = stage.get("action") if isinstance(stage.get("action"), dict) else stage
     path = action.get("path") if isinstance(action.get("path"), dict) else {}
-    pose = ("grasp" if "grasp_position_m" in path or "angles_deg" in path
-            else "link6" if "position_m" in path or "quaternion_xyzw" in path
-            else "other")
-    contact = ("region:" + str(path.get("contact_region"))
-               if path.get("contact_region") is not None
-               else "depth" if path.get("contact_depth_m") is not None else "none")
+    has_grasp_centre = (
+        "grasp_centre_m" in stage
+        or "grasp_centre_m" in path
+        or isinstance(action.get("grasp_centre"), dict)
+    )
+    has_grasp_angles = (
+        "grasp_position_m" in stage
+        or "angles_deg" in stage
+        or "grasp_position_m" in path
+        or "angles_deg" in path
+        or isinstance(action.get("input_grasp_pose"), dict)
+    )
+    pose = (
+        "grasp_centre" if has_grasp_centre
+        else "grasp" if has_grasp_angles
+        else "tcp" if ("position_m" in stage or "position_m" in path or bool(path.get("waypoints")))
+        else "other"
+    )
+    igp = action.get("input_grasp_pose") if isinstance(action.get("input_grasp_pose"), dict) else {}
+    contact_reg = stage.get("contact_region") or path.get("contact_region") or igp.get("contact_region")
+    contact_dep = stage.get("contact_depth_m") if stage.get("contact_depth_m") is not None else (
+        path.get("contact_depth_m") if path.get("contact_depth_m") is not None else igp.get("contact_depth_m")
+    )
+    contact = (
+        "region:" + str(contact_reg) if contact_reg is not None
+        else "depth" if contact_dep is not None else "none"
+    )
     route = len(path.get("waypoints", [])) if isinstance(path.get("waypoints"), list) else 0
-    jaw = "jaw" if "goal_normalized" in path or "gripper_goal_normalized" in path else "no_jaw"
-    return (str(stage.get("arm", action.get("arm", "unknown"))),
-            str(stage.get("kind", action.get("type", "unknown"))), pose, contact, route, jaw)
+    evs = action.get("gripper_events") if isinstance(action.get("gripper_events"), list) else []
+    jaw_val = (
+        evs[-1].get("goal_normalized") if evs and isinstance(evs[-1], dict)
+        else stage.get("goal_normalized", stage.get("gripper_goal_normalized", path.get("goal_normalized")))
+    )
+    jaw = (
+        "jaw_close" if isinstance(jaw_val, (int, float)) and float(jaw_val) < 0.5
+        else "jaw_open" if isinstance(jaw_val, (int, float))
+        else "no_jaw"
+    )
+    comp = path.get("compliance") if isinstance(path.get("compliance"), dict) else (
+        stage.get("compliance") if isinstance(stage.get("compliance"), dict) else {}
+    )
+    comp_mode = str(stage.get("compliance_preset") or comp.get("mode") or "free_space")
+    return (
+        str(stage.get("arm", action.get("arm", "unknown"))),
+        str(stage.get("kind", action.get("type", "unknown"))),
+        pose,
+        contact,
+        route,
+        jaw,
+        comp_mode,
+    )
 
 
 def mechanism_family(action):
