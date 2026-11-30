@@ -3279,8 +3279,11 @@ class LiberoAdapter:
             goal_f = None if goal_val is None else float(goal_val)
             if goal_f is not None and goal_f >= CLOSING_JAW_GOAL_BELOW:
                 if ap_after >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M:
+                    if not open_state.get("is_open"):
+                        open_state["p_open_start_m"] = list(end_s["position_m"])
                     open_state["is_open"] = True
-                    open_state["p_open_start_m"] = list(end_s["position_m"])
+                else:
+                    open_state["is_open"] = False
                 return None
 
             if goal_f is None or goal_f >= CLOSING_JAW_GOAL_BELOW:
@@ -3331,7 +3334,11 @@ class LiberoAdapter:
                 grip_guard_preset=str(explicit_preset) if explicit_preset is not None else None,
                 jaw_settled=settled,
             )
-            open_state["is_open"] = ap_after >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M
+            was_open = bool(open_state.get("is_open"))
+            now_open = ap_after >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M
+            open_state["is_open"] = now_open
+            if now_open and not was_open:
+                open_state["p_open_start_m"] = list(end_s["position_m"])
             return ev
 
         def _on_prehensile_missed_stop(_sid, _res, _ev):

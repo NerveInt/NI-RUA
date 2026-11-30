@@ -970,6 +970,105 @@ class Step3ErgonomicSolversTests(unittest.TestCase):
         self.assertIn("feasible_alternatives", sol)
         self.assertEqual(len(sol["nearest_reachable_position_m"]), 3)
 
+    def test_council_premerge_regressions_schema_roll_nan_and_open_run_origin(self) -> None:
+        from dataclasses import replace
+        import jsonschema
+        from ni_rua.apps.evaluation.robot_matrix import build_registered_run_contracts
+        from ni_rua.runtime.actions.robot_action_schema import build as build_robot_action_schema
+
+        contracts = build_registered_run_contracts(allow_shell=False, include_compliance=True)
+        by_robot = {robot_id: (profile, contract) for (_env_id, robot_id), (profile, contract) in contracts.items()}
+
+        # 1. Stage schema validation across Panda (impedance), ARX-X5 (position), and SO-101 (position)
+        panda_prof, panda_contract = by_robot["libero-franka-panda"]
+        panda_schema = build_robot_action_schema(panda_prof, contract=panda_contract).tool["inputSchema"]
+        plan_panda = plan_interaction_waypoints_stages(
+            embodiment_spec=panda_contract.embodiment,
+            interaction_kind="prismatic_pull",
+            start_point_m=[0.42, 0.0, 0.14],
+            direction_world=[-1.0, 0.0, 0.0],
+            stroke_m=0.08,
+            grasp_handle=True,
+        )
+        self.assertTrue(plan_panda["ok"], plan_panda)
+        self.assertIn("task_stiffness_scale", plan_panda["compliance"])
+        self.assertIn("max_preload_hold_m", plan_panda["compliance"])
+        stroke_stage = plan_panda["stages"][-1]
+        self.assertIn("compliance", stroke_stage)
+        self.assertNotIn("task_stiffness_scale", stroke_stage["compliance"])
+        self.assertNotIn("max_preload_hold_m", stroke_stage["compliance"])
+        jsonschema.validate({"mode": "execute_if_clean", "stages": plan_panda["stages"]}, panda_schema)
+
+        # Tight max_position_tolerance_m clamps slide_hinge lateral_tolerance_m (0.035 -> 0.020)
+        tight_panda = replace(panda_contract.embodiment, max_position_tolerance_m=0.020)
+        plan_tight = plan_interaction_waypoints_stages(
+            embodiment_spec=tight_panda,
+            interaction_kind="prismatic_pull",
+            start_point_m=[0.42, 0.0, 0.14],
+            direction_world=[-1.0, 0.0, 0.0],
+            stroke_m=0.06,
+        )
+        self.assertLessEqual(plan_tight["stages"][-1]["compliance"]["lateral_tolerance_m"], 0.020)
+
+        x5_prof, x5_contract = by_robot["arx-x5"]
+        x5_schema = build_robot_action_schema(x5_prof, contract=x5_contract).tool["inputSchema"]
+        plan_x5 = plan_interaction_waypoints_stages(
+            embodiment_spec=x5_contract.embodiment,
+            arm="left",
+            interaction_kind="prismatic_pull",
+            start_point_m=[0.32, 0.12, 0.14],
+            direction_world=[-1.0, 0.0, 0.0],
+            stroke_m=0.06,
+        )
+        self.assertTrue(plan_x5["ok"], plan_x5)
+        for st in plan_x5["stages"]:
+            self.assertNotIn("compliance", st)
+        jsonschema.validate({"mode": "execute_if_clean", "stages": plan_x5["stages"]}, x5_schema)
+
+        so_prof, so_contract = by_robot["so101"]
+        so_schema = build_robot_action_schema(so_prof, contract=so_contract).tool["inputSchema"]
+        plan_so = plan_interaction_waypoints_stages(
+            embodiment_spec=so_contract.embodiment,
+            arm="right",
+            interaction_kind="prismatic_pull",
+            start_point_m=[0.22, 0.0, 0.06],
+            direction_world=[-1.0, 0.0, 0.0],
+            stroke_m=0.05,
+        )
+        self.assertTrue(plan_so["ok"], plan_so)
+        for st in plan_so["stages"]:
+            self.assertNotIn("compliance", st)
+        jsonschema.validate({"mode": "execute_if_clean", "stages": plan_so["stages"]}, so_schema)
+
+        # 2. Upright 0-deg wrist camera roll strictly beats upside-down 180-deg roll
+        T_upright = np.eye(4, dtype=np.float64)
+        # Camera at [0.2, 0, 0.2] looking along +X ([1, 0, 0]) toward [0.38, 0, 0.2]:
+        # Upright OpenCV camera: z_c = +X, x_c = -Y, y_c = -Z (so -y_c = +Z = u_ref)
+        T_upright[:3, 0] = [0.0, -1.0, 0.0]
+        T_upright[:3, 1] = [0.0, 0.0, -1.0]
+        T_upright[:3, 2] = [1.0, 0.0, 0.0]
+        T_upright[:3, 3] = [0.20, 0.0, 0.20]
+        T_inverted = T_upright.copy()
+        T_inverted[:3, 0] = [0.0, 1.0, 0.0]
+        T_inverted[:3, 1] = [0.0, 0.0, 1.0]  # -y_c = -Z (upside-down!)
+        loss_up, meta_up = wrist_look_at_objective_loss(T_upright, [0.38, 0.0, 0.20], standoff_m=0.18)
+        loss_inv, meta_inv = wrist_look_at_objective_loss(T_inverted, [0.38, 0.0, 0.20], standoff_m=0.18)
+        self.assertAlmostEqual(meta_up["image_roll_deg"], 0.0, places=4)
+        self.assertAlmostEqual(abs(meta_inv["image_roll_deg"]), 180.0, places=4)
+        self.assertLess(loss_up, loss_inv)
+
+        # 3. NaN noise_std_camera_m forces gain=0 & recommend_wrist_zoom=True; NaN target includes camera_frame_delta_m
+        nudge_nan_target = compute_wiener_shrunk_directional_nudge([float("nan"), 0.0, 0.0], [0.0, 0.0, 0.0])
+        self.assertEqual(nudge_nan_target["camera_frame_delta_m"], [0.0, 0.0, 0.0])
+        nudge_nan_noise = compute_wiener_shrunk_directional_nudge(
+            [0.35, 0.10, 0.05],
+            [0.30, 0.10, 0.05],
+            noise_std_camera_m=(float("nan"), 0.008, 0.018),
+        )
+        self.assertEqual(nudge_nan_noise["shrinkage_gains_camera"][0], 0.0)
+        self.assertTrue(nudge_nan_noise["recommend_wrist_zoom"])
+        self.assertEqual(nudge_nan_noise["offset_in_planning_frame_m"], [0.0, 0.0, 0.0])
+
 
 class HardGates0AAnd0BTests(unittest.TestCase):
     def test_gate_0a_zero_legacy_brand_matches_in_robot_and_tests(self) -> None:

@@ -34,15 +34,22 @@ def compute_wiener_shrunk_directional_nudge(
         return {
             "raw_offset_in_planning_frame_m": [0.0, 0.0, 0.0],
             "offset_in_planning_frame_m": [0.0, 0.0, 0.0],
+            "camera_frame_delta_m": [0.0, 0.0, 0.0],
             "shrinkage_gains_camera": [0.0, 0.0, 0.0],
             "recommend_wrist_zoom": True,
         }
     d_c = R_wc.T @ d_w
     s_arr = np.asarray(noise_std_camera_m, dtype=np.float64).reshape(3)
     gains = np.zeros(3, dtype=np.float64)
+    non_finite_noise = False
     for j in range(3):
         dc_j = float(d_c[j])
-        s_j = max(0.0, float(s_arr[j])) if math.isfinite(float(s_arr[j])) else 0.0
+        raw_s = float(s_arr[j])
+        if not math.isfinite(raw_s):
+            non_finite_noise = True
+            gains[j] = 0.0
+            continue
+        s_j = max(0.0, raw_s)
         if not math.isfinite(dc_j) or abs(dc_j) <= s_j:
             gains[j] = 0.0
         elif j == 2 and str(depth_scale_source or "") == "unscaled_relative":
@@ -55,12 +62,16 @@ def compute_wiener_shrunk_directional_nudge(
         prev_c = np.asarray(prev_camera_delta_m, dtype=np.float64).reshape(3)
         if np.isfinite(prev_c).all():
             for j in range(3):
-                if abs(float(prev_c[j])) > float(s_arr[j]) and abs(float(d_c[j])) > float(s_arr[j]):
+                raw_s = float(s_arr[j])
+                if not math.isfinite(raw_s):
+                    continue
+                s_j = max(0.0, raw_s)
+                if abs(float(prev_c[j])) > s_j and abs(float(d_c[j])) > s_j:
                     if float(prev_c[j]) * float(d_c[j]) < 0.0:
                         sign_flip = True
                         break
 
-    recommend_zoom = bool(int(consecutive_misses_on_object) >= 2 or sign_flip)
+    recommend_zoom = bool(non_finite_noise or int(consecutive_misses_on_object) >= 2 or sign_flip)
     if recommend_zoom:
         d_rec = np.zeros(3, dtype=np.float64)
     else:

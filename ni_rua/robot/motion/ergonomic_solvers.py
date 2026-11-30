@@ -290,6 +290,36 @@ def _format_contract_gated_pose_fields(
     return out
 
 
+def _stage_pose_fields(pose_fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Select one mutually exclusive ``move`` stage pose group matching ``robot_action_schema`` ``oneOf``."""
+    if "position_m" in pose_fields and "quaternion_xyzw" in pose_fields:
+        return {
+            "position_m": list(pose_fields["position_m"]),
+            "quaternion_xyzw": list(pose_fields["quaternion_xyzw"]),
+        }
+    if (
+        "grasp_centre_m" in pose_fields
+        and "object_width_m" in pose_fields
+        and "fixed_jaw_yaw_deg" in pose_fields
+    ):
+        return {
+            "grasp_centre_m": list(pose_fields["grasp_centre_m"]),
+            "object_width_m": float(pose_fields["object_width_m"]),
+            "fixed_jaw_yaw_deg": float(pose_fields["fixed_jaw_yaw_deg"]),
+        }
+    if "grasp_position_m" in pose_fields and "angles_deg" in pose_fields:
+        out: dict[str, Any] = {
+            "grasp_position_m": list(pose_fields["grasp_position_m"]),
+            "angles_deg": list(pose_fields["angles_deg"]),
+        }
+        if "contact_depth_m" in pose_fields:
+            out["contact_depth_m"] = float(pose_fields["contact_depth_m"])
+        elif "contact_region" in pose_fields:
+            out["contact_region"] = str(pose_fields["contact_region"])
+        return out
+    return dict(pose_fields)
+
+
 def solve_grasp_pose_triad(
     *,
     embodiment_spec: EmbodimentSpec | str,
@@ -809,19 +839,21 @@ def wrist_look_at_objective_loss(
     loss_align = float(w_a) * (1.0 - cos_align)
     loss_rho = float(w_rho) * ((dist - float(standoff_m)) ** 2)
     loss_psi = float(w_psi) * (float(np.dot(x_c, u_ref)) ** 2)
+    # Image roll angle psi relative to u_ref projected onto image plane (selects upright 0 deg over +/-180 deg)
+    u_img = u_ref - float(np.dot(u_ref, z_c)) * z_c
+    u_img_norm = float(np.linalg.norm(u_img))
+    if u_img_norm > 1e-6:
+        u_img = u_img / u_img_norm
+        loss_psi += 0.5 * float(w_psi) * (1.0 - float(np.dot(-y_c, u_img)))
+        roll_rad = math.atan2(float(np.dot(x_c, u_img)), float(np.dot(-y_c, u_img)))
+    else:
+        roll_rad = 0.0
     loss_q = 0.0
     if q_rad is not None and q_seed_rad is not None:
         dq = np.asarray(q_rad, dtype=np.float64) - np.asarray(q_seed_rad, dtype=np.float64)
         loss_q = float(w_q) * float(np.dot(dq, dq))
 
     total = loss_align + loss_rho + loss_psi + loss_q
-    # Image roll angle psi relative to u_ref projected onto image plane
-    u_img = u_ref - float(np.dot(u_ref, z_c)) * z_c
-    if float(np.linalg.norm(u_img)) > 1e-6:
-        u_img = u_img / float(np.linalg.norm(u_img))
-        roll_rad = math.atan2(float(np.dot(x_c, u_img)), float(np.dot(-y_c, u_img)))
-    else:
-        roll_rad = 0.0
 
     meta = {
         "optical_axis_cos": cos_align,
@@ -980,7 +1012,7 @@ def solve_wrist_look_at_pose(
         "id": "look_at_move",
         "kind": "move",
         "arm": arm_id,
-        **pose_fields,
+        **_stage_pose_fields(pose_fields),
     }
     observe_stage: dict[str, Any] = {
         "id": "look_at_observe",
@@ -1018,6 +1050,7 @@ def resolve_compliance_preset(
     delta_pos_m: Sequence[float] | np.ndarray | None = None,
     support_normal_world: Sequence[float] | np.ndarray | None = None,
     ee_approach_world: Sequence[float] | np.ndarray | None = None,
+    max_position_tolerance_m: float | None = None,
 ) -> TaskComplianceSpec:
     """Resolve intent-level ``compliance_preset`` into ``TaskComplianceSpec`` (Roadmap §1.2.3).
 
@@ -1027,6 +1060,11 @@ def resolve_compliance_preset(
     if not isinstance(preset_name, str) or not preset_name.strip():
         raise ValueError("invalid_compliance_preset_name")
     name = preset_name.strip().lower()
+
+    def _clamp_lat(val: float) -> float:
+        if max_position_tolerance_m is not None and math.isfinite(float(max_position_tolerance_m)):
+            return max(1e-4, min(float(val), float(max_position_tolerance_m)))
+        return float(val)
 
     if name in ("none", "free_space"):
         return TaskComplianceSpec(mode="free_space")
@@ -1048,7 +1086,7 @@ def resolve_compliance_preset(
                 contact_direction_world=d_tup,
                 max_overshoot_past_nominal_m=0.015,
                 max_early_shortfall_m=0.045,
-                lateral_tolerance_m=0.015,
+                lateral_tolerance_m=_clamp_lat(0.015),
                 impedance_overdrive_m=0.020,
                 task_stiffness_scale=(0.35, 1.0, 1.0, 1.0, 1.0, 1.0),
                 retain_contact_preload_on_hold=True,
@@ -1059,7 +1097,7 @@ def resolve_compliance_preset(
             contact_direction_world=d_tup,
             max_overshoot_past_nominal_m=0.035,
             max_early_shortfall_m=0.060,
-            lateral_tolerance_m=0.008,
+            lateral_tolerance_m=_clamp_lat(0.008),
             impedance_overdrive_m=0.025,
             task_stiffness_scale=(0.45, 0.75, 0.75, 0.85, 0.85, 1.0),
             retain_contact_preload_on_hold=True,
@@ -1090,7 +1128,7 @@ def resolve_compliance_preset(
             contact_direction_world=(float(t_proj[0]), float(t_proj[1]), float(t_proj[2])),
             max_overshoot_past_nominal_m=0.015,
             max_early_shortfall_m=0.080,
-            lateral_tolerance_m=0.020,
+            lateral_tolerance_m=_clamp_lat(0.020),
             impedance_overdrive_m=0.020,
             task_stiffness_scale=(0.65, 1.0, 0.35, 1.0, 1.0, 1.0),
             retain_contact_preload_on_hold=True,
@@ -1113,7 +1151,7 @@ def resolve_compliance_preset(
             contact_direction_world=(float(t0[0]), float(t0[1]), float(t0[2])),
             max_overshoot_past_nominal_m=0.020,
             max_early_shortfall_m=0.100,
-            lateral_tolerance_m=0.035,
+            lateral_tolerance_m=_clamp_lat(0.035),
             impedance_overdrive_m=0.015,
             task_stiffness_scale=(0.80, 0.25, 0.25, 0.35, 0.35, 0.60),
             retain_contact_preload_on_hold=True,
@@ -1135,6 +1173,7 @@ def plan_interaction_waypoints_stages(
     approach_axis_world: Sequence[float] | np.ndarray | None = None,
     closing_axis_world: Sequence[float] | np.ndarray | None = None,
     controller_capabilities: ControllerCapabilities | None = None,
+    implemented_stage_fields: Sequence[str] | frozenset[str] | set[str] | None = None,
     arm: str | None = None,
     seed_q_rad: Sequence[float] | np.ndarray | None = None,
     T_world_base: np.ndarray | None = None,
@@ -1193,12 +1232,25 @@ def plan_interaction_waypoints_stages(
         delta_pos_m=dp,
         support_normal_world=n_surf,
         ee_approach_world=a_w,
+        max_position_tolerance_m=spec.max_position_tolerance_m,
     )
 
     is_impedance = (
         controller_capabilities.control_mode in ("cartesian_impedance", "hybrid_mobile_osc")
         if controller_capabilities is not None
         else (spec.robot_model_id == "libero-franka-panda")
+    )
+    emit_stage_compliance = (
+        bool(is_impedance and ("compliance" in implemented_stage_fields))
+        if implemented_stage_fields is not None
+        else bool(is_impedance)
+    )
+    has_contact_stop_preset = any(k == "contact_stop" for k, _ in spec.stall_guard_presets_m)
+    chain_ee = spec.chain(arm_id).end_effector
+    has_non_empty_preset = bool(
+        chain_ee is not None
+        and chain_ee.empty_close_aperture_m is not None
+        and any(k == "non_empty" for k, _ in chain_ee.grip_guard_margins_m)
     )
     # Position-controlled arms (ARX-X5, SO-101) discretize into guarded micro-waypoint stages
     dist = float(np.linalg.norm(dp))
@@ -1227,8 +1279,8 @@ def plan_interaction_waypoints_stages(
             "id": "interact_engage",
             "kind": "move",
             "arm": arm_id,
-            "stall_guard_preset": "contact_stop",
-            **start_triad["pose"],
+            **({"stall_guard_preset": "contact_stop"} if has_contact_stop_preset else {}),
+            **_stage_pose_fields(start_triad["pose"]),
         }
     ]
     if grasp_handle:
@@ -1238,23 +1290,36 @@ def plan_interaction_waypoints_stages(
                 "kind": "gripper",
                 "arm": arm_id,
                 "goal_normalized": 0.0,
-                "grip_guard_preset": "non_empty",
+                **({"grip_guard_preset": "non_empty"} if has_non_empty_preset else {}),
             }
         )
 
     cur_seed = start_triad["q_rad"]
     waypoints_m: list[list[float]] = [[round(float(v), 5) for v in p_start]]
+    clamped_lat_tol = max(1e-4, min(float(comp_spec.lateral_tolerance_m), float(spec.max_position_tolerance_m)))
     comp_dict = {
         "mode": comp_spec.mode,
         "contact_direction_world": list(comp_spec.contact_direction_world) if comp_spec.contact_direction_world else None,
         "max_overshoot_past_nominal_m": comp_spec.max_overshoot_past_nominal_m,
         "max_early_shortfall_m": comp_spec.max_early_shortfall_m,
-        "lateral_tolerance_m": comp_spec.lateral_tolerance_m,
+        "lateral_tolerance_m": clamped_lat_tol,
         "impedance_overdrive_m": comp_spec.impedance_overdrive_m,
         "task_stiffness_scale": list(comp_spec.task_stiffness_scale),
         "retain_contact_preload_on_hold": comp_spec.retain_contact_preload_on_hold,
         "max_preload_hold_m": comp_spec.max_preload_hold_m,
     }
+    stage_comp_dict: dict[str, Any] = {
+        "mode": comp_spec.mode,
+        "max_overshoot_past_nominal_m": min(0.15, max(0.0, float(comp_spec.max_overshoot_past_nominal_m))),
+        "max_early_shortfall_m": min(0.15, max(0.0, float(comp_spec.max_early_shortfall_m))),
+        "lateral_tolerance_m": clamped_lat_tol,
+        "impedance_overdrive_m": (
+            0.0 if comp_spec.mode == "free_space" else min(0.05, max(0.0, float(comp_spec.impedance_overdrive_m)))
+        ),
+        "retain_contact_preload_on_hold": bool(comp_spec.retain_contact_preload_on_hold),
+    }
+    if comp_spec.contact_direction_world is not None:
+        stage_comp_dict["contact_direction_world"] = [float(v) for v in comp_spec.contact_direction_world]
 
     for seg_i in range(1, n_segments + 1):
         frac = float(seg_i) / float(n_segments)
@@ -1285,9 +1350,9 @@ def plan_interaction_waypoints_stages(
                 "id": f"interact_stroke_{seg_i}" if n_segments > 1 else "interact_stroke",
                 "kind": "move",
                 "arm": arm_id,
-                "stall_guard_preset": "contact_stop",
-                "compliance": comp_dict,
-                **wp_triad["pose"],
+                **({"stall_guard_preset": "contact_stop"} if has_contact_stop_preset else {}),
+                **({"compliance": dict(stage_comp_dict)} if emit_stage_compliance else {}),
+                **_stage_pose_fields(wp_triad["pose"]),
             }
         )
 
