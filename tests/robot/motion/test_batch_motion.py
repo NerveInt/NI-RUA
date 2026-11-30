@@ -704,7 +704,7 @@ class BatchSymmetryAndDualArmReceiptTests(unittest.TestCase):
         by_id = {st['id']: st for st in compiled['stages']}
         self.assertTrue(by_id['default_grasp']['allow_jaw_symmetry'])
         self.assertFalse(by_id['opt_out_grasp']['allow_jaw_symmetry'])
-        self.assertNotIn('allow_jaw_symmetry', by_id['raw_flange'])
+        self.assertTrue(by_id['raw_flange']['allow_jaw_symmetry'])
 
         adapter, planner, _ = preview_adapter()
         jaws(adapter)

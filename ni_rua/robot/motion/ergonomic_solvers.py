@@ -410,8 +410,17 @@ def solve_grasp_pose_triad(
                 cand_rotations.append((W_mat @ L_mat.T, sign_idx, 0.0))
     else:
         a_raw = _vec3(approach_axis_world, "approach_axis_world")
-        c_raw = _vec3(closing_axis_world, "closing_axis_world")
         a_hat = _normalize(a_raw, "approach_axis_world")
+        if chain.dof <= 4 and abs(float(a_hat[2])) < math.cos(math.radians(30.0)):
+            raise ValueError(
+                "infeasible_approach_for_embodiment:4dof_chain_requires_vertical_approach;"
+                " feasible_alternatives=['top_down']"
+            )
+        if closing_axis_world is None:
+            ref = np.array([0.0, 1.0, 0.0], dtype=np.float64) if abs(float(a_hat[1])) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            c_raw = ref
+        else:
+            c_raw = _vec3(closing_axis_world, "closing_axis_world")
         c_proj = c_raw - float(np.dot(a_hat, c_raw)) * a_hat
         if float(np.linalg.norm(c_proj)) < 1e-3:
             raise ValueError("collinear_triad_axes: approach_axis_world and closing_axis_world are nearly collinear")
@@ -580,6 +589,7 @@ def compute_in_hand_rigid_offset(
         "r_local_m": [float(v) for v in r_local],
         "p_obj_closed_world_m": [float(v) for v in p_obj_closed],
         "p_anchor_world_m": [float(v) for v in p_anchor],
+        "jaw_closure_shift_local_m": [float(v) for v in s_jaw_local],
         "jaw_sweep_shift_world_m": [float(v) for v in sweep_shift],
         "held_points_local_m": held_pts_local,
     }
@@ -683,6 +693,7 @@ def solve_coupled_offset_place_ik(
 
     best_conv: tuple[tuple[float, float], dict[str, Any]] | None = None
     best_any: tuple[float, dict[str, Any]] | None = None
+    evaluated_candidates: list[dict[str, Any]] = []
 
     for tilt_deg in tilts:
         q_tilt = np.asarray(tb.tilt_quat_local_wxyz(tilt_deg), dtype=np.float64)
@@ -755,6 +766,15 @@ def solve_coupled_offset_place_ik(
                 bottom_clearance = float(np.dot(p_obj_placed - p_t, n_hat))
 
             T_emit = T_ach if (chain.dof < 6 and ik_sol["converged"]) else T_cand
+            R_emit = T_emit[:3, :3]
+            p_emit = T_emit[:3, 3]
+            p_obj_emit = p_emit + R_emit @ r_local
+            emit_tangent_err = float(np.linalg.norm(P_tangent @ (p_obj_emit - p_t)))
+            if q_pts_local is not None:
+                emit_projs = ((p_emit[None, :] + (q_pts_local @ R_emit.T)) - p_t[None, :]) @ n_hat
+                emit_q10_clearance = float(np.percentile(emit_projs, 10.0))
+            else:
+                emit_q10_clearance = float(np.dot(p_obj_emit - p_t, n_hat))
             pose_fields = _format_contract_gated_pose_fields(
                 spec,
                 ee_spec,
@@ -782,6 +802,20 @@ def solve_coupled_offset_place_ik(
                 "pose": pose_fields,
                 **pose_fields,
             }
+            evaluated_candidates.append(
+                {
+                    "sym_idx": int(sym_idx),
+                    "tilt_deg": round(float(tilt_deg), 3),
+                    "ok": bool(ik_sol["converged"]),
+                    "converged": bool(ik_sol["converged"]),
+                    "p_tcp_world_m": entry["p_tcp_world_m"],
+                    "R_world_tcp": entry["R_world_tcp"],
+                    "tangent_error_m": round(emit_tangent_err, 6),
+                    "q10_clearance_m": round(emit_q10_clearance, 6),
+                    "achieved_tangent_error_m": round(tangent_err, 6),
+                    "achieved_q10_clearance_m": round(bottom_clearance, 6),
+                }
+            )
             err_score = float(ik_sol["position_error_m"]) + 0.25 * float(ik_sol["orientation_error_rad"])
             if best_any is None or err_score < best_any[0]:
                 best_any = (err_score, entry)
@@ -794,9 +828,9 @@ def solve_coupled_offset_place_ik(
                     best_conv = (cost, entry)
 
     if best_conv is not None:
-        return best_conv[1]
+        return dict(best_conv[1], candidates=evaluated_candidates)
     assert best_any is not None
-    return dict(best_any[1], ok=False, converged=False, reason="ik_unreachable")
+    return dict(best_any[1], ok=False, converged=False, reason="ik_unreachable", candidates=evaluated_candidates)
 
 
 def wrist_look_at_objective_loss(

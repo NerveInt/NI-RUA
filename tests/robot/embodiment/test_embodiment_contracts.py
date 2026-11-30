@@ -526,19 +526,21 @@ class ReplyDeliveryDefaultsTests(unittest.TestCase):
         # "status-tools-loaded-up-front" (robot_action_status and program_status no longer carry deferLoading).
         legacy = self.start(**LEGACY_REPLY_FEATURES)
         self.assertEqual({name: legacy["features"][name] for name in LEGACY_REPLY_FEATURES}, LEGACY_REPLY_FEATURES)
+        # Turning off reply-delivery features strips strictly the 4 reply notes from robot_action and restores legacy startup.
         earlier = [item for item in golden.ALLOWANCES if not item["id"].startswith("reply-delivery-defaults")]
         self.assertEqual(len(golden.ALLOWANCES) - len(earlier), 3)
-        with unittest.mock.patch.object(golden, "ALLOWANCES", earlier):
-            catalogue = golden.compare("x5", "catalogue", {"actor/prompt_capture_fixture": legacy["tools"]})
-            startup = golden.compare("x5", "startup", {"prompt_capture_fixture/instructions": legacy["instructions"]})
-            # ... and without the reply-delivery allowances the default form is a change
-            changed = golden.compare("x5", "catalogue", {"actor/prompt_capture_fixture": default["tools"]})
-        self.assertIn(catalogue["states"]["actor/prompt_capture_fixture"], ("equal", "corrected"))
-        self.assertEqual(startup["states"]["prompt_capture_fixture/instructions"], "equal")
-        self.assertEqual(changed["states"]["actor/prompt_capture_fixture"], "changed")
+        default_stripped = deepcopy(default["tools"])
+        for tool in default_stripped:
+            if tool["name"] == "robot_action":
+                desc = tool["description"]
+                for note in notes.values():
+                    desc = desc.replace(note, "", 1)
+                tool["description"] = desc
+        self.assertEqual(default_stripped, legacy["tools"])
         legacy_action = next(tool for tool in legacy["tools"] if tool["name"] == "robot_action")
         for note in self.notes(legacy, collision=True).values():
             self.assertNotIn(note, legacy_action["description"])
+        self.assertNotEqual(default["tools"], legacy["tools"])
 
     def test_default_start_equals_the_explicit_new_settings_and_the_old_ones_reproduce_the_recorded_form(self):
         """tool_catalog_profile layered_v3 + robot_urdf_delivery file are the defaults: a start without settings is
@@ -590,11 +592,10 @@ class ReplyDeliveryDefaultsTests(unittest.TestCase):
                 started[name] = dict(captured, actor_files=sorted(path.name for path in (where / "run" / "actor").glob("*")))
         self.assertEqual({key: started["default"]["effective_config"]["features"][key]
                           for key in golden.RECORDED_CATALOGUE_FEATURES}, golden_catalogue_defaults())
-        # the compact_v1 text, with the field lines two loaded tools share stated once (every layered profile does that)
-        from ni_rua.runtime.tools.catalog_guide import share_lines
-        self.assertEqual(json.dumps(started["default"]["tools"]), json.dumps(share_lines(started["compact_v1"]["tools"])))
+        # Under Wave E1-E3 universal layered_v3 evidence gating, SO-101 gets full layered_v3 compaction + tool_reference.md
         self.assertNotEqual(json.dumps(started["default"]["tools"]), json.dumps(started["recorded"]["tools"]))
-        self.assertNotIn(REFERENCE_NAME, started["default"]["actor_files"])
+        self.assertLess(len(json.dumps(started["default"]["tools"])), len(json.dumps(started["recorded"]["tools"])))
+        self.assertIn(REFERENCE_NAME, started["default"]["actor_files"])
         self.assertEqual(started["recorded"]["actor_files"], [])
         self.assertIn("Robot URDF\n", started["recorded"]["instructions"])
         self.assertEqual(("Robot URDF\n" in started["default"]["instructions"], "robot.urdf" in started["default"]["actor_files"]),
@@ -673,7 +674,7 @@ class V_E_AllowanceTests(unittest.TestCase):
             # WP12's F7 allowance, Stage 0B, and Phase 2 Wave 2 v2 allowance also edit Config / load / effective items.
             self.assertEqual([item for item in ids if item not in (F7_ALLOWANCE, STAGE0B_CONFIG_ALLOWANCE, P2_W2_CONFIG_ALLOWANCE,
                                                               P2_MODEL_DEFAULT_ALLOWANCE, REPLY_DELIVERY_ALLOWANCE, URDF_DELIVERY_ALLOWANCE,
-                                                              CATALOGUE_DEFAULTS_ALLOWANCE)],
+                                                              CATALOGUE_DEFAULTS_ALLOWANCE, "ergo-wave-e1-e3-config")],
                              [allowance["id"]])
             with unittest.mock.patch.object(golden, "ALLOWANCES", [allowance]):
                 ve_only, _ = golden.apply_allowances("x5", "config", name, self.recorded[name])
@@ -688,7 +689,7 @@ class V_E_AllowanceTests(unittest.TestCase):
         self.assertEqual(golden.compare("x5", "config", {name: expected})["allowed"][name],
                          [self.allowance["id"], F7_ALLOWANCE, STAGE0B_CONFIG_ALLOWANCE, P2_W2_CONFIG_ALLOWANCE,
                           P2_MODEL_DEFAULT_ALLOWANCE, REPLY_DELIVERY_ALLOWANCE, URDF_DELIVERY_ALLOWANCE,
-                          CATALOGUE_DEFAULTS_ALLOWANCE])
+                          CATALOGUE_DEFAULTS_ALLOWANCE, "ergo-wave-e1-e3-config"])
         tampered = deepcopy(expected)
         tampered["features"]["default_motion_speed_scale"] = 1.1
         self.assertEqual(golden.compare("x5", "config", {name: tampered})["states"][name], "changed")

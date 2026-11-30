@@ -410,7 +410,7 @@ class CiErgonomicsGatesTests(unittest.TestCase):
                 embodiment_spec=sawyer_spec,
                 contact_point_m=[0.25, 0.0, 0.10],
                 approach_axis_world=[1.0, 0.0, 0.0],
-                arm="right",
+                arm=sawyer_spec.chains[0].chain_id,
             )
 
         # compliance_preset("touchdown") uses -support_normal, NEVER dp / ||dp||
