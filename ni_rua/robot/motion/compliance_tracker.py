@@ -27,6 +27,60 @@ DEFAULT_CONTACT_LAG_THRESHOLD_M = 0.006       # delta_c = 6 mm
 DEFAULT_AXIAL_STOP_VEL_M_S = 0.015            # v_eps = 15 mm/s (0.75 mm/step @ 20 Hz < 0.5 * omega_n * delta_c)
 DEFAULT_CONTACT_CONSECUTIVE_STEPS = 3         # N_c = 3 consecutive ticks
 HARD_MAX_PRELOAD_HOLD_M = 0.015               # <= 15 mm (<= 2.25 N @ kp=150 N/m)
+MAX_COMPLIANT_NORMAL_LAG_M = 0.035            # e_n <= 35 mm normal safety cap (Roadmap §1.2.3)
+
+
+def decompose_compliant_residual(
+    e_world: np.ndarray,
+    compliance: TaskComplianceSpec,
+    *,
+    d_hat_world: np.ndarray | None = None,
+    R_c_world: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Decompose tracking residual ``e = x_ref - x_meas`` into compliant ``P_c e`` and orthogonal ``(I - P_c) e``.
+
+    Returns ``(e_compliant, e_orthogonal, normal_lag_m)`` where only ``||e_orthogonal||_2`` triggers
+    ``tracking_error`` while ``normal_lag_m`` is monitored against ``MAX_COMPLIANT_NORMAL_LAG_M`` (35 mm).
+    """
+    e_vec = np.asarray(e_world, dtype=np.float64).reshape(3)
+    if compliance.mode == "free_space":
+        return np.zeros(3, dtype=np.float64), e_vec.copy(), 0.0
+
+    basis_cols: list[np.ndarray] = []
+    d_unit: np.ndarray | None = None
+    if d_hat_world is not None:
+        d_arr = np.asarray(d_hat_world, dtype=np.float64).reshape(3)
+        d_n = float(np.linalg.norm(d_arr))
+        if d_n > 1e-12:
+            d_unit = d_arr / d_n
+            basis_cols.append(d_unit)
+    elif compliance.contact_direction_world is not None:
+        d_arr = np.asarray(compliance.contact_direction_world, dtype=np.float64).reshape(3)
+        d_n = float(np.linalg.norm(d_arr))
+        if d_n > 1e-12:
+            d_unit = d_arr / d_n
+            basis_cols.append(d_unit)
+
+    if R_c_world is not None:
+        R_c = np.asarray(R_c_world, dtype=np.float64).reshape(3, 3)
+        sp = np.asarray(compliance.task_stiffness_scale[:3], dtype=np.float64)
+        for ax_i in range(3):
+            if float(sp[ax_i]) < 0.5:
+                v = R_c[:, ax_i].copy()
+                for u in basis_cols:
+                    v = v - float(np.dot(v, u)) * u
+                vn = float(np.linalg.norm(v))
+                if vn > 1e-6:
+                    basis_cols.append(v / vn)
+
+    if not basis_cols:
+        return np.zeros(3, dtype=np.float64), e_vec.copy(), 0.0
+
+    U = np.column_stack(basis_cols)  # (3, k) orthonormal columns
+    e_comp = U @ (U.T @ e_vec)
+    e_orth = e_vec - e_comp
+    normal_lag = max(0.0, float(np.dot(e_vec, d_unit))) if d_unit is not None else 0.0
+    return e_comp, e_orth, normal_lag
 
 
 def clip_vector_euclidean(vec: np.ndarray, delta_max: float | None) -> np.ndarray:
@@ -173,6 +227,7 @@ class StepTrackerUpdate:
     T_hold_preload_world: np.ndarray | None = None
     preload_depth_m: float = 0.0
     traversed_arc_m: float = 0.0
+    orthogonal_tracking_error_m: float = 0.0
 
 
 class ComplianceTracker:
@@ -240,6 +295,7 @@ class ComplianceTracker:
 
         self._prev_x_meas = self.T_start_world[:3, 3].copy()
         self._prev_s_frac = 0.0
+        self._ema_tangent_world: np.ndarray | None = None
         self.contact_streak = 0
         self.divergence_streak = 0
         self.contact_stopped = False
@@ -247,9 +303,14 @@ class ComplianceTracker:
         self.active_preload_T_hold: np.ndarray | None = None
 
     def co_moving_basis(self, R_meas_world: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return ``(R_c_k, tangent_k, normal_k)`` co-moving with ``R_meas_world``."""
+        """Return ``(R_c_k, tangent_k, normal_k)`` co-moving with ``R_meas_world`` (plus EMA tangent on ``articulated_arc``)."""
         R_rel = np.asarray(R_meas_world, dtype=np.float64) @ self._R_meas_0.T
-        return R_rel @ self._R_c_0, R_rel @ self._tangent_0, R_rel @ self._normal_0
+        t_rot = R_rel @ self._tangent_0
+        if self.compliance.mode == "articulated_arc" and self._ema_tangent_world is not None:
+            t_k = self._ema_tangent_world.copy()
+        else:
+            t_k = t_rot
+        return R_rel @ self._R_c_0, t_k, R_rel @ self._normal_0
 
     def prepare_step_command(
         self,
@@ -277,6 +338,12 @@ class ComplianceTracker:
             R_ref_use = np.asarray(R_ref_plan_world, dtype=np.float64)
         else:
             x_ref_use = np.asarray(x_ref_plan_world, dtype=np.float64).copy()
+            if self.compliance.contact_direction_world is not None:
+                d_dir = np.asarray(self.compliance.contact_direction_world, dtype=np.float64)
+                d_dir = d_dir / max(float(np.linalg.norm(d_dir)), 1e-12)
+                n_lag = float(np.dot(x_ref_use - T_meas[:3, 3], d_dir))
+                if n_lag > MAX_COMPLIANT_NORMAL_LAG_M:
+                    x_ref_use = x_ref_use - (n_lag - MAX_COMPLIANT_NORMAL_LAG_M) * d_dir
             R_ref_use = np.asarray(R_ref_plan_world, dtype=np.float64).copy()
 
         T_cmd = project_comoving_servo_target(
@@ -302,11 +369,23 @@ class ComplianceTracker:
         T_after = np.asarray(T_meas_after_world, dtype=np.float64).reshape(4, 4)
         x_after = T_after[:3, 3]
         dx_step = x_after - self._prev_x_meas
+        if self.compliance.mode == "articulated_arc":
+            disp_from_start = float(np.linalg.norm(x_after - self.T_start_world[:3, 3]))
+            step_norm = float(np.linalg.norm(dx_step))
+            if disp_from_start >= 0.005 and step_norm >= 5e-4:
+                dx_unit = dx_step / step_norm
+                seed_t = self._ema_tangent_world if self._ema_tangent_world is not None else self._tangent_0
+                if float(np.dot(dx_unit, seed_t)) > 0.25:
+                    blended = 0.7 * seed_t + 0.3 * dx_unit
+                    bn = float(np.linalg.norm(blended))
+                    if bn > 1e-9:
+                        self._ema_tangent_world = blended / bn
         R_c_k, t_k, _ = self.co_moving_basis(T_after[:3, :3])
         self.traversed_arc_m += max(0.0, float(np.dot(dx_step, t_k)))
 
         # Instantaneous tracking error strictly against x_ref[k] (NEVER x_nom -> zero slow-push false stalls!)
-        tracking_div = float(np.linalg.norm(np.asarray(x_ref_used_world, dtype=np.float64) - x_after))
+        e_vec = np.asarray(x_ref_used_world, dtype=np.float64) - x_after
+        tracking_div = float(np.linalg.norm(e_vec))
 
         d_hat: np.ndarray | None = None
         if self.compliance.contact_direction_world is not None:
@@ -378,16 +457,17 @@ class ComplianceTracker:
             should_stop = True
             reason = "arc_arrived"
 
-        # 3. Free-space / lateral tracking divergence guard (strictly vs x_ref[k], never firing during valid compliant push)
+        _, e_orth, _ = decompose_compliant_residual(
+            e_vec,
+            self.compliance,
+            d_hat_world=d_hat,
+            R_c_world=R_c_k,
+        )
+        orth_err_m = float(np.linalg.norm(e_orth))
+
+        # 3. Free-space / lateral tracking divergence guard (strictly ||(I - P_c) e||_2, never firing during valid compliant push)
         if not should_stop and self.max_tracking_divergence_m is not None:
-            if self.compliance.mode == "free_space":
-                div_metric = tracking_div
-            elif d_hat is not None:
-                vec_lag = np.asarray(x_ref_used_world, dtype=np.float64) - x_after
-                # In compliant modes, guard orthogonal lateral deviation against max_tracking_divergence_m
-                div_metric = float(np.linalg.norm(vec_lag - float(np.dot(vec_lag, d_hat)) * d_hat))
-            else:
-                div_metric = tracking_div
+            div_metric = tracking_div if self.compliance.mode == "free_space" else orth_err_m
             if div_metric > self.max_tracking_divergence_m:
                 self.divergence_streak += 1
                 if self.divergence_streak >= 2:
@@ -421,6 +501,7 @@ class ComplianceTracker:
             T_hold_preload_world=T_hold,
             preload_depth_m=preload_m,
             traversed_arc_m=self.traversed_arc_m,
+            orthogonal_tracking_error_m=orth_err_m,
         )
 
 
@@ -430,9 +511,11 @@ __all__ = [
     "DEFAULT_CONTACT_CONSECUTIVE_STEPS",
     "DEFAULT_CONTACT_LAG_THRESHOLD_M",
     "HARD_MAX_PRELOAD_HOLD_M",
+    "MAX_COMPLIANT_NORMAL_LAG_M",
     "StepTrackerUpdate",
     "clip_vector_euclidean",
     "compute_hold_preload_target",
+    "decompose_compliant_residual",
     "evaluate_directional_arrival",
     "project_comoving_servo_target",
 ]

@@ -541,9 +541,123 @@ JAW_NOT_CLOSED_DELTA = -1e-3  # normalized: a measured jaw change at/above it me
 SLIP_MIN_JAW_DROP = 0.08  # normalized: post-grasp re-check needs the jaw to close at least this much during the move
 SLIP_MAX_GAP_ABOVE_EMPTY_CLOSE_M = 0.002  # m: ... and to end within this gap of the empty-close zero point
 DOWNWARD_MOVE_DZ_M = -0.005  # m: moves whose target is this much below their measured start skip the re-check
+PREHENSILE_MIN_OPEN_MARGIN_M = 0.012
+PREHENSILE_MIN_NET_APPROACH_M = 0.020
+PREHENSILE_MIN_NEXT_TRAVEL_M = 0.025
+PREHENSILE_POKE_COS_THRESHOLD = 0.8
 JAW_CHECKPOINT_REASON = (
     'Jaw stage completed before dependent move (pre-lift); inspect finger contact alignment in RGB before continuing, '
     'or verify object co-motion after a lift stage.')
+
+
+def empty_grasp_aperture_threshold_m(
+    empty_close_aperture_m: float,
+    *,
+    w_min_m: float = 0.004,
+    sigma_aperture_m: float = 0.0003,
+) -> float:
+    """Continuous empty-grasp aperture threshold ``empty_close + clamp(0.5*w_min, 3*sigma_ap, 0.002 m)``."""
+    lo = max(0.0, 3.0 * float(sigma_aperture_m))
+    hi = max(lo, 0.002)
+    margin = min(hi, max(lo, 0.5 * float(w_min_m)))
+    return float(empty_close_aperture_m) + float(margin)
+
+
+def evaluate_prehensile_empty_grasp(
+    *,
+    goal_k: float | None,
+    aperture_before_m: float | None,
+    measured_aperture_m: float | None,
+    empty_close_aperture_m: float | None,
+    p_k_m,
+    p_open_run_start_m,
+    approach_axis_world,
+    next_stage_goal_normalized: float | None = None,
+    next_stage_compliance_mode: str | None = None,
+    next_stage_target_pos_m=None,
+    grip_guard_preset: str | None = None,
+    jaw_settled: bool = True,
+    w_min_m: float = 0.004,
+    sigma_aperture_m: float = 0.0003,
+) -> dict:
+    """Evaluate approach-frame ``PREHENSILE(k)`` vs intentional closed-jaw push/poke (Roadmap §1.2.5).
+
+    Returns a dictionary with ``prehensile`` (``bool``), ``empty_grasp_warning`` (``bool``),
+    ``should_abort`` (``bool``), ``stop_reason`` (``"grasp_missed" | None``), ``threshold_m``,
+    ``net_approach_m``, ``next_travel_m``, and ``next_approach_cos``.
+    """
+    base_res = {
+        "prehensile": False,
+        "empty_grasp_warning": False,
+        "should_abort": False,
+        "stop_reason": None,
+        "threshold_m": None,
+        "net_approach_m": 0.0,
+        "next_travel_m": 0.0,
+        "next_approach_cos": None,
+    }
+    if (
+        goal_k is None
+        or float(goal_k) >= CLOSING_JAW_GOAL_BELOW
+        or empty_close_aperture_m is None
+        or aperture_before_m is None
+        or measured_aperture_m is None
+    ):
+        return base_res
+
+    empty_zero = float(empty_close_aperture_m)
+    if float(aperture_before_m) < empty_zero + PREHENSILE_MIN_OPEN_MARGIN_M - 1e-9:
+        return base_res
+
+    p_k = np.asarray(p_k_m, dtype=np.float64).reshape(3)
+    p_open = np.asarray(p_open_run_start_m, dtype=np.float64).reshape(3)
+    a_w = np.asarray(approach_axis_world, dtype=np.float64).reshape(3)
+    a_norm = float(np.linalg.norm(a_w))
+    if a_norm <= 1e-9 or not (np.isfinite(p_k).all() and np.isfinite(p_open).all() and np.isfinite(a_w).all()):
+        return base_res
+    a_hat = a_w / a_norm
+
+    net_approach = float(np.dot(p_k - p_open, a_hat))
+    thresh_m = empty_grasp_aperture_threshold_m(
+        empty_zero,
+        w_min_m=w_min_m,
+        sigma_aperture_m=sigma_aperture_m,
+    )
+    is_empty = bool(jaw_settled) and (float(measured_aperture_m) <= thresh_m + 1e-9)
+    base_res["threshold_m"] = round(thresh_m, 6)
+    base_res["net_approach_m"] = round(net_approach, 6)
+
+    if net_approach < PREHENSILE_MIN_NET_APPROACH_M - 1e-9:
+        return base_res
+
+    # Check stage k+1 prehensile continuation vs closed-jaw downward poke / compliant push
+    prehensile_next = False
+    if next_stage_target_pos_m is not None:
+        eff_next_goal = float(goal_k) if next_stage_goal_normalized is None else float(next_stage_goal_normalized)
+        comp_mode = str(next_stage_compliance_mode or "free_space")
+        p_next = np.asarray(next_stage_target_pos_m, dtype=np.float64).reshape(3)
+        if np.isfinite(p_next).all():
+            dp = p_next - p_k
+            dp_norm = float(np.linalg.norm(dp))
+            base_res["next_travel_m"] = round(dp_norm, 6)
+            dp_dot = float(np.dot(dp, a_hat))
+            if dp_norm > 1e-9:
+                base_res["next_approach_cos"] = round(dp_dot / dp_norm, 6)
+            if (
+                eff_next_goal < CLOSING_JAW_GOAL_BELOW
+                and comp_mode not in {"compliant_push", "directional_contact"}
+                and dp_norm >= PREHENSILE_MIN_NEXT_TRAVEL_M - 1e-9
+                and dp_dot < PREHENSILE_POKE_COS_THRESHOLD * dp_norm
+            ):
+                prehensile_next = True
+
+    base_res["prehensile"] = prehensile_next
+    if is_empty and str(grip_guard_preset or "").lower() != "none":
+        base_res["empty_grasp_warning"] = True
+        if prehensile_next:
+            base_res["should_abort"] = True
+            base_res["stop_reason"] = "grasp_missed"
+    return base_res
 
 
 def jaw_goal(action):
