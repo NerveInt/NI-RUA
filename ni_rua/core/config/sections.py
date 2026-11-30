@@ -410,13 +410,14 @@ class FeaturesConfig(Section):
     scene3d_z_below_m: float | None = option(0.05, minimum=0.0, maximum=2.0, cli=True, queue_case=True)
     object_table_observe: bool = option(True, cli=True, queue_case=True)
     scene3d_observe: bool = option(True, cli=True, queue_case=True)
-    persistent_object_tracking: bool = option(False, cli=True, queue_case=True)
+    persistent_object_tracking: bool = option(True, cli=True, queue_case=True)
     multiview_scene3d: bool = option(False, cli=True, queue_case=True)
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
     obs3d_max_objects: int = option(10, minimum=1, maximum=40, cli=True, queue_case=True)
-    obs3d_action_overlay: bool = option(False, cli=True, queue_case=True)
+    obs3d_action_overlay: bool = option(True, cli=True, queue_case=True)
     pose_skill: bool = option(False, cli=True, queue_case=True)
-    held_perception: bool = option(False, cli=True, queue_case=True)
+    held_perception: bool = option(True, cli=True, queue_case=True)
+    task_plan_required: bool = option(False, cli=True, queue_case=True)
     grasp_memory_dir: str = option(
         '~/.local/share/ni-rua/grasp-memory', path=True, cli=True, queue_case=True,
         cli_help='Persistent reviewed grasp memory directory',
@@ -509,6 +510,8 @@ class FeaturesConfig(Section):
             value.pop('program_seccomp_enabled', None)
         if not value.get('programs_dir'):
             value.pop('programs_dir', None)
+        if not value.get('task_plan_required'):
+            value.pop('task_plan_required', None)
         return value
 
     def resolve_for_contract(self, contract, embodiment_cfg: EmbodimentConfig | None = None):

@@ -210,6 +210,13 @@ def create_registry(extra_specs=(), *, runtime=None):
     # summary replies leave out unchanged static metadata only where the Harness does that.
     delivery = 'full' if getattr(agent, 'context_delivery', None) == 'full' else 'delta'
     catalog_profile = catalog_profile_of(getattr(runtime, 'config', None))
+    obs_prof = getattr(runtime, 'observation_profile', None) or getattr(
+        getattr(getattr(runtime, 'config', None), 'features', None), 'observation_profile', None
+    )
+    depth_promoted = bool(
+        (obs_prof is not None and allows_depth(obs_prof))
+        or (contract is not None and contract.perception.allows_depth)
+    )
     definitions = {item['name']: item for item in (public_definitions(profile=profile, contract=contract,
                                                                       vggt_height=selected or False,
                                                                       object_table=object_table, scene3d=scene3d,
@@ -217,11 +224,13 @@ def create_registry(extra_specs=(), *, runtime=None):
                                                                       reanchor_tracks=reanchor_tracks,
                                                                       context_delivery=delivery,
                                                                       catalog_profile=catalog_profile,
-                                                                      allow_shell=allow_shell)
+                                                                      allow_shell=allow_shell,
+                                                                      allows_depth_override=depth_promoted)
                    if (selected or object_table or scene3d or any(observe3d) or reanchor_tracks)
                    else public_definitions(profile=profile, contract=contract, pose_skill=pose_skill,
                                            context_delivery=delivery, catalog_profile=catalog_profile,
-                                           allow_shell=allow_shell))}
+                                           allow_shell=allow_shell,
+                                           allows_depth_override=depth_promoted))}
     effects = dict(robot_action=action_effect, robot_wait='physical', robot_policy_step='physical',
         program_run='physical', task_plan=plan_effect, operation_memory=memory_effect,
         history_annotate_action='record', depth_query=geometry_effect, geometry_query=geometry_effect,

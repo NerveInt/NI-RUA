@@ -187,7 +187,7 @@ class Workbench:
                  motion_review=_UNSET, default_task_notes=_UNSET, vision_compare=_UNSET,
                  robotic_view=_UNSET, stereo_guide=_UNSET,
                  depth_skills=_UNSET, depth_auto_feedback=_UNSET, depth_event_payload=_UNSET, config=None, tool_specs=(),
-                 *, actor_workspace_root=None, shared_program_runtime=None):
+                 *, task_plan_required=_UNSET, actor_workspace_root=None, shared_program_runtime=None):
         if observation_profile is not _UNSET and replay is not True:
             actor_policy(observation_profile)
         supplied = {key: value for key, value in locals().copy().items()
@@ -315,7 +315,12 @@ class Workbench:
         unknown_tools = set(selected.features.disabled_tools) - create_registry(configured_specs).names - CONFIG_TOOL_NAMES
         if unknown_tools:
             raise ValueError('unknown_disabled_tools:' + ','.join(sorted(unknown_tools)))
-        if not replay and "task_plan" in selected.features.disabled_tools:
+        eff_task_plan_required = (
+            bool(selected.features.task_plan_required)
+            if task_plan_required is _UNSET
+            else bool(task_plan_required)
+        )
+        if not replay and eff_task_plan_required and "task_plan" in selected.features.disabled_tools:
             raise ValueError("required_task_plan_tool_cannot_be_disabled")
         if not replay:
             # Refuse a backend/feature combination before any run state, robot or native process exists.
@@ -412,7 +417,7 @@ class Workbench:
         self.harness = Harness(self.store, self.robot, max_actions, actor_payload_profile=actor_payload_profile, enable_wait=enable_wait,
                                observation_profile=observation_profile, motion_review=self.motion_review,
                                grasp_memory_store=self.grasp_memory_store, vision_compare=vision_compare, config=self.config,
-                               task_plan_required=True, tool_specs=configured_specs)
+                               task_plan_required=eff_task_plan_required, tool_specs=configured_specs)
         self.harness.shared_program_runtime = shared_program_runtime
         self.embodiment = self.harness.embodiment
         if resume: self.harness.accepting=True  # Fresh environment generation; old unknown receipts remain immutable.
@@ -776,7 +781,8 @@ class Workbench:
             prompt_record = {"prompt": prompt, "native_instruction": (getattr(self.harness, "latest", None) or {}).get("task_instruction"), "benchmark": benchmark,
                              "public_task_rules": rules,
                              "task_instruction_override": instruction_override,
-                             "task_planning": {"version": PLANNING_VERSION, "required_before_robot_actions": True,
+                             "task_planning": {"version": PLANNING_VERSION,
+                                               "required_before_robot_actions": bool(getattr(getattr(self.harness, "task_planning", None), "required", False)),
                                                "tool_choices": "advisory", "revisions": "actor_discretion"},
                              "task_notes": task_notes, "task_notes_source": task_notes_source,
                              "task_notes_config": notes["config"],

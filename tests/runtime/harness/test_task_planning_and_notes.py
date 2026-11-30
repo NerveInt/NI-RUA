@@ -904,13 +904,27 @@ class TaskPlanningGatewayCheck(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             config = Config.from_dict(dict(features=dict(disabled_tools=["task_plan"])))
             with self.assertRaisesRegex(ValueError, "required_task_plan_tool_cannot_be_disabled"):
-                Workbench(Path(temporary) / "disabled-plan", robot=SimpleNamespace(close=lambda: None), config=config)
+                Workbench(
+                    Path(temporary) / "disabled-plan",
+                    robot=SimpleNamespace(close=lambda: None),
+                    config=config,
+                    task_plan_required=True,
+                )
+            opt_wb = Workbench(
+                Path(temporary) / "optional-plan",
+                robot=SimpleNamespace(close=lambda: None),
+                config=Config.from_dict(dict(features=dict(terminal=False))),
+            )
+            self.assertFalse(opt_wb.harness.task_planning.required)
+            self.assertIn("task_plan", {tool["name"] for tool in opt_wb.actor_tools()})
+            await opt_wb.close()
 
     async def test_production_contract_is_fixed_and_exported(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = Config.from_dict(dict(features=dict(observation_profile=LEGACY_ACTOR_PROFILE,
                 motion_review=False, completion_guidance="none", terminal=False, visual_review_model=None)))
-            workbench = Workbench(Path(temporary) / "gateway-plan", robot=SimpleNamespace(close=lambda: None), config=config)
+            workbench = Workbench(Path(temporary) / "gateway-plan", robot=SimpleNamespace(close=lambda: None),
+                                  config=config, task_plan_required=True)
             self.assertTrue(workbench.harness.task_planning.required)
             self.assertIn("task_plan", {tool["name"] for tool in workbench.actor_tools()})
             # Follow gateway lifecycle fixtures: substitute process-free startup dependencies.

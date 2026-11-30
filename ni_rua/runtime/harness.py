@@ -397,12 +397,18 @@ class Harness:
         # ``embodiment_record_id`` (observer data; never model context).
         self.embodiment = resolve_embodiment_profile(robot, self.config)
         self.embodiment_record_id = None
+        eff_obs_profile = observation_profile or (
+            config.features.observation_profile
+            if config is not None
+            else getattr(robot, "observation_profile", LEGACY_ACTOR_PROFILE)
+        )
         from .actions.contract_builders import build_resolved_run_contract
         self.resolved_contract = build_resolved_run_contract(
             profile=self.embodiment,
             robot=robot,
             config=self.config,
             task_plan_required=task_plan_required,
+            observation_profile=eff_obs_profile,
         )
         from dataclasses import replace as _dc_replace
         bound_features = self.config.features.resolve_for_contract(
@@ -425,14 +431,6 @@ class Harness:
         if not scale.min <= self.config.features.default_motion_speed_scale <= scale.max:
             raise ValueError(f"invalid_default_motion_speed_scale: {self.config.features.default_motion_speed_scale} "
                              f"outside [{scale.min}, {scale.max}] of {self.embodiment.robot_model_id}")
-        from .tools.builtins import create_registry
-        self.tool_registry = create_registry(tool_specs, runtime=self)
-        if TOOL_SEARCH_NAME in self.tool_registry.names:
-            self.deferred_tool_loading = True
-            self.require_tool_search_unlock = True
-        from .tools.builtins import CONFIG_TOOL_NAMES
-        unknown = self.disabled_tools - self.tool_registry.names - CONFIG_TOOL_NAMES
-        if unknown: raise ValueError('unknown_disabled_tools:' + ','.join(sorted(unknown)))
         if actor_payload_profile not in ACTOR_PAYLOAD_PROFILES:
             raise ValueError("invalid_actor_payload_profile")
         if type(enable_wait) is not bool:
@@ -441,12 +439,12 @@ class Harness:
             raise ValueError("invalid_vision_compare")
         self.vision_compare = vision_compare
         self.store, self.robot, self.max_actions = store, robot, max_actions
+        self.actor_payload_profile, self.enable_wait = actor_payload_profile, enable_wait
         from ..core.presentation.actor_presentation import ActorPresentation
         self.actor_presentation = ActorPresentation(store)
         from ..core.presentation.actor_output import ActorOutput
         self.actor_output = ActorOutput(store, self.actor_presentation, actor_payload_profile)
-        # Actor sessions require a plan; direct backend clients can retain their
-        # existing execution contract without pretending to be task actors.
+        # Actor sessions may optionally use a task plan; default runs do not block physical actions on it.
         self.task_planning = TaskPlanning(store, required=task_plan_required,
                                           manipulation_protocol=self.config.features.manipulation_protocol,
                                           task_scheduling=self.config.features.task_scheduling,
@@ -455,7 +453,7 @@ class Harness:
             raise ValueError("required_task_plan_tool_cannot_be_disabled")
         # Workbench passes its explicit profile; unprofiled custom backends keep
         # their existing legacy interface. Native RobotBackend defaults calibrated.
-        self.observation_profile = observation_profile or (config.features.observation_profile if config is not None else getattr(robot, "observation_profile", LEGACY_ACTOR_PROFILE))
+        self.observation_profile = eff_obs_profile
         self.motion_review = (self.config.features.motion_review and hasattr(robot, "preview_motion") and has_calibration(self.observation_profile)) if motion_review is None else motion_review
         if type(self.motion_review) is not bool: raise ValueError("invalid_motion_review")
         if self.motion_review and not has_calibration(self.observation_profile):
@@ -469,7 +467,21 @@ class Harness:
             raise ValueError("depth_event_payload_requires_auto_feedback")
         from ..cortex.context.operation_memory import OperationMemory
         self.operation_memory = OperationMemory(store, shared_store=grasp_memory_store)
-        self.actor_payload_profile, self.enable_wait = actor_payload_profile, enable_wait
+        self.programs = None
+        self.action_policy = None
+        self.visual_reviewer = None
+        self.capabilities = None
+        from .tools.builtins import CONFIG_TOOL_NAMES, create_registry
+        self.tool_registry = create_registry(tool_specs, runtime=self)
+        if TOOL_SEARCH_NAME in self.tool_registry.names:
+            self.deferred_tool_loading = True
+            self.require_tool_search_unlock = True
+        unknown = self.disabled_tools - self.tool_registry.names - CONFIG_TOOL_NAMES
+        if unknown: raise ValueError('unknown_disabled_tools:' + ','.join(sorted(unknown)))
+        from ..core.specs.run_contract import compute_tools_sha256
+        self.resolved_contract = self.resolved_contract.with_tools_sha256(
+            compute_tools_sha256(self.tool_registry.catalog(self, role="actor"))
+        )
         saved_image_settings = store.read_state("runtime", "image_settings")
         self.image_settings = store_image_settings(store, self.config.images.to_dict())
         if saved_image_settings is not None and "action_feedback_policy" not in saved_image_settings:
@@ -572,12 +584,14 @@ class Harness:
         self._wire_late_reply_hook()
         self.capabilities = deepcopy(self.robot.start())
         from .actions.contract_builders import build_resolved_run_contract
-        self.resolved_contract = build_resolved_run_contract(
+        from ..core.specs.run_contract import compute_tools_sha256
+        base_contract = build_resolved_run_contract(
             profile=self.embodiment,
             robot=self.robot,
             config=self.config,
             capabilities=self.capabilities,
             task_plan_required=self.task_planning.required,
+            observation_profile=self.observation_profile,
         )
         ua_cap = self.capabilities.get("unified_action")
         from ..core.action_validation import embodiment_or_default
@@ -587,9 +601,12 @@ class Harness:
         ):
             from .actions.robot_action_schema import build as build_action_schema
             ua_cap["modes"] = list(
-                build_action_schema(self.embodiment, contract=self.resolved_contract)
+                build_action_schema(self.embodiment, contract=base_contract)
                 .tool["inputSchema"]["properties"]["mode"]["enum"]
             )
+        self.resolved_contract = base_contract.with_tools_sha256(
+            compute_tools_sha256(self.tool_registry.catalog(self, role="actor"))
+        )
         from ..cortex.context.task_notes import handoff_policy
         if self.embodiment.handoff:
             # A cross-arm handoff policy describes nothing on an embodiment without one.

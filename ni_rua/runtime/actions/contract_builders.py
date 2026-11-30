@@ -553,6 +553,8 @@ def _derive_scene_manifest(
     display_name: str,
     robot: Any = None,
     capabilities: Mapping[str, Any] | None = None,
+    config: Any = None,
+    observation_profile: str | None = None,
 ) -> SceneArenaManifest:
     static_scene = inspect.getattr_static(robot, "scene_manifest", None) if robot is not None else None
     if static_scene is not None:
@@ -590,11 +592,15 @@ def _derive_scene_manifest(
             )
         )
 
+    from ...core.observation_policy import allows_depth
+    eff_obs_prof = observation_profile or getattr(getattr(config, "features", None), "observation_profile", None)
+    has_depth = bool(eff_obs_prof and allows_depth(eff_obs_prof))
+
     wrist_by_cam = {str(cam): str(arm) for arm, cam in (profile.wrist_cameras or {}).items()}
     cameras_dict: dict[str, dict[str, Any]] = {}
     for cam_id in profile.cameras:
         cid = str(cam_id)
-        entry: dict[str, Any] = {"camera_id": cid, "has_metric_depth": False}
+        entry: dict[str, Any] = {"camera_id": cid, "has_metric_depth": has_depth}
         if cid in wrist_by_cam:
             entry["arm"] = wrist_by_cam[cid]
             entry["parent_link"] = str(profile.tcp_link)
@@ -819,10 +825,12 @@ def build_resolved_run_contract(
     robot: Any = None,
     config: Any = None,
     capabilities: Mapping[str, Any] | None = None,
-    task_plan_required: bool = True,
+    task_plan_required: bool = False,
     interaction_regime: InteractionRegime = "tabletop_prehensile",
     allow_shell: bool | None = None,
     include_compliance: bool | None = None,
+    observation_profile: str | None = None,
+    tools_sha256: str = "",
 ) -> ResolvedRunContract:
     """Synthesize and validate the immutable ``ResolvedRunContract`` for a run."""
     static_rc = inspect.getattr_static(robot, "resolved_run_contract", None) if robot is not None else None
@@ -830,20 +838,32 @@ def build_resolved_run_contract(
         live_rc = getattr(robot, "resolved_run_contract", None)
         cand = live_rc() if callable(live_rc) else live_rc
         if isinstance(cand, ResolvedRunContract):
+            from ...core.observation_policy import allows_depth
+            eff_obs_prof = observation_profile or getattr(getattr(config, "features", None), "observation_profile", None)
+            want_depth = bool(eff_obs_prof and allows_depth(eff_obs_prof))
+            cand_scene = cand.scene
+            if want_depth and not cand.perception.allows_depth and cand_scene.cameras:
+                patched_cams = {
+                    cid: {**(dict(meta) if isinstance(meta, Mapping) else {}), "has_metric_depth": True}
+                    for cid, meta in cand_scene.cameras.items()
+                }
+                cand_scene = dataclasses.replace(cand_scene, cameras=patched_cams)
             sup = _derive_supervision_spec(
                 config,
-                scene=cand.scene,
+                scene=cand_scene,
                 task_plan_required=task_plan_required,
                 interaction_regime=interaction_regime,
                 allow_shell=allow_shell,
             )
-            if sup == cand.supervision:
+            eff_tools_sha = tools_sha256 or cand.tools_sha256
+            if sup == cand.supervision and cand_scene == cand.scene and eff_tools_sha == cand.tools_sha256:
                 return cand
             return resolve_run_contract(
                 embodiment=cand.embodiment,
                 backend=cand.backend,
-                scene=cand.scene,
+                scene=cand_scene,
                 supervision=sup,
+                tools_sha256=eff_tools_sha,
             )
 
     pkg_dir = str(profile.robot_model_id).replace("-", "_")
@@ -879,6 +899,8 @@ def build_resolved_run_contract(
         display_name=display_name,
         robot=robot,
         capabilities=capabilities,
+        config=config,
+        observation_profile=observation_profile,
     )
     if scene.environment_id != environment_id:
         environment_id = scene.environment_id
@@ -905,6 +927,7 @@ def build_resolved_run_contract(
         backend=backend,
         scene=scene,
         supervision=supervision,
+        tools_sha256=tools_sha256,
     )
 
 

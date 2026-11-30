@@ -26,12 +26,36 @@ validation is the same in every profile.
 """
 from copy import deepcopy
 import functools
+import hashlib
 import json
 from pathlib import Path
 import re
 
 from ...core.action_validation import embodiment_or_default
 from ...core.contracts import canonical
+from ...core.schema_guide import strip_guided_schema_descriptions
+
+_FULL_SCHEMA_BY_STRIPPED_SHA256: dict[str, dict] = {}
+_MAX_SCHEMA_CACHE = 512
+
+
+def _remember_full_schema(stripped_schema: dict, full_schema: dict) -> None:
+    if not isinstance(stripped_schema, dict) or not isinstance(full_schema, dict):
+        return
+    if stripped_schema == full_schema:
+        return
+    key = hashlib.sha256(canonical(stripped_schema).encode('utf-8')).hexdigest()
+    if key not in _FULL_SCHEMA_BY_STRIPPED_SHA256:
+        if len(_FULL_SCHEMA_BY_STRIPPED_SHA256) >= _MAX_SCHEMA_CACHE:
+            _FULL_SCHEMA_BY_STRIPPED_SHA256.pop(next(iter(_FULL_SCHEMA_BY_STRIPPED_SHA256)))
+        _FULL_SCHEMA_BY_STRIPPED_SHA256[key] = deepcopy(full_schema)
+
+
+def _restore_full_schema(schema: dict) -> dict:
+    if not isinstance(schema, dict) or not _FULL_SCHEMA_BY_STRIPPED_SHA256:
+        return schema
+    key = hashlib.sha256(canonical(schema).encode('utf-8')).hexdigest()
+    return _FULL_SCHEMA_BY_STRIPPED_SHA256.get(key, schema)
 
 #: Values of ``features.tool_catalog_profile``; ``full_v1`` and ``guide_only_v1`` publish the prose guide.
 PROFILES = ('full_v1', 'guide_only_v1', 'compact_v1', 'layered_v1', 'layered_v2', 'layered_v3')
@@ -74,12 +98,15 @@ def _robot_id_supports_grasp_angles_evidence(robot_id: str) -> bool:
 
 
 def _has_evidence(robot) -> bool:
+    """Return True for all valid embodiments so every robot gets cold-field compaction."""
     if robot is None:
         return False
-    if hasattr(robot, 'pose_inputs'):
-        return 'grasp_angles' in getattr(robot, 'pose_inputs', ())
     if isinstance(robot, str):
-        return _robot_id_supports_grasp_angles_evidence(robot)
+        return bool(robot.strip())
+    if hasattr(robot, 'robot_model_id'):
+        return bool(str(getattr(robot, 'robot_model_id', '') or '').strip())
+    if hasattr(robot, 'pose_inputs') or hasattr(robot, 'pose_input_forms'):
+        return True
     return False
 
 # Starts like the prose guide ("Input field guide"): text that is placed before a tool's guide finds either form.
@@ -142,15 +169,15 @@ _COLD_ROBOT_ACTION = frozenset({
     # batch-wide defaults, inspection, obstacle review and bookkeeping fields
     'action_id', 'allow_approach_tilt', 'allow_jaw_symmetry', 'auto_execute_if_clean', 'camera_id',
     'carry_slip_guard', 'carry_slip_scope', 'checkpoint_after_gripper', 'clearance_height_m', 'clearance_preset',
-    'contact_entity_id', 'detail', 'grip_guard_preset', 'held_object', 'held_objects', 'ignore_obstacle_ids',
-    'image_delivery', 'initial_contact', 'joint_travel_preset', 'max_aperture_m', 'max_backtracking_rad',
-    'max_downward_dz_m', 'max_joint_travel_rad', 'max_samples', 'max_tracking_divergence_m', 'max_upward_dz_m',
-    'min_aperture_m', 'native_steps', 'obstacle_object_ids', 'obstacle_policy', 'obstacles',
+    'compliance', 'contact_entity_id', 'detail', 'grip_guard_preset', 'held_object', 'held_objects',
+    'ignore_obstacle_ids', 'image_delivery', 'initial_contact', 'joint_travel_preset', 'max_aperture_m',
+    'max_backtracking_rad', 'max_downward_dz_m', 'max_joint_travel_rad', 'max_samples', 'max_tracking_divergence_m',
+    'max_upward_dz_m', 'min_aperture_m', 'native_steps', 'obstacle_object_ids', 'obstacle_policy', 'obstacles',
     'orientation_tolerance_rad', 'path_kind', 'placement_contact', 'position_tolerance_m', 'settle',
     'skip_failed_stage', 'slip_consecutive_steps', 'stall_guard_preset', 'start_native_step',
     'target_exemption_preset', 'target_exemption_radius_m', 'timeout_s', 'tolerance_preset', 'trajectory_ref',
     # stage fields
-    'stages[].allow_approach_tilt', 'stages[].clearance_height_m', 'stages[].clearance_preset',
+    'stages[].clearance_height_m', 'stages[].clearance_preset', 'stages[].compliance',
     'stages[].gripper_speed_scale', 'stages[].max_backtracking_rad', 'stages[].max_joint_travel_rad',
     'stages[].max_tracking_divergence_m', 'stages[].slip_consecutive_steps',
 })
@@ -158,7 +185,7 @@ _COLD_ROBOT_ACTION = frozenset({
 # that declares it is listed here.
 _COLD_GEOMETRY_KINDS = frozenset({
     'fk', 'camera_pose', 'pixel_ray', 'ray_surface', 'project_geometry', 'preview_ee', 'sparse_track', 'build_scene',
-    'alignment', 'help', 'scene3d',
+    'alignment', 'help',
 })
 #: ``{tool: predicate(path, forms that declare the field) -> True when cold}`` for ``EVIDENCE_ROBOT``.
 COLD = {
@@ -747,6 +774,7 @@ def _render(schema, cold=None, forms=None, layer=None):
     value deciding which cold entries and form lines are kept (None = the ``layered_v1`` behaviour)."""
     layer = layer or LAYERS['layered_v1']
     forms = forms or {}
+    schema = _restore_full_schema(schema)
     entries = _collect(schema)
     lines, cold_entries, cold_form_items, notes, cold_paths = [], [], [], set(), set()
     for path, item in entries.items():
@@ -831,12 +859,15 @@ def _grep_example(path):
 def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True):
     """Append the guide of ``item['inputSchema']`` to ``item['description']`` (``compact_v1`` or a ``LAYERS`` profile).
 
-    ``robot``: the run's robot model; a layered profile lists cold fields only for ``EVIDENCE_ROBOT``. Raises
-    ``UnsupportedSchema`` without changing ``item``."""
+    ``robot``: the run's robot model; layered profiles apply cold-field compaction across all valid embodiments.
+    Once the typed ``Input field guide`` is rendered into ``item['description']``, duplicate inner JSON Schema
+    ``description`` prose is stripped from ``item['inputSchema']`` (while caching the full schema for
+    ``reference_document``). Raises ``UnsupportedSchema`` without changing ``item``."""
     layer = LAYERS.get(profile)
+    raw_schema = _restore_full_schema(item['inputSchema'])
     cold = cold_fields(item['name'], robot) if layer else None
     lines, cold_entries, cold_form_items, notes = _render(
-        item['inputSchema'], cold, cold_forms(item['name'], robot) if layer else None, layer)
+        raw_schema, cold, cold_forms(item['name'], robot) if layer else None, layer)
     text = ''
     if lines or cold_entries:
         text += '\n' + _header(notes) + '\n' + '\n'.join(lines)
@@ -857,6 +888,10 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True):
         text += ('\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0])) + '\n'
                  + '; '.join(path + (': ' + head if head else '') for path, head, _ in cold_entries))
     item['description'] += text
+    if text:
+        stripped = strip_guided_schema_descriptions(raw_schema, item['description'])
+        _remember_full_schema(stripped, raw_schema)
+        item['inputSchema'] = stripped
     return item
 
 
@@ -868,10 +903,11 @@ def reference_document(catalog, robot=EVIDENCE_ROBOT):
         cold = cold_fields(item.get('name'), robot)
         if cold is None:
             continue
+        full_schema = _restore_full_schema(item['inputSchema'])
         try:
-            if not _render(item['inputSchema'], cold)[1]:
+            if not _render(full_schema, cold)[1]:
                 continue
-            lines, _, _, notes = _render(item['inputSchema'])
+            lines, _, _, notes = _render(full_schema)
         except UnsupportedSchema:
             continue  # published with the prose guide, which lists no cold fields
         sections.append(f'## {item["name"]}\n' + _header(notes) + '\n' + '\n'.join(lines))

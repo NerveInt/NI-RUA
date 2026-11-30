@@ -90,7 +90,7 @@ TOOLS = [
                                  description="Optional identifiable landmark texture in the BEFORE original image, with the same bounds as roi. relative_displacement_px is target minus reference, or null if either track is unavailable. This is image-relative motion, not a world-motion or depth estimate."),
               max_motion_px=dict(type="number", minimum=1, maximum=320, default=160,
                                  description="Maximum accepted target/reference pixel translation magnitude; larger apparent motion is ambiguous. This does not change the matching search radius or recover lost features.")),
-         ("before_observation_id", "after_observation_id", "camera_id", "roi"), defer_loading=True),
+         ("before_observation_id", "after_observation_id", "camera_id", "roi"), defer_loading=False),
     tool("robot_policy_step", "Delegate one atomic local operation to the matched RoboDojo ARX X5 pi0.5 policy using current three-camera RGB and proprioception. The actor owns the overall task, target selection, approach and handoff. Supply prompt describing this local intent (for example grasp closure, short lift, placement adjustment or release); task context may accompany it. Execute only prefix rows (1..50), then return fresh feedback to the actor. Default prefix=5 is 0.20 seconds of simulated control. Do not delegate an entire task or loop this tool without reviewing feedback and deciding the next local goal. Text such as '1 cm' or an arm name is NOT a movement/arm constraint. Available only when this run enables pi0.5. Native success stops execution immediately.",
          dict(observation_id=dict(type="string"), prompt=dict(type="string"), prefix=dict(type="integer", minimum=1, maximum=50),
               timeout_s=dict(type="number", minimum=.1, maximum=300), action_id=dict(type="string")), ("observation_id", "prompt"), defer_loading=True),
@@ -859,7 +859,7 @@ def _tables(profile, context_delivery="delta"):
 
 def public_definitions(*, profile=None, contract=None, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False),
                        pose_skill=False, reanchor_tracks=None, context_delivery="delta", catalog_profile="full_v1",
-                       allow_shell=True):
+                       allow_shell=True, allows_depth_override=None):
     """Publish the same documented input contract to actor and program callers.
 
     ``catalog_profile``: ``features.tool_catalog_profile`` (see ``_publish``); it changes how each description states
@@ -872,12 +872,19 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
     from ...cortex.context.operation_memory import MEMORY_DESCRIPTION
     if contract is not None and allow_shell is True:
         allow_shell = bool(contract.supervision.allow_shell)
+    depth_promoted = (
+        bool(allows_depth_override)
+        if allows_depth_override is not None
+        else bool(contract is not None and contract.perception.allows_depth)
+    )
     profile = _profile(profile)
     tables = _tables(profile, context_delivery)
     selected = []
     for original in TOOLS:
         name = original["name"]
         item = _profile_tool(deepcopy(original), profile)
+        if name == "depth_query" and depth_promoted:
+            item.pop("deferLoading", None)
         if name in tables["descriptions"]:
             item["description"] = tables["descriptions"][name]
         if name == "robot_observe" and any(observe3d[:2]):
