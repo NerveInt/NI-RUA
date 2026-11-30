@@ -490,6 +490,14 @@ def attached_table_view(value):
         }
     if value.get("spatial_meta"):
         shown["spatial_meta"] = value["spatial_meta"]
+    if value.get("support_surfaces") is not None:
+        shown["support_surfaces"] = value["support_surfaces"]
+    if value.get("suppressed_parts"):
+        shown["suppressed_parts"] = value["suppressed_parts"]
+    if value.get("surface_slices_m"):
+        shown["surface_slices_m"] = value["surface_slices_m"]
+    if value.get("support_snapped_centres_m"):
+        shown["support_snapped_centres_m"] = value["support_snapped_centres_m"]
     if value.get("omitted"):
         shown["omitted"] = value["omitted"]
     if value.get("held"):   # features.held_perception only

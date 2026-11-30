@@ -223,6 +223,10 @@ class WorldObservation3D:
         for oid, h in hints.items():
             if isinstance(h, dict) and _is_num(h.get("cavity_depth_m")):
                 cav_map[str(oid)] = float(h["cavity_depth_m"])
+        if isinstance(table, dict) and isinstance(table.get("surface_slices_m"), dict):
+            for oid, s_raw in table["surface_slices_m"].items():
+                if isinstance(s_raw, (list, tuple)) and s_raw:
+                    slices_map[str(oid)] = _freeze_slices(s_raw)
         for oid, r_obj in raw_by_id.items():
             if _is_num(r_obj.get("cavity_depth_m")):
                 cav_map.setdefault(oid, float(r_obj["cavity_depth_m"]))

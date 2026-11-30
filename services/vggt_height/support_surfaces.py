@@ -313,25 +313,113 @@ def extract_sequential_planes_ransac(
     return planes
 
 
+_TABLE_PRIOR_IDS = frozenset({"table", "surf_main_table", "main_table"})
+
+
+def is_table_prior_id(surface_id: Any) -> bool:
+    """Return True iff ``surface_id`` designates the workspace main table prior (never a simulator body/geom name)."""
+    return str(surface_id or "").strip().lower() in _TABLE_PRIOR_IDS
+
+
+def _is_public_entity_id(entity_id: Any) -> bool:
+    if not isinstance(entity_id, str):
+        return False
+    s = entity_id.strip()
+    return len(s) >= 2 and s[0] == "o" and s[1:].isdigit()
+
+
+def sanitize_detected_surfaces(
+    surfaces: Sequence[DetectedSupportPlane],
+    *,
+    min_inliers: int = 12,
+    support_z_m: float | None = None,
+) -> tuple[list[DetectedSupportPlane], dict[str, str]]:
+    """Enforce benchmark-legal surface anonymization and visual RANSAC verification.
+
+    1. Filters strictly to visually verified planes with ``inlier_count >= min_inliers``.
+    2. Sorts deterministically by ``(-z_m, x_m, y_m)`` so ordering never leaks simulator geom iteration order.
+    3. Re-indexes ``surface_id`` strictly to ``"table"`` (main table) and ``"surf_1"``, ``"surf_2"``, ...
+       with zero MuJoCo body/geom identifier leakage.
+    """
+    from dataclasses import replace as _dc_replace
+
+    eff_min = max(1, int(min_inliers))
+    kept = [s for s in surfaces if int(s.inlier_count) >= eff_min]
+    if not kept:
+        return [], {}
+
+    table_idx: int | None = None
+    explicit_tables = [
+        idx for idx, s in enumerate(kept)
+        if is_table_prior_id(s.surface_id) or s.surface_id == "__main_table__"
+    ]
+    if explicit_tables:
+        table_idx = max(explicit_tables, key=lambda idx: int(kept[idx].inlier_count))
+    elif support_z_m is not None and math.isfinite(float(support_z_m)):
+        z_ref = float(support_z_m)
+        near_sup = [
+            idx for idx, s in enumerate(kept)
+            if float(s.tilt_deg) <= 12.0 and abs(float(s.origin_m[2]) - z_ref) <= 0.035
+        ]
+        if near_sup:
+            table_idx = max(near_sup, key=lambda idx: int(kept[idx].inlier_count))
+    else:
+        horiz = [idx for idx, s in enumerate(kept) if float(s.tilt_deg) <= 10.0]
+        if horiz:
+            table_idx = min(
+                horiz,
+                key=lambda idx: (round(float(kept[idx].origin_m[2]), 3), -int(kept[idx].inlier_count)),
+            )
+
+    order = sorted(
+        range(len(kept)),
+        key=lambda idx: (
+            round(-float(kept[idx].origin_m[2]), 5),
+            round(float(kept[idx].origin_m[0]), 5),
+            round(float(kept[idx].origin_m[1]), 5),
+        ),
+    )
+
+    out: list[DetectedSupportPlane] = []
+    id_map: dict[str, str] = {}
+    surf_seq = 0
+    for idx in order:
+        s = kept[idx]
+        if idx == table_idx:
+            new_id = "table"
+        else:
+            surf_seq += 1
+            new_id = f"surf_{surf_seq}"
+        if s.surface_id:
+            id_map[s.surface_id] = new_id
+        clean_parent = s.parent_entity_id.strip() if _is_public_entity_id(s.parent_entity_id) else None
+        out.append(_dc_replace(s, surface_id=new_id, parent_entity_id=clean_parent))
+    return out, id_map
+
+
 def build_detected_surfaces_from_metric_planes(
     planes: Sequence[dict[str, Any]],
     points_world: np.ndarray,
     *,
     prior_surfaces: Sequence[Any] | None = None,
+    min_inliers: int = 12,
+    support_z_m: float | None = None,
 ) -> list[DetectedSupportPlane]:
-    """Convert metric world-frame RANSAC plane dicts into ``DetectedSupportPlane`` instances."""
+    """Convert metric world-frame RANSAC plane dicts into anonymized ``DetectedSupportPlane`` instances."""
     pts_flat = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
     priors = [
         p for idx, raw in enumerate(prior_surfaces or ())
         if (p := _coerce_prior_surface_dict(raw, idx)) is not None
     ]
-    used_ids: set[str] = set()
-    surfaces: list[DetectedSupportPlane] = []
+    eff_min = max(3, int(min_inliers))
+    used_prior_indices: set[int] = set()
+    raw_surfaces: list[DetectedSupportPlane] = []
 
     for idx, pl in enumerate(planes):
         inl = pl["inliers_flat"]
         q_pts = pts_flat[inl]
-        if len(q_pts) < 3:
+        n_inl = int(pl.get("inlier_count", len(q_pts)))
+        if len(q_pts) < 3 or n_inl < eff_min:
             continue
         n = _unit_vec3(pl["normal"])
         if n[2] < 0.0:
@@ -346,25 +434,24 @@ def build_detected_surfaces_from_metric_planes(
         poly = _simplify_polygon_2d(uv, max_vertices=16)
         kind = "horizontal" if tilt_deg <= 10.0 else "sloped"
 
-        surf_id = f"surf_{idx + 1}"
-        for pr in priors:
-            if pr["surface_id"] in used_ids:
+        temp_id = f"__raw_{idx}"
+        for p_i, pr in enumerate(priors):
+            if p_i in used_prior_indices:
                 continue
             cos_ang = float(np.clip(np.dot(n, pr["normal_world"]), -1.0, 1.0))
             ang_deg = math.degrees(math.acos(cos_ang))
             plane_gap = abs(float((cen - pr["origin_m"]) @ pr["normal_world"]))
             if ang_deg <= 15.0 and plane_gap <= 0.035:
-                surf_id = pr["surface_id"]
+                used_prior_indices.add(p_i)
+                if is_table_prior_id(pr["surface_id"]):
+                    temp_id = "__main_table__"
                 if pr["kind"] in ("recessed_bottom", "container_interior", "sloped", "horizontal"):
                     kind = pr["kind"]
                 break
-        if surf_id in used_ids:
-            surf_id = f"{surf_id}_{idx + 1}"
-        used_ids.add(surf_id)
 
-        surfaces.append(
+        raw_surfaces.append(
             DetectedSupportPlane(
-                surface_id=surf_id,
+                surface_id=temp_id,
                 kind=kind,
                 origin_m=(float(cen[0]), float(cen[1]), float(cen[2])),
                 normal_world=(float(n[0]), float(n[1]), float(n[2])),
@@ -372,12 +459,17 @@ def build_detected_surfaces_from_metric_planes(
                 axis_v_world=(float(v_ax[0]), float(v_ax[1]), float(v_ax[2])),
                 polygon_uv_m=poly,
                 fit_rms_m=rms,
-                inlier_count=int(pl["inlier_count"]),
+                inlier_count=n_inl,
                 inlier_frac=float(pl["inlier_frac"]),
                 tilt_deg=tilt_deg,
                 inlier_mask_hw=pl.get("inlier_mask_hw"),
             )
         )
+    surfaces, _ = sanitize_detected_surfaces(
+        raw_surfaces,
+        min_inliers=eff_min,
+        support_z_m=support_z_m,
+    )
     return surfaces
 
 
@@ -522,18 +614,32 @@ def solve_multi_surface_scale_and_graph(
     scale_unc_rel = float(1.4826 * best["mad_rel"])
 
     X_world = cam[None, None, :] + s_best * np.asarray(X1, dtype=np.float64)
-    surfaces = build_detected_surfaces_from_metric_planes(unit_planes, X_world, prior_surfaces=priors)
+    surfaces = build_detected_surfaces_from_metric_planes(
+        unit_planes,
+        X_world,
+        prior_surfaces=priors,
+        min_inliers=eff_min_inl,
+        support_z_m=support_z_m,
+    )
 
     anchor_pl = best["plane"]
     anchor_pr = best["prior"]
     anchor_pts_w = X_world.reshape(-1, 3)[anchor_pl["inliers_flat"]]
+    anchor_cen_w = anchor_pts_w.mean(axis=0)
     resid = np.abs((anchor_pts_w - anchor_pr["origin_m"][None, :]) @ anchor_pr["normal_world"])
+    matched_anon_id = "table" if is_table_prior_id(anchor_pr["surface_id"]) else "surf_1"
+    if surfaces:
+        closest_surf = min(
+            surfaces,
+            key=lambda sf: float(np.linalg.norm(np.asarray(sf.origin_m, dtype=np.float64) - anchor_cen_w)),
+        )
+        matched_anon_id = closest_surf.surface_id
     table_fit = {
         "tilt_deg": float(anchor_pl["tilt_deg"]),
         "residual_p50_m": float(np.median(resid)),
         "residual_p90_m": float(np.percentile(resid, 90)),
         "inlier_frac": float(anchor_pl["inlier_frac"]),
-        "matched_surface_id": str(anchor_pr["surface_id"]),
+        "matched_surface_id": matched_anon_id,
         "n_surfaces": len(surfaces),
     }
     return {
