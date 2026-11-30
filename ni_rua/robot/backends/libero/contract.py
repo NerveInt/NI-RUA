@@ -93,6 +93,8 @@ PATH_FIELDS: tuple[str, ...] = (
     "stall_guard_preset",
     "max_tracking_divergence_m",
     "compliance",
+    "clearance_preset",
+    "clearance_height_m",
     "allow_jaw_symmetry",
     "allow_approach_tilt",
 )
@@ -105,6 +107,8 @@ INHERITABLE_MOVE_STAGE_FIELDS: tuple[str, ...] = (
     "stall_guard_preset",
     "max_tracking_divergence_m",
     "compliance",
+    "clearance_preset",
+    "clearance_height_m",
     "allow_jaw_symmetry",
     "allow_approach_tilt",
 )

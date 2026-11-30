@@ -8,8 +8,12 @@ kinematics in ``ni_rua.robot.model.kinematics`` across 4/5/6/7-DoF arms and mobi
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import functools
 import math
+from pathlib import Path
+import tempfile
 from typing import Any
+import zipfile
 
 import numpy as np
 from scipy.optimize import minimize
@@ -92,15 +96,26 @@ def _resolve_contact_depth(
     return (reg, float(presets[reg]))
 
 
-def _load_manifest_for_spec(spec: EmbodimentSpec) -> dict[str, Any]:
-    from ..model.universal_pinocchio import load_urdf_bundle
+@functools.lru_cache(maxsize=16)
+def _cached_urdf_manifest(urdf_package_dir: str, urdf_archive_member: str) -> dict[str, Any]:
+    from ..model.robot_model import urdf_manifest
 
-    _, manifest, _ = load_urdf_bundle(
-        spec.robot_model_id,
-        spec.urdf_package_dir,
-        spec.urdf_archive_member,
-    )
-    return manifest
+    pkg_dir = Path(urdf_package_dir)
+    if not pkg_dir.is_absolute():
+        pkg_dir = Path(__file__).resolve().parents[1] / "model" / "robot_information_data" / pkg_dir
+    zip_path = pkg_dir / "geometry_model.zip"
+    if not zip_path.is_file():
+        raise FileNotFoundError(f"missing_urdf_geometry_archive:{zip_path}")
+    with zipfile.ZipFile(zip_path) as archive:
+        data = archive.read(urdf_archive_member)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        urdf_path = Path(tmp_dir) / Path(urdf_archive_member).name
+        urdf_path.write_bytes(data)
+        return urdf_manifest(urdf_path)
+
+
+def _load_manifest_for_spec(spec: EmbodimentSpec) -> dict[str, Any]:
+    return _cached_urdf_manifest(spec.urdf_package_dir, spec.urdf_archive_member)
 
 
 def _fk_all_links_world(
@@ -668,6 +683,36 @@ def solve_coupled_offset_place_ik(
                 ori_tol_rad=0.05,
                 restarts=3 if (sym_idx == 0 and abs(tilt_deg) < 1e-9) else 1,
             )
+            # On underactuated <6-DoF chains (e.g. 5-DoF SO-101), R_ach projects onto the feasible submanifold;
+            # 2 fast fixed-point updates recouple p_tcp(R_ach) so (R_ach - R_cand) @ r_local vanishes (< 0.1 mm)!
+            if chain.dof < 6 and ik_sol["converged"]:
+                q_fp = np.asarray(ik_sol["q_rad"], dtype=np.float64)
+                for _ in range(2):
+                    R_fp = ik_sol["T_achieved_world"][:3, :3]
+                    r_w_fp = R_fp @ r_local
+                    if q_pts_local is not None:
+                        q10_fp = float(np.percentile((q_pts_local @ R_fp.T) @ n_hat, 10.0))
+                    else:
+                        q10_fp = float(np.dot(n_hat, r_w_fp))
+                    T_fp = np.eye(4, dtype=np.float64)
+                    T_fp[:3, :3] = R_fp
+                    T_fp[:3, 3] = p_t - (P_tangent @ r_w_fp) + (c_n - q10_fp) * n_hat
+                    ik_sol_fp = _solve_ndof_chain_ik(
+                        manifest,
+                        chain,
+                        T_fp,
+                        q_fp,
+                        T_world_base=T_world_base,
+                        pos_tol_m=0.001,
+                        ori_tol_rad=0.05,
+                        restarts=0,
+                    )
+                    if ik_sol_fp["converged"]:
+                        ik_sol = ik_sol_fp
+                        T_cand = T_fp
+                        q_fp = np.asarray(ik_sol["q_rad"], dtype=np.float64)
+                ik_sol["wrist_travel_rad"] = float(np.max(np.abs(np.asarray(ik_sol["q_rad"], dtype=np.float64) - seed)))
+
             T_ach = ik_sol["T_achieved_world"]
             R_ach = T_ach[:3, :3]
             p_ach = T_ach[:3, 3]

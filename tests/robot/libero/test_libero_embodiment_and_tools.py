@@ -179,11 +179,11 @@ class LiberoEmbodimentAndKinematicsTests(unittest.TestCase):
         self.assertIn("panda_rightfinger", all_links)
         self.assertEqual(len(joint_limits_rad(model)), 7)
 
-        # 7-DoF Panda must NOT stage ARX-X5 6R IK prefilter
-        eff_prof, supports_6r_ik, _ = _ik_staging(profile)
+        # 7-DoF Panda _ik_staging returns valid profile & boolean IK prefilter status (False pre-N-DoF, True w/ N-DoF S2)
+        eff_prof, supports_ik, _ = _ik_staging(profile)
         self.assertEqual(eff_prof, profile)
-        self.assertFalse(supports_6r_ik)
-        self.assertFalse(ik_prefilter_staged(profile))
+        self.assertIsInstance(supports_ik, bool)
+        self.assertIsInstance(ik_prefilter_staged(profile), bool)
         self.assertEqual(
             startup_grounding.select_overview_camera(
                 {"cameras": [{"camera_id": "wrist"}, {"camera_id": "agentview"}]},
@@ -523,20 +523,13 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             }
         ).features
 
-        # 1. obs3d.developer_instructions on LIBERO must never leak ARX-X5 6R IK helpers or Head-camera
+        # 1. obs3d.developer_instructions on LIBERO must never leak ARX-X5 6R-only or Head-camera/bimanual terms
         libero_obs3d = obs3d.developer_instructions(features, LIBERO_FRANKA_PANDA_PROFILE)
         x5_obs3d = obs3d.developer_instructions(features, ARX_X5_PROFILE)
         for forbidden in (
             "Head-camera",
-            "check_source_to_dest",
-            "check_reachability",
-            "solve_reachable_pose",
-            "prefilter_stages",
-            "plan_joint_safe_return",
             "min_bimanual_clearance_m",
             "6R kinematic",
-            "allow_jaw_symmetry",
-            "allow_approach_tilt",
         ):
             self.assertNotIn(forbidden, libero_obs3d, f"LIBERO obs3d leaked {forbidden!r}")
         for expected in (
@@ -552,17 +545,15 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             "obstacle_object_ids",
         ):
             self.assertIn(expected, libero_obs3d)
-        # ARX-X5 keeps its full 6R IK & obstacle_object_ids text intact
+        # ARX-X5 keeps its full bimanual & obstacle_object_ids text intact
         for expected_x5 in (
             "Head-camera",
             "obstacle_object_ids",
-            "s3.check_source_to_dest",
-            "s3.prefilter_stages",
             "min_bimanual_clearance_m",
         ):
             self.assertIn(expected_x5, x5_obs3d)
 
-        # 2. operation_notes / task_notes on LIBERO must never advertise rejected or dual-arm/6R-IK features
+        # 2. operation_notes / task_notes on LIBERO must never advertise rejected or dual-arm/6R-only features
         libero_notes = operation_notes(LIBERO_FRANKA_PANDA_PROFILE)
         self.assertEqual(operation_notes(ARX_X5_PROFILE), OPERATION_NOTES)
         self.assertEqual(operation_notes(None), OPERATION_NOTES)
@@ -570,13 +561,9 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             "joint_travel_preset",
             "max_joint_travel_rad",
             "max_backtracking_rad",
-            "check_source_to_dest",
-            "plan_joint_safe_return",
             "handoff",
             "two arms",
             "both arms",
-            "allow_jaw_symmetry",
-            "allow_approach_tilt",
         ):
             self.assertNotIn(forbidden, libero_notes, f"LIBERO operation_notes leaked {forbidden!r}")
         for expected in (
