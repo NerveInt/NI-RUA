@@ -29,8 +29,12 @@ MIN_PATCH_PX: int = 128
 MAX_PATCH_PX: int = 480
 
 MAX_AUTO_CAMERAS: int = 2
+MAX_FOCUS_OBJECT_IDS: int = 8
+LOW_RES_SCALE_MAX_DIM_PX: int = 320
+ENHANCE_CONTRAST_MODES: tuple[str, ...] = ("none", "auto")
 IMAGE_DELIVERY_MODES: tuple[str, ...] = ("none", "focus_roi", "head_only", "all")
 FULL_UV_FORMULA: str = "full_uv = [crop_xywh_px[0] + local_u, crop_xywh_px[1] + local_v]"
+_NORMALIZED_VIEW_CONTEXT: dict[int, tuple[object, dict]] = {}
 
 
 def _profile_or_default(profile=None):
@@ -62,14 +66,14 @@ def focus_3d_description(profile=None) -> str:
     frame = p.frame_id
     return (
         f"Optional 3D-to-2D back-projected native-resolution local ROI request in the {frame} frame; "
-        "mutually exclusive with manual pixel roi and scale!=1. "
-        "Supply target_m (3-element [x,y,z] in m) and/or detected 3D object_id (1..64 characters, such as 'o2'). "
+        "mutually exclusive with manual pixel roi. "
+        "Supply target_m (3-element [x,y,z] in m), object_id (such as 'o2'), and/or object_ids (1..8 IDs). "
         "Projects the 3D sphere (center target_m, radius radius_m in m, range 0.02..0.40, default 0.08) through calibrated K/D and measured T_world_camera "
-        "(including live wrist-camera joint FK) and crops 1:1 native sensor pixels (patch_px 128..480, default 256) without downscale-upscale blur. "
+        "(including live wrist-camera joint FK) and crops native sensor pixels (patch_px 128..480, default 256; optional scale 2..4 on <=320p sensors and display-only enhance_contrast='auto') without downscale-upscale blur. "
         "Returns focus_3d.views[] with crop_xywh_px=[crop_x,crop_y,w,h], projected_center_uv_px=[u,v], "
         "local_center_uv_px=[local_u,local_v], full_uv_offset_px=[crop_x,crop_y] and pixel_transform; "
-        "convert any pixel [local_u,local_v] picked on a returned crop back to original full-image coordinates via "
-        "full_uv = [crop_x + local_u, crop_y + local_v] for direct use in geometry_query (triangulate / pixel_plane)."
+        "convert any 1:1 pixel [local_u,local_v] picked on a returned crop back to original full-image coordinates via "
+        "full_uv = [crop_x + local_u, crop_y + local_v] (or local_u / display_scale when scale > 1) for direct use in geometry_query (triangulate / pixel_plane)."
     )
 
 
@@ -85,7 +89,7 @@ def focus_3d_schema(profile=None) -> dict:
         type="object",
         description=focus_3d_description(p),
         additionalProperties=False,
-        anyOf=[{"required": ["target_m"]}, {"required": ["object_id"]}],
+        anyOf=[{"required": ["target_m"]}, {"required": ["object_id"]}, {"required": ["object_ids"]}],
         properties=dict(
             target_m=dict(
                 type="array",
@@ -94,7 +98,7 @@ def focus_3d_schema(profile=None) -> dict:
                 items=dict(type="number"),
                 description=(
                     f"Optional 3-element 3D target center [x, y, z] in {frame} metres (m). "
-                    "Required when object_id is omitted; when both target_m and object_id are supplied, "
+                    "Required when object_id/object_ids are omitted; when supplied alongside object_id(s), "
                     "this explicit target_m is used verbatim without background override."
                 ),
             ),
@@ -108,6 +112,17 @@ def focus_3d_schema(profile=None) -> dict:
                     "3D bounding-sphere radius clamped to 0.02..0.40 m when radius_m is omitted."
                 ),
             ),
+            object_ids=dict(
+                type="array",
+                minItems=1,
+                maxItems=MAX_FOCUS_OBJECT_IDS,
+                uniqueItems=True,
+                items=dict(type="string", minLength=1, maxLength=64),
+                description=(
+                    f"Optional list of 1..{MAX_FOCUS_OBJECT_IDS} unique detected 3D object IDs (e.g. ['o1', 'o3']) "
+                    f"to jointly frame inside one bounding crop in {frame} m."
+                ),
+            ),
             radius_m=dict(
                 type="number",
                 minimum=MIN_RADIUS_M,
@@ -115,8 +130,8 @@ def focus_3d_schema(profile=None) -> dict:
                 default=DEFAULT_RADIUS_M,
                 description=(
                     "Optional 3D sphere radius of interest around the target center in metres (m), range 0.02..0.40, "
-                    "default 0.08 (or the object's 3D bounding-sphere radius clamped to 0.02..0.40 when object_id is supplied "
-                    "and radius_m is omitted). Explicit values are respected verbatim."
+                    "default 0.08 (or the resolved 3D bounding-sphere radius clamped to 0.02..0.40 when object_id/object_ids "
+                    "is supplied and radius_m is omitted). Explicit values are respected verbatim."
                 ),
             ),
             cameras=dict(
@@ -142,8 +157,26 @@ def focus_3d_schema(profile=None) -> dict:
                 default=DEFAULT_PATCH_PX,
                 description=(
                     "Optional minimum reference side length in native sensor pixels (px) for the local crop box, "
-                    "range 128..480, default 256. Crops 1:1 from the original full-resolution sensor image (display_scale=1, "
-                    "never downscaled then upscaled) and clamps [x, y, width, height] strictly within sensor bounds."
+                    "range 128..480, default 256. Crops from the original sensor image and clamps [x, y, width, height] strictly within sensor bounds."
+                ),
+            ),
+            scale=dict(
+                type="integer",
+                minimum=1,
+                maximum=4,
+                default=1,
+                description=(
+                    "Optional display enlargement factor 1..4 (default 1). Factors 2..4 are permitted on <=320p low-resolution sensors "
+                    "(e.g. 256x256) and affect actor display crops only, never mutating cached raw RGB/depth buffers."
+                ),
+            ),
+            enhance_contrast=dict(
+                type="string",
+                enum=list(ENHANCE_CONTRAST_MODES),
+                default="none",
+                description=(
+                    "Optional display-only contrast enhancement: 'none' (default) or 'auto' (LAB L-channel CLAHE on a read-only copy of the display crop, "
+                    "never mutating raw sensor RGB/depth tensors)."
                 ),
             ),
         ),
@@ -151,12 +184,8 @@ def focus_3d_schema(profile=None) -> dict:
 
 
 def observation_view_schema_rules(profile=None) -> list[dict]:
-    """Render conditional JSON Schema rules for ``robot_observe`` / ``history_view_observation``."""
-    p = _profile_or_default(profile)
-    overview = p.overview_camera
-    head_disallow: list[dict] = [{"required": ["focus_3d"]}]
-    if overview:
-        head_disallow.append({"properties": {"camera_id": {"not": {"const": overview}}}, "required": ["camera_id"]})
+    """Render minimal non-contradictory JSON Schema rules; compatible combinations normalize cleanly by precedence."""
+    del profile
     return [
         {"not": {"required": ["focus_3d", "roi"]}},
         {
@@ -164,33 +193,16 @@ def observation_view_schema_rules(profile=None) -> list[dict]:
             "then": {"required": ["focus_3d"]},
         },
         {
-            "not": {
-                "properties": {"image_delivery": {"enum": ["none", "head_only", "all"]}},
-                "required": ["focus_3d", "image_delivery"],
-            }
-        },
-        {
-            "not": {
-                "properties": {"scale": {"not": {"const": 1}}},
-                "required": ["focus_3d", "scale"],
-            }
-        },
-        {
-            "if": {"properties": {"image_delivery": {"enum": ["none", "all"]}}, "required": ["image_delivery"]},
+            "if": {"properties": {"image_delivery": {"const": "none"}}, "required": ["image_delivery"]},
             "then": {
                 "not": {
                     "anyOf": [
                         {"required": ["roi"]},
                         {"required": ["focus_3d"]},
-                        {"required": ["camera_id"]},
                         {"properties": {"scale": {"not": {"const": 1}}}, "required": ["scale"]},
                     ]
                 }
             },
-        },
-        {
-            "if": {"properties": {"image_delivery": {"const": "head_only"}}, "required": ["image_delivery"]},
-            "then": {"not": {"anyOf": head_disallow}},
         },
     ]
 
@@ -206,37 +218,53 @@ def _is_real_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
 
-def local_to_full_uv(crop_xywh_px, local_uv) -> list[float]:
-    """将 1:1 局部裁剪图内的像素坐标 `[local_u, local_v]` 换算回原始全图坐标 `[u, v]`（单位：px）。"""
+def local_to_full_uv(crop_xywh_px, local_uv, *, scale: int = 1) -> list[float]:
+    """将局部裁剪图内的像素坐标 `[local_u, local_v]` 换算回原始全图坐标 `[u, v]`（单位：px）。"""
     if not isinstance(crop_xywh_px, (list, tuple)) or len(crop_xywh_px) != 4:
         raise ValueError("invalid_crop_xywh_px")
     if not isinstance(local_uv, (list, tuple)) or len(local_uv) != 2 or not all(_is_real_number(v) for v in local_uv):
         raise ValueError("invalid_local_uv")
+    if type(scale) is not int or not (1 <= scale <= 4):
+        raise ValueError("invalid_image_scale")
     crop_x, crop_y = float(crop_xywh_px[0]), float(crop_xywh_px[1])
-    return [crop_x + float(local_uv[0]), crop_y + float(local_uv[1])]
+    inv_s = 1.0 / float(scale)
+    return [crop_x + float(local_uv[0]) * inv_s, crop_y + float(local_uv[1]) * inv_s]
 
 
-def full_to_local_uv(crop_xywh_px, full_uv) -> list[float]:
-    """将原始全图像素坐标 `[u, v]` 换算为 1:1 局部裁剪图内的相对像素坐标 `[local_u, local_v]`（单位：px）。"""
+def full_to_local_uv(crop_xywh_px, full_uv, *, scale: int = 1) -> list[float]:
+    """将原始全图像素坐标 `[u, v]` 换算为局部裁剪图内的相对像素坐标 `[local_u, local_v]`（单位：px）。"""
     if not isinstance(crop_xywh_px, (list, tuple)) or len(crop_xywh_px) != 4:
         raise ValueError("invalid_crop_xywh_px")
     if not isinstance(full_uv, (list, tuple)) or len(full_uv) != 2 or not all(_is_real_number(v) for v in full_uv):
         raise ValueError("invalid_full_uv")
+    if type(scale) is not int or not (1 <= scale <= 4):
+        raise ValueError("invalid_image_scale")
     crop_x, crop_y = float(crop_xywh_px[0]), float(crop_xywh_px[1])
-    return [float(full_uv[0]) - crop_x, float(full_uv[1]) - crop_y]
+    s_val = float(scale)
+    return [(float(full_uv[0]) - crop_x) * s_val, (float(full_uv[1]) - crop_y) * s_val]
 
 
 # ------------------------------------------------------------------ 参数校验
 def validate_focus_3d_spec(focus_spec) -> dict:
-    """校验并标准化 `focus_3d` 输入字典，保留调用方显式指定字段标记。"""
+    """校验并标准化 `focus_3d` 输入字典，支持 `object_ids` (`1..8`), `scale` (`1..4`) 与 `enhance_contrast`。"""
     if not isinstance(focus_spec, dict):
         raise ValueError("focus_3d_must_be_object")
-    extra = set(focus_spec) - {"target_m", "object_id", "radius_m", "cameras", "patch_px"}
+    extra = set(focus_spec) - {
+        "target_m",
+        "object_id",
+        "object_ids",
+        "radius_m",
+        "cameras",
+        "patch_px",
+        "scale",
+        "enhance_contrast",
+    }
     if extra:
         raise ValueError("unsupported_focus_3d_fields:" + ",".join(sorted(extra)))
     has_target = "target_m" in focus_spec and focus_spec["target_m"] is not None
     has_object = "object_id" in focus_spec and focus_spec["object_id"] is not None
-    if not has_target and not has_object:
+    has_object_ids = "object_ids" in focus_spec and focus_spec["object_ids"] is not None
+    if not has_target and not has_object and not has_object_ids:
         raise ValueError("focus_3d_requires_target_m_or_object_id")
 
     target_m = None
@@ -252,6 +280,20 @@ def validate_focus_3d_spec(focus_spec) -> dict:
         if not isinstance(raw_oid, str) or not raw_oid.strip() or len(raw_oid) > 64:
             raise ValueError("invalid_focus_3d_object_id")
         object_id = raw_oid.strip()
+
+    object_ids: list[str] | None = None
+    if has_object_ids:
+        raw_oids = focus_spec["object_ids"]
+        if (
+            not isinstance(raw_oids, (list, tuple))
+            or not (1 <= len(raw_oids) <= MAX_FOCUS_OBJECT_IDS)
+            or any(not isinstance(o, str) or not o.strip() or len(o.strip()) > 64 for o in raw_oids)
+        ):
+            raise ValueError("invalid_focus_3d_object_ids")
+        cleaned_oids = [o.strip() for o in raw_oids]
+        if len(set(cleaned_oids)) != len(cleaned_oids):
+            raise ValueError("invalid_focus_3d_object_ids_duplicate")
+        object_ids = cleaned_oids
 
     explicit_radius = "radius_m" in focus_spec and focus_spec["radius_m"] is not None
     radius_m = None
@@ -280,18 +322,35 @@ def validate_focus_3d_spec(focus_spec) -> dict:
             raise ValueError("invalid_focus_3d_patch_px")
         patch_px = raw_p
 
+    scale = 1
+    if "scale" in focus_spec and focus_spec["scale"] is not None:
+        raw_s = focus_spec["scale"]
+        if type(raw_s) is not int or not (1 <= raw_s <= 4):
+            raise ValueError("invalid_focus_3d_scale")
+        scale = raw_s
+
+    enhance_contrast = "none"
+    if "enhance_contrast" in focus_spec and focus_spec["enhance_contrast"] is not None:
+        raw_ec = focus_spec["enhance_contrast"]
+        if not isinstance(raw_ec, str) or raw_ec not in ENHANCE_CONTRAST_MODES:
+            raise ValueError("invalid_focus_3d_enhance_contrast")
+        enhance_contrast = raw_ec
+
     return dict(
         target_m=target_m,
         object_id=object_id,
+        object_ids=object_ids,
         radius_m=radius_m,
         explicit_radius=explicit_radius,
         cameras=cameras,
         patch_px=patch_px,
+        scale=scale,
+        enhance_contrast=enhance_contrast,
     )
 
 
 def validate_observation_view_args(args: dict, *, overview_camera: str | None = "cam_head") -> tuple[str | None, dict | None]:
-    """统一校验 `robot_observe` 与 `history_view_observation` 的视觉投递与 `focus_3d` 互斥规则。"""
+    """统一校验并按清晰优先级归一化 `robot_observe` 与 `history_view_observation` 的视觉投递与 `focus_3d` 参数。"""
     image_delivery = args.get("image_delivery")
     focus_raw = args.get("focus_3d")
     roi = args.get("roi")
@@ -304,30 +363,42 @@ def validate_observation_view_args(args: dict, *, overview_camera: str | None = 
         raise ValueError("invalid_image_delivery_mode")
     if focus_raw is not None and roi is not None:
         raise ValueError("focus_3d_conflicts_with_manual_roi")
-    if focus_raw is not None and scale != 1:
-        raise ValueError("focus_3d_forbids_display_scale")
     if image_delivery == "focus_roi" and focus_raw is None:
         raise ValueError("focus_roi_requires_focus_3d")
-    if focus_raw is not None and image_delivery in ("none", "head_only", "all"):
-        raise ValueError("focus_3d_incompatible_with_image_delivery")
+    if image_delivery == "none" and (focus_raw is not None or roi is not None or scale != 1):
+        raise ValueError("image_delivery_none_forbids_view_crop_or_scale")
 
     focus_spec = validate_focus_3d_spec(focus_raw) if focus_raw is not None else None
-    if focus_spec is not None and camera_id is not None and focus_spec["cameras"] is not None:
-        if focus_spec["cameras"] != [camera_id]:
-            raise ValueError("focus_3d_cameras_conflict_with_camera_id")
+    if focus_spec is not None:
+        if scale != 1:
+            if focus_spec["scale"] != 1 and focus_spec["scale"] != scale:
+                raise ValueError("conflicting_focus_3d_scale")
+            focus_spec["scale"] = scale
+        if camera_id is not None and focus_spec["cameras"] is not None:
+            if camera_id not in focus_spec["cameras"]:
+                raise ValueError("focus_3d_cameras_conflict_with_camera_id")
+        elif camera_id is not None:
+            focus_spec["cameras"] = [camera_id]
+        elif image_delivery == "head_only" and overview_camera:
+            focus_spec["cameras"] = [overview_camera]
+        elif image_delivery == "all":
+            focus_spec["select_all_frustum"] = True
 
-    effective_mode = "focus_roi" if focus_spec is not None else image_delivery
-    if effective_mode in ("none", "all"):
-        if roi is not None or camera_id is not None or scale != 1:
-            raise ValueError(f"image_delivery_{effective_mode}_forbids_single_view_selector")
-    elif effective_mode == "head_only":
-        if camera_id is not None and overview_camera is not None and camera_id != overview_camera:
-            raise ValueError("image_delivery_head_only_requires_overview_camera")
-    else:
-        if (roi is not None or scale != 1) and camera_id is None and focus_spec is None:
-            raise ValueError("image_view_requires_camera_id")
+        if len(_NORMALIZED_VIEW_CONTEXT) >= 32:
+            _NORMALIZED_VIEW_CONTEXT.clear()
+        _NORMALIZED_VIEW_CONTEXT[id(focus_raw)] = (focus_raw, deepcopy(focus_spec))
+        return "focus_roi", focus_spec
 
-    return effective_mode, focus_spec
+    # 无 focus_3d 时按显式选择器优先归一化：camera_id > image_delivery ('head_only' | 'all')
+    if image_delivery == "none":
+        return "none", None
+    if camera_id is not None:
+        if image_delivery == "head_only" and overview_camera is not None and camera_id == overview_camera:
+            return "head_only", None
+        return None, None
+    if (roi is not None or scale != 1) and image_delivery != "head_only":
+        raise ValueError("image_view_requires_camera_id")
+    return image_delivery, None
 
 
 # ------------------------------------------------------------------ 受控观测物体表解析
@@ -490,6 +561,8 @@ def project_sphere_to_camera(
     camera_id: str | None = None,
     pose_source: str | None = None,
     is_wrist: bool = False,
+    display_scale: int = 1,
+    extra_spheres: list[tuple[list[float], float]] | None = None,
 ) -> dict:
     """计算世界系三维球域 `(target_m, radius_m)` 在单台标定相机上的精确透视投影与传感器裁剪框。"""
     k_mat = np.asarray(K, dtype=np.float64).reshape(3, 3)
@@ -593,6 +666,28 @@ def project_sphere_to_camera(
         sx0, sy0 = float(np.min(finite_proj[:, 0])), float(np.min(finite_proj[:, 1]))
         sx1, sy1 = float(np.max(finite_proj[:, 0])), float(np.max(finite_proj[:, 1]))
 
+    if extra_spheres:
+        for ex_center_w, ex_r in extra_spheres:
+            sub = project_sphere_to_camera(
+                ex_center_w,
+                float(ex_r),
+                k_mat,
+                t_wc,
+                w_px,
+                h_px,
+                D=d_coeffs,
+                patch_px=patch_px,
+                camera_id=camera_id,
+                pose_source=pose_source,
+                is_wrist=is_wrist,
+            )
+            if sub.get("in_frustum") and "projected_sphere_xywh_px" in sub:
+                bx, by, bw, bh = sub["projected_sphere_xywh_px"]
+                sx0 = min(sx0, float(bx))
+                sy0 = min(sy0, float(by))
+                sx1 = max(sx1, float(bx + bw))
+                sy1 = max(sy1, float(by + bh))
+
     ix0, iy0 = int(math.floor(sx0)), int(math.floor(sy0))
     ix1, iy1 = max(ix0 + 1, int(math.ceil(sx1))), max(iy0 + 1, int(math.ceil(sy1)))
 
@@ -633,6 +728,7 @@ def project_sphere_to_camera(
         or raw_y0 < 0
         or raw_y0 + target_h > h_px
     )
+    eff_s = max(1, min(4, int(display_scale)))
     crop_xywh = [crop_x, crop_y, target_w, target_h]
     return dict(
         camera_id=camera_id,
@@ -642,11 +738,19 @@ def project_sphere_to_camera(
         projected_sphere_xywh_px=[vis_x0, vis_y0, vis_w, vis_h],
         full_image_size_px=[w_px, h_px],
         projected_center_uv_px=[round(u_c, 2), round(v_c, 2)],
-        local_center_uv_px=[round(u_c - crop_x, 2), round(v_c - crop_y, 2)],
-        display_scale=1,
+        local_center_uv_px=[round((u_c - crop_x) * eff_s, 2), round((v_c - crop_y) * eff_s, 2)],
+        display_scale=eff_s,
         full_uv_offset_px=[crop_x, crop_y],
-        full_uv_formula=FULL_UV_FORMULA,
-        pixel_transform=[[1, 0, float(-crop_x)], [0, 1, float(-crop_y)], [0, 0, 1]],
+        full_uv_formula=(
+            FULL_UV_FORMULA
+            if eff_s == 1
+            else f"full_uv = [crop_xywh_px[0] + local_u / {eff_s}, crop_xywh_px[1] + local_v / {eff_s}]"
+        ),
+        pixel_transform=[
+            [eff_s, 0, float(-eff_s * crop_x)],
+            [0, eff_s, float(-eff_s * crop_y)],
+            [0, 0, 1],
+        ],
         depth_m=round(z_cam, 4),
         camera_distance_m=round(dist_m, 4),
         pose_source=pose_source,
@@ -694,30 +798,88 @@ def _public_view_record(view: dict) -> dict:
     return {k: deepcopy(view[k]) for k in keys if k in view}
 
 
+def apply_clahe_readonly_rgb(rgb_array: np.ndarray) -> np.ndarray:
+    """Apply LAB L-channel CLAHE strictly on a fresh copy of an RGB uint8 display patch.
+
+    Never mutates ``rgb_array`` or any shared buffer in place (§1.2.4 / Astra K2-10).
+    """
+    work = np.array(rgb_array, dtype=np.uint8, copy=True)
+    if work.ndim != 3 or work.shape[2] != 3 or work.size == 0:
+        return work
+    lab = cv2.cvtColor(work, cv2.COLOR_RGB2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_chan)
+    merged = cv2.merge((l_eq, a_chan, b_chan))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2RGB)
+
+
+def _resolve_normalized_spec(focus_spec: dict) -> dict:
+    ctx = _NORMALIZED_VIEW_CONTEXT.get(id(focus_spec))
+    if ctx is not None and ctx[0] is focus_spec:
+        return deepcopy(ctx[1])
+    return validate_focus_3d_spec(focus_spec)
+
+
 def plan_focus_3d_views(runtime, bundle: dict, focus_spec: dict, *, camera_id: str | None = None) -> dict:
-    """结合标定内参、实时腕部 FK 外参及 `object_table` 规划 `focus_3d` 多视角裁剪窗口。"""
-    spec = validate_focus_3d_spec(focus_spec)
+    """结合标定内参、实时腕部 FK 外参及 `object_table` 规划 `focus_3d` 多视角裁剪窗口（支持 `object_ids` 与 `<=320p` `scale`）。"""
+    select_all_frustum = bool(isinstance(focus_spec, dict) and focus_spec.get("select_all_frustum"))
+    spec = _resolve_normalized_spec(focus_spec)
+    select_all_frustum = select_all_frustum or bool(spec.get("select_all_frustum"))
     obs_id = bundle["observation_id"]
-    resolved_obj = None
-    if spec["object_id"] is not None and (spec["target_m"] is None or not spec["explicit_radius"]):
-        resolved_obj = resolve_object_target(runtime, bundle, spec["object_id"])
+
+    requested_ids: list[str] = []
+    if spec["object_id"] is not None:
+        requested_ids.append(spec["object_id"])
+    if spec["object_ids"] is not None:
+        for oid in spec["object_ids"]:
+            if oid not in requested_ids:
+                requested_ids.append(oid)
+    if len(requested_ids) > MAX_FOCUS_OBJECT_IDS:
+        raise ValueError("invalid_focus_3d_object_ids")
+
+    resolved_objs: list[dict] = []
+    if requested_ids and (spec["target_m"] is None or not spec["explicit_radius"] or len(requested_ids) > 1):
+        for oid in requested_ids:
+            resolved_objs.append(resolve_object_target(runtime, bundle, oid))
+
+    resolved_obj = resolved_objs[0] if len(resolved_objs) == 1 else None
+    extra_spheres: list[tuple[list[float], float]] = []
 
     if spec["target_m"] is not None:
         target_m = list(spec["target_m"])
         target_source = "explicit_target_m"
+    elif len(resolved_objs) > 1:
+        centres = np.asarray([o["centre_m"] for o in resolved_objs], dtype=np.float64)
+        lo_c = np.min(centres, axis=0)
+        hi_c = np.max(centres, axis=0)
+        target_m = (0.5 * (lo_c + hi_c)).tolist()
+        target_source = "object_table_group"
+        extra_spheres = [(list(o["centre_m"]), float(o["envelope_radius_m"])) for o in resolved_objs]
     else:
-        target_m = list(resolved_obj["centre_m"])
+        target_m = list(resolved_objs[0]["centre_m"])
         target_source = "object_table"
 
     if spec["explicit_radius"]:
         radius_m = float(spec["radius_m"])
         radius_source = "explicit"
+    elif len(resolved_objs) > 1:
+        c_grp = np.asarray(target_m, dtype=np.float64)
+        req_r = max(
+            float(np.linalg.norm(np.asarray(o["centre_m"], dtype=np.float64) - c_grp)) + float(o["envelope_radius_m"])
+            for o in resolved_objs
+        )
+        radius_m = float(np.clip(req_r, MIN_RADIUS_M, MAX_RADIUS_M))
+        radius_source = "object_group_envelope"
     elif resolved_obj is not None:
         radius_m = float(resolved_obj["envelope_radius_m"])
         radius_source = "object_envelope"
     else:
         radius_m = DEFAULT_RADIUS_M
         radius_source = "default"
+
+    eff_scale = int(spec.get("scale", 1))
+    enhance_contrast = str(spec.get("enhance_contrast", "none"))
 
     bundle_cams = {cam["camera_id"]: cam for cam in bundle.get("cameras", []) if isinstance(cam, dict) and cam.get("camera_id")}
     explicit_cams = spec["cameras"] if spec["cameras"] is not None else ([camera_id] if camera_id is not None else None)
@@ -742,6 +904,10 @@ def plan_focus_3d_views(runtime, bundle: dict, focus_spec: dict, *, camera_id: s
                 raise ValueError("calibrated_camera_requires_reference")
             continue
         cam_model = geometry.camera(identity, obs_id, cid)
+        if eff_scale > 1 and max(int(cam_model["width"]), int(cam_model["height"])) > LOW_RES_SCALE_MAX_DIM_PX:
+            if explicit_cams is not None:
+                raise ValueError("focus_3d_scale_requires_low_res_sensor_le_320p")
+            continue
         cal = cam_model.get("calibration") or {}
         is_wrist = bool(cal.get("arm") in profile.arms or cid in profile.wrist_cameras or "wrist" in cid)
         proj = project_sphere_to_camera(
@@ -756,8 +922,13 @@ def plan_focus_3d_views(runtime, bundle: dict, focus_spec: dict, *, camera_id: s
             camera_id=cid,
             pose_source=cam_model.get("pose_source"),
             is_wrist=is_wrist,
+            display_scale=eff_scale,
+            extra_spheres=extra_spheres if extra_spheres else None,
         )
         evaluated.append(proj)
+
+    if eff_scale > 1 and not evaluated:
+        raise ValueError("focus_3d_scale_requires_low_res_sensor_le_320p")
 
     if explicit_cams is not None:
         for proj in evaluated:
@@ -765,6 +936,12 @@ def plan_focus_3d_views(runtime, bundle: dict, focus_spec: dict, *, camera_id: s
                 raise ValueError(f"focus_3d_target_outside_camera_frustum:{proj['camera_id']}")
         selected = evaluated
         camera_selection = "explicit"
+    elif select_all_frustum:
+        in_frustum = [c for c in evaluated if c.get("in_frustum")]
+        if not in_frustum:
+            raise ValueError("focus_3d_target_not_visible_in_any_camera")
+        selected = sorted(in_frustum, key=lambda c: c["camera_distance_m"])[:3]
+        camera_selection = "all_frustum"
     else:
         selected = _select_auto_views(evaluated)
         camera_selection = "auto_closest_frustum"
@@ -778,30 +955,69 @@ def plan_focus_3d_views(runtime, bundle: dict, focus_spec: dict, *, camera_id: s
         radius_m=round(float(radius_m), 6),
         radius_source=radius_source,
         patch_px=int(spec["patch_px"]),
+        display_scale=eff_scale,
+        enhance_contrast=enhance_contrast,
         camera_selection=camera_selection,
         selected_camera_ids=[v["camera_id"] for v in selected],
         coordinate_conversion=dict(
-            local_to_full_uv=FULL_UV_FORMULA,
-            full_to_local_uv="local_uv = [u - crop_xywh_px[0], v - crop_xywh_px[1]]",
-            semantics="Crops are 1:1 native sensor pixels (display_scale=1, no resampling blur); add full_uv_offset_px=[crop_x,crop_y] to any crop pixel before passing [u,v] to geometry_query or triangulate_rays.",
+            local_to_full_uv=(
+                FULL_UV_FORMULA
+                if eff_scale == 1
+                else f"full_uv = [crop_xywh_px[0] + local_u / {eff_scale}, crop_xywh_px[1] + local_v / {eff_scale}]"
+            ),
+            full_to_local_uv=(
+                "local_uv = [u - crop_xywh_px[0], v - crop_xywh_px[1]]"
+                if eff_scale == 1
+                else f"local_uv = [(u - crop_xywh_px[0]) * {eff_scale}, (v - crop_xywh_px[1]) * {eff_scale}]"
+            ),
+            semantics=(
+                "Crops are 1:1 native sensor pixels (display_scale=1, no resampling blur); add full_uv_offset_px=[crop_x,crop_y] to any crop pixel before passing [u,v] to geometry_query or triangulate_rays."
+                if eff_scale == 1
+                else f"Display-only {eff_scale}x Lanczos enlargement on <=320p sensor; divide local_uv by {eff_scale} then add full_uv_offset_px=[crop_x,crop_y]."
+            ),
         ),
         views=[_public_view_record(v) for v in selected],
     )
     if spec["object_id"] is not None:
         result["object_id"] = spec["object_id"]
-        if resolved_obj is not None and resolved_obj.get("source_observation_id"):
-            result["object_table_observation_id"] = resolved_obj["source_observation_id"]
+        if resolved_objs and resolved_objs[0].get("source_observation_id"):
+            result["object_table_observation_id"] = resolved_objs[0]["source_observation_id"]
+    if spec["object_ids"] is not None:
+        result["object_ids"] = list(spec["object_ids"])
+        result["resolved_object_centres_m"] = {
+            o["object_id"]: [round(float(v), 6) for v in o["centre_m"]]
+            for o in resolved_objs
+        }
+        if resolved_objs and resolved_objs[0].get("source_observation_id"):
+            result["object_table_observation_id"] = resolved_objs[0]["source_observation_id"]
     return result
 
 
 # ------------------------------------------------------------------ 无损裁剪图像生成与审计落库投递
-def _deliver_extra_crop(runtime, bundle: dict, cam_entry: dict, crop_xywh: list[int], correlation: dict) -> tuple[dict, dict]:
-    """对第 2/3 个选中视角执行与 `Harness.observation_content` 完全同构的 1:1 裁剪、存储落盘与哈希审计登记。"""
+def _deliver_extra_crop(
+    runtime,
+    bundle: dict,
+    cam_entry: dict,
+    crop_xywh: list[int],
+    correlation: dict,
+    *,
+    display_scale: int = 1,
+    enhance_contrast: str = "none",
+) -> tuple[dict, dict]:
+    """对选中视角执行只读副本裁剪（含可选 `<=320p` 放大与只读 CLAHE 对比度增强）、落盘与哈希审计登记。"""
     x, y, width, height = (int(v) for v in crop_xywh)
+    eff_s = max(1, min(4, int(display_scale)))
+    out_w, out_h = width * eff_s, height * eff_s
     settings = runtime.image_settings if runtime.image_settings is not None else image_settings(None)
     artifact, raw_bytes = runtime.store.resolve_image(cam_entry["rgb_ref"], allowed_scopes=("actor",))
     with Image.open(io.BytesIO(raw_bytes)) as original:
-        cropped_image = original.crop((x, y, x + width, y + height))
+        cropped_image = original.convert("RGB").crop((x, y, x + width, y + height))
+        if eff_s > 1:
+            cropped_image = cropped_image.resize((out_w, out_h), Image.Resampling.LANCZOS)
+        if enhance_contrast == "auto":
+            # 严格在全新只读副本上执行 CLAHE，绝不修改原始传感器字节或共享张量缓存
+            enhanced_rgb = apply_clahe_readonly_rgb(np.asarray(cropped_image, dtype=np.uint8))
+            cropped_image = Image.fromarray(enhanced_rgb, mode="RGB")
         crop_bytes, _ = encode_image(cropped_image, settings, storage=True)
     reference = runtime.store.put_artifact(crop_bytes, "rgb_crop", "image/jpeg")
     cropped_info, _ = runtime.store.artifact(reference)
@@ -811,12 +1027,16 @@ def _deliver_extra_crop(runtime, bundle: dict, cam_entry: dict, crop_xywh: list[
         camera_id=cam_entry["camera_id"],
         rgb_ref=reference,
         original_rgb_ref=cam_entry["rgb_ref"],
-        preprocessing="crop_resize_lanczos",
+        preprocessing="crop_resize_lanczos" if enhance_contrast == "none" else "crop_resize_lanczos_clahe_display",
         source_roi=[x, y, width, height],
-        display_scale=1,
-        width=width,
-        height=height,
-        pixel_transform=[[1, 0, float(-x)], [0, 1, float(-y)], [0, 0, 1]],
+        display_scale=eff_s,
+        width=out_w,
+        height=out_h,
+        pixel_transform=[
+            [eff_s, 0, float(-eff_s * x)],
+            [0, eff_s, float(-eff_s * y)],
+            [0, 0, 1],
+        ],
         source_sha256=cropped_info["sha256"],
         sha256=encoding["sha256"],
         encoding=encoding,
@@ -880,34 +1100,50 @@ def deliver_focus_3d_observation(
     focus_result = plan_focus_3d_views(runtime, bundle, focus_spec, camera_id=camera_id)
     views = focus_result["views"]
     first = views[0]
-
-    # 首视角直接复用 Harness.observation_content(scale=1) 完成 1:1 裁剪、元数据精简投影及首帧 delivery 审计落库
-    content = runtime.observation_content(
-        bundle,
-        correlation,
-        camera_id=first["camera_id"],
-        roi=first["crop_xywh_px"],
-        scale=1,
-        detail=detail,
-        structured=True,
-    )
-
+    eff_scale = int(focus_result.get("display_scale", 1))
+    enhance_contrast = str(focus_result.get("enhance_contrast", "none"))
     cam_map = {cam["camera_id"]: cam for cam in bundle.get("cameras", []) if isinstance(cam, dict) and cam.get("camera_id")}
-    for extra_view in views[1:]:
+
+    if enhance_contrast == "none":
+        # 首视角复用 Harness.observation_content 完成裁剪、元数据精简投影及首帧 delivery 审计落库
+        content = runtime.observation_content(
+            bundle,
+            correlation,
+            camera_id=first["camera_id"],
+            roi=first["crop_xywh_px"],
+            scale=eff_scale,
+            detail=detail,
+            structured=True,
+        )
+        remaining_views = views[1:]
+    else:
+        # CLAHE 仅作用于模型展示切片副本：首帧先走无图元数据投影，再对全部选中视角走只读副本裁剪投递
+        content = runtime.observation_content(
+            bundle,
+            correlation,
+            numeric_only=False,
+            include_images=False,
+            detail=detail,
+            structured=True,
+        )
+        remaining_views = views
+
+    for view_item in remaining_views:
         image_part, _ = _deliver_extra_crop(
             runtime,
             bundle,
-            cam_map[extra_view["camera_id"]],
-            extra_view["crop_xywh_px"],
+            cam_map[view_item["camera_id"]],
+            view_item["crop_xywh_px"],
             correlation,
+            display_scale=eff_scale,
+            enhance_contrast=enhance_contrast,
         )
         content.append(image_part)
 
     if content and hasattr(content[0], "value") and isinstance(content[0].value, dict):
         meta = content[0].value
         meta["focus_3d"] = deepcopy(focus_result)
-        if len(views) > 1:
-            # 多视角裁剪时移除单视角 image_view，改由 image_feedback 声明完整相机顺序以对齐 lean_projection 图像标签
+        if len(views) > 1 or enhance_contrast != "none":
             meta.pop("image_view", None)
             all_ids = [cam["camera_id"] for cam in bundle.get("cameras", []) if isinstance(cam, dict) and cam.get("camera_id")]
             included = [v["camera_id"] for v in views]

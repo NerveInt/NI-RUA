@@ -36,6 +36,7 @@ from .geometry_ops import (
     obb_signed_distance_batch,
     obb_to_points_signed_distance,
     obb_to_points_signed_distance_batch,
+    sample_slice_hull_points,
 )
 from .pose_math import (
     CONTACT_DEPTH_PRESETS_M,
@@ -60,6 +61,11 @@ from .pose_math import (
 ELONGATED_RATIO: float = 1.5
 # 常规刚体最小有效竖直咬合高度上限 (m)；对超薄物体按实测高度自适应缩放以避免误杀
 MIN_VERTICAL_BITE_M: float = 0.0025
+# Rim-Safe Hollow-Cavity Carving (§1.2.3): r_cav >= max(0.015 m, 0.5 * r_held) & N_int >= 6
+MIN_RIM_SAFE_CAVITY_RADIUS_M: float = 0.015
+MIN_HOLLOW_INTERIOR_POINTS: int = 6
+DEFAULT_SIGMA_Z_M: float = 0.0025
+DEFAULT_SIGMA_RIM_M: float = 0.0015
 
 DEFAULT_ARM_POSES: dict[str, dict[str, list[float]]] = {
     "left": {"position_m": [-0.25, -0.25, 0.92], "angles_deg": [0.0, 0.0, 0.0]},
@@ -800,27 +806,317 @@ def _has_fine_geometry(field: Any, oid: str | None = None) -> bool:
     return bool(local_trees or surf_pts or slice_trees or slice_pts)
 
 
-def _classify_object_geom(field: Any, obj: VirtualObject) -> tuple:
-    """按局部点云树 -> 裸点云 -> 分层切片树 -> 裸切片点 -> 实心 `OBB3D` 优先级归类物体碰撞几何。"""
+def _candidate_hollow_points(field: Any, obj: VirtualObject) -> tuple[np.ndarray, bool]:
+    """提取物体 `obj` 用于凹腔安全性判定的候选三维点集 `(pts, is_cavity_candidate)`。"""
     oid = obj.id
+    cav_map = getattr(field, "cavity_depths_m", None) or {}
+    has_cav_hint = float(cav_map.get(oid, 0.0)) >= MIN_CAVITY_DEPTH_M
+
+    pts = _object_surface_points(field, oid)
+    if pts is not None and len(pts) > 0:
+        return pts, has_cav_hint
+
+    cd = getattr(field, "_cloud_data", None)
+    if isinstance(cd, dict) and len(cd.get("xyz", ())) > 0 and not obj.virtual_moved:
+        valid_mask = (~cd["robot"]) & (cd["conf"] >= 0.05)
+        valid_xyz = cd["xyz"][valid_mask]
+        if len(valid_xyz) > 0:
+            obb = obj.obb()
+            rel = (valid_xyz - obb.center[None, :]) @ obb.axes
+            eff_table_z = getattr(field, "table_z", None)
+            z_lo_bound = (float(eff_table_z) - 0.005) if eff_table_z is not None else (float(obj.bottom_z) - 0.005)
+            in_foot = (
+                (np.abs(rel[:, 0]) <= obb.half_extents[0] + 0.008)
+                & (np.abs(rel[:, 1]) <= obb.half_extents[1] + 0.008)
+                & (valid_xyz[:, 2] >= z_lo_bound)
+                & (valid_xyz[:, 2] <= float(obj.top_z) + 0.015)
+            )
+            box_pts = valid_xyz[in_foot]
+            t_num = _parse_track_num(oid)
+            if t_num is not None and np.any(cd["obj_id"] == t_num):
+                mask_pts = cd["xyz"][valid_mask & (cd["obj_id"] == t_num)]
+                if len(mask_pts) > len(box_pts):
+                    box_pts = mask_pts
+            if len(box_pts) >= MIN_HOLLOW_INTERIOR_POINTS:
+                return box_pts, has_cav_hint
+
+    slice_pts = getattr(field, "_obj_slice_points", None) or {}
+    s_pts = slice_pts.get(oid)
+    if s_pts is not None and len(s_pts) >= MIN_OBJECT_SURFACE_POINTS:
+        return _transformed_points(field, obj, s_pts), True
+
+    slices_map = getattr(field, "surface_slices_m", None) or {}
+    slices = slices_map.get(oid)
+    if isinstance(slices, (list, tuple)) and len(slices) >= 2 and has_cav_hint:
+        sampled = sample_slice_hull_points(
+            slices,
+            float(obj.bottom_z),
+            float(obj.top_z),
+            cavity_depth_m=float(cav_map.get(oid, 0.0)),
+        )
+        if len(sampled) >= MIN_OBJECT_SURFACE_POINTS:
+            return _transformed_points(field, obj, sampled), True
+
+    return np.empty((0, 3), dtype=np.float64), has_cav_hint
+
+
+def evaluate_rim_safe_hollow_cavity(
+    field: Any,
+    obj: VirtualObject,
+    *,
+    r_held_m: float = 0.0,
+    r_finger_m: float | None = None,
+    min_interior_points: int = MIN_HOLLOW_INTERIOR_POINTS,
+) -> dict[str, Any]:
+    """Rim-Safe Hollow-Cavity Carving 判定 (§1.2.3 + Astra K2-4)。
+
+    仅当内部点满足 `z < z_rim - 3 * sigma_z` (`N >= N_min`) **且**
+    内侧安全半径 `r_cav = r_rim_inner - (3 * sigma_rim + r_finger) >= max(0.015 m, 0.5 * r_held)`
+    时才允许从实心 OBB 中掏空内腔；更窄的杯子 (`< 15 mm`) 保持实心 OBB！
+    """
+    sigma_z = (
+        float(np.clip(float(obj.uncertainty_m), 0.0015, 0.008))
+        if _num(obj.uncertainty_m)
+        else DEFAULT_SIGMA_Z_M
+    )
+    sigma_rim = (
+        float(np.clip(0.5 * float(obj.uncertainty_m), 0.001, 0.005))
+        if _num(obj.uncertainty_m)
+        else DEFAULT_SIGMA_RIM_M
+    )
+    jg = getattr(field, "jaw_geometry", None) or DEFAULT_JAW_GEOMETRY
+    eff_r_finger = float(r_finger_m) if r_finger_m is not None else 0.5 * float(jg.finger_thickness_m)
+    min_req_r = max(MIN_RIM_SAFE_CAVITY_RADIUS_M, 0.5 * max(0.0, float(r_held_m)))
+
+    pts, has_cav_hint = _candidate_hollow_points(field, obj)
+    if len(pts) == 0:
+        return dict(
+            carved=False,
+            is_cavity_candidate=bool(has_cav_hint),
+            reason="insufficient_interior_points",
+            n_interior=0,
+            rim_z_m=_r(obj.top_z, 4),
+            floor_z_m=_r(obj.bottom_z, 4),
+            r_rim_inner_m=0.0,
+            r_cav_m=0.0,
+            r_min_required_m=_r(min_req_r, 4),
+            sigma_z_m=_r(sigma_z, 4),
+            sigma_rim_m=_r(sigma_rim, 4),
+            opening_center_xy_m=_r(obj.centre_m[:2], 4),
+        )
+
+    vox = float(getattr(field, "surface_voxel_radius_m", DEFAULT_SURFACE_VOXEL_RADIUS_M))
+    synth_cd = dict(
+        xyz=np.asarray(pts, dtype=np.float64).reshape(-1, 3),
+        robot=np.zeros(len(pts), dtype=bool),
+        conf=np.ones(len(pts), dtype=np.float64),
+        obj_id=np.zeros(len(pts), dtype=np.int16),
+        view_mask=np.ones(len(pts), dtype=np.uint8),
+        table_z=getattr(field, "table_z", None),
+    )
+    prof = inspect_cavity_geometry(
+        synth_cd,
+        obj.id,
+        radius_m=max(0.06, 0.55 * max(float(obj.length), float(obj.width))),
+        objects={obj.id: obj},
+        table_z=getattr(field, "table_z", None),
+        cavity_depths_m=getattr(field, "cavity_depths_m", None),
+        surface_voxel_radius_m=vox,
+    )
+    cav_depth = float(prof.get("cavity_depth_m") or 0.0)
+    is_cand = bool(has_cav_hint or cav_depth >= MIN_CAVITY_DEPTH_M)
+    if cav_depth < MIN_CAVITY_DEPTH_M or prof.get("rim_z_m") is None or prof.get("floor_z_m") is None:
+        return dict(
+            carved=False,
+            is_cavity_candidate=is_cand,
+            reason="no_cavity",
+            n_interior=0,
+            rim_z_m=prof.get("rim_z_m"),
+            floor_z_m=prof.get("floor_z_m"),
+            r_rim_inner_m=0.0,
+            r_cav_m=0.0,
+            r_min_required_m=_r(min_req_r, 4),
+            sigma_z_m=_r(sigma_z, 4),
+            sigma_rim_m=_r(sigma_rim, 4),
+            opening_center_xy_m=prof.get("opening_center_xy_m") or _r(obj.centre_m[:2], 4),
+        )
+
+    rim_z = float(prof["rim_z_m"])
+    floor_z = float(prof["floor_z_m"])
+    n_interior = int(np.sum(pts[:, 2] < rim_z - 3.0 * sigma_z))
+    raw_clr_r = float(prof.get("inner_clearance_radius_m") or 0.0)
+    r_rim_inner = (raw_clr_r + 0.5 * vox) if raw_clr_r > 0.0 else 0.0
+    r_cav = r_rim_inner - (3.0 * sigma_rim + eff_r_finger)
+
+    if n_interior < int(min_interior_points):
+        reason = "insufficient_interior_points"
+        carved = False
+    elif r_cav < min_req_r:
+        reason = "narrow_cavity_guard"
+        carved = False
+    else:
+        reason = "ok"
+        carved = True
+
+    return dict(
+        carved=carved,
+        is_cavity_candidate=True,
+        reason=reason,
+        n_interior=n_interior,
+        rim_z_m=_r(rim_z, 4),
+        floor_z_m=_r(floor_z, 4),
+        cavity_depth_m=_r(cav_depth, 4),
+        r_rim_inner_m=_r(r_rim_inner, 4),
+        r_cav_m=_r(r_cav, 4),
+        r_min_required_m=_r(min_req_r, 4),
+        sigma_z_m=_r(sigma_z, 4),
+        sigma_rim_m=_r(sigma_rim, 4),
+        opening_center_xy_m=prof.get("opening_center_xy_m") or _r(obj.centre_m[:2], 4),
+    )
+
+
+def build_hollow_shell_obbs(
+    obj: VirtualObject,
+    cav_eval: dict[str, Any],
+    *,
+    rim_band_only: bool = False,
+) -> list[OBB3D]:
+    """构建掏空内腔并将外侧碗沿环带外扩 `+2 * sigma_rim` 的碰撞壳体 `OBB3D` 列表 (§1.2.3)。"""
+    obb = obj.obb()
+    axes = obb.axes
+    u_x, u_y, u_z = axes[:, 0], axes[:, 1], axes[:, 2]
+    hx_orig, hy_orig, _ = (float(v) for v in obb.half_extents)
+    sigma_rim = float(cav_eval.get("sigma_rim_m") or DEFAULT_SIGMA_RIM_M)
+    rim_inflate = 2.0 * sigma_rim
+    hx_out = hx_orig + rim_inflate
+    hy_out = hy_orig + rim_inflate
+
+    r_inner = max(0.005, float(cav_eval.get("r_rim_inner_m") or 0.015))
+    ix = min(r_inner, max(0.004, hx_orig - 0.003))
+    iy = min(r_inner, max(0.004, hy_orig - 0.003))
+
+    rim_z = float(cav_eval.get("rim_z_m") if cav_eval.get("rim_z_m") is not None else obj.top_z)
+    floor_z = float(cav_eval.get("floor_z_m") if cav_eval.get("floor_z_m") is not None else obj.bottom_z)
+    bot_z = min(float(obj.bottom_z), floor_z - 0.003)
+
+    open_xy = cav_eval.get("opening_center_xy_m")
+    if isinstance(open_xy, (list, tuple, np.ndarray)) and len(open_xy) >= 2:
+        c_xy_delta = np.array(
+            [float(open_xy[0]) - obb.center[0], float(open_xy[1]) - obb.center[1], 0.0],
+            dtype=np.float64,
+        )
+        dx_open = float(np.clip(np.dot(c_xy_delta, u_x), -(hx_orig - ix), hx_orig - ix))
+        dy_open = float(np.clip(np.dot(c_xy_delta, u_y), -(hy_orig - iy), hy_orig - iy))
+    else:
+        dx_open, dy_open = 0.0, 0.0
+
+    slabs: list[OBB3D] = []
+    if not rim_band_only:
+        floor_h = max(0.002, 0.5 * (floor_z - bot_z))
+        floor_z_mid = 0.5 * (bot_z + floor_z)
+        floor_center = np.array([obb.center[0], obb.center[1], floor_z_mid], dtype=np.float64)
+        slabs.append(
+            OBB3D(
+                floor_center,
+                axes,
+                np.array([hx_orig, hy_orig, floor_h], dtype=np.float64),
+                label=f"{obj.id}_floor",
+            )
+        )
+        wall_z_lo = floor_z
+    else:
+        cav_d = max(0.012, rim_z - floor_z)
+        wall_z_lo = max(floor_z, rim_z - max(0.014, 0.30 * cav_d))
+
+    wall_z_hi = max(wall_z_lo + 0.004, rim_z)
+    wall_hz = 0.5 * (wall_z_hi - wall_z_lo)
+    wall_z_mid = 0.5 * (wall_z_lo + wall_z_hi)
+    base_wall_c = np.array([obb.center[0], obb.center[1], wall_z_mid], dtype=np.float64)
+
+    # -X, +X, -Y, +Y 四块侧壁/碗沿环带（外表面外扩 +2 * sigma_rim）
+    x_neg_lo, x_neg_hi = -hx_out, dx_open - ix
+    if x_neg_hi > x_neg_lo + 1e-4:
+        slabs.append(
+            OBB3D(
+                base_wall_c + 0.5 * (x_neg_lo + x_neg_hi) * u_x,
+                axes,
+                np.array([0.5 * (x_neg_hi - x_neg_lo), hy_out, wall_hz], dtype=np.float64),
+                label=f"{obj.id}_wall_xn",
+            )
+        )
+    x_pos_lo, x_pos_hi = dx_open + ix, hx_out
+    if x_pos_hi > x_pos_lo + 1e-4:
+        slabs.append(
+            OBB3D(
+                base_wall_c + 0.5 * (x_pos_lo + x_pos_hi) * u_x,
+                axes,
+                np.array([0.5 * (x_pos_hi - x_pos_lo), hy_out, wall_hz], dtype=np.float64),
+                label=f"{obj.id}_wall_xp",
+            )
+        )
+    y_neg_lo, y_neg_hi = -hy_out, dy_open - iy
+    if y_neg_hi > y_neg_lo + 1e-4:
+        slabs.append(
+            OBB3D(
+                base_wall_c + dx_open * u_x + 0.5 * (y_neg_lo + y_neg_hi) * u_y,
+                axes,
+                np.array([ix, 0.5 * (y_neg_hi - y_neg_lo), wall_hz], dtype=np.float64),
+                label=f"{obj.id}_wall_yn",
+            )
+        )
+    y_pos_lo, y_pos_hi = dy_open + iy, hy_out
+    if y_pos_hi > y_pos_lo + 1e-4:
+        slabs.append(
+            OBB3D(
+                base_wall_c + dx_open * u_x + 0.5 * (y_pos_lo + y_pos_hi) * u_y,
+                axes,
+                np.array([ix, 0.5 * (y_pos_hi - y_pos_lo), wall_hz], dtype=np.float64),
+                label=f"{obj.id}_wall_yp",
+            )
+        )
+    return slabs if slabs else [obb]
+
+
+def _classify_object_geom(field: Any, obj: VirtualObject, *, r_held_m: float = 0.0) -> tuple:
+    """按 Rim-Safe 凹腔门控 + 局部点云树 -> 裸点云 -> 分层切片树 -> 壳体/实心 `OBB3D` 归类物体碰撞几何。"""
+    oid = obj.id
+    cav_eval = evaluate_rim_safe_hollow_cavity(field, obj, r_held_m=r_held_m)
+    if cav_eval["is_cavity_candidate"] and not cav_eval["carved"]:
+        # 窄口杯 (< 15 mm 或 < 0.5 * r_held) 或内部点不足 N_min 时严禁掏空内腔，强制回退实心 OBB3D
+        return ("obbs", [obj.obb()])
+
+    rim_slabs = build_hollow_shell_obbs(obj, cav_eval, rim_band_only=True) if cav_eval["carved"] else None
+
     local_trees = getattr(field, "_obj_local_trees", None) or {}
     ktree = local_trees.get(oid)
     if ktree is not None and ktree.n_points >= MIN_OBJECT_SURFACE_POINTS:
+        if rim_slabs:
+            return ("kdtree_with_rim", ktree, obj.obb(), rim_slabs)
         return ("kdtree", ktree, obj.obb())
 
     pts = _object_surface_points(field, oid)
     if pts is not None:
+        if rim_slabs:
+            return ("points_with_rim", pts, rim_slabs)
         return ("points", pts)
 
     slice_trees = getattr(field, "_obj_slice_trees", None) or {}
     stree = slice_trees.get(oid)
     if stree is not None and stree.n_points >= MIN_OBJECT_SURFACE_POINTS:
+        if rim_slabs:
+            return ("kdtree_with_rim", stree, obj.obb(), rim_slabs)
         return ("kdtree", stree, obj.obb())
 
     slice_pts = getattr(field, "_obj_slice_points", None) or {}
     s_pts = slice_pts.get(oid)
     if s_pts is not None and len(s_pts) >= MIN_OBJECT_SURFACE_POINTS:
-        return ("points", _transformed_points(field, obj, s_pts))
+        t_pts = _transformed_points(field, obj, s_pts)
+        if rim_slabs:
+            return ("points_with_rim", t_pts, rim_slabs)
+        return ("points", t_pts)
+
+    if cav_eval["carved"]:
+        return ("obbs", build_hollow_shell_obbs(obj, cav_eval, rim_band_only=False))
 
     return ("obbs", [obj.obb()])
 
@@ -844,9 +1140,17 @@ def object_signed_distance(field: Any, query_obb: OBB3D | VirtualObject | str, o
     gkind = _classify_object_geom(field, obj)
     if gkind[0] == "kdtree":
         return gkind[1].signed_distance_to_obb(query_obb, gkind[2], voxel_radius_m=vox)
+    if gkind[0] == "kdtree_with_rim":
+        d_tree = gkind[1].signed_distance_to_obb(query_obb, gkind[2], voxel_radius_m=vox)
+        d_rim = min(obb_signed_distance(query_obb, slab) for slab in gkind[3])
+        return min(d_tree, d_rim)
     if gkind[0] == "points":
         return obb_to_points_signed_distance(query_obb, gkind[1], voxel_radius_m=vox)
-    return obb_signed_distance(query_obb, gkind[1][0])
+    if gkind[0] == "points_with_rim":
+        d_pts = obb_to_points_signed_distance(query_obb, gkind[1], voxel_radius_m=vox)
+        d_rim = min(obb_signed_distance(query_obb, slab) for slab in gkind[2])
+        return min(d_pts, d_rim)
+    return min(obb_signed_distance(query_obb, slab) for slab in gkind[1])
 
 
 def evaluate_grasp_clearance_batch(
@@ -1078,11 +1382,27 @@ def evaluate_grasp_clearance_batch(
                     pc_flat, part_axes_flat, part_half_flat, gkind[2], voxel_radius_m=vox, skip_above_m=1.0
                 ).reshape(g, 3)
                 d_min_gk[:, j] = np.minimum(1.0, np.min(dq, axis=1))
+            elif gkind[0] == "kdtree_with_rim":
+                dq = gkind[1].signed_distances_to_obbs(
+                    pc_flat, part_axes_flat, part_half_flat, gkind[2], voxel_radius_m=vox, skip_above_m=1.0
+                ).reshape(g, 3)
+                d_min_gk[:, j] = np.minimum(1.0, np.min(dq, axis=1))
+                for b in gkind[3]:
+                    solid_obbs.append(b)
+                    solid_owners.append(j)
             elif gkind[0] == "points":
                 dq = obb_to_points_signed_distance_batch(
                     pc_flat, part_axes_flat, part_half_flat, gkind[1], voxel_radius_m=vox, skip_above_m=1.0
                 ).reshape(g, 3)
                 d_min_gk[:, j] = np.minimum(1.0, np.min(dq, axis=1))
+            elif gkind[0] == "points_with_rim":
+                dq = obb_to_points_signed_distance_batch(
+                    pc_flat, part_axes_flat, part_half_flat, gkind[1], voxel_radius_m=vox, skip_above_m=1.0
+                ).reshape(g, 3)
+                d_min_gk[:, j] = np.minimum(1.0, np.min(dq, axis=1))
+                for b in gkind[2]:
+                    solid_obbs.append(b)
+                    solid_owners.append(j)
             else:
                 for b in gkind[1]:
                     solid_obbs.append(b)
@@ -1441,17 +1761,11 @@ def inspect_cavity_geometry(
     )
 
 
-def object_cavity_floor_z(field: Any, obj: VirtualObject) -> float | None:
-    """估计凹腔容器物体的内底支撑高程 `floor_z_m`（单位 `m`）；非凹腔物体返回 `None`。"""
-    cav_map = getattr(field, "cavity_depths_m", None) or {}
-    cav = float(cav_map.get(obj.id, 0.0))
-    pts = _object_surface_points(field, obj.id)
-    if pts is not None:
-        prof = inspect_cavity_geometry(field, obj.id)
-        if prof["cavity_depth_m"] >= MIN_CAVITY_DEPTH_M and prof["floor_z_m"] is not None:
-            return float(prof["floor_z_m"])
-    if cav >= MIN_CAVITY_DEPTH_M:
-        return max(float(obj.bottom_z), float(obj.top_z) - cav)
+def object_cavity_floor_z(field: Any, obj: VirtualObject, *, r_held_m: float = 0.0) -> float | None:
+    """估计凹腔容器物体的内底支撑高程 `floor_z_m`（单位 `m`）；非安全凹腔物体返回 `None`。"""
+    cav_eval = evaluate_rim_safe_hollow_cavity(field, obj, r_held_m=r_held_m)
+    if cav_eval["carved"] and cav_eval.get("floor_z_m") is not None:
+        return float(cav_eval["floor_z_m"])
     return None
 
 
@@ -1576,14 +1890,27 @@ def simulate_stage_clearances(
                 mc = np.stack([b.center for b in all_moving_obbs], axis=0)
                 ma = np.stack([b.axes for b in all_moving_obbs], axis=0)
                 mh = np.stack([b.half_extents for b in all_moving_obbs], axis=0)
+                r_held_cur = (
+                    0.5 * max(float(held_obj.length), float(held_obj.width))
+                    if held_obj is not None
+                    else 0.0
+                )
                 for other in sim.objects.values():
                     if other.held_by_arm == arm or other.id in stage_ignore:
                         continue
-                    gkind = _classify_object_geom(sim, other)
+                    gkind = _classify_object_geom(sim, other, r_held_m=r_held_cur)
                     if gkind[0] == "kdtree":
                         d = gkind[1].batch_stage_clearance(all_moving_obbs, gkind[2], voxel_radius_m=vox)
+                    elif gkind[0] == "kdtree_with_rim":
+                        d_tree = gkind[1].batch_stage_clearance(all_moving_obbs, gkind[2], voxel_radius_m=vox)
+                        d_rim = batch_obbs_to_slabs_min_distance(all_moving_obbs, gkind[3])
+                        d = min(d_tree, d_rim)
                     elif gkind[0] == "points":
                         d = float(np.min(obb_to_points_signed_distance_batch(mc, ma, mh, gkind[1], voxel_radius_m=vox)))
+                    elif gkind[0] == "points_with_rim":
+                        d_pts = float(np.min(obb_to_points_signed_distance_batch(mc, ma, mh, gkind[1], voxel_radius_m=vox)))
+                        d_rim = batch_obbs_to_slabs_min_distance(all_moving_obbs, gkind[2])
+                        d = min(d_pts, d_rim)
                     else:
                         d = batch_obbs_to_slabs_min_distance(all_moving_obbs, gkind[1])
 
@@ -1657,6 +1984,7 @@ def simulate_stage_clearances(
                 )
                 support_id: str | None = "table" if sim.table_z is not None else None
                 support_top: float | None = float(sim.table_z) if sim.table_z is not None else None
+                held_r = 0.5 * max(float(held_obj.length), float(held_obj.width))
                 for other in sim.objects.values():
                     if other.id == held_obj.id or other.held_by_arm is not None:
                         continue
@@ -1665,7 +1993,7 @@ def simulate_stage_clearances(
                     rel_x = float(np.dot(delta, other_obb.axes[:, 0]))
                     rel_y = float(np.dot(delta, other_obb.axes[:, 1]))
                     if abs(rel_x) <= float(other_obb.half_extents[0]) and abs(rel_y) <= float(other_obb.half_extents[1]):
-                        cav_floor = object_cavity_floor_z(sim, other)
+                        cav_floor = object_cavity_floor_z(sim, other, r_held_m=held_r)
                         if cav_floor is not None and held_obj.bottom_z < other.top_z - 0.002:
                             if (support_top is None or cav_floor >= support_top) and cav_floor <= held_obj.bottom_z + 0.002:
                                 support_top = cav_floor
