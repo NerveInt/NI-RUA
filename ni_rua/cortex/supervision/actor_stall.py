@@ -125,6 +125,17 @@ ACTOR_EVIDENCE_POLICY = {
 
 # A request is evidence of an attempted investigation, not its success. The hard
 # recovery limit bounds even endlessly varied arguments or invalid attempts.
+ACTOR_EPOCH_VIEW_CREDIT_LIMIT = 2
+ACTOR_EPISODE_VIEW_CREDIT_LIMIT = 8
+_VIEW_CREDIT_PREFIXES = (
+    "robot_observe:",
+    "depth_query:",
+    "robot_information:",
+    "history_list_actions:",
+    "robotic_view:",
+    "look_at:",
+    "wrist_inspect_pose:",
+)
 _RECOVERY_TOOLS = frozenset({
     "robot_action", "operation_memory",
     "geometry_query", "robot_preview_cost", "robot_inspect_trajectory", "robot_contact_overlay",
@@ -133,6 +144,7 @@ _RECOVERY_TOOLS = frozenset({
     "robot_move_dual_grasp", "robot_execute_ee", "robot_execute_queue",
     "robot_gripper", "grasp_plan", "grasp_memory", "robot_preview_motion", "robot_execute_plan",
     "vision_review", "operation_verify", "vision_compare",
+    "robot_observe", "depth_query", "robot_information", "history_list_actions", "robotic_view",
 })
 _NON_SEMANTIC_KEYS = frozenset({
     "label", "action_id", "request_id", "call_id", "callId", "timeout_s",
@@ -181,6 +193,9 @@ def recovery_fingerprints(tool, arguments, *, observations=None, episode_id=None
     if (tool == "operation_memory" and isinstance(arguments.get("request"), dict)
             and arguments["request"].get("kind") == "record"):
         return set()  # Writing another lesson is not new investigation.
+    if tool == "robot_observe":
+        if not any(k in arguments for k in ("focus_3d", "roi", "camera_id")) and arguments.get("scale", 1) == 1:
+            return set()  # Ordinary untargeted observe does not refresh recovery; targeted zoom/focus_3d is bounded view credit.
 
     def observation_key(identifier):
         if not isinstance(identifier, str):
@@ -239,6 +254,12 @@ def recovery_fingerprints(tool, arguments, *, observations=None, episode_id=None
     if tool == "robot_action":
         arguments = dict(arguments)
         mode = arguments.setdefault("mode", "preview")
+        raw_st_list = arguments.get("stages")
+        is_pure_look_at = (
+            isinstance(raw_st_list, list)
+            and bool(raw_st_list)
+            and all(isinstance(s, dict) and s.get("kind") in ("look_at", "observe") for s in raw_st_list)
+        )
         if "stages" in arguments:
             arguments["stages"] = stage_graph(arguments["stages"])
         if "plan_id" in arguments:
@@ -252,7 +273,11 @@ def recovery_fingerprints(tool, arguments, *, observations=None, episode_id=None
         steps = normalized.get("native_steps")
         if mode == "inspect" and isinstance(steps, list) and all(type(step) is int for step in steps):
             return {fingerprint({**normalized, "native_steps": [step]}) for step in steps}
-        return {fingerprint(normalized)}
+        fp = fingerprint(normalized)
+        return {"look_at:" + fp.split(":", 1)[1]} if is_pure_look_at else {fp}
+    if tool == "geometry_query" and isinstance(arguments.get("request"), dict) and arguments["request"].get("kind") == "wrist_inspect_pose":
+        fp = fingerprint(normalize(arguments))
+        return {"wrist_inspect_pose:" + fp.split(":", 1)[1]}
 
     if tool == "robot_preview_cost":
         candidates = arguments.get("candidates", [])
@@ -364,9 +389,73 @@ class ActorProgressTracker:
     last_evidence: dict | None = None
     clock: str = "simulated_steps"
     progress_metric: str = "native_steps"
+    manipulation_epoch: int = 0
+    epoch_view_credits: int = 0
+    episode_view_credits: int = 0
+    prev_jaw_non_empty: dict = field(default_factory=dict)
+    seen_object_centroids: dict = field(default_factory=dict)
+    seen_compliant_events: set = field(default_factory=set)
+
+    def _advance_manipulation_epoch(self, state_summary: dict | None) -> bool:
+        """Advance manipulation_epoch strictly from actor-visible state/visual telemetry (zero simulator truth)."""
+        if not isinstance(state_summary, dict):
+            return False
+        import math
+        advanced = False
+
+        jaw_map = state_summary.get("jaw_non_empty")
+        if isinstance(jaw_map, dict):
+            for arm_id, cur_non_empty in jaw_map.items():
+                if not isinstance(cur_non_empty, bool):
+                    continue
+                if arm_id in self.prev_jaw_non_empty and self.prev_jaw_non_empty[arm_id] != cur_non_empty:
+                    advanced = True
+                self.prev_jaw_non_empty[arm_id] = cur_non_empty
+
+        for idx, ev in enumerate(state_summary.get("compliant_contacts") or ()):
+            if not isinstance(ev, dict):
+                continue
+            ev_id = str(ev.get("id") or f"{ev.get('stage_id', idx)}:{ev.get('displacement_m')}:{ev.get('rotation_deg')}")
+            if ev_id in self.seen_compliant_events:
+                continue
+            disp = ev.get("displacement_m", 0.0)
+            rot = ev.get("rotation_deg", 0.0)
+            if (isinstance(disp, (int, float)) and float(disp) >= 0.015) or (
+                isinstance(rot, (int, float)) and float(rot) >= 12.0
+            ):
+                self.seen_compliant_events.add(ev_id)
+                advanced = True
+
+        centroids = state_summary.get("object_centroids_m")
+        if isinstance(centroids, dict):
+            for oid, pt in centroids.items():
+                if not isinstance(pt, (list, tuple)) or len(pt) != 3:
+                    continue
+                try:
+                    cur = (float(pt[0]), float(pt[1]), float(pt[2]))
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(x) for x in cur):
+                    continue
+                history = self.seen_object_centroids.setdefault(str(oid), [])
+                if history and all(
+                    math.sqrt((cur[0] - h[0]) ** 2 + (cur[1] - h[1]) ** 2 + (cur[2] - h[2]) ** 2) >= 0.015
+                    for h in history
+                ):
+                    advanced = True
+                if not history or any(
+                    math.sqrt((cur[0] - h[0]) ** 2 + (cur[1] - h[1]) ** 2 + (cur[2] - h[2]) ** 2) >= 0.002
+                    for h in history[-1:]
+                ):
+                    history.append(cur)
+
+        if advanced:
+            self.manipulation_epoch += 1
+            self.epoch_view_credits = 0
+        return advanced
 
     def observe(self, *, thread_id, turn_id, episode_id, native_action_count=None, activity=(), evidence=None,
-                physical_action_count=None, clock=None, progress_metric=None):
+                physical_action_count=None, clock=None, progress_metric=None, state_summary=None):
         if not thread_id or not turn_id or not episode_id:
             return None
         eff_clock = clock or self.clock
@@ -388,9 +477,19 @@ class ActorProgressTracker:
             self.tested_candidates.clear()
             self.budget_rejected_turns = 0
             self.last_evidence = None
+            self.manipulation_epoch = 0
+            self.epoch_view_credits = 0
+            self.episode_view_credits = 0
+            self.prev_jaw_non_empty.clear()
+            self.seen_object_centroids.clear()
+            self.seen_compliant_events.clear()
         if turn_id in self.seen_turns:
             return None
         self.seen_turns.add(turn_id)
+        eff_state_summary = state_summary if isinstance(state_summary, dict) else (
+            evidence.get("state_summary") if isinstance(evidence, dict) and isinstance(evidence.get("state_summary"), dict) else None
+        )
+        epoch_advanced = self._advance_manipulation_epoch(eff_state_summary)
         activity = set(activity)
         ev_count_match = (
             isinstance(evidence, dict)
@@ -436,10 +535,28 @@ class ActorProgressTracker:
             self.budget_rejected_turns = 0
             novel = set()
         else:
-            novel = activity - self.seen_activity
+            raw_novel = activity - self.seen_activity
             self.seen_activity.update(activity)
-            self.no_native_finals += 1
-            self.idle_finals = 0 if novel else self.idle_finals + 1
+            view_novel = {a for a in raw_novel if a.startswith(_VIEW_CREDIT_PREFIXES)}
+            non_view_novel = raw_novel - view_novel
+            if view_novel:
+                if (
+                    self.epoch_view_credits < ACTOR_EPOCH_VIEW_CREDIT_LIMIT
+                    and self.episode_view_credits < ACTOR_EPISODE_VIEW_CREDIT_LIMIT
+                ):
+                    self.epoch_view_credits += 1
+                    self.episode_view_credits += 1
+                    novel = raw_novel
+                else:
+                    novel = non_view_novel
+            else:
+                novel = raw_novel
+            if epoch_advanced:
+                self.no_native_finals = 0
+                self.idle_finals = 0
+            else:
+                self.no_native_finals += 1
+                self.idle_finals = 0 if novel else self.idle_finals + 1
         if evidence_valid:
             self.last_evidence = evidence
             self.budget_rejected_turns = (self.budget_rejected_turns + 1
@@ -462,6 +579,9 @@ class ActorProgressTracker:
                     else idle_reason if triggered else None),
             count=self.no_native_finals, idle_count=self.idle_finals,
             idle_limit=idle_limit, recovery_limit=ACTOR_PROGRESS_RECOVERY_LIMIT,
+            manipulation_epoch=self.manipulation_epoch,
+            epoch_view_credits=self.epoch_view_credits,
+            episode_view_credits=self.episode_view_credits,
             new_activity_count=len(novel), new_activity=sorted(novel),
             thread_id=thread_id, turn_id=turn_id, episode_id=episode_id,
             native_action_count=eff_count if native_action_count is None else native_action_count,

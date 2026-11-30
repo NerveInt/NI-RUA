@@ -90,7 +90,7 @@ TOOLS = [
                                  description="Optional identifiable landmark texture in the BEFORE original image, with the same bounds as roi. relative_displacement_px is target minus reference, or null if either track is unavailable. This is image-relative motion, not a world-motion or depth estimate."),
               max_motion_px=dict(type="number", minimum=1, maximum=320, default=160,
                                  description="Maximum accepted target/reference pixel translation magnitude; larger apparent motion is ambiguous. This does not change the matching search radius or recover lost features.")),
-         ("before_observation_id", "after_observation_id", "camera_id", "roi"), defer_loading=True),
+         ("before_observation_id", "after_observation_id", "camera_id", "roi"), defer_loading=False),
     tool("robot_policy_step", "Delegate one atomic local operation to the matched RoboDojo ARX X5 pi0.5 policy using current three-camera RGB and proprioception. The actor owns the overall task, target selection, approach and handoff. Supply prompt describing this local intent (for example grasp closure, short lift, placement adjustment or release); task context may accompany it. Execute only prefix rows (1..50), then return fresh feedback to the actor. Default prefix=5 is 0.20 seconds of simulated control. Do not delegate an entire task or loop this tool without reviewing feedback and deciding the next local goal. Text such as '1 cm' or an arm name is NOT a movement/arm constraint. Available only when this run enables pi0.5. Native success stops execution immediately.",
          dict(observation_id=dict(type="string"), prompt=dict(type="string"), prefix=dict(type="integer", minimum=1, maximum=50),
               timeout_s=dict(type="number", minimum=.1, maximum=300), action_id=dict(type="string")), ("observation_id", "prompt"), defer_loading=True),
@@ -248,7 +248,32 @@ _PARAMETER_DESCRIPTIONS = {
 }
 
 _GEOMETRY_REQUEST_TEXT = {
-    "kind": "Required: help, camera_pose, fk, pixel_ray, pixel_plane, project_points, preview_ee, triangulate, sparse_track, build_scene, ray_surface, project_geometry, alignment or batch. RGB-D kinds follow depth_query when enabled.",
+    "kind": "Required: help, camera_pose, fk, pixel_ray, pixel_plane, project_points, preview_ee, triangulate, sparse_track, build_scene, ray_surface, project_geometry, alignment, solve_grasp_pose, placement_candidates, plan_interaction_waypoints, wrist_inspect_pose or batch. RGB-D kinds follow depth_query when enabled.",
+    "contact_point_m": "Required for solve_grasp_pose: target [x,y,z] contact point in calibration frame metres.",
+    "approach_axis_world": "Optional for solve_grasp_pose: desired approach direction [ax,ay,az] in calibration frame (Gram-Schmidt orthonormalized; defaults to [0,0,-1]).",
+    "closing_axis_world": "Optional for solve_grasp_pose: desired jaw-closing direction [cx,cy,cz] in calibration frame (Gram-Schmidt orthonormalized against approach_axis_world).",
+    "cradle_plane_normal": "Optional for solve_grasp_pose: outward normal [nx,ny,nz] of a slanted support/cradle for grasp-to-place orientation coupling.",
+    "contact_region": "Optional for solve_grasp_pose: longitudinal finger contact section (e.g. pad_center, finger_middle, fingertip).",
+    "contact_depth_m": "Optional for solve_grasp_pose: custom contact depth in metres along approach axis.",
+    "object_width_m": "Optional for solve_grasp_pose: object width along jaw closing axis in metres (>=0).",
+    "allow_symmetry": "Optional for solve_grasp_pose: allow 180 deg jaw symmetry when scoring IK feasibility (default true).",
+    "allow_tilt": "Optional for solve_grasp_pose: allow approach tilt fallback when primary orientation is unreachable (default true).",
+    "target_surface_or_object_id": "Required for placement_candidates: verified support surface ID ('table', 'surf_1') or tracked container/object ID ('o1').",
+    "held_dims_m": "Optional for placement_candidates: [length,width,height] AABB extents of held object in metres (default [0.05,0.05,0.05]).",
+    "max_candidates": "Optional for placement_candidates: maximum collision- and IK-screened placement candidates to return (1..16, default 5).",
+    "interaction_kind": "Required for plan_interaction_waypoints: 'push_planar' or 'hinge_arc'.",
+    "start_point_m": "Required for plan_interaction_waypoints: starting [x,y,z] contact/handle point in metres.",
+    "end_point_m": "Optional for plan_interaction_waypoints: ending [x,y,z] push target in metres.",
+    "direction_world": "Optional for plan_interaction_waypoints: push direction vector [dx,dy,dz] when end_point_m is omitted.",
+    "stroke_m": "Optional for plan_interaction_waypoints: push stroke distance in metres (0..0.6, default 0.10).",
+    "support_normal_world": "Optional for plan_interaction_waypoints: outward support surface normal [nx,ny,nz] (default [0,0,1]).",
+    "hinge_axis_world": "Optional for plan_interaction_waypoints (hinge_arc): unit hinge rotation axis [hx,hy,hz].",
+    "hinge_pivot_m": "Optional for plan_interaction_waypoints (hinge_arc): [x,y,z] point on hinge axis in metres.",
+    "arc_angle_rad": "Optional for plan_interaction_waypoints (hinge_arc): signed opening angle in radians.",
+    "grasp_handle": "Optional for plan_interaction_waypoints: prepend handle grasp stage before stroke (default false).",
+    "max_guarded_substeps": "Optional for plan_interaction_waypoints: maximum guarded sub-steps on position-controlled arms (1..12, default 6).",
+    "target_point_m": "Required for wrist_inspect_pose: 3D [x,y,z] target point in metres for wrist camera optical inspection.",
+    "standoff_m": "Optional for wrist_inspect_pose: desired camera-to-target optical standoff in metres (0.05..0.5, default 0.18).",
     "observation_id": "Required for single-view kinds: saved calibrated observation ID.",
     "observation_ids": "For tracking/triangulation/build_scene: [before_id,after_id] sharing calibration and reference frame; same ID with two cameras is allowed. For alignment: held-out observation IDs, excluding scene training frames.",
     "camera_id": "Required except help: camera in the first/selected observation.",
@@ -479,6 +504,7 @@ def geometry_request_descriptions(profile=None):
     profile = _profile(profile)
     frame, arms = profile.frame_id, profile.arms
     return dict(_GEOMETRY_REQUEST_TEXT,
+        arm=f"Optional {'/'.join(arms)} arm ID for IK/pose queries (defaults to {arms[0]}).",
         frame_id=f"Optional reference frame; defaults to the observation calibration frame (normally {frame}) and must match it.",
         plane_origin_m=f"Required only for pixel_plane: an explicit [x,y,z] point on your hypothesized infinite plane, in calibration-frame metres (normally {frame}). No default surface height or object depth is supplied; an intersection is not an observed object surface.",
         action=f"Required only for preview_ee: projection-only absolute EEAction with frame_id matching calibration and path.waypoints (1..100); each waypoint maps {'/'.join(arms)} to position_m and normalized quaternion_xyzw. No IK, motion or collision check.",
@@ -603,6 +629,78 @@ def _geometry_request_schema(profile=None):
         artifact=dict(type='string', minLength=1),
         queries=dict(type='array', minItems=1, maxItems=32, items=dict(type='object')),
     )
+    prof_resolved = _profile(profile)
+    v3_num = dict(type='array', items=dict(type='number'), minItems=3, maxItems=3)
+    arm_prop = dict(type='string', enum=list(prof_resolved.arms))
+    obs_prop = dict(type='string', minLength=1)
+    branches.extend([
+        dict(
+            type='object',
+            properties=dict(
+                kind=dict(type='string', const='solve_grasp_pose'),
+                observation_id=deepcopy(obs_prop),
+                arm=deepcopy(arm_prop),
+                contact_point_m=deepcopy(v3_num),
+                approach_axis_world=deepcopy(v3_num),
+                closing_axis_world=deepcopy(v3_num),
+                cradle_plane_normal=deepcopy(v3_num),
+                **({'contact_region': dict(type='string', minLength=1), 'contact_depth_m': dict(type='number')}
+                   if _contact_sections(prof_resolved) else {}),
+                object_width_m=dict(type='number', minimum=0),
+                allow_symmetry=dict(type='boolean'),
+                allow_tilt=dict(type='boolean'),
+            ),
+            required=['kind', 'contact_point_m'],
+            additionalProperties=False,
+        ),
+        dict(
+            type='object',
+            properties=dict(
+                kind=dict(type='string', const='placement_candidates'),
+                observation_id=deepcopy(obs_prop),
+                arm=deepcopy(arm_prop),
+                target_surface_or_object_id=dict(type='string', minLength=1),
+                held_dims_m=deepcopy(v3_num),
+                max_candidates=dict(type='integer', minimum=1, maximum=16),
+            ),
+            required=['kind', 'target_surface_or_object_id'],
+            additionalProperties=False,
+        ),
+        dict(
+            type='object',
+            properties=dict(
+                kind=dict(type='string', const='plan_interaction_waypoints'),
+                observation_id=deepcopy(obs_prop),
+                arm=deepcopy(arm_prop),
+                interaction_kind=dict(type='string', enum=['push_planar', 'hinge_arc']),
+                start_point_m=deepcopy(v3_num),
+                end_point_m=deepcopy(v3_num),
+                direction_world=deepcopy(v3_num),
+                stroke_m=dict(type='number', exclusiveMinimum=0, maximum=0.6),
+                support_normal_world=deepcopy(v3_num),
+                hinge_axis_world=deepcopy(v3_num),
+                hinge_pivot_m=deepcopy(v3_num),
+                arc_angle_rad=dict(type='number'),
+                grasp_handle=dict(type='boolean'),
+                max_guarded_substeps=dict(type='integer', minimum=1, maximum=12),
+            ),
+            required=['kind', 'interaction_kind', 'start_point_m'],
+            additionalProperties=False,
+        ),
+        dict(
+            type='object',
+            properties=dict(
+                kind=dict(type='string', const='wrist_inspect_pose'),
+                observation_id=deepcopy(obs_prop),
+                arm=deepcopy(arm_prop),
+                camera_id=dict(type='string', minLength=1),
+                target_point_m=deepcopy(v3_num),
+                standoff_m=dict(type='number', minimum=0.05, maximum=0.5),
+            ),
+            required=['kind', 'target_point_m'],
+            additionalProperties=False,
+        ),
+    ])
     for inherited in ('plane_origin_m', 'plane_normal', 'plane_origin_alt_m', 'target_camera_id'):
         if inherited in pixel_plane_props:
             batch_props[inherited] = deepcopy(pixel_plane_props[inherited])
@@ -746,7 +844,7 @@ def _with_input_guide(item):
     return item
 
 
-def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True):
+def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, strip_schema_descriptions=True):
     """Write the input contract of ``item`` into its description in the form ``catalog_profile`` selects
     (``features.tool_catalog_profile``): ``full_v1`` the prose field guide (also ``guide_only_v1``, which differs only
     in the schema the Codex session sends), ``compact_v1`` / ``layered_v1`` the typed guide of ``catalog_guide``.
@@ -763,13 +861,22 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True):
     if item['name'] in cold_tools(robot, catalog_profile):
         item['deferLoading'] = True
     try:
-        return with_guide(item, catalog_profile, robot, allow_shell=allow_shell)
+        return with_guide(item, catalog_profile, robot, allow_shell=allow_shell,
+                          strip_schema_descriptions=strip_schema_descriptions)
     except UnsupportedSchema:
-        return _with_input_guide(item)
+        out = _with_input_guide(item)
+        if strip_schema_descriptions:
+            from ...core.schema_guide import strip_guided_schema_descriptions
+            from .catalog_guide import _remember_full_schema
+            orig_schema = out['inputSchema']
+            stripped = strip_guided_schema_descriptions(orig_schema, out['description'])
+            _remember_full_schema(stripped, orig_schema)
+            out['inputSchema'] = stripped
+        return out
 
 
 def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, *, profile=None, tables=None, reanchor_tracks=None,
-                     catalog_profile='full_v1', allow_shell=True):
+                     catalog_profile='full_v1', allow_shell=True, strip_schema_descriptions=True):
     from ...core.contracts import canonical
     profile = _profile(profile)
     tables = tables or _tables(profile)
@@ -849,7 +956,8 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
     if name in tables["examples"]:
         schema["examples"] = deepcopy(tables["examples"][name])
         item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
-    return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell)
+    return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell,
+                    strip_schema_descriptions=strip_schema_descriptions)
 
 
 def _tables(profile, context_delivery="delta"):
@@ -859,7 +967,7 @@ def _tables(profile, context_delivery="delta"):
 
 def public_definitions(*, profile=None, contract=None, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False),
                        pose_skill=False, reanchor_tracks=None, context_delivery="delta", catalog_profile="full_v1",
-                       allow_shell=True):
+                       allow_shell=True, allows_depth_override=None, strip_schema_descriptions=True):
     """Publish the same documented input contract to actor and program callers.
 
     ``catalog_profile``: ``features.tool_catalog_profile`` (see ``_publish``); it changes how each description states
@@ -872,12 +980,19 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
     from ...cortex.context.operation_memory import MEMORY_DESCRIPTION
     if contract is not None and allow_shell is True:
         allow_shell = bool(contract.supervision.allow_shell)
+    depth_promoted = (
+        bool(allows_depth_override)
+        if allows_depth_override is not None
+        else bool(contract is not None and contract.perception.allows_depth)
+    )
     profile = _profile(profile)
     tables = _tables(profile, context_delivery)
     selected = []
     for original in TOOLS:
         name = original["name"]
         item = _profile_tool(deepcopy(original), profile)
+        if name == "depth_query" and depth_promoted:
+            item.pop("deferLoading", None)
         if name in tables["descriptions"]:
             item["description"] = tables["descriptions"][name]
         if name == "robot_observe" and any(observe3d[:2]):
@@ -937,16 +1052,18 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
             item["inputSchema"] = dict(type="object", oneOf=[image_schema, operation_schema])
         selected.append(_describe_public(item, vggt_height, object_table, scene3d, profile=profile, tables=tables,
                                          reanchor_tracks=reanchor_tracks, catalog_profile=catalog_profile,
-                                         allow_shell=allow_shell))
+                                         allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
     selected.append(_publish(deepcopy(robot_action_contract(profile, contract=contract).tool), catalog_profile,
-                             profile.robot_model_id, allow_shell=allow_shell))
+                             profile.robot_model_id, allow_shell=allow_shell,
+                             strip_schema_descriptions=strip_schema_descriptions))
     selected.append(_describe_public(dict(type="function", name="operation_memory", description=MEMORY_DESCRIPTION,
             inputSchema=dict(type="object", properties=dict(request=dict(type="object",
                 description="Required operation-memory request. kind selects help/query/record; scope selects current-task or shared experience. Read the operation_memory description for kind-specific fields and evidence requirements.")),
                 required=["request"], additionalProperties=False)), profile=profile, tables=tables,
-            catalog_profile=catalog_profile, allow_shell=allow_shell))
+            catalog_profile=catalog_profile, allow_shell=allow_shell,
+            strip_schema_descriptions=strip_schema_descriptions))
     if pose_skill:
         from ...perception.external.pose_skill import definition as pose_plan_definition
         selected.append(_publish(pose_plan_definition(profile), catalog_profile, profile.robot_model_id,
-                                 allow_shell=allow_shell))
+                                 allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
     return selected

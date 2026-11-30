@@ -67,7 +67,7 @@ def unavailable(name, runtime, args):
 
 
 def action_effect(args):
-    mode = args.get('mode', 'preview')
+    mode = args.get('mode', 'execute_if_clean')
     if mode in ('preview', 'preflight') and args.get('auto_execute_if_clean'):
         return 'physical'
     # reach: IK queries from the measured joints; no plan record, no motion (unified_actions._reach).
@@ -168,6 +168,294 @@ def output_schemas(name):
     return dict(data=deepcopy(ENVELOPE))
 
 
+_ERGONOMIC_GEOMETRY_KINDS = frozenset({
+    'solve_grasp_pose',
+    'placement_candidates',
+    'plan_interaction_waypoints',
+    'wrist_inspect_pose',
+})
+
+
+def _standalone_placement_candidates(
+    runtime,
+    *,
+    target_surface_or_object_id: str,
+    held_dims_m=(0.05, 0.05, 0.05),
+    observation_id: str | None = None,
+    profile=None,
+    contract=None,
+    arm: str | None = None,
+    max_candidates: int = 5,
+) -> dict:
+    import math
+    import numpy as np
+    from ..actions.contract_builders import build_embodiment_spec_from_profile
+    from ..actions.unified_actions import (
+        _is_verified_surface_id,
+        _lookup_observation_affordances,
+        ergonomic_solve_grasp_pose,
+    )
+
+    entities, surfaces, obstacle_rows = _lookup_observation_affordances(runtime, observation_id)
+    tid = str(target_surface_or_object_id or '').strip()
+    if tid.startswith('surf_') and not _is_verified_surface_id(tid, set(surfaces)):
+        raise ValueError(f'unverified_support_surface_id:{tid}')
+
+    emb_spec = (
+        contract.embodiment
+        if contract is not None
+        else build_embodiment_spec_from_profile(profile, robot=getattr(runtime, 'robot', None))
+    )
+    arm_id = arm or (profile.arms[0] if profile is not None and profile.arms else 'right')
+    dims = [float(v) for v in (held_dims_m or (0.05, 0.05, 0.05))]
+    r_held = 0.5 * max(dims[0], dims[1])
+    candidates = []
+
+    if tid in surfaces:
+        surf = surfaces[tid]
+        cen = np.asarray(surf.get('centroid_m') or (0.25, 0.0, float(surf.get('z_m', 0.0))), dtype=np.float64).reshape(3)
+        n_world = np.asarray(surf.get('normal_world') or (0.0, 0.0, 1.0), dtype=np.float64).reshape(3)
+        n_world = n_world / max(float(np.linalg.norm(n_world)), 1e-12)
+        offsets_xy = [(0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06), (0.06, 0.06), (-0.06, -0.06)]
+        for dx, dy in offsets_xy:
+            pt = np.asarray([float(cen[0] + dx), float(cen[1] + dy), float(cen[2])], dtype=np.float64)
+            blocked = False
+            for obs in obstacle_rows:
+                oc = obs.get('centre_m')
+                if obs.get('held') or not (isinstance(oc, (list, tuple)) and len(oc) == 3):
+                    continue
+                r_obs = 0.5 * max(float(obs.get('length_m') or 0.05), float(obs.get('width_m') or 0.05))
+                if math.hypot(float(pt[0] - oc[0]), float(pt[1] - oc[1])) < (r_obs + r_held + 0.01):
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            solved = ergonomic_solve_grasp_pose(
+                embodiment_spec=emb_spec,
+                contact_point_m=pt,
+                approach_axis_world=(-n_world).tolist(),
+                arm=arm_id,
+            )
+            candidates.append({
+                'surface_id': tid,
+                'target_point_m': [round(float(v), 4) for v in pt],
+                'surface_normal_world': [round(float(v), 4) for v in n_world],
+                'ik_ok': bool(solved.get('ok', True)),
+                'clearance_ok': True,
+            })
+            if len(candidates) >= int(max_candidates):
+                break
+        return {'ok': bool(candidates), 'surface_id': tid, 'candidates': candidates}
+
+    if tid in entities:
+        ent = entities[tid]
+        cen = np.asarray(ent.get('centre_m') or (0.25, 0.0, 0.05), dtype=np.float64).reshape(3)
+        top_z = float(ent.get('top_z') if isinstance(ent.get('top_z'), (int, float)) else cen[2] + 0.02)
+        w_ent = float(ent.get('width_m') or 0.08)
+        l_ent = float(ent.get('length_m') or 0.08)
+        r_rim_inner = 0.5 * min(w_ent, l_ent) - 0.006
+        sigma_rim = 0.003
+        r_finger = 0.008
+        r_cav = r_rim_inner - (3.0 * sigma_rim + r_finger)
+        min_req_r = max(0.015, 0.5 * r_held)
+        cav_ok = bool(
+            ent.get('cavity_aabb_m') is not None
+            or (math.isfinite(r_cav) and math.isfinite(min_req_r) and r_cav >= min_req_r)
+        )
+        z_place = float(ent.get('bottom_z', cen[2] - 0.02)) + 0.01 if cav_ok else top_z
+        pt = np.asarray([float(cen[0]), float(cen[1]), float(z_place)], dtype=np.float64)
+        solved = ergonomic_solve_grasp_pose(embodiment_spec=emb_spec, contact_point_m=pt, arm=arm_id)
+        candidates.append({
+            'target_id': tid,
+            'target_point_m': [round(float(v), 4) for v in pt],
+            'surface_normal_world': [0.0, 0.0, 1.0],
+            'cavity_safe': cav_ok,
+            'r_cavity_m': round(float(max(0.0, r_cav)), 4),
+            'ik_ok': bool(solved.get('ok', True)),
+        })
+        return {'ok': True, 'target_id': tid, 'candidates': candidates[: int(max_candidates)]}
+
+    raise ValueError(f'unknown_placement_target:{tid}')
+
+
+def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
+    from ...core.tool_errors import ToolInputError
+    from ..actions.contract_builders import build_embodiment_spec_from_profile
+    from ..actions.inspection import embodiment_of
+    from ..actions.unified_actions import (
+        _current_arm_tcp_pose_matrix,
+        _is_verified_surface_id,
+        ergonomic_plan_interaction_waypoints,
+        ergonomic_solve_grasp_pose,
+        ergonomic_solve_wrist_look_at,
+    )
+
+    profile = embodiment_of(runtime)
+    contract = getattr(runtime, 'resolved_contract', None)
+    emb_spec = (
+        contract.embodiment
+        if contract is not None
+        else build_embodiment_spec_from_profile(profile, robot=getattr(runtime, 'robot', None))
+    )
+    obs_id = req.get('observation_id')
+    if not obs_id and isinstance(getattr(runtime, 'latest', None), dict):
+        obs_id = runtime.latest.get('observation_id')
+    arm = req.get('arm') or (profile.arms[0] if profile.arms else 'right')
+    kind = req['kind']
+
+    try:
+        if kind == 'solve_grasp_pose':
+            value = ergonomic_solve_grasp_pose(
+                embodiment_spec=emb_spec,
+                contact_point_m=req['contact_point_m'],
+                approach_axis_world=req.get('approach_axis_world', (0.0, 0.0, -1.0)),
+                closing_axis_world=req.get('closing_axis_world'),
+                cradle_plane_normal=req.get('cradle_plane_normal'),
+                arm=arm,
+                contact_region=req.get('contact_region', 'pad_center'),
+                contact_depth_m=req.get('contact_depth_m'),
+                object_width_m=req.get('object_width_m'),
+                allow_symmetry=bool(req.get('allow_symmetry', True)),
+                allow_tilt=bool(req.get('allow_tilt', True)),
+            )
+        elif kind == 'placement_candidates':
+            tid = str(req['target_surface_or_object_id']).strip()
+            if tid.startswith('surf_') and not _is_verified_surface_id(tid):
+                raise ToolInputError(
+                    'unverified_support_surface_id',
+                    field_path='/request/target_surface_or_object_id',
+                    actual=tid,
+                    suggestion='Use only verified anonymized support surface IDs ("table", "surf_1", ...) from object_table.',
+                )
+            try:
+                from ...perception.external.scene3d import compute_placement_candidates
+                value = compute_placement_candidates(
+                    runtime_or_cloud=runtime,
+                    target_surface_or_object_id=tid,
+                    held_dims_m=tuple(req.get('held_dims_m') or (0.05, 0.05, 0.05)),
+                    observation_id=obs_id,
+                    profile=profile,
+                    contract=contract,
+                    arm=arm,
+                    max_candidates=int(req.get('max_candidates', 5)),
+                )
+            except ImportError:
+                value = _standalone_placement_candidates(
+                    runtime,
+                    target_surface_or_object_id=tid,
+                    held_dims_m=tuple(req.get('held_dims_m') or (0.05, 0.05, 0.05)),
+                    observation_id=obs_id,
+                    profile=profile,
+                    contract=contract,
+                    arm=arm,
+                    max_candidates=int(req.get('max_candidates', 5)),
+                )
+        elif kind == 'plan_interaction_waypoints':
+            var_stiff = (
+                bool(contract.backend.controller.supports_variable_stiffness)
+                if contract is not None
+                else True
+            )
+            value = ergonomic_plan_interaction_waypoints(
+                embodiment_spec=emb_spec,
+                interaction_kind=req['interaction_kind'],
+                start_point_m=req['start_point_m'],
+                end_point_m=req.get('end_point_m'),
+                direction_world=req.get('direction_world'),
+                stroke_m=float(req.get('stroke_m', 0.10)),
+                support_normal_world=req.get('support_normal_world', (0.0, 0.0, 1.0)),
+                hinge_axis_world=req.get('hinge_axis_world'),
+                hinge_pivot_m=req.get('hinge_pivot_m'),
+                arc_angle_rad=req.get('arc_angle_rad'),
+                arm=arm,
+                grasp_handle=bool(req.get('grasp_handle', False)),
+                max_guarded_substeps=int(req.get('max_guarded_substeps', 6)),
+                supports_variable_stiffness=var_stiff,
+            )
+        elif kind == 'wrist_inspect_pose':
+            cur_pos = _current_arm_tcp_pose_matrix(runtime, arm, profile)[:3, 3]
+            value = ergonomic_solve_wrist_look_at(
+                embodiment_spec=emb_spec,
+                target_point_m=req['target_point_m'],
+                standoff_m=float(req.get('standoff_m', 0.18)),
+                arm=arm,
+                current_tcp_pos_m=cur_pos,
+            )
+        else:
+            raise ValueError(f'unsupported_ergonomic_geometry_kind:{kind}')
+    except ToolInputError:
+        raise
+    except ValueError as exc:
+        raise ToolInputError(
+            str(exc),
+            field_path='/request',
+            actual=req,
+            suggestion='Check triad axes, approach manifold feasibility, or target surface/entity ID.',
+        ) from exc
+
+    return {
+        'schema_version': '0.1',
+        **runtime.identity,
+        'world_kind': 'internal',
+        'query_type': kind,
+        'observation_ids': [obs_id] if obs_id else [],
+        'status': 'supported',
+        'frame_id': profile.frame_id,
+        'unit': 'm',
+        'value': value,
+        'assumptions': [],
+    }
+
+
+def _dispatch_geometry_query(context, args, correlation):
+    from ...core.tool_output import ToolOutput
+    from .context import runtime_port
+
+    req = args.get('request') if isinstance(args, dict) else None
+    if isinstance(req, dict):
+        kind = req.get('kind')
+        if kind in _ERGONOMIC_GEOMETRY_KINDS:
+            runtime = runtime_port(context)
+            return ToolOutput(_execute_ergonomic_geometry_leaf(runtime, req), projection='owner_record').response()
+        if handlers.is_geometry_batch_request(req):
+            leaves = handlers.expand_geometry_requests(req, strict=False) or []
+            if any(isinstance(leaf, dict) and leaf.get('kind') in _ERGONOMIC_GEOMETRY_KINDS for leaf in leaves):
+                runtime = runtime_port(context)
+                handlers._admit_geometry_batch(runtime, req)
+                results = []
+                obs_ids = []
+                for item in req.get('queries') or ():
+                    sub_req = handlers.normalize_geometry_batch_item(req, item)
+                    if sub_req.get('kind') in _ERGONOMIC_GEOMETRY_KINDS:
+                        sub_data = _execute_ergonomic_geometry_leaf(runtime, sub_req)
+                    else:
+                        sub_resp = handlers.geometry_query(context, {'request': sub_req}, correlation)
+                        sub_data = sub_resp.data if isinstance(sub_resp.data, dict) else {}
+                    for oid in sub_data.get('observation_ids') or ():
+                        if oid not in obs_ids:
+                            obs_ids.append(oid)
+                    results.append({
+                        k: sub_data[k]
+                        for k in ('query_type', 'status', 'reason', 'value', 'assumptions')
+                        if k in sub_data
+                    })
+                from ..actions.inspection import embodiment_of
+                batch_out = {
+                    'schema_version': '0.1',
+                    **runtime.identity,
+                    'world_kind': 'internal',
+                    'query_type': 'batch',
+                    'observation_ids': obs_ids,
+                    'status': 'supported',
+                    'frame_id': embodiment_of(runtime).frame_id,
+                    'unit': 'm',
+                    'value': {'results': results},
+                    'assumptions': [],
+                }
+                return ToolOutput(batch_out, projection='owner_record').response()
+    return handlers.geometry_query(context, args, correlation)
+
+
 def catalog_profile_of(config):
     """How the run's tool descriptions state the input contract: ``config.features.tool_catalog_profile``
     (``full_v1`` for a runtime without a config object, which also has none of the other feature settings; every
@@ -210,6 +498,13 @@ def create_registry(extra_specs=(), *, runtime=None):
     # summary replies leave out unchanged static metadata only where the Harness does that.
     delivery = 'full' if getattr(agent, 'context_delivery', None) == 'full' else 'delta'
     catalog_profile = catalog_profile_of(getattr(runtime, 'config', None))
+    obs_prof = getattr(runtime, 'observation_profile', None) or getattr(
+        getattr(getattr(runtime, 'config', None), 'features', None), 'observation_profile', None
+    )
+    depth_promoted = bool(
+        (obs_prof is not None and allows_depth(obs_prof))
+        or (contract is not None and contract.perception.allows_depth)
+    )
     definitions = {item['name']: item for item in (public_definitions(profile=profile, contract=contract,
                                                                       vggt_height=selected or False,
                                                                       object_table=object_table, scene3d=scene3d,
@@ -217,11 +512,15 @@ def create_registry(extra_specs=(), *, runtime=None):
                                                                       reanchor_tracks=reanchor_tracks,
                                                                       context_delivery=delivery,
                                                                       catalog_profile=catalog_profile,
-                                                                      allow_shell=allow_shell)
+                                                                      allow_shell=allow_shell,
+                                                                      allows_depth_override=depth_promoted,
+                                                                      strip_schema_descriptions=False)
                    if (selected or object_table or scene3d or any(observe3d) or reanchor_tracks)
                    else public_definitions(profile=profile, contract=contract, pose_skill=pose_skill,
                                            context_delivery=delivery, catalog_profile=catalog_profile,
-                                           allow_shell=allow_shell))}
+                                           allow_shell=allow_shell,
+                                           allows_depth_override=depth_promoted,
+                                           strip_schema_descriptions=False))}
     effects = dict(robot_action=action_effect, robot_wait='physical', robot_policy_step='physical',
         program_run='physical', task_plan=plan_effect, operation_memory=memory_effect,
         history_annotate_action='record', depth_query=geometry_effect, geometry_query=geometry_effect,
@@ -240,7 +539,8 @@ def create_registry(extra_specs=(), *, runtime=None):
         if name == 'task_plan':
             # These trusted adapters already provide their historical field diagnostics.
             legacy_schema = {'type': 'object'}
-        specs.append(ToolSpec(definition, getattr(handlers, name), frozenset(roles),
+        tool_handler = _dispatch_geometry_query if name == 'geometry_query' else getattr(handlers, name)
+        specs.append(ToolSpec(definition, tool_handler, frozenset(roles),
             effects.get(name, 'read'), partial(unavailable, name), legacy_schema,
             api_version='1.1' if name == 'robot_action' else '1.0',
             output_schemas=output_schemas(name), parallel=parallel.get(name, False)))

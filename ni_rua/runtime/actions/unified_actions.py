@@ -26,6 +26,7 @@ from ...robot.motion.scene_obstacles import (
 )
 from .inspection import embodiment_of
 from .robot_action_schema import (
+    SCHEMA_COMPLIANCE_PRESETS,
     SCHEMA_GRIP_GUARD_PRESETS,
     SCHEMA_STALL_GUARD_PRESETS,
     SCHEMA_TOLERANCE_PRESETS,
@@ -64,6 +65,1648 @@ def _next(harness, kind):
         return prefix + str(value)
 
 
+_STRING_BOOL_MAP = {"true": True, "True": True, "false": False, "False": False}
+_ROBOT_ACTION_BOOL_KEYS = frozenset({
+    "auto_execute_if_clean",
+    "skip_failed_stage",
+    "checkpoint_after_gripper",
+    "allow_jaw_symmetry",
+    "allow_approach_tilt",
+    "carry_slip_guard",
+    "preserve_held_yaw",
+})
+
+
+def coerce_schema_string_booleans(value, schema):
+    """Coerce unambiguous string booleans ('True'/'False'/'true'/'false') on boolean schema fields."""
+    if isinstance(schema, dict):
+        s_type = schema.get("type")
+        is_bool = s_type == "boolean" or (isinstance(s_type, list) and "boolean" in s_type and "string" not in s_type)
+        if is_bool and isinstance(value, str) and value in _STRING_BOOL_MAP:
+            return _STRING_BOOL_MAP[value]
+        if isinstance(value, dict):
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            add_props = schema.get("additionalProperties")
+            out = dict(value)
+            for k, v in value.items():
+                if k in props:
+                    out[k] = coerce_schema_string_booleans(v, props[k])
+                elif isinstance(add_props, dict):
+                    out[k] = coerce_schema_string_booleans(v, add_props)
+            for comb in ("allOf", "anyOf", "oneOf"):
+                for branch in schema.get(comb) or ():
+                    if isinstance(branch, dict):
+                        then_node = branch.get("then") if "then" in branch else branch
+                        if isinstance(then_node, dict) and isinstance(then_node.get("properties"), dict):
+                            for k, sub_s in then_node["properties"].items():
+                                if k in out:
+                                    out[k] = coerce_schema_string_booleans(out[k], sub_s)
+            return out
+        if isinstance(value, list) and isinstance(schema.get("items"), dict):
+            item_schema = schema["items"]
+            return [coerce_schema_string_booleans(item, item_schema) for item in value]
+    return value
+
+
+def _canonicalize_alias_pair(stage_dict: dict, canonical_key: str, alias_key: str, *, numeric: bool = False) -> None:
+    if alias_key not in stage_dict:
+        return
+    alias_val = stage_dict.pop(alias_key)
+    if canonical_key in stage_dict:
+        canon_val = stage_dict[canonical_key]
+        conflict = False
+        if numeric and isinstance(canon_val, (int, float)) and not isinstance(canon_val, bool) and isinstance(alias_val, (int, float)) and not isinstance(alias_val, bool):
+            conflict = not math.isclose(float(canon_val), float(alias_val), rel_tol=0.0, abs_tol=1e-9)
+        else:
+            conflict = canon_val != alias_val
+        if conflict:
+            raise ValueError(f"conflicting_stage_field_aliases:{canonical_key}_vs_{alias_key}")
+    else:
+        stage_dict[canonical_key] = alias_val
+
+
+def normalize_robot_action_args(args, harness_or_profile=None):
+    """Permissively canonicalize robot_action batch and stage arguments before validation/compilation."""
+    if not isinstance(args, dict):
+        return args
+    profile = _resolve_profile(harness_or_profile)
+    caps = getattr(harness_or_profile, "capabilities", None) if harness_or_profile is not None and not isinstance(harness_or_profile, EmbodimentProfile) else None
+    valid_arms = list(capability_arms(caps, profile))
+    single_arm = valid_arms[0] if len(valid_arms) == 1 else None
+
+    out = deepcopy(args)
+    for bkey in _ROBOT_ACTION_BOOL_KEYS:
+        if bkey in out and isinstance(out[bkey], str) and out[bkey] in _STRING_BOOL_MAP:
+            out[bkey] = _STRING_BOOL_MAP[out[bkey]]
+
+    raw_stages = out.get("stages")
+    if isinstance(raw_stages, list):
+        norm_stages = []
+        for st in raw_stages:
+            if not isinstance(st, dict):
+                norm_stages.append(st)
+                continue
+            s = dict(st)
+            for bkey in _ROBOT_ACTION_BOOL_KEYS:
+                if bkey in s and isinstance(s[bkey], str) and s[bkey] in _STRING_BOOL_MAP:
+                    s[bkey] = _STRING_BOOL_MAP[s[bkey]]
+            kind = s.get("kind")
+            if kind != "observe" and "arm" not in s and single_arm is not None:
+                s["arm"] = single_arm
+            if kind == "move":
+                _canonicalize_alias_pair(s, "gripper_goal_normalized", "goal_normalized", numeric=True)
+            elif kind == "gripper":
+                _canonicalize_alias_pair(s, "goal_normalized", "gripper_goal_normalized", numeric=True)
+                _canonicalize_alias_pair(s, "gripper_speed_preset", "speed_preset", numeric=False)
+                _canonicalize_alias_pair(s, "gripper_speed_scale", "speed_scale", numeric=True)
+            elif kind in ("grasp_at", "place_at"):
+                _canonicalize_alias_pair(s, "goal_normalized", "gripper_goal_normalized", numeric=True)
+            elif kind == "look_at":
+                _canonicalize_alias_pair(s, "position_m", "target_point_m", numeric=False)
+            norm_stages.append(s)
+        out["stages"] = norm_stages
+
+    overrides = out.get("stage_overrides")
+    if isinstance(overrides, dict):
+        norm_ov = {}
+        for sid, patch in overrides.items():
+            if isinstance(patch, dict):
+                p = dict(patch)
+                for bkey in _ROBOT_ACTION_BOOL_KEYS:
+                    if bkey in p and isinstance(p[bkey], str) and p[bkey] in _STRING_BOOL_MAP:
+                        p[bkey] = _STRING_BOOL_MAP[p[bkey]]
+                norm_ov[sid] = p
+            else:
+                norm_ov[sid] = patch
+        out["stage_overrides"] = norm_ov
+    return out
+
+
+def _default_action_mode(harness_or_profile=None, *, correlation=None) -> str:
+    """Resolve the default robot_action mode ('execute_if_clean' on simulated backends supporting it, else 'preview')."""
+    profile = _resolve_profile(harness_or_profile)
+    resolved_contract = getattr(harness_or_profile, "resolved_contract", None) if harness_or_profile is not None else None
+    supported_modes = (
+        set(resolved_contract.backend.supported_modes)
+        if resolved_contract is not None
+        else set(profile.supports)
+    )
+    if "execute_if_clean" not in supported_modes or profile.clock != "simulated_steps":
+        return "preview"
+    if harness_or_profile is not None and not isinstance(harness_or_profile, EmbodimentProfile):
+        caps = getattr(harness_or_profile, "capabilities", None)
+        if isinstance(caps, dict):
+            if caps.get("data_origin") == "synthetic_fixture" and "unified_action" not in caps:
+                return "preview"
+            ua = caps.get("unified_action")
+            if isinstance(ua, dict) and isinstance(ua.get("modes"), (list, tuple)) and "execute_if_clean" not in ua["modes"]:
+                return "preview"
+        programs = getattr(harness_or_profile, "programs", None)
+        prog_id = (correlation or {}).get("program_id") if isinstance(correlation, dict) else None
+        if programs is not None and prog_id:
+            entry = getattr(programs, "entries", {}).get(prog_id)
+            if isinstance(entry, dict) and not entry.get("allow_direct_actions"):
+                return "preview"
+    return "execute_if_clean"
+
+
+_VERIFIED_SURFACE_ID_RE = None
+
+
+def _is_verified_surface_id(surface_id: str, verified_ids: set[str] | None = None) -> bool:
+    import re
+    global _VERIFIED_SURFACE_ID_RE
+    if _VERIFIED_SURFACE_ID_RE is None:
+        _VERIFIED_SURFACE_ID_RE = re.compile(r"^surf_[1-9][0-9]*$")
+    sid = str(surface_id or "").strip()
+    if not sid:
+        return False
+    if sid == "table":
+        return True
+    if sid.startswith("surf_"):
+        if not _VERIFIED_SURFACE_ID_RE.match(sid):
+            return False
+        if verified_ids is not None and sid not in verified_ids:
+            return False
+        return True
+    return False
+
+
+def _rot_from_quat_xyzw_np(quat_xyzw):
+    import numpy as np
+    q = np.asarray(quat_xyzw, dtype=np.float64).reshape(4)
+    n = float(np.linalg.norm(q))
+    if not math.isfinite(n) or n <= 1e-9:
+        raise ValueError("invalid_quaternion_norm")
+    x, y, z, w = q / n
+    return np.asarray([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def _quat_xyzw_from_rot_np(rot):
+    import numpy as np
+    R = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (R[2, 1] - R[1, 2]) / s
+        y = (R[0, 2] - R[2, 0]) / s
+        z = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    q = np.asarray([x, y, z, w], dtype=np.float64)
+    q /= max(float(np.linalg.norm(q)), 1e-12)
+    if q[3] < 0.0:
+        q = -q
+    return [float(v) for v in q]
+
+
+def _axis_angle_rot_np(axis, angle_rad: float):
+    import numpy as np
+    a = np.asarray(axis, dtype=np.float64).reshape(3)
+    n = float(np.linalg.norm(a))
+    if n <= 1e-12 or abs(angle_rad) <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    kx, ky, kz = a / n
+    K = np.asarray([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    c, s = math.cos(float(angle_rad)), math.sin(float(angle_rad))
+    return np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+
+
+def _chain_for_arm(embodiment_spec, arm: str | None = None):
+    chains = getattr(embodiment_spec, "chains", ()) or ()
+    if not chains:
+        return None
+    if arm is not None:
+        for ch in chains:
+            if ch.chain_id == arm:
+                return ch
+    return chains[0]
+
+
+def ergonomic_solve_grasp_pose(
+    *,
+    embodiment_spec,
+    contact_point_m,
+    approach_axis_world=(0.0, 0.0, -1.0),
+    closing_axis_world=None,
+    arm: str | None = None,
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+    seed_q_rad=None,
+    T_world_base=None,
+    cradle_plane_normal=None,
+    held_axis_local=None,
+    object_width_m: float | None = None,
+    allow_symmetry: bool = True,
+    allow_tilt: bool = True,
+) -> dict:
+    """Solve embodiment-general grasp pose from world triad via ToolFrameBasis bijection (§1.2.3)."""
+    try:
+        from ...robot.motion.ergonomic_solvers import solve_grasp_pose_triad
+        return solve_grasp_pose_triad(
+            embodiment_spec=embodiment_spec,
+            contact_point_m=contact_point_m,
+            approach_axis_world=approach_axis_world,
+            closing_axis_world=closing_axis_world,
+            arm=arm,
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+            seed_q_rad=seed_q_rad,
+            T_world_base=T_world_base,
+            cradle_plane_normal=cradle_plane_normal,
+            held_axis_local=held_axis_local,
+            object_width_m=object_width_m,
+            allow_symmetry=allow_symmetry,
+            allow_tilt=allow_tilt,
+        )
+    except ImportError:
+        pass
+
+    import numpy as np
+    from ...robot.model.roboprobe_pose import quat_to_angles
+
+    ch = _chain_for_arm(embodiment_spec, arm)
+    ee = ch.end_effector if ch is not None else None
+    tb = ee.tool_basis if ee is not None else None
+    a_local = np.asarray(tb.approach_axis_local if tb is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+    c_local = np.asarray(tb.closing_axis_local if tb is not None else (-1.0, 0.0, 0.0), dtype=np.float64)
+    a_local /= max(float(np.linalg.norm(a_local)), 1e-12)
+    c_local = c_local - float(np.dot(a_local, c_local)) * a_local
+    c_local /= max(float(np.linalg.norm(c_local)), 1e-12)
+    L = np.column_stack([a_local, c_local, np.cross(a_local, c_local)])
+
+    p_contact = np.asarray(contact_point_m, dtype=np.float64).reshape(3)
+    if cradle_plane_normal is not None:
+        n_surf = np.asarray(cradle_plane_normal, dtype=np.float64).reshape(3)
+        n_norm = float(np.linalg.norm(n_surf))
+        if not math.isfinite(n_norm) or n_norm < 1e-6:
+            raise ValueError("collinear_triad_axes")
+        n_surf = n_surf / n_norm
+        g_hat = np.asarray([0.0, 0.0, -1.0], dtype=np.float64)
+        if float(np.dot(n_surf, g_hat)) > 0.0:
+            n_surf = -n_surf
+        a_hat = -n_surf
+        tilt_rad = math.acos(max(-1.0, min(1.0, float(n_surf[2]))))
+        if tilt_rad > math.radians(5.0):
+            u_slot = g_hat - float(np.dot(n_surf, g_hat)) * n_surf
+            u_slot = u_slot / max(float(np.linalg.norm(u_slot)), 1e-12)
+        else:
+            u_slot = np.asarray([1.0, 0.0, 0.0], dtype=np.float64)
+        c_hat = np.cross(a_hat, u_slot)
+        c_hat = c_hat / max(float(np.linalg.norm(c_hat)), 1e-12)
+    else:
+        a_raw = np.asarray(approach_axis_world if approach_axis_world is not None else (0.0, 0.0, -1.0), dtype=np.float64).reshape(3)
+        a_norm = float(np.linalg.norm(a_raw))
+        if not math.isfinite(a_norm) or a_norm < 1e-6:
+            raise ValueError("collinear_triad_axes")
+        a_hat = a_raw / a_norm
+        if closing_axis_world is None:
+            cand_c = np.asarray([-1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(float(np.dot(a_hat, cand_c))) > 0.98:
+                cand_c = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
+            c_raw = cand_c
+        else:
+            c_raw = np.asarray(closing_axis_world, dtype=np.float64).reshape(3)
+        c_proj = c_raw - float(np.dot(a_hat, c_raw)) * a_hat
+        if not np.all(np.isfinite(c_proj)) or float(np.linalg.norm(c_proj)) < 1e-3:
+            raise ValueError("collinear_triad_axes")
+        c_hat = c_proj / float(np.linalg.norm(c_proj))
+
+    chain_dof = int(ch.dof) if ch is not None else 6
+    if chain_dof <= 4:
+        # 4-DoF XYZ+yaw arms require near-vertical top-down approach (-z) with zero silent projection.
+        tilt_from_down = math.acos(max(-1.0, min(1.0, float(np.dot(a_hat, np.asarray([0.0, 0.0, -1.0]))))))
+        if tilt_from_down > math.radians(12.0):
+            raise ValueError("infeasible_approach_for_embodiment:4dof_requires_top_down_approach_[0,0,-1]")
+    elif chain_dof == 5 and T_world_base is not None:
+        pass
+
+    cs = ee.contact_sections if ee is not None else None
+    depth_m = float(contact_depth_m) if contact_depth_m is not None else (
+        float(cs.presets_dict().get(contact_region, 0.0)) if cs is not None else 0.0
+    )
+    grasp_off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
+    cad = ee.jaw_grasp_cad if (ee is not None and isinstance(ee.jaw_grasp_cad, dict)) else None
+    signs = (1.0, -1.0) if allow_symmetry else (1.0,)
+    best_cand = None
+    for sgn in signs:
+        c_try = sgn * c_hat
+        W = np.column_stack([a_hat, c_try, np.cross(a_hat, c_try)])
+        R_wt = W @ L.T
+        if cad is not None:
+            w_obj = float(object_width_m if object_width_m is not None else 0.03)
+            fix_x = float(cad.get("fixed_face_x_m", 0.0) or 0.0)
+            local_shift = np.asarray([0.5 * w_obj - fix_x, 0.0, depth_m], dtype=np.float64)
+            p_tcp = p_contact + R_wt @ local_shift
+        else:
+            p_tcp = p_contact - (grasp_off - depth_m) * a_hat
+        cand = {
+            "ok": True,
+            "arm": ch.chain_id if ch is not None else (arm or "right"),
+            "position_m": [float(v) for v in p_tcp],
+            "quaternion_xyzw": _quat_xyzw_from_rot_np(R_wt),
+            "R_world_tcp": [[float(x) for x in row] for row in R_wt],
+            "contact_point_m": [float(v) for v in p_contact],
+            "approach_axis_world": [float(v) for v in a_hat],
+            "closing_axis_world": [float(v) for v in c_try],
+            "symmetry_sign": int(sgn),
+        }
+        pose_forms = set(getattr(embodiment_spec, "pose_input_forms", ()))
+        if "grasp_angles" in pose_forms:
+            qx, qy, qz, qw = cand["quaternion_xyzw"]
+            # Map arbitrary tool_basis approach +x reference if needed; roboprobe_pose expects +x flange reference:
+            # R_x5_equiv = R_wt @ L @ L_x5^T where L_x5 = [[1,0,0],[0,-1,0],[0,0,-1]]
+            L_x5 = np.asarray([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+            R_equiv = R_wt @ L @ L_x5.T
+            q_eq_xyzw = _quat_xyzw_from_rot_np(R_equiv)
+            ang = quat_to_angles(np.asarray([q_eq_xyzw[3], q_eq_xyzw[0], q_eq_xyzw[1], q_eq_xyzw[2]], dtype=np.float64))
+            cand["grasp_position_m"] = [float(v) for v in p_contact]
+            cand["angles_deg"] = [round(float(v), 4) for v in ang]
+        if "jaw_grasp_centre" in pose_forms:
+            cand["grasp_centre_m"] = [float(v) for v in p_contact]
+            cand["object_width_m"] = float(object_width_m if object_width_m is not None else 0.03)
+            if abs(float(a_hat[2]) + 1.0) < 1e-3:
+                fixed_dir = -c_try
+                cand["fixed_jaw_yaw_deg"] = round(math.degrees(math.atan2(float(fixed_dir[1]), float(fixed_dir[0]))), 4)
+        best_cand = cand
+        break
+    return best_cand
+
+
+def ergonomic_compute_in_hand_offset(
+    *,
+    p_obj_pre_m,
+    p_contact_pre_m,
+    T_world_tcp_closed,
+    embodiment_spec,
+    arm: str | None = None,
+    measured_aperture_m: float | None = None,
+    object_points_world_m=None,
+) -> dict:
+    """Compute TCP-local rigid lever-arm offset r_local & {q_i} with SO-101 jaw-closure compensation (§1.2.2)."""
+    try:
+        from ...robot.motion.ergonomic_solvers import compute_in_hand_rigid_offset
+        return compute_in_hand_rigid_offset(
+            p_obj_pre_m=p_obj_pre_m,
+            p_contact_pre_m=p_contact_pre_m,
+            T_world_tcp_closed=T_world_tcp_closed,
+            embodiment_spec=embodiment_spec,
+            arm=arm,
+            measured_aperture_m=measured_aperture_m,
+            object_points_world_m=object_points_world_m,
+        )
+    except ImportError:
+        pass
+
+    import numpy as np
+    T_wt = np.asarray(T_world_tcp_closed, dtype=np.float64).reshape(4, 4)
+    R_c = T_wt[:3, :3]
+    p_c = T_wt[:3, 3]
+    p_obj_pre = np.asarray(p_obj_pre_m, dtype=np.float64).reshape(3)
+    p_con_pre = np.asarray(p_contact_pre_m, dtype=np.float64).reshape(3)
+
+    ch = _chain_for_arm(embodiment_spec, arm)
+    ee = ch.end_effector if ch is not None else None
+    tb = ee.tool_basis if ee is not None else None
+    c_local = np.asarray(tb.closing_axis_local if tb is not None else (-1.0, 0.0, 0.0), dtype=np.float64)
+    c_local = c_local / max(float(np.linalg.norm(c_local)), 1e-12)
+    a_local = np.asarray(tb.approach_axis_local if tb is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+    a_local = a_local / max(float(np.linalg.norm(a_local)), 1e-12)
+    grasp_off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
+
+    cad = ee.jaw_grasp_cad if (ee is not None and isinstance(ee.jaw_grasp_cad, dict)) else None
+    is_asymmetric = (ee is not None and ee.kind in ("asymmetric_jaw", "rotary_linkage_jaw")) or cad is not None
+    if is_asymmetric:
+        d_fix = abs(float((cad or {}).get("fixed_face_x_m", 0.0) or 0.0))
+        w_meas = float(measured_aperture_m if measured_aperture_m is not None else 0.03)
+        s_jaw = (d_fix - 0.5 * w_meas) * c_local
+        p_anchor = p_c + R_c @ s_jaw
+    else:
+        s_jaw = np.zeros(3, dtype=np.float64)
+        p_anchor = p_c + grasp_off * (R_c @ a_local)
+
+    u_c = R_c @ c_local
+    jaw_sweep_world = np.outer(u_c, u_c) @ (p_anchor - p_con_pre)
+    p_obj_c = p_obj_pre + jaw_sweep_world
+    r_local = R_c.T @ (p_obj_c - p_c)
+
+    held_pts_local = None
+    if object_points_world_m is not None:
+        pts_w = np.asarray(object_points_world_m, dtype=np.float64)
+        if pts_w.ndim == 2 and pts_w.shape[1] == 3 and pts_w.shape[0] > 0:
+            pts_shifted = pts_w + jaw_sweep_world[None, :]
+            held_pts_local = ((pts_shifted - p_c[None, :]) @ R_c).tolist()
+
+    return {
+        "r_local_m": [float(v) for v in r_local],
+        "p_obj_closed_world_m": [float(v) for v in p_obj_c],
+        "jaw_closure_shift_local_m": [float(v) for v in s_jaw],
+        "held_points_local_m": held_pts_local,
+    }
+
+
+def ergonomic_solve_coupled_place(
+    *,
+    embodiment_spec,
+    target_point_m,
+    surface_normal_world=(0.0, 0.0, 1.0),
+    nominal_rot_world_tcp,
+    r_local_m,
+    held_points_local_m=None,
+    release_clearance_m: float = 0.005,
+    preserve_held_yaw: bool = True,
+    held_symmetry_axis_world=None,
+    held_symmetry_order: int = 0,
+    seed_q_rad=None,
+    T_world_base=None,
+    arm: str | None = None,
+    allow_tilt: bool = False,
+    object_width_m: float | None = None,
+) -> dict:
+    """Coupled (sym_idx, tilt) SE(3) + support-normal + q_10 placement solver (§1.2.2, zero 88 mm twin jump)."""
+    try:
+        from ...robot.motion.ergonomic_solvers import solve_coupled_offset_place_ik
+        return solve_coupled_offset_place_ik(
+            embodiment_spec=embodiment_spec,
+            target_point_m=target_point_m,
+            surface_normal_world=surface_normal_world,
+            nominal_rot_world_tcp=nominal_rot_world_tcp,
+            r_local_m=r_local_m,
+            held_points_local_m=held_points_local_m,
+            release_clearance_m=release_clearance_m,
+            preserve_held_yaw=preserve_held_yaw,
+            held_symmetry_axis_world=held_symmetry_axis_world,
+            held_symmetry_order=held_symmetry_order,
+            seed_q_rad=seed_q_rad,
+            T_world_base=T_world_base,
+            arm=arm,
+            allow_tilt=allow_tilt,
+            object_width_m=object_width_m,
+        )
+    except ImportError:
+        pass
+
+    import numpy as np
+    from ...robot.model.roboprobe_pose import quat_to_angles
+
+    ch = _chain_for_arm(embodiment_spec, arm)
+    ee = ch.end_effector if ch is not None else None
+    tb = ee.tool_basis if ee is not None else None
+    a_local = np.asarray(tb.approach_axis_local if tb is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+    a_local /= max(float(np.linalg.norm(a_local)), 1e-12)
+    c_local = np.asarray(tb.closing_axis_local if tb is not None else (-1.0, 0.0, 0.0), dtype=np.float64)
+    c_local = c_local - float(np.dot(a_local, c_local)) * a_local
+    c_local /= max(float(np.linalg.norm(c_local)), 1e-12)
+
+    p_t = np.asarray(target_point_m, dtype=np.float64).reshape(3)
+    n_vec = np.asarray(surface_normal_world, dtype=np.float64).reshape(3)
+    n_norm = float(np.linalg.norm(n_vec))
+    if not math.isfinite(n_norm) or n_norm < 1e-6:
+        n_vec = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        n_vec = n_vec / n_norm
+
+    R_nom = np.asarray(nominal_rot_world_tcp, dtype=np.float64).reshape(3, 3)
+    r_local = np.asarray(r_local_m, dtype=np.float64).reshape(3)
+    c_n = float(release_clearance_m)
+
+    tool_sym_order = int(tb.rotational_symmetry_order) if tb is not None else 2
+    eff_sym_order = int(held_symmetry_order)
+    even_obj_sym = (eff_sym_order == 0) or (eff_sym_order >= 2 and eff_sym_order % 2 == 0)
+    even_tool_sym = (tool_sym_order == 0) or (tool_sym_order >= 2 and tool_sym_order % 2 == 0)
+
+    a_w = R_nom @ a_local
+    if held_symmetry_axis_world is not None:
+        s_obj = np.asarray(held_symmetry_axis_world, dtype=np.float64).reshape(3)
+        s_norm = float(np.linalg.norm(s_obj))
+        s_aligned = s_norm > 1e-6 and abs(float(np.dot(s_obj / s_norm, a_w))) >= math.cos(math.radians(15.0))
+    else:
+        s_aligned = abs(float(np.dot(n_vec, a_w))) >= math.cos(math.radians(15.0))
+
+    allow_place_symmetry = bool(even_obj_sym and even_tool_sym and s_aligned and (not preserve_held_yaw))
+    sym_indices = (0, 1) if allow_place_symmetry else (0,)
+    tilt_degs = (0.0, -15.0, 15.0, -30.0, 30.0) if allow_tilt else (0.0,)
+
+    q_pts = None
+    if held_points_local_m is not None:
+        arr = np.asarray(held_points_local_m, dtype=np.float64)
+        if arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] > 0:
+            mask = np.all(np.isfinite(arr), axis=1)
+            if np.any(mask):
+                q_pts = arr[mask]
+
+    P_tang = np.eye(3, dtype=np.float64) - np.outer(n_vec, n_vec)
+    candidates = []
+    for sym_idx in sym_indices:
+        R_sym = R_nom @ (_axis_angle_rot_np(a_local, math.pi) if sym_idx == 1 else np.eye(3, dtype=np.float64))
+        for tilt_deg in tilt_degs:
+            if abs(tilt_deg) > 1e-9:
+                c_w = R_sym @ c_local
+                R_cand = _axis_angle_rot_np(c_w, math.radians(tilt_deg)) @ R_sym
+            else:
+                R_cand = R_sym
+            r_world = R_cand @ r_local
+            if q_pts is not None:
+                proj = (q_pts @ R_cand.T) @ n_vec
+                q_10 = float(np.percentile(proj, 10.0))
+            else:
+                q_10 = float(np.dot(n_vec, r_world))
+            p_tcp = p_t - (P_tang @ r_world) + (c_n - q_10) * n_vec
+            p_obj_placed = p_tcp + r_world
+            bottom_clearance = (
+                float(np.percentile(((q_pts @ R_cand.T) + p_tcp[None, :] - p_t[None, :]) @ n_vec, 10.0))
+                if q_pts is not None
+                else float(np.dot(n_vec, p_obj_placed - p_t))
+            )
+            cand_entry = {
+                "sym_idx": int(sym_idx),
+                "tilt_deg": float(tilt_deg),
+                "position_m": [float(v) for v in p_tcp],
+                "quaternion_xyzw": _quat_xyzw_from_rot_np(R_cand),
+                "R_world_tcp": [[float(x) for x in row] for row in R_cand],
+                "placed_object_center_m": [float(v) for v in p_obj_placed],
+                "q10_clearance_m": float(bottom_clearance),
+                "tangent_error_m": float(np.linalg.norm(P_tang @ (p_obj_placed - p_t))),
+            }
+            pose_forms = set(getattr(embodiment_spec, "pose_input_forms", ()))
+            if "grasp_angles" in pose_forms:
+                grasp_off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
+                p_grasp = p_tcp + grasp_off * (R_cand @ a_local)
+                L = np.column_stack([a_local, c_local, np.cross(a_local, c_local)])
+                L_x5 = np.asarray([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+                q_eq = _quat_xyzw_from_rot_np(R_cand @ L @ L_x5.T)
+                ang = quat_to_angles(np.asarray([q_eq[3], q_eq[0], q_eq[1], q_eq[2]], dtype=np.float64))
+                cand_entry["grasp_position_m"] = [float(v) for v in p_grasp]
+                cand_entry["angles_deg"] = [round(float(v), 4) for v in ang]
+            candidates.append(cand_entry)
+
+    selected = candidates[0]
+    return {
+        "ok": True,
+        "allow_place_symmetry": allow_place_symmetry,
+        "selected": selected,
+        "candidates": candidates,
+        "position_m": selected["position_m"],
+        "quaternion_xyzw": selected["quaternion_xyzw"],
+        **({k: selected[k] for k in ("grasp_position_m", "angles_deg") if k in selected}),
+    }
+
+
+def ergonomic_resolve_compliance_preset(
+    preset_name: str,
+    *,
+    delta_pos_m=None,
+    support_normal_world=None,
+    ee_approach_world=None,
+    supports_variable_stiffness: bool = True,
+    max_position_tolerance_m: float = 0.05,
+):
+    """Resolve intent-level compliance_preset into TaskComplianceSpec (never dp/||dp|| on touchdown; §1.2.3)."""
+    if preset_name == "none":
+        return None
+    max_lat = max(0.002, float(max_position_tolerance_m))
+    try:
+        from ...robot.motion.ergonomic_solvers import resolve_compliance_preset
+        spec = resolve_compliance_preset(
+            preset_name,
+            delta_pos_m=delta_pos_m,
+            support_normal_world=support_normal_world,
+            ee_approach_world=ee_approach_world,
+        )
+        import dataclasses
+        new_imp = 0.0 if not supports_variable_stiffness else float(getattr(spec, "impedance_overdrive_m", 0.0))
+        new_lat = min(float(getattr(spec, "lateral_tolerance_m", 0.015)), max_lat)
+        if new_imp != getattr(spec, "impedance_overdrive_m", 0.0) or new_lat != getattr(spec, "lateral_tolerance_m", 0.015):
+            spec = dataclasses.replace(spec, impedance_overdrive_m=new_imp, lateral_tolerance_m=new_lat)
+        return spec
+    except ImportError:
+        pass
+
+    import numpy as np
+    from ...core.specs import TaskComplianceSpec
+
+    def _unit_or_none(v):
+        if v is None:
+            return None
+        arr = np.asarray(v, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(arr)):
+            return None
+        nm = float(np.linalg.norm(arr))
+        return (arr / nm) if nm >= 1e-4 else None
+
+    n_hat = _unit_or_none(support_normal_world)
+    a_hat = _unit_or_none(ee_approach_world)
+    dp_vec = np.asarray(delta_pos_m, dtype=np.float64).reshape(3) if delta_pos_m is not None else None
+
+    if preset_name in ("touchdown", "insert_seat"):
+        # Strictly -support_normal_world or ee_approach_world — NEVER delta_pos_m / ||delta_pos_m||!
+        d_c = (-n_hat) if n_hat is not None else a_hat
+        if d_c is None:
+            raise ValueError("ambiguous_compliance_direction")
+        is_seat = preset_name == "insert_seat"
+        return TaskComplianceSpec(
+            mode="directional_contact",
+            contact_direction_world=(float(d_c[0]), float(d_c[1]), float(d_c[2])),
+            max_overshoot_past_nominal_m=0.025 if is_seat else 0.020,
+            max_early_shortfall_m=0.030 if is_seat else 0.040,
+            lateral_tolerance_m=min(0.010 if is_seat else 0.015, max_lat),
+            impedance_overdrive_m=(0.015 if is_seat else 0.010) if supports_variable_stiffness else 0.0,
+            retain_contact_preload_on_hold=bool(is_seat),
+        )
+    if preset_name == "push_planar":
+        n_ref = n_hat if n_hat is not None else np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+        raw_t = (dp_vec - float(np.dot(n_ref, dp_vec)) * n_ref) if dp_vec is not None else a_hat
+        t_hat = _unit_or_none(raw_t)
+        if t_hat is None:
+            raise ValueError("ambiguous_compliance_direction")
+        return TaskComplianceSpec(
+            mode="compliant_push",
+            contact_direction_world=(float(t_hat[0]), float(t_hat[1]), float(t_hat[2])),
+            max_overshoot_past_nominal_m=0.030,
+            max_early_shortfall_m=0.050,
+            lateral_tolerance_m=min(0.025, max_lat),
+            impedance_overdrive_m=0.015 if supports_variable_stiffness else 0.0,
+            retain_contact_preload_on_hold=False,
+        )
+    if preset_name == "slide_hinge":
+        t0 = _unit_or_none(dp_vec) if dp_vec is not None else (a_hat if a_hat is not None else np.asarray([1.0, 0.0, 0.0], dtype=np.float64))
+        if t0 is None:
+            raise ValueError("ambiguous_compliance_direction")
+        return TaskComplianceSpec(
+            mode="articulated_arc",
+            contact_direction_world=(float(t0[0]), float(t0[1]), float(t0[2])),
+            max_overshoot_past_nominal_m=0.030,
+            max_early_shortfall_m=0.060,
+            lateral_tolerance_m=min(0.035, max_lat),
+            impedance_overdrive_m=0.010 if supports_variable_stiffness else 0.0,
+            retain_contact_preload_on_hold=True,
+        )
+    raise ValueError(f"invalid_compliance_preset:{preset_name}")
+
+
+def ergonomic_solve_wrist_look_at(
+    *,
+    embodiment_spec,
+    target_point_m,
+    T_link_camera=None,
+    standoff_m: float = 0.18,
+    seed_q_rad=None,
+    T_world_base=None,
+    arm: str | None = None,
+    camera_parent_link: str | None = None,
+    current_tcp_pos_m=None,
+) -> dict:
+    """Monotone 1 - z_c·d_hat + nadir-safe wrist optical zoom solver across 4/5/6/7-DoF (§1.2.4)."""
+    import numpy as np
+    if T_link_camera is None:
+        T_link_cam = np.eye(4, dtype=np.float64)
+    else:
+        T_link_cam = np.asarray(T_link_camera, dtype=np.float64).reshape(4, 4)
+    try:
+        from ...robot.motion.ergonomic_solvers import solve_wrist_look_at_pose
+        return solve_wrist_look_at_pose(
+            embodiment_spec=embodiment_spec,
+            target_point_m=target_point_m,
+            T_link_camera=T_link_cam,
+            standoff_m=standoff_m,
+            seed_q_rad=seed_q_rad,
+            T_world_base=T_world_base,
+            arm=arm,
+            camera_parent_link=camera_parent_link,
+        )
+    except ImportError:
+        pass
+
+    from ...robot.model.roboprobe_pose import quat_to_angles
+
+    p_star = np.asarray(target_point_m, dtype=np.float64).reshape(3)
+    rho = max(0.05, min(0.50, float(standoff_m)))
+    if current_tcp_pos_m is not None:
+        p_ref = np.asarray(current_tcp_pos_m, dtype=np.float64).reshape(3)
+        ray_from_target = p_ref - p_star
+        ray_from_target[2] = max(float(ray_from_target[2]), 0.12)
+        rn = float(np.linalg.norm(ray_from_target))
+        view_back = (ray_from_target / rn) if rn > 1e-4 else np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        view_back = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+
+    p_cam = p_star + rho * view_back
+    d_hat = (p_star - p_cam) / max(float(np.linalg.norm(p_star - p_cam)), 1e-12)
+    z_w = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    u_ref = z_w if abs(float(np.dot(d_hat, z_w))) <= 0.98 else np.asarray([1.0, 0.0, 0.0], dtype=np.float64)
+    x_c = np.cross(d_hat, u_ref)
+    x_c /= max(float(np.linalg.norm(x_c)), 1e-12)
+    y_c = np.cross(d_hat, x_c)
+    y_c /= max(float(np.linalg.norm(y_c)), 1e-12)
+    R_world_cam = np.column_stack([x_c, y_c, d_hat])
+    T_world_cam = np.eye(4, dtype=np.float64)
+    T_world_cam[:3, :3] = R_world_cam
+    T_world_cam[:3, 3] = p_cam
+    T_world_tcp = T_world_cam @ np.linalg.inv(T_link_cam)
+    R_wt = T_world_tcp[:3, :3]
+    p_wt = T_world_tcp[:3, 3]
+
+    ch = _chain_for_arm(embodiment_spec, arm)
+    ee = ch.end_effector if ch is not None else None
+    tb = ee.tool_basis if ee is not None else None
+    out = {
+        "ok": True,
+        "arm": ch.chain_id if ch is not None else (arm or "right"),
+        "position_m": [float(v) for v in p_wt],
+        "quaternion_xyzw": _quat_xyzw_from_rot_np(R_wt),
+        "camera_position_m": [float(v) for v in p_cam],
+        "optical_axis_alignment": float(np.dot(R_world_cam[:, 2], d_hat)),
+        "monotone_loss": float(1.0 - float(np.dot(R_world_cam[:, 2], d_hat))),
+        "standoff_m": float(rho),
+    }
+    if "grasp_angles" in set(getattr(embodiment_spec, "pose_input_forms", ())) and tb is not None:
+        a_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
+        c_local = np.asarray(tb.closing_axis_local, dtype=np.float64)
+        a_local /= max(float(np.linalg.norm(a_local)), 1e-12)
+        c_local = c_local - float(np.dot(a_local, c_local)) * a_local
+        c_local /= max(float(np.linalg.norm(c_local)), 1e-12)
+        L = np.column_stack([a_local, c_local, np.cross(a_local, c_local)])
+        L_x5 = np.asarray([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        q_eq = _quat_xyzw_from_rot_np(R_wt @ L @ L_x5.T)
+        ang = quat_to_angles(np.asarray([q_eq[3], q_eq[0], q_eq[1], q_eq[2]], dtype=np.float64))
+        p_grasp = p_wt + float(tb.grasp_point_offset_m) * (R_wt @ a_local)
+        out["grasp_position_m"] = [float(v) for v in p_grasp]
+        out["angles_deg"] = [round(float(v), 4) for v in ang]
+    return out
+
+
+def ergonomic_plan_interaction_waypoints(
+    *,
+    embodiment_spec,
+    interaction_kind: str,
+    start_point_m,
+    end_point_m=None,
+    direction_world=None,
+    stroke_m: float = 0.10,
+    support_normal_world=(0.0, 0.0, 1.0),
+    hinge_axis_world=None,
+    hinge_pivot_m=None,
+    arc_angle_rad: float | None = None,
+    arm: str | None = None,
+    seed_q_rad=None,
+    T_world_base=None,
+    grasp_handle: bool = False,
+    max_guarded_substeps: int = 6,
+    supports_variable_stiffness: bool = True,
+) -> dict:
+    """Plan compliant planar-push or hinged-arc stage dicts across impedance vs position arms (§1.2.3)."""
+    try:
+        from ...robot.motion.ergonomic_solvers import plan_interaction_waypoints_stages
+        return plan_interaction_waypoints_stages(
+            embodiment_spec=embodiment_spec,
+            interaction_kind=interaction_kind,
+            start_point_m=start_point_m,
+            end_point_m=end_point_m,
+            direction_world=direction_world,
+            stroke_m=stroke_m,
+            support_normal_world=support_normal_world,
+            hinge_axis_world=hinge_axis_world,
+            hinge_pivot_m=hinge_pivot_m,
+            arc_angle_rad=arc_angle_rad,
+            arm=arm,
+            seed_q_rad=seed_q_rad,
+            T_world_base=T_world_base,
+            grasp_handle=grasp_handle,
+            max_guarded_substeps=max_guarded_substeps,
+        )
+    except ImportError:
+        pass
+
+    import numpy as np
+    ch = _chain_for_arm(embodiment_spec, arm)
+    arm_id = ch.chain_id if ch is not None else (arm or "right")
+    p0 = np.asarray(start_point_m, dtype=np.float64).reshape(3)
+    stages = []
+    if grasp_handle:
+        grasp_pose = ergonomic_solve_grasp_pose(
+            embodiment_spec=embodiment_spec,
+            contact_point_m=p0,
+            arm=arm_id,
+        )
+        stages.append({
+            "id": "grasp_handle",
+            "kind": "move",
+            "arm": arm_id,
+            "position_m": grasp_pose["position_m"],
+            "quaternion_xyzw": grasp_pose["quaternion_xyzw"],
+            "gripper_goal_normalized": 0.0,
+        })
+
+    n_sub = 1 if supports_variable_stiffness else max(2, min(int(max_guarded_substeps), 6))
+    if interaction_kind == "hinge_arc" and hinge_pivot_m is not None and hinge_axis_world is not None:
+        pivot = np.asarray(hinge_pivot_m, dtype=np.float64).reshape(3)
+        h_axis = np.asarray(hinge_axis_world, dtype=np.float64).reshape(3)
+        h_axis /= max(float(np.linalg.norm(h_axis)), 1e-12)
+        total_ang = float(arc_angle_rad if arc_angle_rad is not None else math.radians(35.0))
+        r_vec = p0 - pivot
+        for k in range(1, n_sub + 1):
+            ang_k = total_ang * (k / n_sub)
+            R_k = _axis_angle_rot_np(h_axis, ang_k)
+            pk = pivot + R_k @ r_vec
+            pose_k = ergonomic_solve_grasp_pose(embodiment_spec=embodiment_spec, contact_point_m=pk, arm=arm_id)
+            stages.append({
+                "id": f"arc_{k}",
+                "kind": "move",
+                "arm": arm_id,
+                "position_m": pose_k["position_m"],
+                "quaternion_xyzw": pose_k["quaternion_xyzw"],
+                "compliance_preset": "slide_hinge",
+            })
+    else:
+        if end_point_m is not None:
+            p1 = np.asarray(end_point_m, dtype=np.float64).reshape(3)
+        else:
+            d_vec = np.asarray(direction_world if direction_world is not None else (1.0, 0.0, 0.0), dtype=np.float64).reshape(3)
+            d_vec /= max(float(np.linalg.norm(d_vec)), 1e-12)
+            p1 = p0 + float(stroke_m) * d_vec
+        for k in range(1, n_sub + 1):
+            pk = p0 + (p1 - p0) * (k / n_sub)
+            pose_k = ergonomic_solve_grasp_pose(embodiment_spec=embodiment_spec, contact_point_m=pk, arm=arm_id)
+            stages.append({
+                "id": f"push_{k}",
+                "kind": "move",
+                "arm": arm_id,
+                "position_m": pose_k["position_m"],
+                "quaternion_xyzw": pose_k["quaternion_xyzw"],
+                "compliance_preset": "push_planar",
+            })
+    return {"ok": True, "interaction_kind": interaction_kind, "stages": stages}
+
+
+def _lookup_observation_affordances(harness, observation_id: str | None) -> tuple[dict[str, dict], dict[str, dict], list[dict]]:
+    """Return (entities_by_id, surfaces_by_id, obstacle_rows) from cached observation_id without re-running VGGT."""
+    entities: dict[str, dict] = {}
+    surfaces: dict[str, dict] = {}
+    rows_out: list[dict] = []
+    if harness is None:
+        return entities, surfaces, rows_out
+    try:
+        from ...perception.world_model import get_world_observation
+        wobs = get_world_observation(harness, observation_id)
+    except Exception:
+        wobs = None
+    if wobs is not None:
+        for row in getattr(wobs, "rows", ()) or ():
+            rid = getattr(row, "id", None)
+            if isinstance(rid, str) and rid:
+                rdict = {
+                    "id": rid,
+                    "centre_m": list(row.centre_m) if getattr(row, "centre_m", None) is not None else None,
+                    "top_z": getattr(row, "top_z", None),
+                    "bottom_z": getattr(row, "bottom_z", None),
+                    "length_m": getattr(row, "length_m", None),
+                    "width_m": getattr(row, "width_m", None),
+                    "yaw_deg": getattr(row, "yaw_deg", None),
+                    "held": bool(getattr(row, "held", False)),
+                }
+                for extra_k in ("rim_grasp_anchors", "suppressed_parts", "cavity_aabb_m", "support_snapped_centre_m"):
+                    val = getattr(row, extra_k, None)
+                    if val is not None:
+                        rdict[extra_k] = val
+                entities[rid] = rdict
+                rows_out.append(rdict)
+        if getattr(wobs, "table_z_m", None) is not None:
+            surfaces["table"] = {
+                "id": "table",
+                "z_m": float(wobs.table_z_m),
+                "centroid_m": [0.0, 0.0, float(wobs.table_z_m)],
+                "normal_world": [0.0, 0.0, 1.0],
+            }
+        for surf in getattr(wobs, "support_surfaces", ()) or ():
+            sid = surf.get("id") if isinstance(surf, dict) else getattr(surf, "surface_id", getattr(surf, "id", None))
+            inliers = surf.get("inlier_count") if isinstance(surf, dict) else getattr(surf, "inlier_count", None)
+            min_inliers = surf.get("min_inliers", 12) if isinstance(surf, dict) else 12
+            if inliers is not None and int(inliers) < int(min_inliers):
+                continue
+            if isinstance(sid, str) and _is_verified_surface_id(sid):
+                if isinstance(surf, dict):
+                    surfaces[sid] = dict(surf)
+                else:
+                    surfaces[sid] = {
+                        "id": sid,
+                        "z_m": float(getattr(surf, "z_m", 0.0)),
+                        "centroid_m": list(getattr(surf, "centroid_m", (0.0, 0.0, float(getattr(surf, "z_m", 0.0))))),
+                        "normal_world": list(getattr(surf, "normal_world", (0.0, 0.0, 1.0))),
+                    }
+
+    obs_doc = getattr(harness, "latest", None)
+    if isinstance(obs_doc, dict):
+        ot = obs_doc.get("object_table")
+        if isinstance(ot, dict):
+            for r in ot.get("objects") or ot.get("rows") or ():
+                if isinstance(r, dict) and isinstance(r.get("id"), str):
+                    entities.setdefault(r["id"], dict(r))
+                    if r["id"] not in {x["id"] for x in rows_out}:
+                        rows_out.append(dict(r))
+            for part in ot.get("suppressed_parts") or ():
+                if isinstance(part, dict) and isinstance(part.get("id"), str):
+                    entities.setdefault(part["id"], dict(part))
+            for s in ot.get("support_surfaces") or ():
+                if isinstance(s, dict) and isinstance(s.get("id"), str):
+                    inliers = s.get("inlier_count")
+                    if inliers is not None and int(inliers) < int(s.get("min_inliers", 12)):
+                        continue
+                    if _is_verified_surface_id(s["id"]):
+                        surfaces[s["id"]] = dict(s)
+            if "table" not in surfaces and isinstance(ot.get("table_z_m"), (int, float)):
+                tz = float(ot["table_z_m"])
+                surfaces["table"] = {"id": "table", "z_m": tz, "centroid_m": [0.0, 0.0, tz], "normal_world": [0.0, 0.0, 1.0]}
+
+    rc = getattr(harness, "resolved_contract", None)
+    if rc is not None and "table" not in surfaces:
+        for ps in getattr(rc.scene, "prior_support_surfaces", ()) or ():
+            sid = getattr(ps, "surface_id", None)
+            if sid == "table":
+                tz = float(ps.z_m)
+                surfaces["table"] = {"id": "table", "z_m": tz, "centroid_m": [0.0, 0.0, tz], "normal_world": [0.0, 0.0, 1.0]}
+    return entities, surfaces, rows_out
+
+
+def _current_arm_tcp_pose_matrix(harness, arm: str, profile):
+    """Extract current measured 4x4 T_world_tcp for arm from harness observation/robot_state."""
+    import numpy as np
+    T = np.eye(4, dtype=np.float64)
+    for src in (getattr(harness, "latest", None), {"robot_state": getattr(harness, "robot_state", None)}):
+        if not isinstance(src, dict):
+            continue
+        rs = src.get("robot_state") if isinstance(src.get("robot_state"), dict) else src
+        ee_poses = rs.get("ee_poses") if isinstance(rs, dict) else None
+        pose = ee_poses.get(arm) if isinstance(ee_poses, dict) else None
+        if not isinstance(pose, dict):
+            pose = rs.get(f"{arm}_ee_pose") if isinstance(rs, dict) else None
+        if isinstance(pose, dict) and isinstance(pose.get("position_m"), (list, tuple)) and len(pose["position_m"]) == 3:
+            T[:3, 3] = [float(v) for v in pose["position_m"]]
+            q = pose.get("quaternion_xyzw")
+            if isinstance(q, (list, tuple)) and len(q) == 4:
+                T[:3, :3] = _rot_from_quat_xyzw_np(q)
+            return T
+    T[:3, 3] = [0.25, 0.0, 0.25]
+    return T
+
+
+def _safe_transit_z_m(
+    start_pos_m,
+    end_pos_m,
+    hover_dz_m: float,
+    obstacle_rows: list[dict],
+    resolved_contract,
+    exempt_ids: set[str],
+) -> float:
+    """Compute safe transit clearance apex z_safe (§1.2.1 I-E4)."""
+    import numpy as np
+    p0 = np.asarray(start_pos_m, dtype=np.float64).reshape(3)
+    p1 = np.asarray(end_pos_m, dtype=np.float64).reshape(3)
+    z_base = max(float(p0[2]), float(p1[2]) + float(hover_dz_m))
+    chord_xy = p1[:2] - p0[:2]
+    chord_len_sq = float(np.dot(chord_xy, chord_xy))
+    max_obs_clear_z = z_base
+    for row in obstacle_rows:
+        rid = row.get("id")
+        if rid in exempt_ids or row.get("held"):
+            continue
+        cen = row.get("centre_m")
+        top_z = row.get("top_z")
+        if not (isinstance(cen, (list, tuple)) and len(cen) == 3 and isinstance(top_z, (int, float))):
+            continue
+        c_xy = np.asarray([float(cen[0]), float(cen[1])], dtype=np.float64)
+        if chord_len_sq > 1e-8:
+            t = max(0.0, min(1.0, float(np.dot(c_xy - p0[:2], chord_xy)) / chord_len_sq))
+            closest = p0[:2] + t * chord_xy
+        else:
+            closest = p0[:2]
+        rad_obs = 0.5 * max(float(row.get("length_m") or 0.06), float(row.get("width_m") or 0.06)) + 0.04
+        if float(np.linalg.norm(c_xy - closest)) <= rad_obs:
+            max_obs_clear_z = max(max_obs_clear_z, float(top_z) + 0.05)
+    z_max = (
+        float(resolved_contract.scene.workspace_max_m[2]) - 0.02
+        if resolved_contract is not None
+        else max_obs_clear_z
+    )
+    return float(min(z_max, max(z_base, max_obs_clear_z)))
+
+
+def _pose_fields_from_solved(solved: dict, profile) -> dict:
+    if "grasp_angles" in profile.pose_inputs and "grasp_position_m" in solved and "angles_deg" in solved:
+        return {
+            "grasp_position_m": list(solved["grasp_position_m"]),
+            "angles_deg": list(solved["angles_deg"]),
+        }
+    return {
+        "position_m": list(solved["position_m"]),
+        "quaternion_xyzw": list(solved["quaternion_xyzw"]),
+    }
+
+
+def _resolve_target_ref_pose(
+    target_ref: dict,
+    *,
+    default_anchor: str,
+    arm: str,
+    entities: dict[str, dict],
+    surfaces: dict[str, dict],
+    embodiment_spec,
+    profile,
+    object_width_override_m: float | None = None,
+) -> tuple[dict, dict]:
+    """Resolve compile-time target_ref against cached object_table / SupportSurfaceGraph (§1.2.1)."""
+    import numpy as np
+    ref_id = str(target_ref.get("id") or "").strip()
+    if not ref_id:
+        raise ValueError("invalid_target_ref_id")
+    if ref_id.startswith("surf_") and not _is_verified_surface_id(ref_id, set(surfaces)):
+        raise ValueError(f"unverified_support_surface_id:{ref_id}")
+    anchor = str(target_ref.get("anchor") or default_anchor)
+    offset = np.asarray(target_ref.get("offset_m") or (0.0, 0.0, 0.0), dtype=np.float64).reshape(3)
+    a_world = target_ref.get("approach_axis_world")
+    c_world = target_ref.get("closing_axis_world")
+
+    if ref_id in surfaces:
+        surf = surfaces[ref_id]
+        cen = np.asarray(surf.get("centroid_m") or (0.25, 0.0, float(surf.get("z_m", 0.0))), dtype=np.float64).reshape(3)
+        n_world = np.asarray(surf.get("normal_world") or (0.0, 0.0, 1.0), dtype=np.float64).reshape(3)
+        p_target = cen + offset
+        solved = ergonomic_solve_grasp_pose(
+            embodiment_spec=embodiment_spec,
+            contact_point_m=p_target,
+            approach_axis_world=a_world if a_world is not None else (-n_world).tolist(),
+            closing_axis_world=c_world,
+            arm=arm,
+            cradle_plane_normal=n_world.tolist() if abs(float(n_world[2])) < 0.995 and a_world is None else None,
+        )
+        return solved, {"entity_id": ref_id, "anchor": anchor, "target_point_m": p_target.tolist(), "surface_normal_world": n_world.tolist()}
+
+    if ref_id not in entities:
+        raise ValueError(f"unknown_target_ref_entity:{ref_id}")
+    ent = entities[ref_id]
+    cen_raw = ent.get("support_snapped_centre_m") or ent.get("centre_m")
+    if not (isinstance(cen_raw, (list, tuple)) and len(cen_raw) == 3):
+        raise ValueError(f"target_ref_missing_3d_centre:{ref_id}")
+    cen = np.asarray([float(v) for v in cen_raw], dtype=np.float64)
+    w_est = object_width_override_m
+    if w_est is None:
+        dims = [float(ent[k]) for k in ("width_m", "length_m") if isinstance(ent.get(k), (int, float)) and float(ent[k]) > 0]
+        w_est = min(dims) if dims else 0.03
+
+    if anchor == "rim_nearest":
+        rim_list = ent.get("rim_grasp_anchors")
+        if isinstance(rim_list, list) and rim_list:
+            r0 = rim_list[0]
+            p_base = np.asarray(r0.get("grasp_position_m") or r0.get("grasp_centre_m") or r0.get("position_m") or cen, dtype=np.float64).reshape(3)
+            p_target = p_base + offset
+            if a_world is None and c_world is None and ("angles_deg" in r0 or "quaternion_xyzw" in r0):
+                solved = dict(r0)
+                if "grasp_position_m" in solved:
+                    solved["grasp_position_m"] = p_target.tolist()
+                if "position_m" in solved:
+                    solved["position_m"] = (np.asarray(solved["position_m"], dtype=np.float64) + offset).tolist()
+                return solved, {"entity_id": ref_id, "anchor": anchor, "target_point_m": p_target.tolist(), "object_centre_m": cen.tolist(), "object_width_m": w_est}
+        else:
+            rad = 0.5 * float(ent.get("width_m") or ent.get("length_m") or 0.08)
+            top_z = float(ent.get("top_z") if isinstance(ent.get("top_z"), (int, float)) else cen[2] + 0.02)
+            p_target = np.asarray([float(cen[0]) - rad, float(cen[1]), top_z - 0.008], dtype=np.float64) + offset
+            if c_world is None:
+                c_world = [1.0, 0.0, 0.0]
+            w_est = min(w_est, 0.012)
+    elif anchor == "part_handle":
+        parts = ent.get("suppressed_parts")
+        if isinstance(parts, list) and parts:
+            p0 = parts[0]
+            p_target = np.asarray(p0.get("centre_m") or cen, dtype=np.float64).reshape(3) + offset
+        else:
+            p_target = cen + offset
+    elif anchor == "top_surface":
+        top_z = float(ent.get("top_z") if isinstance(ent.get("top_z"), (int, float)) else cen[2] + 0.02)
+        p_target = np.asarray([float(cen[0]), float(cen[1]), top_z], dtype=np.float64) + offset
+    else:
+        p_target = cen + offset
+
+    solved = ergonomic_solve_grasp_pose(
+        embodiment_spec=embodiment_spec,
+        contact_point_m=p_target,
+        approach_axis_world=a_world if a_world is not None else (0.0, 0.0, -1.0),
+        closing_axis_world=c_world,
+        arm=arm,
+        object_width_m=w_est,
+    )
+    return solved, {
+        "entity_id": ref_id,
+        "anchor": anchor,
+        "target_point_m": p_target.tolist(),
+        "object_centre_m": cen.tolist(),
+        "object_width_m": w_est,
+        "surface_normal_world": [0.0, 0.0, 1.0],
+    }
+
+
+def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract) -> dict:
+    """Expand grasp_at / place_at / look_at / target_ref / align_held_center_to_m to primitive stages (§1.2.1–1.2.4)."""
+    import numpy as np
+    from .contract_builders import build_embodiment_spec_from_profile
+
+    raw_stages = args.get("stages")
+    if not isinstance(raw_stages, list) or not raw_stages:
+        return args
+
+    needs_expansion = any(
+        isinstance(st, dict)
+        and (
+            st.get("kind") in ("grasp_at", "place_at", "look_at")
+            or "target_ref" in st
+            or "align_held_center_to_m" in st
+        )
+        for st in raw_stages
+    )
+    if not needs_expansion:
+        return args
+
+    emb_spec = (
+        resolved_contract.embodiment
+        if resolved_contract is not None
+        else build_embodiment_spec_from_profile(profile, robot=getattr(harness, "robot", None))
+    )
+    entities, surfaces, obstacle_rows = _lookup_observation_affordances(harness, args.get("observation_id"))
+    caller_ids = {st.get("id") for st in raw_stages if isinstance(st, dict) and isinstance(st.get("id"), str)}
+    valid_arms = set(capability_arms(getattr(harness, "capabilities", None), profile))
+
+    mutated_entities: set[str] = set()
+    held_by_arm: dict[str, dict] = {}
+    tail_id_by_stage: dict[str, str] = {}
+    cur_tcp_by_arm: dict[str, np.ndarray] = {a: _current_arm_tcp_pose_matrix(harness, a, profile) for a in valid_arms}
+    jaw_open_in_batch: set[str] = set()
+    expanded_stages: list[dict] = []
+
+    def _rewrite_deps(st_dict: dict) -> list[str] | None:
+        deps = st_dict.get("depends_on")
+        if not isinstance(deps, list):
+            return None
+        out_deps = []
+        for d in deps:
+            mapped = tail_id_by_stage.get(d, d)
+            if mapped not in out_deps:
+                out_deps.append(mapped)
+        return out_deps
+
+    def _check_sub_ids(sub_ids: list[str]) -> None:
+        for sub_id in sub_ids:
+            if sub_id in caller_ids:
+                raise ValueError("batch_generated_stage_id_conflict")
+
+    def _extract_stage_rot_matrix(st_dict: dict, arm_id: str) -> np.ndarray:
+        if isinstance(st_dict.get("quaternion_xyzw"), (list, tuple)) and len(st_dict["quaternion_xyzw"]) == 4:
+            return _rot_from_quat_xyzw_np(st_dict["quaternion_xyzw"])
+        if isinstance(st_dict.get("angles_deg"), (list, tuple)) and len(st_dict["angles_deg"]) == 3:
+            from ...robot.model.roboprobe_pose import angles_to_quat, quat_to_matrix
+            qwxyz = angles_to_quat(*[float(x) for x in st_dict["angles_deg"]])
+            return quat_to_matrix(qwxyz)
+        if isinstance(st_dict.get("fixed_jaw_yaw_deg"), (int, float)):
+            yaw_r = math.radians(float(st_dict["fixed_jaw_yaw_deg"]))
+            return _rot_from_quat_xyzw_np([math.cos(0.5 * yaw_r), math.sin(0.5 * yaw_r), 0.0, 0.0])
+        return cur_tcp_by_arm.get(arm_id, np.eye(4, dtype=np.float64))[:3, :3].copy()
+
+    def _default_r_local_for_arm(arm_id: str) -> tuple[list[float], list[list[float]] | None]:
+        if arm_id in held_by_arm:
+            info = held_by_arm[arm_id]
+            return list(info["r_local_m"]), info.get("held_points_local_m")
+        obs_doc = getattr(harness, "latest", None)
+        if isinstance(obs_doc, dict) and isinstance(obs_doc.get("held_perception"), dict):
+            hp = obs_doc["held_perception"].get(arm_id) or obs_doc["held_perception"]
+            if isinstance(hp, dict) and isinstance(hp.get("r_local_m"), (list, tuple)) and len(hp["r_local_m"]) == 3:
+                return [float(v) for v in hp["r_local_m"]], hp.get("held_points_local_m")
+        ch = _chain_for_arm(emb_spec, arm_id)
+        ee = ch.end_effector if ch is not None else None
+        tb = ee.tool_basis if ee is not None else None
+        a_loc = np.asarray(tb.approach_axis_local if tb is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+        off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
+        return (off * a_loc).tolist(), None
+
+    _MOTION_PASS_KEYS = (
+        "speed_scale", "speed_preset", "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
+        "approach_tolerance_rad", "roll_tolerance_rad", "joint_travel_preset", "max_joint_travel_rad",
+        "max_backtracking_rad", "compliance", "compliance_preset", "reason",
+    )
+    _GRIP_PASS_KEYS = (
+        "gripper_speed_scale", "gripper_speed_preset", "checkpoint_after_gripper", "grip_guard_preset",
+        "min_aperture_m", "max_aperture_m", "grip_squeeze_rad", "carry_slip_guard", "carry_slip_scope",
+        "slip_consecutive_steps",
+    )
+
+    for raw_st in raw_stages:
+        if not isinstance(raw_st, dict):
+            expanded_stages.append(raw_st)
+            continue
+        st = deepcopy(raw_st)
+        rewritten_deps = _rewrite_deps(st)
+        if rewritten_deps is not None:
+            st["depends_on"] = rewritten_deps
+        kind = st.get("kind")
+        sid = st["id"]
+        arm = st.get("arm")
+
+        if kind in ("grasp_at", "place_at", "look_at") or "target_ref" in st or "align_held_center_to_m" in st:
+            if kind != "observe" and arm not in valid_arms:
+                raise ValueError("robot_action_stage_requires_arm")
+            _validate_stage(st, profile, contract=resolved_contract)
+
+        tref = st.get("target_ref") if isinstance(st.get("target_ref"), dict) else None
+        if tref is not None:
+            ref_id = str(tref.get("id") or "").strip()
+            if ref_id in mutated_entities:
+                raise ValueError(f"stale_target_ref_after_stage_mutation:{ref_id}")
+
+        if kind == "move":
+            st_out = dict(st)
+            st_out.pop("preserve_held_yaw", None)
+            if tref is not None:
+                st_out.pop("target_ref", None)
+                solved, meta = _resolve_target_ref_pose(
+                    tref,
+                    default_anchor="grasp_center",
+                    arm=arm,
+                    entities=entities,
+                    surfaces=surfaces,
+                    embodiment_spec=emb_spec,
+                    profile=profile,
+                )
+                st_out.update(_pose_fields_from_solved(solved, profile))
+                if isinstance(st_out.get("gripper_goal_normalized"), (int, float)) and float(st_out["gripper_goal_normalized"]) < 0.5:
+                    mutated_entities.add(meta["entity_id"])
+            elif "align_held_center_to_m" in st_out:
+                target_pt = st_out.pop("align_held_center_to_m")
+                preserve_yaw = bool(st.get("preserve_held_yaw", True))
+                for k_pose in ("position_m", "quaternion_xyzw", "grasp_position_m", "angles_deg", "grasp_centre_m", "object_width_m", "fixed_jaw_yaw_deg"):
+                    st_out.pop(k_pose, None)
+                R_nom = _extract_stage_rot_matrix(st, arm)
+                r_loc, q_pts = _default_r_local_for_arm(arm)
+                placed = ergonomic_solve_coupled_place(
+                    embodiment_spec=emb_spec,
+                    target_point_m=target_pt,
+                    surface_normal_world=(0.0, 0.0, 1.0),
+                    nominal_rot_world_tcp=R_nom,
+                    r_local_m=r_loc,
+                    held_points_local_m=q_pts,
+                    release_clearance_m=0.005,
+                    preserve_held_yaw=preserve_yaw,
+                    arm=arm,
+                )
+                st_out.update(_pose_fields_from_solved(placed, profile))
+            expanded_stages.append(st_out)
+            tail_id_by_stage[sid] = sid
+            continue
+
+        if kind == "grasp_at":
+            hover_dz = float(st.get("hover_dz_m", 0.08))
+            lift_dz = float(st.get("lift_dz_m", 0.08))
+            close_goal = float(st.get("goal_normalized", 0.0))
+            exempt_ids: set[str] = set()
+            obj_center_pre = None
+            contact_pt = None
+            if tref is not None:
+                solved, meta = _resolve_target_ref_pose(
+                    tref,
+                    default_anchor="grasp_center",
+                    arm=arm,
+                    entities=entities,
+                    surfaces=surfaces,
+                    embodiment_spec=emb_spec,
+                    profile=profile,
+                    object_width_override_m=st.get("object_width_m"),
+                )
+                descend_pose = _pose_fields_from_solved(solved, profile)
+                contact_pt = np.asarray(meta["target_point_m"], dtype=np.float64)
+                obj_center_pre = np.asarray(meta.get("object_centre_m") or meta["target_point_m"], dtype=np.float64)
+                exempt_ids.add(meta["entity_id"])
+                mutated_entities.add(meta["entity_id"])
+            elif "grasp_position_m" in st:
+                gp = [float(v) for v in st["grasp_position_m"]]
+                ang = [float(v) for v in (st.get("angles_deg") or [0.0, 0.0, 0.0])]
+                descend_pose = {"grasp_position_m": gp, "angles_deg": ang}
+                for ck in ("contact_region", "contact_depth_m"):
+                    if ck in st:
+                        descend_pose[ck] = st[ck]
+                contact_pt = np.asarray(gp, dtype=np.float64)
+                obj_center_pre = contact_pt.copy()
+            elif "grasp_centre_m" in st:
+                gc = [float(v) for v in st["grasp_centre_m"]]
+                descend_pose = {
+                    "grasp_centre_m": gc,
+                    "object_width_m": float(st.get("object_width_m", 0.03)),
+                }
+                if "quaternion_xyzw" in st:
+                    descend_pose["quaternion_xyzw"] = [float(v) for v in st["quaternion_xyzw"]]
+                else:
+                    descend_pose["fixed_jaw_yaw_deg"] = float(st.get("fixed_jaw_yaw_deg", 0.0))
+                for ck in ("fixed_jaw_clearance_m", "grasp_depth_m"):
+                    if ck in st:
+                        descend_pose[ck] = st[ck]
+                contact_pt = np.asarray(gc, dtype=np.float64)
+                obj_center_pre = contact_pt.copy()
+            else:
+                pm = [float(v) for v in st["position_m"]]
+                qm = [float(v) for v in (st.get("quaternion_xyzw") or [1.0, 0.0, 0.0, 0.0])]
+                descend_pose = {"position_m": pm, "quaternion_xyzw": qm}
+                contact_pt = np.asarray(pm, dtype=np.float64)
+                obj_center_pre = contact_pt.copy()
+
+            pose_key = "grasp_position_m" if "grasp_position_m" in descend_pose else ("grasp_centre_m" if "grasp_centre_m" in descend_pose else "position_m")
+            end_xyz = np.asarray(descend_pose[pose_key], dtype=np.float64)
+            start_xyz = cur_tcp_by_arm[arm][:3, 3]
+            z_hover = _safe_transit_z_m(start_xyz, end_xyz, hover_dz, obstacle_rows, resolved_contract, exempt_ids)
+            hover_pose = deepcopy(descend_pose)
+            hover_pose[pose_key] = [float(end_xyz[0]), float(end_xyz[1]), float(z_hover)]
+
+            sub_ids = [f"{sid}/hover", f"{sid}/descend", f"{sid}/close"] + ([f"{sid}/lift"] if lift_dz > 0.0 else [])
+            _check_sub_ids(sub_ids)
+
+            hover_st = {
+                "id": f"{sid}/hover",
+                "kind": "move",
+                "arm": arm,
+                **({"depends_on": st["depends_on"]} if "depends_on" in st else {}),
+                **hover_pose,
+                **({"gripper_goal_normalized": 1.0} if arm not in jaw_open_in_batch else {}),
+                "tolerance_preset": st.get("tolerance_preset", "coarse" if "coarse" in profile.tolerance_presets else profile.default_tolerance_preset),
+            }
+            for mk in ("speed_scale", "speed_preset", "allow_jaw_symmetry", "allow_approach_tilt"):
+                if mk in st:
+                    hover_st[mk] = deepcopy(st[mk])
+
+            descend_st = {
+                "id": f"{sid}/descend",
+                "kind": "move",
+                "arm": arm,
+                "depends_on": [f"{sid}/hover"],
+                **descend_pose,
+            }
+            for mk in (*_MOTION_PASS_KEYS, "allow_jaw_symmetry", "allow_approach_tilt"):
+                if mk in st:
+                    descend_st[mk] = deepcopy(st[mk])
+
+            close_st = {
+                "id": f"{sid}/close",
+                "kind": "gripper",
+                "arm": arm,
+                "depends_on": [f"{sid}/descend"],
+                "goal_normalized": close_goal,
+            }
+            for gk in _GRIP_PASS_KEYS:
+                if gk in st:
+                    close_st[gk] = deepcopy(st[gk])
+
+            expanded_stages.extend([hover_st, descend_st, close_st])
+            last_sub = f"{sid}/close"
+            if lift_dz > 0.0:
+                lift_pose = deepcopy(descend_pose)
+                lift_pose[pose_key] = [float(end_xyz[0]), float(end_xyz[1]), float(end_xyz[2] + lift_dz)]
+                lift_st = {
+                    "id": f"{sid}/lift",
+                    "kind": "move",
+                    "arm": arm,
+                    "depends_on": [f"{sid}/close"],
+                    **lift_pose,
+                }
+                for mk in ("speed_scale", "speed_preset", "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad"):
+                    if mk in st:
+                        lift_st[mk] = deepcopy(st[mk])
+                expanded_stages.append(lift_st)
+                last_sub = f"{sid}/lift"
+
+            # Record rigid in-hand offset for downstream place_at / align_held_center_to_m in the same batch!
+            R_grasp = _extract_stage_rot_matrix(descend_pose, arm)
+            T_closed = np.eye(4, dtype=np.float64)
+            T_closed[:3, :3] = R_grasp
+            if "position_m" in descend_pose:
+                T_closed[:3, 3] = np.asarray(descend_pose["position_m"], dtype=np.float64)
+            else:
+                ch = _chain_for_arm(emb_spec, arm)
+                tb = ch.end_effector.tool_basis if (ch is not None and ch.end_effector is not None) else None
+                a_loc = np.asarray(tb.approach_axis_local if tb is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+                off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
+                T_closed[:3, 3] = contact_pt - off * (R_grasp @ (a_loc / max(float(np.linalg.norm(a_loc)), 1e-12)))
+            in_hand = ergonomic_compute_in_hand_offset(
+                p_obj_pre_m=obj_center_pre,
+                p_contact_pre_m=contact_pt,
+                T_world_tcp_closed=T_closed,
+                embodiment_spec=emb_spec,
+                arm=arm,
+                measured_aperture_m=descend_pose.get("object_width_m"),
+            )
+            held_by_arm[arm] = in_hand
+            cur_tcp_by_arm[arm] = T_closed.copy()
+            cur_tcp_by_arm[arm][2, 3] += lift_dz
+            jaw_open_in_batch.discard(arm)
+            tail_id_by_stage[sid] = last_sub
+            continue
+
+        if kind == "place_at":
+            hover_dz = float(st.get("hover_dz_m", 0.08))
+            retract_dz = float(st.get("lift_dz_m", 0.08))
+            open_goal = float(st.get("goal_normalized", 1.0))
+            rel_clear = float(st.get("release_clearance_m", 0.005))
+            preserve_yaw = bool(st.get("preserve_held_yaw", True))
+            exempt_ids = set()
+
+            if tref is not None or "align_held_center_to_m" in st:
+                if tref is not None:
+                    _, meta = _resolve_target_ref_pose(
+                        tref,
+                        default_anchor="top_surface",
+                        arm=arm,
+                        entities=entities,
+                        surfaces=surfaces,
+                        embodiment_spec=emb_spec,
+                        profile=profile,
+                    )
+                    target_pt = meta["target_point_m"]
+                    surf_normal = meta.get("surface_normal_world") or [0.0, 0.0, 1.0]
+                    exempt_ids.add(meta["entity_id"])
+                    mutated_entities.add(meta["entity_id"])
+                else:
+                    target_pt = [float(v) for v in st["align_held_center_to_m"]]
+                    surf_normal = [0.0, 0.0, 1.0]
+                R_nom = _extract_stage_rot_matrix(st, arm)
+                r_loc, q_pts = _default_r_local_for_arm(arm)
+                placed = ergonomic_solve_coupled_place(
+                    embodiment_spec=emb_spec,
+                    target_point_m=target_pt,
+                    surface_normal_world=surf_normal,
+                    nominal_rot_world_tcp=R_nom,
+                    r_local_m=r_loc,
+                    held_points_local_m=q_pts,
+                    release_clearance_m=rel_clear,
+                    preserve_held_yaw=preserve_yaw,
+                    arm=arm,
+                )
+                lower_pose = _pose_fields_from_solved(placed, profile)
+            elif "grasp_position_m" in st:
+                lower_pose = {
+                    "grasp_position_m": [float(v) for v in st["grasp_position_m"]],
+                    "angles_deg": [float(v) for v in (st.get("angles_deg") or [0.0, 0.0, 0.0])],
+                }
+            elif "grasp_centre_m" in st:
+                lower_pose = {
+                    "grasp_centre_m": [float(v) for v in st["grasp_centre_m"]],
+                    "object_width_m": float(st.get("object_width_m", 0.03)),
+                    **(
+                        {"quaternion_xyzw": [float(v) for v in st["quaternion_xyzw"]]}
+                        if "quaternion_xyzw" in st
+                        else {"fixed_jaw_yaw_deg": float(st.get("fixed_jaw_yaw_deg", 0.0))}
+                    ),
+                }
+            else:
+                lower_pose = {
+                    "position_m": [float(v) for v in st["position_m"]],
+                    "quaternion_xyzw": [float(v) for v in (st.get("quaternion_xyzw") or [1.0, 0.0, 0.0, 0.0])],
+                }
+
+            pose_key = "grasp_position_m" if "grasp_position_m" in lower_pose else ("grasp_centre_m" if "grasp_centre_m" in lower_pose else "position_m")
+            end_xyz = np.asarray(lower_pose[pose_key], dtype=np.float64)
+            start_xyz = cur_tcp_by_arm[arm][:3, 3]
+            z_transit = _safe_transit_z_m(start_xyz, end_xyz, hover_dz, obstacle_rows, resolved_contract, exempt_ids)
+            transit_pose = deepcopy(lower_pose)
+            transit_pose[pose_key] = [float(end_xyz[0]), float(end_xyz[1]), float(z_transit)]
+
+            sub_ids = [f"{sid}/transit", f"{sid}/lower", f"{sid}/open"] + ([f"{sid}/retract"] if retract_dz > 0.0 else [])
+            _check_sub_ids(sub_ids)
+
+            transit_st = {
+                "id": f"{sid}/transit",
+                "kind": "move",
+                "arm": arm,
+                **({"depends_on": st["depends_on"]} if "depends_on" in st else {}),
+                **transit_pose,
+                "tolerance_preset": st.get("tolerance_preset", "coarse" if "coarse" in profile.tolerance_presets else profile.default_tolerance_preset),
+            }
+            for mk in ("speed_scale", "speed_preset"):
+                if mk in st:
+                    transit_st[mk] = deepcopy(st[mk])
+
+            lower_st = {
+                "id": f"{sid}/lower",
+                "kind": "move",
+                "arm": arm,
+                "depends_on": [f"{sid}/transit"],
+                **lower_pose,
+            }
+            for mk in _MOTION_PASS_KEYS:
+                if mk in st:
+                    lower_st[mk] = deepcopy(st[mk])
+            if "tolerance_preset" not in lower_st and "relaxed" in profile.tolerance_presets:
+                lower_st["tolerance_preset"] = "relaxed"
+
+            open_st = {
+                "id": f"{sid}/open",
+                "kind": "gripper",
+                "arm": arm,
+                "depends_on": [f"{sid}/lower"],
+                "goal_normalized": open_goal,
+            }
+            for gk in ("gripper_speed_scale", "gripper_speed_preset", "checkpoint_after_gripper"):
+                if gk in st:
+                    open_st[gk] = deepcopy(st[gk])
+
+            expanded_stages.extend([transit_st, lower_st, open_st])
+            last_sub = f"{sid}/open"
+            if retract_dz > 0.0:
+                retract_pose = deepcopy(lower_pose)
+                retract_pose[pose_key] = [float(end_xyz[0]), float(end_xyz[1]), float(end_xyz[2] + retract_dz)]
+                retract_st = {
+                    "id": f"{sid}/retract",
+                    "kind": "move",
+                    "arm": arm,
+                    "depends_on": [f"{sid}/open"],
+                    **retract_pose,
+                }
+                for mk in ("speed_scale", "speed_preset", "tolerance_preset"):
+                    if mk in st:
+                        retract_st[mk] = deepcopy(st[mk])
+                expanded_stages.append(retract_st)
+                last_sub = f"{sid}/retract"
+
+            held_by_arm.pop(arm, None)
+            jaw_open_in_batch.add(arm)
+            tail_id_by_stage[sid] = last_sub
+            continue
+
+        if kind == "look_at":
+            standoff = float(st.get("standoff_m", 0.18))
+            if tref is not None:
+                _, meta = _resolve_target_ref_pose(
+                    tref,
+                    default_anchor="grasp_center",
+                    arm=arm,
+                    entities=entities,
+                    surfaces=surfaces,
+                    embodiment_spec=emb_spec,
+                    profile=profile,
+                )
+                p_star = meta["target_point_m"]
+            else:
+                p_star = [float(v) for v in st["position_m"]]
+            solved_look = ergonomic_solve_wrist_look_at(
+                embodiment_spec=emb_spec,
+                target_point_m=p_star,
+                standoff_m=standoff,
+                arm=arm,
+                current_tcp_pos_m=cur_tcp_by_arm[arm][:3, 3],
+            )
+            look_pose = _pose_fields_from_solved(solved_look, profile)
+            sub_ids = [f"{sid}/move", f"{sid}/observe"]
+            _check_sub_ids(sub_ids)
+            move_st = {
+                "id": f"{sid}/move",
+                "kind": "move",
+                "arm": arm,
+                **({"depends_on": st["depends_on"]} if "depends_on" in st else {}),
+                **look_pose,
+            }
+            for mk in ("speed_scale", "speed_preset", "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad"):
+                if mk in st:
+                    move_st[mk] = deepcopy(st[mk])
+            obs_st = {
+                "id": f"{sid}/observe",
+                "kind": "observe",
+                "arm": arm,
+                "depends_on": [f"{sid}/move"],
+                "reason": str(st.get("reason") or "").strip() or "wrist_zoom",
+            }
+            expanded_stages.extend([move_st, obs_st])
+            tail_id_by_stage[sid] = f"{sid}/observe"
+            continue
+
+        expanded_stages.append(st)
+        tail_id_by_stage[sid] = sid
+
+    out_args = dict(args)
+    out_args["stages"] = expanded_stages
+    return out_args
+
+
 def compile_request(harness, args, *, obstacle_report=None):
     """Compile one robot_action preview/direct/reach request into a validated ``BatchAction``.
 
@@ -72,6 +1715,7 @@ def compile_request(harness, args, *, obstacle_report=None):
     from ...robot.motion.batch_contract import validate_batch_action
     from .plan_continuation import resolve_continuation_args
     args, _ = resolve_continuation_args(harness, args)
+    args = normalize_robot_action_args(args, harness)
     stages = args.get('stages')
     if not isinstance(stages, list) or not stages:
         raise ValueError('robot_action_requires_stages')
@@ -103,6 +1747,15 @@ def compile_request(harness, args, *, obstacle_report=None):
     original_ids = [stage.get('id') if isinstance(stage, dict) else None for stage in stages]
     if any(not isinstance(identifier, str) or not identifier for identifier in original_ids) or len(set(original_ids)) != len(original_ids):
         raise ValueError('batch_requires_unique_stage_ids')
+    args = _expand_compile_time_stages(harness, args, profile, resolved_contract)
+    stages = args['stages']
+    original_ids = [stage.get('id') if isinstance(stage, dict) else None for stage in stages]
+    has_compliance_preset = 'compliance_preset' in contract.tool['inputSchema']['properties']
+    if 'compliance_preset' in args:
+        if not has_compliance_preset and not has_compliance:
+            raise ValueError('unsupported_robot_action_batch_compliance')
+        if not isinstance(args['compliance_preset'], str) or args['compliance_preset'] not in SCHEMA_COMPLIANCE_PRESETS:
+            raise ValueError('invalid_compliance_preset')
     validate_tolerance_fields(args, profile=profile)
     validate_stall_guard_fields(args, profile=profile)
     if any(k in args for k in STAGE_CLEARANCE_FIELDS):
@@ -112,6 +1765,18 @@ def compile_request(harness, args, *, obstacle_report=None):
         )
     else:
         batch_clearance = None
+    chain_sym_by_arm: dict[str, bool] = {}
+    if resolved_contract is not None:
+        for ch in resolved_contract.embodiment.chains:
+            ee = ch.end_effector
+            tb_sym = ee.tool_basis.rotational_symmetry_order if ee is not None else 1
+            chain_sym_by_arm[ch.chain_id] = tb_sym == 0 or (tb_sym >= 2 and tb_sym % 2 == 0)
+    else:
+        sym_order = getattr(getattr(profile, 'gripper', None), 'rotational_symmetry_order', 2 if 'grasp_angles' in profile.pose_inputs else 1)
+        for a_id in profile.arms:
+            chain_sym_by_arm[a_id] = sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)
+    move_has_jaw_sym_prop = 'allow_jaw_symmetry' in contract.stage_schemas['move']['properties']
+    arm_closed_in_batch: set[str] = set()
     output = []
     for stage in stages:
         common = {key: deepcopy(stage[key]) for key in ('id', 'arm', 'kind', 'depends_on') if key in stage}
@@ -132,6 +1797,10 @@ def compile_request(harness, args, *, obstacle_report=None):
         allowed = set(contract.stage_schemas[kind]['properties']) - set(contract.stage_common) - {'kind'}
         if set(fields)-allowed:
             raise ValueError('unsupported_robot_action_stage_fields')
+        stage_reason = fields.pop('reason', None)
+        if stage_reason is not None and not isinstance(stage_reason, str):
+            _validate_stage(stage, profile, contract=resolved_contract)
+            raise ValueError('invalid_stage_reason')
         if 'allow_jaw_symmetry' in args and not isinstance(args['allow_jaw_symmetry'], bool):
             raise ValueError('invalid_allow_jaw_symmetry')
         if 'allow_approach_tilt' in args and not isinstance(args['allow_approach_tilt'], bool):
@@ -160,12 +1829,55 @@ def compile_request(harness, args, *, obstacle_report=None):
             allow_approach_tilt = args['allow_approach_tilt']
         sym_field = {'allow_jaw_symmetry': allow_jaw_symmetry} if allow_jaw_symmetry is not None else {}
         tilt_field = {'allow_approach_tilt': allow_approach_tilt} if allow_approach_tilt is not None else {}
+        raw_stage_carry_slip = {k: fields.pop(k) for k in CARRY_SLIP_GUARD_FIELDS if k in fields}
         grip_guard_fields = {k: fields.pop(k) for k in GRIP_GUARD_FIELDS if k in fields}
-        if grip_guard_fields:
-            validate_grip_guard_fields(grip_guard_fields, profile=profile)
-        for k in CARRY_SLIP_GUARD_FIELDS:
-            if k in fields:
-                grip_guard_fields[k] = fields.pop(k)
+        has_closing_jaw_on_stage = (
+            (kind == 'gripper' and isinstance(fields.get('goal_normalized'), (int, float)) and float(fields['goal_normalized']) < CLOSING_JAW_GOAL_BELOW)
+            or (kind == 'move' and isinstance(fields.get('gripper_goal_normalized'), (int, float)) and float(fields['gripper_goal_normalized']) < CLOSING_JAW_GOAL_BELOW)
+        )
+        if kind == 'move' and raw_stage_carry_slip.get('carry_slip_guard') is True and not has_closing_jaw_on_stage:
+            # Permissive auto-bind (§1.2.4): bind move-stage carry_slip_guard to the arm's prior closing jaw stage or active held grasp.
+            default_guard_patch = {}
+            if not any(k in grip_guard_fields for k in ('min_aperture_m', 'grip_guard_preset')) and not any(
+                k in args for k in ('min_aperture_m', 'grip_guard_preset')
+            ):
+                if profile.gripper.empty_close_aperture_m is not None and 'non_empty' in profile.gripper.preset_margins_m:
+                    default_guard_patch['grip_guard_preset'] = 'non_empty'
+                else:
+                    default_guard_patch['min_aperture_m'] = min(0.0015, float(profile.gripper.full_open_aperture_m) * 0.5)
+            prior_closing_stage = None
+            for prev_st in reversed(output):
+                if isinstance(prev_st, dict) and prev_st.get('arm') == arm and prev_st.get('kind') in ('gripper', 'move'):
+                    prev_goal = jaw_goal(prev_st.get('action'))
+                    if prev_goal is not None:
+                        if prev_goal < CLOSING_JAW_GOAL_BELOW:
+                            prior_closing_stage = prev_st
+                        break
+            if prior_closing_stage is not None:
+                prior_closing_stage['carry_slip_guard'] = True
+                prior_closing_stage['carry_slip_scope'] = str(raw_stage_carry_slip.get('carry_slip_scope') or 'until_release')
+                if 'slip_consecutive_steps' in raw_stage_carry_slip:
+                    prior_closing_stage['slip_consecutive_steps'] = raw_stage_carry_slip['slip_consecutive_steps']
+                for gk, gv in (*default_guard_patch.items(), *grip_guard_fields.items()):
+                    prior_closing_stage.setdefault(gk, gv)
+                validate_grip_guard_fields(
+                    {k: prior_closing_stage[k] for k in (*GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS) if k in prior_closing_stage},
+                    profile=profile,
+                )
+                grip_guard_fields = {}
+            else:
+                args = dict(args)
+                args['carry_slip_guard'] = True
+                args.setdefault('carry_slip_scope', str(raw_stage_carry_slip.get('carry_slip_scope') or 'until_release'))
+                if 'slip_consecutive_steps' in raw_stage_carry_slip:
+                    args.setdefault('slip_consecutive_steps', raw_stage_carry_slip['slip_consecutive_steps'])
+                for gk, gv in (*default_guard_patch.items(), *grip_guard_fields.items()):
+                    args.setdefault(gk, gv)
+                grip_guard_fields = {}
+        else:
+            if grip_guard_fields:
+                validate_grip_guard_fields(grip_guard_fields, profile=profile)
+            grip_guard_fields.update(raw_stage_carry_slip)
         if GRIP_SQUEEZE_FIELD in fields:
             # Holding squeeze of this jaw command (rad of the jaw joint); travels with the stage that commands the jaw.
             validate_grip_squeeze(fields, profile=profile)
@@ -175,6 +1887,7 @@ def compile_request(harness, args, *, obstacle_report=None):
             extract_joint_travel_options(joint_travel_fields)
         stage_tol_fields = {key: fields.pop(key) for key in TOLERANCE_FIELDS if key in fields}
         stage_compliance_raw = fields.pop('compliance', None)
+        stage_compliance_preset = fields.pop('compliance_preset', None)
         stage_guard_fields = {key: fields.pop(key) for key in STALL_GUARD_FIELDS if key in fields}
         stage_correction_fields = {key: fields.pop(key) for key in ARRIVAL_CORRECTION_FIELDS if key in fields}
         stage_clearance_fields = {key: fields.pop(key) for key in STAGE_CLEARANCE_FIELDS if key in fields}
@@ -182,7 +1895,34 @@ def compile_request(harness, args, *, obstacle_report=None):
         if kind == 'move':
             resolved_tol = resolve_stage_tolerance(stage_tol_fields, args, profile=profile)
             resolved_guard = resolve_stall_guard(stage_guard_fields, args, profile=profile)
+            eff_comp_preset = stage_compliance_preset if stage_compliance_preset is not None else args.get('compliance_preset')
             eff_comp_raw = stage_compliance_raw if stage_compliance_raw is not None else args.get('compliance')
+            if eff_comp_preset is not None and eff_comp_raw is None:
+                if not isinstance(eff_comp_preset, str) or eff_comp_preset not in SCHEMA_COMPLIANCE_PRESETS:
+                    _validate_stage(stage, profile, contract=resolved_contract)
+                    raise ValueError('invalid_compliance_preset')
+                if eff_comp_preset != 'none':
+                    from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+                    cur_pos = _current_arm_tcp_pose_matrix(harness, arm, profile)[:3, 3]
+                    tgt_pos = fields.get('grasp_position_m') or fields.get('grasp_centre_m') or fields.get('position_m')
+                    dp_m = (
+                        [float(tgt_pos[i]) - float(cur_pos[i]) for i in range(3)]
+                        if isinstance(tgt_pos, (list, tuple)) and len(tgt_pos) == 3
+                        else None
+                    )
+                    var_stiff = (
+                        bool(resolved_contract.backend.controller.supports_variable_stiffness)
+                        if resolved_contract is not None
+                        else True
+                    )
+                    resolved_compliance = ergonomic_resolve_compliance_preset(
+                        eff_comp_preset,
+                        delta_pos_m=dp_m,
+                        support_normal_world=(0.0, 0.0, 1.0),
+                        ee_approach_world=(0.0, 0.0, -1.0),
+                        supports_variable_stiffness=var_stiff,
+                        max_position_tolerance_m=float(profile.max_position_tolerance_m),
+                    )
             if eff_comp_raw is not None:
                 if not isinstance(eff_comp_raw, dict):
                     _validate_stage(stage, profile, contract=resolved_contract)
@@ -215,8 +1955,11 @@ def compile_request(harness, args, *, obstacle_report=None):
         grasp = 'grasp_position_m' in fields or 'angles_deg' in fields
         if kind == 'move' and (grasp and ('position_m' in fields or 'quaternion_xyzw' in fields)):
             raise ValueError('batch_move_requires_one_pose_convention')
-        if allow_jaw_symmetry is None and kind == 'move' and grasp and 'grasp_angles' in profile.pose_inputs:
-            allow_jaw_symmetry = True
+        if allow_jaw_symmetry is None and kind == 'move' and move_has_jaw_sym_prop and chain_sym_by_arm.get(arm, False):
+            if grasp and 'grasp_angles' in profile.pose_inputs:
+                allow_jaw_symmetry = True
+            elif ('position_m' in fields or 'quaternion_xyzw' in fields) and arm not in arm_closed_in_batch:
+                allow_jaw_symmetry = True
         sym_field = {'allow_jaw_symmetry': allow_jaw_symmetry} if allow_jaw_symmetry is not None else {}
         name = ('grasp' if grasp else 'move') if kind == 'move' else 'gripper'
         try:
@@ -251,9 +1994,21 @@ def compile_request(harness, args, *, obstacle_report=None):
             output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields))
             output.append(dict(id=common['id'], arm=arm, kind='gripper', depends_on=[internal],
                 action=jaw_action, **chk_field, **grip_guard_fields))
+            jg_val = jaw_goal(jaw_action)
+            if jg_val is not None:
+                if jg_val < 0.5:
+                    arm_closed_in_batch.add(arm)
+                else:
+                    arm_closed_in_batch.discard(arm)
         else:
             _validate_stage(stage, profile, contract=resolved_contract)
             output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields))
+            jg_val = jaw_goal(own)
+            if jg_val is not None:
+                if jg_val < 0.5:
+                    arm_closed_in_batch.add(arm)
+                else:
+                    arm_closed_in_batch.discard(arm)
     action = dict(schema_version='0.1', **harness.identity, world_kind='observed', type='BatchAction',
         action_id=args.get('action_id') or _next(harness, 'action'), based_on_observation_id=args['observation_id'],
         mode='absolute', frame_id=harness.capabilities['frame_id'], tcp_config_id=harness.capabilities['tcp_config_id'],
@@ -1325,7 +3080,7 @@ _PLANNING_ALLOWED_FIELDS = frozenset({
     'stages', 'source_plan_id', 'start_from_stage_id', 'stage_overrides',
     'checkpoint_after_gripper', 'allow_jaw_symmetry', 'allow_approach_tilt', 'timeout_s', 'camera_id', 'detail', 'settle',
     'obstacles', 'held_object', 'held_objects', 'contact_entity_id', 'initial_contact', 'placement_contact',
-    'plan_update', 'auto_execute_if_clean', 'compliance',
+    'plan_update', 'auto_execute_if_clean', 'compliance', 'compliance_preset',
     *TOLERANCE_FIELDS, *STALL_GUARD_FIELDS, *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS,
     *OBSTACLE_CLEARANCE_FIELDS, *ARRIVAL_CORRECTION_FIELDS,
 })
@@ -1344,6 +3099,7 @@ _BATCH_PRESET_FIELDS = (
     'joint_travel_preset',
     'clearance_preset',
     'target_exemption_preset',
+    'compliance_preset',
 )
 _MOVE_STAGE_PRESET_FIELDS = (
     'tolerance_preset',
@@ -1351,6 +3107,7 @@ _MOVE_STAGE_PRESET_FIELDS = (
     'grip_guard_preset',
     'joint_travel_preset',
     'clearance_preset',
+    'compliance_preset',
 )
 
 
@@ -1456,6 +3213,10 @@ def _check_preset_value(mapping, field, path_parts, *, profile, allow_legacy_ali
         published = list(TARGET_EXEMPTION_PRESETS)
         accepted = set(published)
         code = 'invalid_target_exemption_preset'
+    elif field == 'compliance_preset':
+        published = list(SCHEMA_COMPLIANCE_PRESETS)
+        accepted = set(published)
+        code = 'invalid_compliance_preset'
     else:
         return
     if not isinstance(val, str) or val not in accepted:
@@ -1473,7 +3234,13 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
     if not isinstance(args, dict):
         return
     profile = _resolve_profile(embodiment)
-    mode = args.get('mode', 'preview')
+    args = normalize_robot_action_args(args, embodiment)
+    mode = args.get('mode', _default_action_mode(embodiment))
+    is_inline_execute = (
+        mode == 'execute'
+        and 'plan_id' not in args
+        and any(k in args for k in ('stages', 'source_plan_id'))
+    )
     is_cached_clean_confirm = (
         mode == 'execute_if_clean'
         and 'plan_id' in args
@@ -1485,7 +3252,7 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
         if set(args) - (_INSPECT_ALLOWED_FIELDS | {'plan_update', 'auto_execute_if_clean'}):
             raise ValueError('robot_action_inspect_has_command_fields')
         return
-    if mode == 'execute' or is_cached_clean_confirm:
+    if (mode == 'execute' and not is_inline_execute) or is_cached_clean_confirm:
         if 'plan_id' not in args:
             raise ValueError('robot_action_requires_plan_id')
         if set(args) - _EXECUTE_ALLOWED_FIELDS:
@@ -1504,7 +3271,7 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
                     profile=profile, allow_legacy_aliases=False,
                 )
         return
-    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean'):
+    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean') or is_inline_execute:
         if set(args) - _PLANNING_ALLOWED_FIELDS:
             raise ValueError('robot_action_preview_has_execute_or_inspect_fields')
         for field in _BATCH_PRESET_FIELDS:
@@ -1516,7 +3283,7 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
                     continue
                 kind = stage.get('kind')
                 stage_fields = (
-                    _MOVE_STAGE_PRESET_FIELDS if kind == 'move'
+                    _MOVE_STAGE_PRESET_FIELDS if kind in ('move', 'grasp_at', 'place_at', 'look_at')
                     else ('grip_guard_preset',) if kind == 'gripper'
                     else ()
                 )
@@ -1697,22 +3464,31 @@ def _dispatch(harness, args, correlation=None):
     from jsonschema import validate
     profile = embodiment_of(harness)
     resolved_contract = getattr(harness, 'resolved_contract', None)
+    contract_ns = robot_action_contract(profile, contract=resolved_contract)
+    args = coerce_schema_string_booleans(args, contract_ns.tool['inputSchema'])
+    args = normalize_robot_action_args(args, harness)
     # The run's contract: the same build(profile, contract=...) the registry publishes (fields this embodiment cannot
     # honour are absent, so they fail here instead of being accepted and rejected or ignored later).
-    validate(args, robot_action_contract(profile, contract=resolved_contract).tool['inputSchema'])
+    validate(args, contract_ns.tool['inputSchema'])
     correlation = correlation or {}
     args = dict(args)
+    default_mode = _default_action_mode(harness, correlation=correlation)
     if args.get('mode') == 'reach':
         # Read-only IK query: refused with plan_update / auto_execute_if_clean before either could act.
         if callable(getattr(getattr(harness, 'robot', None), 'reach_batch', None)):
-            validate_raw_action_presets(args, profile)
+            validate_raw_action_presets(args, harness)
         return ToolOutput(_reach(harness, args, correlation), kind="data").response()
-    validate_raw_action_presets(args, profile)
-    if 'image_delivery' in args and args.get('mode', 'preview') != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
+    validate_raw_action_presets(args, harness)
+    if 'image_delivery' in args and args.get('mode', default_mode) != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
         raise ValueError('invalid_image_delivery')
     plan_update = args.pop('plan_update', None)
     auto_execute_if_clean = bool(args.pop('auto_execute_if_clean', False))
-    mode = args.get('mode', 'preview')
+    mode = args.get('mode', default_mode)
+    is_inline_execute = (
+        mode == 'execute'
+        and 'plan_id' not in args
+        and any(k in args for k in ('stages', 'source_plan_id'))
+    )
     is_cached_clean_confirm = (
         mode == 'execute_if_clean'
         and 'plan_id' in args
@@ -1756,7 +3532,7 @@ def _dispatch(harness, args, correlation=None):
                     )
                     return ToolOutput(out_summary, extra_content=tuple(images), kind="plan", projection="action_plan").response()
         return _execute(harness, exec_args, correlation)
-    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean'):
+    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean') or is_inline_execute:
         if set(args) - (_PLANNING_ALLOWED_FIELDS - {'plan_update', 'auto_execute_if_clean'}):
             raise ValueError('robot_action_preview_has_execute_or_inspect_fields')
         if 'observation_id' not in args:
@@ -1775,7 +3551,7 @@ def _dispatch(harness, args, correlation=None):
         if plan_update_receipt is not None and isinstance(summary, dict):
             summary['plan_update_receipt'] = plan_update_receipt
         exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery') if k in args}
-        if mode == 'direct':
+        if mode == 'direct' or is_inline_execute:
             if summary.get('status') == 'planned':
                 return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
             summary = dict(summary, receipt=dict(status=summary.get('status', 'rejected'),

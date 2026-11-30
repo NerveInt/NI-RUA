@@ -162,6 +162,15 @@ async def wait_benchmark(workbench, shutdown):
                 recovery_context, recovery_prompt = recovery_guidance(harness, home_check_result,
                     **({'evidence': stall.recovery_context()} if evidence_aware else {}))
                 continuation += "\n" + recovery_prompt
+                try:
+                    from ...runtime.actions.action_state_ledger import _ledger as _read_action_ledger
+                    last_delta = (_read_action_ledger(harness) or {}).get("last_object_delta")
+                    if isinstance(last_delta, dict) and last_delta:
+                        if isinstance(recovery_context, dict):
+                            recovery_context["last_object_delta"] = last_delta
+                        continuation += "\nLatest visual 3D object delta: " + canonical(last_delta)
+                except Exception:
+                    pass
             if harness.episode_done.is_set() or model_budget_exhausted(session):
                 continue
             programs = program_state()

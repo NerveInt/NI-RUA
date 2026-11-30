@@ -4,7 +4,7 @@ Pure Python 3.10+ leaf contract module in ``ni_rua.core.specs``.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 from dataclasses import dataclass
 import hashlib
@@ -106,6 +106,34 @@ def compute_contract_sha256(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes).hexdigest()
 
 
+def canonical_sort_tool_schemas(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return deterministically name-sorted, canonicalized tool definition dicts."""
+    normalized: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, Mapping):
+            raise ValueError("tool_definition_must_be_mapping")
+        cleaned = _to_jsonable(item)
+        normalized.append(json.loads(serialize_canonical_json(cleaned)))
+    normalized.sort(key=lambda entry: str(entry.get("name", "")))
+    return normalized
+
+
+def compute_tools_sha256(tools: Sequence[Mapping[str, Any]]) -> str:
+    """Compute deterministic 64-hex SHA-256 of canonical-sorted published tool schemas."""
+    sorted_tools = canonical_sort_tool_schemas(tools)
+    canonical_bytes = serialize_canonical_json({"tools": sorted_tools}).encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+@dataclass(frozen=True)
+class PerceptionContractView:
+    """Read-only perception capabilities derived from ``SceneArenaManifest``."""
+
+    allows_depth: bool
+    wrist_cameras: Mapping[str, str]
+    cameras: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class IkCapabilitySpec:
     """Inverse-kinematics solver and pose-form capability contract."""
@@ -182,10 +210,19 @@ class ResolvedRunContract:
     scene: SceneArenaManifest
     supervision: TaskSupervisionSpec
     contract_sha256: str
+    tools_sha256: str = ""
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version < 1:
             raise ValueError("invalid_schema_version")
+        if not isinstance(self.tools_sha256, str) or (
+            self.tools_sha256 != ""
+            and (
+                len(self.tools_sha256) != 64
+                or any(ch not in "0123456789abcdef" for ch in self.tools_sha256)
+            )
+        ):
+            raise ValueError("invalid_tools_sha256")
         if (
             not isinstance(self.contract_sha256, str)
             or len(self.contract_sha256) != 64
@@ -198,14 +235,76 @@ class ResolvedRunContract:
                 f"contract_sha256_mismatch: got={self.contract_sha256} expected={expected}"
             )
 
+    @property
+    def perception(self) -> PerceptionContractView:
+        """Read-only perception capabilities derived from ``scene.cameras``."""
+        allows_depth = any(
+            isinstance(meta, Mapping) and bool(meta.get("has_metric_depth") or meta.get("allows_depth"))
+            for meta in self.scene.cameras.values()
+        )
+        wrist_map: dict[str, str] = {}
+        for cid, meta in self.scene.cameras.items():
+            if not isinstance(meta, Mapping):
+                continue
+            arm = meta.get("arm")
+            if isinstance(arm, str) and arm:
+                wrist_map[arm] = str(cid)
+            elif meta.get("mount") == "wrist" or "wrist" in str(cid):
+                default_arm = self.embodiment.arm_ids[0] if self.embodiment.arm_ids else "arm0"
+                wrist_map.setdefault(default_arm, str(cid))
+        return PerceptionContractView(
+            allows_depth=allows_depth,
+            wrist_cameras=wrist_map,
+            cameras=tuple(self.scene.cameras.keys()),
+        )
+
+    def with_tools_sha256(self, tools_or_sha256: str | Sequence[Mapping[str, Any]]) -> ResolvedRunContract:
+        """Return a new frozen ``ResolvedRunContract`` stamped with immutable ``tools_sha256``."""
+        digest_tools = (
+            tools_or_sha256
+            if isinstance(tools_or_sha256, str)
+            else compute_tools_sha256(tools_or_sha256)
+        )
+        if not isinstance(digest_tools, str) or (
+            digest_tools != ""
+            and (len(digest_tools) != 64 or any(ch not in "0123456789abcdef" for ch in digest_tools))
+        ):
+            raise ValueError("invalid_tools_sha256")
+        if self.tools_sha256 and self.tools_sha256 != digest_tools:
+            raise ValueError(
+                f"immutable_tools_sha256_mutation_blocked: existing={self.tools_sha256} new={digest_tools}"
+            )
+        if self.tools_sha256 == digest_tools:
+            return self
+        draft = {
+            "schema_version": self.schema_version,
+            "embodiment": _to_jsonable(self.embodiment),
+            "backend": _to_jsonable(self.backend),
+            "scene": _to_jsonable(self.scene),
+            "supervision": _to_jsonable(self.supervision),
+            **({"tools_sha256": digest_tools} if digest_tools else {}),
+        }
+        return ResolvedRunContract(
+            schema_version=self.schema_version,
+            embodiment=self.embodiment,
+            backend=self.backend,
+            scene=self.scene,
+            supervision=self.supervision,
+            contract_sha256=compute_contract_sha256(draft),
+            tools_sha256=digest_tools,
+        )
+
     def _canonical_payload_without_hash(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "embodiment": _to_jsonable(self.embodiment),
             "backend": _to_jsonable(self.backend),
             "scene": _to_jsonable(self.scene),
             "supervision": _to_jsonable(self.supervision),
         }
+        if self.tools_sha256:
+            payload["tools_sha256"] = self.tools_sha256
+        return payload
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Return canonical full run contract dict including self-excluding ``contract_sha256``."""
@@ -322,6 +421,7 @@ def resolve_run_contract(
     scene: SceneArenaManifest,
     supervision: TaskSupervisionSpec | None = None,
     schema_version: int = SANDBOX_CONTRACT_SCHEMA_VERSION,
+    tools_sha256: str = "",
 ) -> ResolvedRunContract:
     """Validate cross-layer invariants and stamp canonical ``contract_sha256``."""
     if backend.environment_id != scene.environment_id:
@@ -341,13 +441,15 @@ def resolve_run_contract(
     if narrowed_evidence != sup.evidence_producing_modes:
         sup = dataclasses.replace(sup, evidence_producing_modes=narrowed_evidence)
 
-    draft_payload = {
+    draft_payload: dict[str, Any] = {
         "schema_version": schema_version,
         "embodiment": _to_jsonable(embodiment),
         "backend": _to_jsonable(backend),
         "scene": _to_jsonable(scene),
         "supervision": _to_jsonable(sup),
     }
+    if tools_sha256:
+        draft_payload["tools_sha256"] = tools_sha256
     digest = compute_contract_sha256(draft_payload)
     return ResolvedRunContract(
         schema_version=schema_version,
@@ -356,4 +458,5 @@ def resolve_run_contract(
         scene=scene,
         supervision=sup,
         contract_sha256=digest,
+        tools_sha256=tools_sha256,
     )

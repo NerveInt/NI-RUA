@@ -310,15 +310,18 @@ class DecisionReminderSidebandTests(unittest.TestCase):
         self.assertEqual(item['text'], REMINDER_HEADER + 'No plan is stored for this episode. '
                                                          'Submit your initial task_plan before physical actions.')
 
-    def test_optional_planning_without_plan_adds_nothing_and_clears_the_flag(self):
+    def test_optional_planning_without_plan_delivers_state_anchor_and_clears_the_flag(self):
         self.h.decision_reminder_channel = REMINDER_IN_TOOL_RESULT
         self.assertFalse(self.h.task_planning.required)
         before = len(self.call()['contentItems'])
         self.h.model_context_reset('relay_context_discontinuity')
-        self.assertEqual(len(self.call()['contentItems']), before)
+        res = self.call()
+        self.assertEqual(len(res['contentItems']), before + 1)
+        item, = reminder_items(res)
+        self.assertIn('Post-compaction state anchor:', item['text'])
         self.assertFalse(self.h.decision_reminder_due)
         delivered, = self.events('model_context.decision_reminder_delivered')
-        self.assertEqual(delivered['payload'], dict(included=False, plan_revision=None))
+        self.assertEqual(delivered['payload'], dict(included=True, plan_revision=None))
 
     def test_tool_failure_before_a_response_keeps_the_reminder_for_the_next_response(self):
         self.h.decision_reminder_channel = REMINDER_IN_TOOL_RESULT

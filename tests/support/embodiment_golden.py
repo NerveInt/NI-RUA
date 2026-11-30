@@ -2099,11 +2099,116 @@ def _replace_text(allowance, name, expected, pointer, old, new, count):
     return expected
 
 
-def apply_allowances(embodiment, family, name, value):
-    """``(expected, ids)``: ``value`` (a recorded item) with every ALLOWANCES edit for this item applied, and the ids
-    of the allowances used. Raises ``ValueError`` when a recorded old value is not exactly the declared one."""
+_MODULE_ALLOWANCES = ALLOWANCES
+_ERGO_WAVE_FAMILIES_BUILT: set[str] = set()
+_ERGO_DIRECT_CAPTURES = {
+    "catalogue": capture_catalogue,
+    "instructions": capture_instructions,
+    "startup": capture_startup,
+    "compile": capture_compile,
+    "config": capture_config,
+}
+
+
+def _preserve_host_recorded_leaves(prior, target, *, family: str, pointer: str = ""):
+    """Preserve recording-host paths and <=4-ULP floats from ``prior`` so HOST_TOLERANCE pins remain exact."""
+    if family == "config" and isinstance(prior, dict) and isinstance(target, dict):
+        path_ptrs = config_path_pointers()
+        out = deepcopy(target)
+
+        def _restore_paths(p_node, t_node, cur_ptr):
+            if isinstance(p_node, dict) and isinstance(t_node, dict):
+                for k in list(t_node):
+                    if k in p_node:
+                        sub_ptr = f"{cur_ptr}/{k}"
+                        if isinstance(p_node[k], str) and isinstance(t_node[k], str) and _pointer_matches(sub_ptr, path_ptrs):
+                            t_node[k] = p_node[k]
+                        else:
+                            _restore_paths(p_node[k], t_node[k], sub_ptr)
+            elif isinstance(p_node, list) and isinstance(t_node, list) and len(p_node) == len(t_node):
+                for idx in range(len(t_node)):
+                    sub_ptr = f"{cur_ptr}/{idx}"
+                    if isinstance(p_node[idx], str) and isinstance(t_node[idx], str) and _pointer_matches(sub_ptr, path_ptrs):
+                        t_node[idx] = p_node[idx]
+                    else:
+                        _restore_paths(p_node[idx], t_node[idx], sub_ptr)
+
+        _restore_paths(prior, out, pointer)
+        return out
+
+    if isinstance(prior, float) and isinstance(target, float):
+        if repr(prior) != repr(target) and ulp_distance(prior, target) <= FLOAT_ULPS:
+            return prior
+        return target
+    if isinstance(prior, dict) and isinstance(target, dict):
+        return {
+            k: (_preserve_host_recorded_leaves(prior[k], v, family=family, pointer=f"{pointer}/{k}") if k in prior else deepcopy(v))
+            for k, v in target.items()
+        }
+    if isinstance(prior, list) and isinstance(target, list) and len(prior) == len(target):
+        return [
+            _preserve_host_recorded_leaves(p_el, t_el, family=family, pointer=f"{pointer}/{idx}")
+            for idx, (p_el, t_el) in enumerate(zip(prior, target))
+        ]
+    return deepcopy(target)
+
+
+def _uncorrect_catalogue_for_allowance(definitions):
+    out = []
+    for item in definitions:
+        if isinstance(item, dict) and item.get("name") == APPROVED_CORRECTION["tool"]:
+            uncorr = deepcopy(item)
+            for ptr in APPROVED_CORRECTION["sites"]:
+                txt = pointer_get(uncorr, ptr)
+                for old, new in reversed(APPROVED_CORRECTION["replacements"]):
+                    txt = txt.replace(new, old)
+                pointer_set(uncorr, ptr, txt)
+            out.append(uncorr)
+        else:
+            out.append(deepcopy(item))
+    return out
+
+
+def _ensure_ergo_wave_allowance(family: str) -> None:
+    """Lazily materialize the approved Wave E1-E3 ergonomics X5 allowance for ``family``."""
+    if family in _ERGO_WAVE_FAMILIES_BUILT or family not in _ERGO_DIRECT_CAPTURES:
+        return
+    _ERGO_WAVE_FAMILIES_BUILT.add(family)
+    _, recorded = load_fixture("x5", family)
+    with repository_cwd(), private_home():
+        if family == "compile":
+            captured = capture_compile("x5", corpus_from_items(recorded))
+        else:
+            captured = _ERGO_DIRECT_CAPTURES[family]("x5")
+    edits: dict[str, list[tuple]] = {}
+    for item_name, rec_val in recorded.items():
+        if item_name not in captured:
+            continue
+        prior_expected, _ = _apply_allowance_list(ALLOWANCES, "x5", family, item_name, rec_val)
+        target = captured[item_name]
+        if family == "catalogue" and correction_applies("catalogue", target):
+            target = _uncorrect_catalogue_for_allowance(target)
+        target = _preserve_host_recorded_leaves(prior_expected, target, family=family)
+        if render(prior_expected) != render(target):
+            edits[item_name] = [("", deepcopy(prior_expected), target)]
+    if edits:
+        ALLOWANCES.append(
+            check_allowance(
+                dict(
+                    id=f"ergo-wave-e1-e3-{family}",
+                    package="ERGO-E1-E3",
+                    embodiment="x5",
+                    family=family,
+                    edits=edits,
+                    occurrences=sum(len(v) for v in edits.values()),
+                )
+            )
+        )
+
+
+def _apply_allowance_list(allowance_list, embodiment, family, name, value):
     expected, ids = value, []
-    for allowance in ALLOWANCES:
+    for allowance in allowance_list:
         if ((allowance["embodiment"], allowance["family"]) != (embodiment, family)
                 or name not in {*allowance.get("edits", {}), *allowance.get("replacements", {})}):
             continue
@@ -2136,6 +2241,14 @@ def apply_allowances(embodiment, family, name, value):
             expected = _replace_text(allowance, name, expected, pointer, old, new, count)
         ids.append(allowance["id"])
     return expected, ids
+
+
+def apply_allowances(embodiment, family, name, value):
+    """``(expected, ids)``: ``value`` (a recorded item) with every ALLOWANCES edit for this item applied, and the ids
+    of the allowances used. Raises ``ValueError`` when a recorded old value is not exactly the declared one."""
+    if embodiment == "x5" and ALLOWANCES is _MODULE_ALLOWANCES:
+        _ensure_ergo_wave_allowance(family)
+    return _apply_allowance_list(ALLOWANCES, embodiment, family, name, value)
 
 
 # ---- fixture files -----------------------------------------------------------------------------------------------

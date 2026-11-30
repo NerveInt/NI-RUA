@@ -49,6 +49,17 @@ _CANONICAL_MODES_ORDER: tuple[ActionRunMode, ...] = (
     "reach",
 )
 
+_COMPILE_TIME_STAGE_FIELDS: frozenset[str] = frozenset({
+    "target_ref",
+    "align_held_center_to_m",
+    "preserve_held_yaw",
+    "hover_dz_m",
+    "lift_dz_m",
+    "release_clearance_m",
+    "standoff_m",
+    "camera_id",
+})
+
 # Baseline stage & batch fields implemented by every unified_actions / batch_motion backend.
 _BASE_STAGE_FIELDS: frozenset[str] = frozenset({
     "id",
@@ -73,6 +84,7 @@ _BASE_STAGE_FIELDS: frozenset[str] = frozenset({
     "orientation_tolerance_rad",
     "goal_normalized",
     "reason",
+    *_COMPILE_TIME_STAGE_FIELDS,
 })
 
 _BASE_BATCH_FIELDS: frozenset[str] = frozenset({
@@ -553,6 +565,8 @@ def _derive_scene_manifest(
     display_name: str,
     robot: Any = None,
     capabilities: Mapping[str, Any] | None = None,
+    config: Any = None,
+    observation_profile: str | None = None,
 ) -> SceneArenaManifest:
     static_scene = inspect.getattr_static(robot, "scene_manifest", None) if robot is not None else None
     if static_scene is not None:
@@ -590,11 +604,15 @@ def _derive_scene_manifest(
             )
         )
 
+    from ...core.observation_policy import allows_depth
+    eff_obs_prof = observation_profile or getattr(getattr(config, "features", None), "observation_profile", None)
+    has_depth = bool(eff_obs_prof and allows_depth(eff_obs_prof))
+
     wrist_by_cam = {str(cam): str(arm) for arm, cam in (profile.wrist_cameras or {}).items()}
     cameras_dict: dict[str, dict[str, Any]] = {}
     for cam_id in profile.cameras:
         cid = str(cam_id)
-        entry: dict[str, Any] = {"camera_id": cid, "has_metric_depth": False}
+        entry: dict[str, Any] = {"camera_id": cid, "has_metric_depth": has_depth}
         if cid in wrist_by_cam:
             entry["arm"] = wrist_by_cam[cid]
             entry["parent_link"] = str(profile.tcp_link)
@@ -626,6 +644,21 @@ def _derive_scene_manifest(
     )
 
 
+def _augment_compile_time_backend_fields(cand: BackendExecutionSpec) -> BackendExecutionSpec:
+    extra_stage = set(_COMPILE_TIME_STAGE_FIELDS)
+    extra_batch: set[str] = set()
+    if "compliance" in cand.implemented_stage_fields:
+        extra_stage.add("compliance_preset")
+        extra_batch.add("compliance_preset")
+    if extra_stage <= cand.implemented_stage_fields and extra_batch <= cand.implemented_batch_fields:
+        return cand
+    return dataclasses.replace(
+        cand,
+        implemented_stage_fields=frozenset(cand.implemented_stage_fields | extra_stage),
+        implemented_batch_fields=frozenset(cand.implemented_batch_fields | extra_batch),
+    )
+
+
 def _derive_backend_execution_spec(
     profile: Any,
     embodiment: EmbodimentSpec,
@@ -642,7 +675,7 @@ def _derive_backend_execution_spec(
         live_be = getattr(robot, "backend_execution_spec", None)
         cand = live_be() if callable(live_be) else live_be
         if isinstance(cand, BackendExecutionSpec):
-            return cand
+            return _augment_compile_time_backend_fields(cand)
 
     supports = set(profile.supports)
     # Determine supported modes: Harness always provides preflight & execute_if_clean (when supported) over preview+execute.
@@ -661,12 +694,19 @@ def _derive_backend_execution_spec(
     cap_modes: tuple[ActionRunMode, ...] = tuple(modes_list)
 
     any_sym = any(
-        c.end_effector is not None and c.end_effector.tool_basis.rotational_symmetry_order >= 2
+        c.end_effector is not None
+        and (
+            c.end_effector.tool_basis.rotational_symmetry_order == 0
+            or (
+                c.end_effector.tool_basis.rotational_symmetry_order >= 2
+                and c.end_effector.tool_basis.rotational_symmetry_order % 2 == 0
+            )
+        )
         for c in embodiment.chains
     )
     ik_spec = IkCapabilitySpec(
         solver_kind="pinocchio_pink_dls",
-        supports_jaw_symmetry=any_sym and ("grasp_angles" in embodiment.pose_input_forms),
+        supports_jaw_symmetry=any_sym,
         supports_approach_tilt="grasp_angles" in embodiment.pose_input_forms,
         reach_pose_forms=embodiment.pose_input_forms if "reach" in cap_modes else frozenset(),
     )
@@ -675,6 +715,9 @@ def _derive_backend_execution_spec(
     batch_fields = set(_BASE_BATCH_FIELDS)
     receipt_fields = set(_BASE_RECEIPT_FIELDS)
 
+    if any_sym:
+        stage_fields.add("allow_jaw_symmetry")
+        batch_fields.add("allow_jaw_symmetry")
     if "grasp_angles" in embodiment.pose_input_forms:
         stage_fields.update({"grasp_position_m", "angles_deg", "allow_jaw_symmetry", "allow_approach_tilt"})
         batch_fields.update({"allow_jaw_symmetry", "allow_approach_tilt"})
@@ -773,8 +816,8 @@ def _derive_backend_execution_spec(
         or (robot is not None and inspect.getattr_static(robot, "controller_capabilities", None) is not None)
     )
     if driver_has_compliance and include_compliance is not False:
-        stage_fields.add("compliance")
-        batch_fields.add("compliance")
+        stage_fields.update({"compliance", "compliance_preset"})
+        batch_fields.update({"compliance", "compliance_preset"})
 
     return BackendExecutionSpec(
         environment_id=environment_id,
@@ -819,10 +862,12 @@ def build_resolved_run_contract(
     robot: Any = None,
     config: Any = None,
     capabilities: Mapping[str, Any] | None = None,
-    task_plan_required: bool = True,
+    task_plan_required: bool = False,
     interaction_regime: InteractionRegime = "tabletop_prehensile",
     allow_shell: bool | None = None,
     include_compliance: bool | None = None,
+    observation_profile: str | None = None,
+    tools_sha256: str = "",
 ) -> ResolvedRunContract:
     """Synthesize and validate the immutable ``ResolvedRunContract`` for a run."""
     static_rc = inspect.getattr_static(robot, "resolved_run_contract", None) if robot is not None else None
@@ -830,20 +875,38 @@ def build_resolved_run_contract(
         live_rc = getattr(robot, "resolved_run_contract", None)
         cand = live_rc() if callable(live_rc) else live_rc
         if isinstance(cand, ResolvedRunContract):
+            from ...core.observation_policy import allows_depth
+            eff_obs_prof = observation_profile or getattr(getattr(config, "features", None), "observation_profile", None)
+            want_depth = bool(eff_obs_prof and allows_depth(eff_obs_prof))
+            cand_scene = cand.scene
+            if want_depth and not cand.perception.allows_depth and cand_scene.cameras:
+                patched_cams = {
+                    cid: {**(dict(meta) if isinstance(meta, Mapping) else {}), "has_metric_depth": True}
+                    for cid, meta in cand_scene.cameras.items()
+                }
+                cand_scene = dataclasses.replace(cand_scene, cameras=patched_cams)
+            cand_backend = _augment_compile_time_backend_fields(cand.backend)
             sup = _derive_supervision_spec(
                 config,
-                scene=cand.scene,
+                scene=cand_scene,
                 task_plan_required=task_plan_required,
                 interaction_regime=interaction_regime,
                 allow_shell=allow_shell,
             )
-            if sup == cand.supervision:
+            eff_tools_sha = tools_sha256 or cand.tools_sha256
+            if (
+                sup == cand.supervision
+                and cand_scene == cand.scene
+                and cand_backend == cand.backend
+                and eff_tools_sha == cand.tools_sha256
+            ):
                 return cand
             return resolve_run_contract(
                 embodiment=cand.embodiment,
-                backend=cand.backend,
-                scene=cand.scene,
+                backend=cand_backend,
+                scene=cand_scene,
                 supervision=sup,
+                tools_sha256=eff_tools_sha,
             )
 
     pkg_dir = str(profile.robot_model_id).replace("-", "_")
@@ -879,6 +942,8 @@ def build_resolved_run_contract(
         display_name=display_name,
         robot=robot,
         capabilities=capabilities,
+        config=config,
+        observation_profile=observation_profile,
     )
     if scene.environment_id != environment_id:
         environment_id = scene.environment_id
@@ -905,6 +970,7 @@ def build_resolved_run_contract(
         backend=backend,
         scene=scene,
         supervision=supervision,
+        tools_sha256=tools_sha256,
     )
 
 

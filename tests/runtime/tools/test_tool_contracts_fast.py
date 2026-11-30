@@ -1110,7 +1110,7 @@ class ToolDescriptionTests(unittest.TestCase):
     def test_core_and_frequently_used_tools_are_loaded_initially(self):
         core = {'task_plan', 'robot_observe', 'robot_action', 'program_run', 'operation_memory',
                 'geometry_query', 'history_view_observation', 'robot_wait',
-                'robot_contact_overlay', 'history_list_actions',
+                'robot_contact_overlay', 'history_list_actions', 'vision_compare',
                 # replies name these two as the read of what they left out; a host without working tool search
                 # cannot load a deferred tool
                 'robot_action_status', 'program_status'}
@@ -1148,8 +1148,18 @@ class ToolDescriptionTests(unittest.TestCase):
         for field in ('grasp_position_m', 'position_m'):
             self.assertEqual(stage_properties[field]['description'],
                              move['properties'][field]['description'])
-        boxes = [properties['obstacles']['items'], properties['held_object'],
-                 *properties['held_objects']['properties'].values()]
+        def _resolve_action_prop(prop_key):
+            node = properties[prop_key]
+            if 'properties' in node:
+                return node
+            return next(
+                branch['then']['properties'][prop_key]
+                for branch in action['inputSchema'].get('allOf', ())
+                if branch.get('if') == {'required': [prop_key]}
+            )
+
+        boxes = [properties['obstacles']['items'], _resolve_action_prop('held_object'),
+                 *_resolve_action_prop('held_objects')['properties'].values()]
         for box in boxes:
             with self.subTest(box=box):
                 self.assertIn('lower', box['properties']['min_m']['description'])
@@ -1441,6 +1451,7 @@ def reference_of(line):
 
 class ToolCatalogProfileTests(unittest.TestCase):
     def test_profiles_change_descriptions_and_deferral_only(self):
+        from ni_rua.core.schema_guide import strip_guided_schema_descriptions
         from ni_rua.runtime.tools.catalog_guide import LAYERS, PROFILES, PROSE_PROFILES, cold_tools
         self.assertEqual(PROFILES, ('full_v1', 'guide_only_v1', 'compact_v1', 'layered_v1', 'layered_v2', 'layered_v3'))
         self.assertEqual(PROSE_PROFILES, ('full_v1', 'guide_only_v1'))
@@ -1455,7 +1466,12 @@ class ToolCatalogProfileTests(unittest.TestCase):
                 with self.subTest(embodiment=name, profile=profile):
                     self.assertEqual([item['name'] for item in catalog], [item['name'] for item in base])
                     for item, original in zip(catalog, base):
-                        self.assertEqual(json.dumps(item['inputSchema']), json.dumps(original['inputSchema']), item['name'])
+                        expected_schema = (
+                            original['inputSchema']
+                            if profile in PROSE_PROFILES
+                            else strip_guided_schema_descriptions(original['inputSchema'], item['description'])
+                        )
+                        self.assertEqual(json.dumps(item['inputSchema']), json.dumps(expected_schema), item['name'])
                         self.assertEqual({k for k in item if k not in ('description', 'deferLoading')},
                                          {k for k in original if k not in ('description', 'deferLoading')})
                     expected = deferred | (cold_tools(robot_of(options), profile) & {item['name'] for item in catalog}) \
@@ -1464,17 +1480,21 @@ class ToolCatalogProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             public_definitions(catalog_profile='bogus')
 
-    def test_cold_selection_applies_only_to_the_robot_with_evidence(self):
+    def test_cold_selection_applies_to_all_valid_embodiments(self):
         from ni_rua.runtime.tools.catalog_guide import (COLD, COLD_TOOLS, EVIDENCE_ROBOT, LAYERS, PROFILES, cold_fields,
                                                           cold_tools, reference_document)
         self.assertEqual(EVIDENCE_ROBOT, 'arx-x5')
         self.assertEqual(cold_tools('arx-x5'), COLD_TOOLS)
-        self.assertEqual(cold_tools('so101'), frozenset())
+        self.assertEqual(cold_tools('so101'), COLD_TOOLS)
+        self.assertEqual(cold_tools(None), frozenset())
+        self.assertEqual(cold_tools(''), frozenset())
         for profile in PROFILES:   # only a layered profile that defers publishes a tool on demand
             self.assertEqual(cold_tools('arx-x5', profile), COLD_TOOLS if LAYERS.get(profile, {}).get('defer') else frozenset())
+            self.assertEqual(cold_tools('so101', profile), COLD_TOOLS if LAYERS.get(profile, {}).get('defer') else frozenset())
         for tool in COLD:
             self.assertIs(cold_fields(tool, 'arx-x5'), COLD[tool])
-            self.assertIsNone(cold_fields(tool, 'so101'))
+            self.assertIs(cold_fields(tool, 'so101'), COLD[tool])
+            self.assertIsNone(cold_fields(tool, None))
         self.assertIsNone(cold_fields('no_such_tool', 'arx-x5'))
         full = public_definitions(catalog_profile='full_v1')
         so101 = CATALOG_VARIANTS[SO101]
@@ -1485,13 +1505,16 @@ class ToolCatalogProfileTests(unittest.TestCase):
                                  {i['name'] for i in full if i.get('deferLoading')} | cold_tools('arx-x5', profile))
                 self.assertIsNotNone(reference_document(arx))
                 layered = public_definitions(**so101, catalog_profile=profile)
-                self.assertEqual(json.dumps(layered), json.dumps(public_definitions(**so101, catalog_profile='compact_v1')))
-                self.assertIsNone(reference_document(layered, so101['profile'].robot_model_id))
-                self.assertIsNone(reference_document(layered, 'so101'))
+                self.assertLess(len(json.dumps(layered)), len(json.dumps(public_definitions(**so101, catalog_profile='compact_v1'))))
+                self.assertIsNotNone(reference_document(layered, so101['profile'].robot_model_id))
+                self.assertIsNotNone(reference_document(layered, 'so101'))
 
     def test_cold_lists_are_whitelists_that_track_the_schema(self):
+        from ni_rua.robot.model.embodiments import ARX_X5_PROFILE
+        from ni_rua.runtime.actions.contract_builders import build_resolved_run_contract
         from ni_rua.runtime.tools.catalog_guide import COLD, _COLD_GEOMETRY_KINDS, _COLD_ROBOT_ACTION
-        by_name = {item['name']: item for item in public_definitions()}
+        comp_contract = build_resolved_run_contract(profile=ARX_X5_PROFILE, include_compliance=True)
+        by_name = {item['name']: item for item in public_definitions(profile=ARX_X5_PROFILE, contract=comp_contract)}
         action = by_name['robot_action']['inputSchema']
         paths = property_paths(action)
         self.assertFalse(COLD['robot_action']('stages[].a_field_added_later', set()))
@@ -1554,15 +1577,18 @@ class ToolCatalogProfileTests(unittest.TestCase):
             return bool(prefix) and key in ('minItems', 'maxItems') and len(prefix) == value \
                 and node.get('minItems') == node.get('maxItems') == len(prefix)
 
+        full_catalogs = real_catalogs('full_v1')
         for name, catalog in real_catalogs('compact_v1').items():
+            full_by_name = {i['name']: i for i in full_catalogs[name]}
             for item in catalog:
-                lines, cold = guide_lines(item['inputSchema'])
+                full_schema = full_by_name[item['name']]['inputSchema']
+                lines, cold = guide_lines(full_schema)
                 self.assertEqual(cold, [])
                 tool = item['name']
                 nodes_at = {}
-                for path, node in guide_walk(item['inputSchema']):
+                for path, node in guide_walk(full_schema):
                     nodes_at.setdefault(path, []).append(node)
-                for path, node in guide_walk(item['inputSchema']):
+                for path, node in guide_walk(full_schema):
                     if isinstance(node.get('description'), str):
                         with self.subTest(embodiment=name, tool=tool, path=path, what='description'):
                             self.assertIn(node['description'], item['description'])
@@ -1652,7 +1678,7 @@ class ToolCatalogProfileTests(unittest.TestCase):
         self.assertLessEqual({('geometry_query', 'request'), ('depth_query', 'request'), ('vision_review', 'input')}, checked)
 
     def test_layered_catalogue_hides_nothing_and_publishes_the_reference(self):
-        from ni_rua.runtime.tools.catalog_guide import cold_fields, guide_lines, reference_document
+        from ni_rua.runtime.tools.catalog_guide import _restore_full_schema, cold_fields, guide_lines, reference_document
         for name, options in CATALOG_VARIANTS.items():
             if robot_of(options) != 'arx-x5':
                 continue
@@ -1662,7 +1688,7 @@ class ToolCatalogProfileTests(unittest.TestCase):
             document_lines = set(document.splitlines())
             with_cold = 0
             for item in catalog:
-                tool, schema = item['name'], item['inputSchema']
+                tool, schema = item['name'], _restore_full_schema(item['inputSchema'])
                 lines, cold_items = guide_lines(schema, cold_fields(tool, 'arx-x5'))
                 with_cold += bool(cold_items)
                 described = {line_path(line) for line in lines}
@@ -1680,14 +1706,14 @@ class ToolCatalogProfileTests(unittest.TestCase):
             self.assertIsNone(reference_document([i for i in catalog if i['name'] not in ('robot_action', 'geometry_query')]))
 
     def test_layered_v2_hides_nothing_and_publishes_the_reference(self):
-        from ni_rua.runtime.tools.catalog_guide import (LAYERS, _listed, _render, cold_fields, cold_forms,
-                                                          guide_lines, reference_document)
+        from ni_rua.runtime.tools.catalog_guide import (LAYERS, _listed, _render, _restore_full_schema, cold_fields,
+                                                          cold_forms, guide_lines, reference_document)
         with_cold = 0
         for name, options in ARX_VARIANTS.items():
             catalog = public_definitions(**options, catalog_profile='layered_v2')
             document_lines = set(reference_document(catalog).splitlines())
             for item in catalog:
-                tool, schema = item['name'], item['inputSchema']
+                tool, schema = item['name'], _restore_full_schema(item['inputSchema'])
                 cold = cold_fields(tool, 'arx-x5')
                 v1_paths = [entry.split(':', 1)[0] for entry in guide_lines(schema, cold)[1]]
                 entries = _render(schema, cold, cold_forms(tool, 'arx-x5'), LAYERS['layered_v2'])[1]
@@ -1714,10 +1740,11 @@ class ToolCatalogProfileTests(unittest.TestCase):
         self.assertTrue(flag and cut.endswith('...') and long_text.startswith(cut[:-4]) and len(cut) <= GIST_LIMIT + 4)
         seen = dict(complete=0, cut=0, bare=0)
         for name, options in ARX_VARIANTS.items():
+            full_by_name = {i['name']: i['inputSchema'] for i in public_definitions(**options, catalog_profile='full_v1')}
             for item in public_definitions(**options, catalog_profile='layered_v2'):
                 tool = item['name']
                 lines = set(item['description'].split('\n'))
-                entries = _render(item['inputSchema'], cold_fields(tool, 'arx-x5'), cold_forms(tool, 'arx-x5'),
+                entries = _render(full_by_name[tool], cold_fields(tool, 'arx-x5'), cold_forms(tool, 'arx-x5'),
                                   LAYERS['layered_v2'])[1]
                 for path, signature, help_text in entries:
                     with self.subTest(embodiment=name, tool=tool, path=path):

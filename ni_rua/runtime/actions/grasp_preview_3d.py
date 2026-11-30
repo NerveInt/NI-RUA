@@ -31,7 +31,7 @@ from ...perception.external.pointcloud_field import PointCloudSpatialField
 from ...perception.external.virtual_field import VirtualSpatialField, flange_pose_to_grasp_pose
 from ...perception.world_model import attached_table as wm_attached_table, get_world_observation
 
-BLOCKING_RISK_CODES: frozenset[str] = frozenset()
+BLOCKING_RISK_CODES: frozenset[str] = frozenset({"swept_envelope_lateral_collision"})
 
 ADVISORY_NOTE_CODES = frozenset({
     "warn_finger_collides_neighbor",
@@ -782,6 +782,296 @@ def _distal_fingertip_support_clearance(
     return None, min_tip_z, None
 
 
+def _parse_obb_rows(table: dict) -> list[dict]:
+    columns = list(table.get("columns") or [])
+    out: list[dict] = []
+    for raw in table.get("rows") or []:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+            continue
+        row = dict(zip(columns, raw))
+        oid = str(row.get("id") or "")
+        if not oid or oid == "table":
+            continue
+        if str(row.get("support") or "").startswith("held_") or row.get("quality") == "held_fk_depth":
+            continue
+        centre = row.get("centre_m")
+        if not isinstance(centre, (list, tuple)) or len(centre) != 3:
+            continue
+        length = row.get("length")
+        width = row.get("width")
+        if not isinstance(length, (int, float)) or not isinstance(width, (int, float)):
+            continue
+        cx, cy, cz = float(centre[0]), float(centre[1]), float(centre[2])
+        hl = max(0.005, 0.5 * float(length))
+        hw = max(0.005, 0.5 * float(width))
+        yaw_rad = math.radians(float(row.get("yaw_deg") or 0.0))
+        top_z = float(row["top_z"]) if isinstance(row.get("top_z"), (int, float)) else cz + 0.03
+        bottom_z = float(row["bottom_z"]) if isinstance(row.get("bottom_z"), (int, float)) else cz - 0.03
+        sig_xy = float(row["sigma_xy_m"]) if isinstance(row.get("sigma_xy_m"), (int, float)) else 0.0
+        sig_z = float(row["sigma_z_m"]) if isinstance(row.get("sigma_z_m"), (int, float)) else 0.0
+        out.append(
+            dict(
+                id=oid,
+                cx=cx,
+                cy=cy,
+                cz=cz,
+                hl=hl,
+                hw=hw,
+                cos_y=math.cos(yaw_rad),
+                sin_y=math.sin(yaw_rad),
+                top_z=top_z,
+                bottom_z=bottom_z,
+                sigma_xy=max(0.0, sig_xy),
+                sigma_z=max(0.0, sig_z),
+            )
+        )
+    return out
+
+
+def _point_to_obb_distance_3d(pt, obb: dict) -> float:
+    dx = float(pt[0]) - obb["cx"]
+    dy = float(pt[1]) - obb["cy"]
+    u = abs(dx * obb["cos_y"] + dy * obb["sin_y"])
+    v = abs(-dx * obb["sin_y"] + dy * obb["cos_y"])
+    d_xy = math.hypot(max(0.0, u - obb["hl"]), max(0.0, v - obb["hw"]))
+    pz = float(pt[2])
+    d_z = max(0.0, obb["bottom_z"] - pz, pz - obb["top_z"])
+    return math.hypot(d_xy, d_z)
+
+
+def _evaluate_swept_envelope_hard_hazards(
+    sim_stages: list[dict],
+    table: dict,
+    vf: VirtualSpatialField,
+    closed_empty_arms: dict[str, float],
+    *,
+    profile=None,
+) -> list[dict]:
+    """Evaluate §1.2.5 swept-gripper-envelope HARD(s, o) lateral collision predicate."""
+    import numpy as np
+    from ...perception.external.pose_math import gripper_frame
+
+    obbs = _parse_obb_rows(table)
+    if not obbs:
+        return []
+    obbs_by_id = {o["id"]: o for o in obbs}
+    arms = profile.arms if profile is not None else ("left", "right")
+    jg = vf.jaw_geometry
+    max_open = float(jg.max_opening_m)
+    fingertip_m = float(profile.gripper.fingertip_beyond_reference_m) if profile is not None else 0.0075
+
+    def _pose_geometry(pos_m, angles_deg, is_open: bool, contact_region="pad_center", contact_depth_m=None):
+        d_contact = jg.contact_depth(contact_region, contact_depth_m)
+        protrusion = max(0.0, fingertip_m + float(d_contact))
+        fr = gripper_frame(
+            pos_m,
+            angles_deg,
+            contact_region=contact_region,
+            contact_depth_m=d_contact,
+            grasp_point_offset_m=jg.grasp_point_offset_m,
+            fingertip_below_pad_m=jg.fingertip_below_pad_m,
+        )
+        p_c = np.asarray(pos_m, dtype=np.float64)
+        a_w = np.asarray(fr["approach_dir"], dtype=np.float64)
+        c_w = np.asarray(fr["closing_dir"], dtype=np.float64)
+        span = max_open if is_open else min(0.025, 0.5 * max_open)
+        return p_c, a_w, c_w, protrusion, span
+
+    arm_state: dict[str, tuple] = {}
+    for arm in arms:
+        pose = vf.arm_poses.get(arm)
+        is_open = arm not in closed_empty_arms
+        if isinstance(pose, dict) and isinstance(pose.get("position_m"), (list, tuple)):
+            ang = pose.get("angles_deg") or [0.0, 0.0, 0.0]
+            arm_state[arm] = _pose_geometry(pose["position_m"], ang, is_open)
+
+    arm_open = {arm: (arm not in closed_empty_arms) for arm in arms}
+    arm_held: dict[str, str | None] = {
+        arm: next((o.id for o in vf.objects.values() if o.held_by_arm == arm), None)
+        for arm in arms
+    }
+    arm_last_released: dict[str, str | None] = {arm: None for arm in arms}
+    hard_risks: list[dict] = []
+
+    for st in sim_stages:
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get("id") or "")
+        arm = st.get("arm")
+        kind = st.get("kind")
+        goals = _stage_jaw_goals(st)
+        if kind == "gripper" and arm in arms:
+            if goals:
+                if goals[-1] >= 0.5:
+                    if arm_held.get(arm):
+                        arm_last_released[arm] = arm_held[arm]
+                    arm_held[arm] = None
+                    arm_open[arm] = True
+                elif goals[-1] < 0.5:
+                    arm_open[arm] = False
+            continue
+        if kind != "move" or arm not in arms:
+            continue
+        gp = _stage_pose_for_arm(st, arm, profile=profile)
+        if gp is None and isinstance(st.get("grasp_position_m"), (list, tuple)) and isinstance(st.get("angles_deg"), (list, tuple)):
+            gp = dict(position_m=st["grasp_position_m"], angles_deg=st["angles_deg"])
+        if gp is None:
+            continue
+        p_end_raw = [float(v) for v in gp["position_m"]]
+        ang_end = [float(v) for v in gp["angles_deg"]]
+        end_geom = _pose_geometry(
+            p_end_raw,
+            ang_end,
+            arm_open.get(arm, True),
+            contact_region=str(gp.get("contact_region") or st.get("contact_region") or "pad_center"),
+            contact_depth_m=gp.get("contact_depth_m") if gp.get("contact_depth_m") is not None else st.get("contact_depth_m"),
+        )
+        start_geom = arm_state.get(arm)
+        held_id = arm_held.get(arm)
+        last_rel_id = arm_last_released.get(arm)
+
+        if start_geom is not None:
+            p0, a0, c0, prot0, span0 = start_geom
+            p1, a1, c1, prot1, span1 = end_geom
+            yaw0 = math.atan2(float(c0[1]), float(c0[0]))
+            yaw1 = math.atan2(float(c1[1]), float(c1[0]))
+            dyaw = math.atan2(math.sin(yaw1 - yaw0), math.cos(yaw1 - yaw0))
+            held_extra_z = 0.0
+            held_extra_r = 0.008
+            if held_id and held_id in obbs_by_id:
+                ho = obbs_by_id[held_id]
+                held_extra_z = max(0.0, 0.5 * (ho["top_z"] - ho["bottom_z"]))
+                held_extra_r = max(0.008, min(ho["hl"], ho["hw"]))
+
+            n_steps = 24
+            tracks = ([], [], [], [], [])  # wrist, palm+, palm-, tip+, tip-
+            sample_envelopes = []
+            for k in range(n_steps + 1):
+                tau = k / float(n_steps)
+                p_t = (1.0 - tau) * p0 + tau * p1
+                a_t = (1.0 - tau) * a0 + tau * a1
+                na = float(np.linalg.norm(a_t))
+                a_t = a_t / na if na > 1e-8 else a1
+                yaw_t = yaw0 + tau * dyaw
+                horiz_c = float(math.hypot(c0[0], c0[1]) * (1.0 - tau) + math.hypot(c1[0], c1[1]) * tau)
+                cz_t = float((1.0 - tau) * c0[2] + tau * c1[2])
+                c_t = np.array([horiz_c * math.cos(yaw_t), horiz_c * math.sin(yaw_t), cz_t], dtype=np.float64)
+                nc = float(np.linalg.norm(c_t))
+                c_t = c_t / nc if nc > 1e-8 else c1
+                prot_t = (1.0 - tau) * prot0 + tau * prot1
+                hw_t = 0.5 * ((1.0 - tau) * span0 + tau * span1)
+                palm_p = p_t + hw_t * c_t
+                palm_m = p_t - hw_t * c_t
+                tip_p = p_t + prot_t * a_t + hw_t * c_t
+                tip_m = p_t + prot_t * a_t - hw_t * c_t
+                pts = (p_t, palm_p, palm_m, tip_p, tip_m)
+                for idx_pt, pt in enumerate(pts):
+                    tracks[idx_pt].append((float(pt[0]), float(pt[1])))
+                z_env = float(min(pt[2] for pt in pts)) - held_extra_z
+                seg_pts = [
+                    p_t,
+                    palm_p,
+                    palm_m,
+                    tip_p,
+                    tip_m,
+                    0.5 * (tip_p + tip_m),
+                    0.5 * (palm_p + tip_p),
+                    0.5 * (palm_m + tip_m),
+                ]
+                sample_envelopes.append((seg_pts, z_env, held_extra_r))
+
+            max_lateral_sweep = 0.0
+            for tr in tracks:
+                x0, y0 = tr[0]
+                for xk, yk in tr[1:]:
+                    d = math.hypot(xk - x0, yk - y0)
+                    if d > max_lateral_sweep:
+                        max_lateral_sweep = d
+                x_last, y_last = tr[-1]
+                d_end = math.hypot(x_last - x0, y_last - y0)
+                if d_end > max_lateral_sweep:
+                    max_lateral_sweep = d_end
+
+            if max_lateral_sweep >= 0.04:
+                c_auto: set[str] = set()
+                if held_id:
+                    c_auto.add(held_id)
+                if last_rel_id:
+                    c_auto.add(last_rel_id)
+                for allow_id in st.get("allow_contact_ids") or ():
+                    if isinstance(allow_id, str) and allow_id:
+                        c_auto.add(allow_id)
+                for obb in obbs:
+                    if _point_to_obb_distance_3d(p_end_raw, obb) <= 0.03:
+                        c_auto.add(obb["id"])
+
+                for obb in obbs:
+                    oid = obb["id"]
+                    if oid in c_auto:
+                        continue
+                    max_pen_xy = 0.0
+                    max_below_top_z = -math.inf
+                    for seg_pts, z_env, r_inf in sample_envelopes:
+                        sample_pen = 0.0
+                        for pt in seg_pts:
+                            dx = float(pt[0]) - obb["cx"]
+                            dy = float(pt[1]) - obb["cy"]
+                            u = abs(dx * obb["cos_y"] + dy * obb["sin_y"])
+                            v = abs(-dx * obb["sin_y"] + dy * obb["cos_y"])
+                            if u < obb["hl"] + r_inf and v < obb["hw"] + r_inf:
+                                pen = min(obb["hl"] + r_inf - u, obb["hw"] + r_inf - v)
+                                if pen > sample_pen:
+                                    sample_pen = pen
+                        if sample_pen > 0.0:
+                            if sample_pen > max_pen_xy:
+                                max_pen_xy = sample_pen
+                            below = obb["top_z"] - z_env
+                            if below > max_below_top_z:
+                                max_below_top_z = below
+                    thresh_z = max(2.0 * obb["sigma_z"], 0.015)
+                    thresh_xy = max(2.0 * obb["sigma_xy"], 0.010)
+                    if max_pen_xy >= thresh_xy and max_below_top_z >= thresh_z:
+                        msg = (
+                            f"Stage '{sid}' lateral sweep ({max_lateral_sweep*1000:.0f}mm) penetrates non-target {oid} "
+                            f"by {max_pen_xy*1000:.1f}mm XY at {max_below_top_z*1000:.0f}mm below top_z={obb['top_z']:.3f}m."
+                        )
+                        hard_risks.append(
+                            dict(
+                                code="swept_envelope_lateral_collision",
+                                stage_id=sid,
+                                arm=arm,
+                                object_id=oid,
+                                lateral_sweep_m=round(max_lateral_sweep, 4),
+                                xy_penetration_m=round(max_pen_xy, 4),
+                                below_top_z_m=round(max_below_top_z, 4),
+                                object_top_z_m=round(obb["top_z"], 4),
+                                message=msg,
+                            )
+                        )
+
+        arm_state[arm] = end_geom
+        if goals:
+            if goals[-1] >= 0.5:
+                if arm_held.get(arm):
+                    arm_last_released[arm] = arm_held[arm]
+                arm_held[arm] = None
+                arm_open[arm] = True
+            elif goals[-1] < 0.5:
+                if arm_open.get(arm, True):
+                    matched_oid = None
+                    best_d = 0.045
+                    for obb in obbs:
+                        d_obb = _point_to_obb_distance_3d(p_end_raw, obb)
+                        if d_obb <= best_d:
+                            best_d = d_obb
+                            matched_oid = obb["id"]
+                    if matched_oid:
+                        arm_held[arm] = matched_oid
+                arm_open[arm] = False
+
+    return hard_risks
+
+
 def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None, *, support_graph=None):
     """对批次中的闭合抓取阶段与搬运轨迹计算中性客观的 3D 几何参考；无缓存 object_table 时返回 (None, [])。
 
@@ -822,8 +1112,13 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
     )
     sim_report = vf.simulate_stages(sim_stages)
     stage_audits, targets_3d, warnings = [], [], []
-    blocking_risks: list[dict] = []
+    blocking_risks: list[dict] = _evaluate_swept_envelope_hard_hazards(
+        sim_stages, table, vf, closed_empty_arms, profile=profile
+    )
     advisory_notes: list[dict] = []
+    for br in blocking_risks:
+        if isinstance(br.get("message"), str):
+            warnings.append(br["message"])
 
     for item in closing_stages:
         gx, gy, gz = item["position_m"]
@@ -1189,7 +1484,7 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
             )
     if not stage_audits and not warnings and not blocking_risks and not advisory_notes:
         return None, []
-    severity = "advisory" if advisory_notes else "clean"
+    severity = "blocking" if blocking_risks else ("advisory" if advisory_notes else "clean")
     any_sim_risk = any(r.get("status") not in (None, "ok") for r in clean_stage_reports)
     review = dict(
         observation_id=obs_id,

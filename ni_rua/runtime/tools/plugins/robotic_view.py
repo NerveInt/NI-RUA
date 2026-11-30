@@ -77,12 +77,7 @@ TCP_CONFIG_ID = ARX_X5.tcp_config_id
 def _embodiment_supports_robotic_view(profile):
     if not isinstance(profile, EmbodimentProfile):
         return True
-    if not profile.wrist_cameras:
-        return False
-    arm_dofs = [len(joints) for joints in profile.arm_joint_names.values()]
-    if arm_dofs and min(arm_dofs) < 6:
-        return False
-    return True
+    return bool(profile.wrist_cameras)
 
 
 def _unavailable(availability, arguments, *, profile=None):
@@ -92,12 +87,22 @@ def _unavailable(availability, arguments, *, profile=None):
     caps = availability.capabilities or {}
     if isinstance(eff_profile, EmbodimentProfile):
         if not _embodiment_supports_robotic_view(eff_profile):
-            return 'robotic_view_requires_arx_x5_link6_wrist_camera'
+            return (
+                'robotic_view_requires_arx_x5_link6_wrist_camera'
+                if eff_profile.robot_model_id == ARX_X5.robot_model_id
+                else 'robotic_view_requires_wrist_camera'
+            )
         expected_tcp = eff_profile.tcp_config_id
+        if caps.get('tcp_config_id') not in (None, expected_tcp):
+            return (
+                'robotic_view_requires_arx_x5_link6_wrist_camera'
+                if eff_profile.robot_model_id == ARX_X5.robot_model_id
+                else 'robotic_view_tcp_config_mismatch'
+            )
     else:
         expected_tcp = TCP_CONFIG_ID
-    if caps.get('tcp_config_id') not in (None, expected_tcp):
-        return 'robotic_view_requires_arx_x5_link6_wrist_camera'
+        if caps.get('tcp_config_id') not in (None, expected_tcp):
+            return 'robotic_view_requires_arx_x5_link6_wrist_camera'
     return None
 
 
