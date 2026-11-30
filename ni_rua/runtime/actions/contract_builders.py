@@ -667,12 +667,19 @@ def _derive_backend_execution_spec(
     cap_modes: tuple[ActionRunMode, ...] = tuple(modes_list)
 
     any_sym = any(
-        c.end_effector is not None and c.end_effector.tool_basis.rotational_symmetry_order >= 2
+        c.end_effector is not None
+        and (
+            c.end_effector.tool_basis.rotational_symmetry_order == 0
+            or (
+                c.end_effector.tool_basis.rotational_symmetry_order >= 2
+                and c.end_effector.tool_basis.rotational_symmetry_order % 2 == 0
+            )
+        )
         for c in embodiment.chains
     )
     ik_spec = IkCapabilitySpec(
         solver_kind="pinocchio_pink_dls",
-        supports_jaw_symmetry=any_sym and ("grasp_angles" in embodiment.pose_input_forms),
+        supports_jaw_symmetry=any_sym,
         supports_approach_tilt="grasp_angles" in embodiment.pose_input_forms,
         reach_pose_forms=embodiment.pose_input_forms if "reach" in cap_modes else frozenset(),
     )
@@ -681,6 +688,9 @@ def _derive_backend_execution_spec(
     batch_fields = set(_BASE_BATCH_FIELDS)
     receipt_fields = set(_BASE_RECEIPT_FIELDS)
 
+    if any_sym:
+        stage_fields.add("allow_jaw_symmetry")
+        batch_fields.add("allow_jaw_symmetry")
     if "grasp_angles" in embodiment.pose_input_forms:
         stage_fields.update({"grasp_position_m", "angles_deg", "allow_jaw_symmetry", "allow_approach_tilt"})
         batch_fields.update({"allow_jaw_symmetry", "allow_approach_tilt"})

@@ -1760,6 +1760,19 @@ class Harness:
 
         return on_demand_index(self.tool_registry.catalog(self, role="actor"))
 
+    def _normalize_tool_call_args(self, name, args, *, role):
+        if not isinstance(args, dict):
+            return args
+        try:
+            spec = self.tool_registry.spec(name, role=role)
+        except Exception:
+            return args
+        from .actions.unified_actions import coerce_schema_string_booleans, normalize_robot_action_args
+        coerced = coerce_schema_string_booleans(args, spec.definition.get("inputSchema"))
+        if name == "robot_action":
+            return normalize_robot_action_args(coerced, self)
+        return coerced
+
     def invoke(self, name, args, correlation, *, role):
         if (
             role == "actor"
@@ -1779,6 +1792,7 @@ class Harness:
                     ),
                     minimal_example={"tool": TOOL_SEARCH_NAME, "arguments": {"names": [name]}},
                 )
+        args = self._normalize_tool_call_args(name, args, role=role)
         try:
             result = self.tool_registry.invoke(name, args, correlation, runtime=self, role=role)
         except Exception as error:
@@ -1872,7 +1886,8 @@ class Harness:
             self.tool_registry.spec(name, role='program')
 
         def validate_arguments(name, arguments):
-            self.tool_registry.validate(name, arguments, role='program', runtime=self)
+            norm_args = self._normalize_tool_call_args(name, arguments, role='program')
+            self.tool_registry.validate(name, norm_args, role='program', runtime=self)
 
         def observation():
             with self.lock:

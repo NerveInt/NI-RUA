@@ -64,6 +64,147 @@ def _next(harness, kind):
         return prefix + str(value)
 
 
+_STRING_BOOL_MAP = {"true": True, "True": True, "false": False, "False": False}
+_ROBOT_ACTION_BOOL_KEYS = frozenset({
+    "auto_execute_if_clean",
+    "skip_failed_stage",
+    "checkpoint_after_gripper",
+    "allow_jaw_symmetry",
+    "allow_approach_tilt",
+    "carry_slip_guard",
+    "preserve_held_yaw",
+})
+
+
+def coerce_schema_string_booleans(value, schema):
+    """Coerce unambiguous string booleans ('True'/'False'/'true'/'false') on boolean schema fields."""
+    if isinstance(schema, dict):
+        s_type = schema.get("type")
+        is_bool = s_type == "boolean" or (isinstance(s_type, list) and "boolean" in s_type and "string" not in s_type)
+        if is_bool and isinstance(value, str) and value in _STRING_BOOL_MAP:
+            return _STRING_BOOL_MAP[value]
+        if isinstance(value, dict):
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            add_props = schema.get("additionalProperties")
+            out = dict(value)
+            for k, v in value.items():
+                if k in props:
+                    out[k] = coerce_schema_string_booleans(v, props[k])
+                elif isinstance(add_props, dict):
+                    out[k] = coerce_schema_string_booleans(v, add_props)
+            for comb in ("allOf", "anyOf", "oneOf"):
+                for branch in schema.get(comb) or ():
+                    if isinstance(branch, dict):
+                        then_node = branch.get("then") if "then" in branch else branch
+                        if isinstance(then_node, dict) and isinstance(then_node.get("properties"), dict):
+                            for k, sub_s in then_node["properties"].items():
+                                if k in out:
+                                    out[k] = coerce_schema_string_booleans(out[k], sub_s)
+            return out
+        if isinstance(value, list) and isinstance(schema.get("items"), dict):
+            item_schema = schema["items"]
+            return [coerce_schema_string_booleans(item, item_schema) for item in value]
+    return value
+
+
+def _canonicalize_alias_pair(stage_dict: dict, canonical_key: str, alias_key: str, *, numeric: bool = False) -> None:
+    if alias_key not in stage_dict:
+        return
+    alias_val = stage_dict.pop(alias_key)
+    if canonical_key in stage_dict:
+        canon_val = stage_dict[canonical_key]
+        conflict = False
+        if numeric and isinstance(canon_val, (int, float)) and not isinstance(canon_val, bool) and isinstance(alias_val, (int, float)) and not isinstance(alias_val, bool):
+            conflict = not math.isclose(float(canon_val), float(alias_val), rel_tol=0.0, abs_tol=1e-9)
+        else:
+            conflict = canon_val != alias_val
+        if conflict:
+            raise ValueError(f"conflicting_stage_field_aliases:{canonical_key}_vs_{alias_key}")
+    else:
+        stage_dict[canonical_key] = alias_val
+
+
+def normalize_robot_action_args(args, harness_or_profile=None):
+    """Permissively canonicalize robot_action batch and stage arguments before validation/compilation."""
+    if not isinstance(args, dict):
+        return args
+    profile = _resolve_profile(harness_or_profile)
+    caps = getattr(harness_or_profile, "capabilities", None) if harness_or_profile is not None and not isinstance(harness_or_profile, EmbodimentProfile) else None
+    valid_arms = list(capability_arms(caps, profile))
+    single_arm = valid_arms[0] if len(valid_arms) == 1 else None
+
+    out = deepcopy(args)
+    for bkey in _ROBOT_ACTION_BOOL_KEYS:
+        if bkey in out and isinstance(out[bkey], str) and out[bkey] in _STRING_BOOL_MAP:
+            out[bkey] = _STRING_BOOL_MAP[out[bkey]]
+
+    raw_stages = out.get("stages")
+    if isinstance(raw_stages, list):
+        norm_stages = []
+        for st in raw_stages:
+            if not isinstance(st, dict):
+                norm_stages.append(st)
+                continue
+            s = dict(st)
+            for bkey in _ROBOT_ACTION_BOOL_KEYS:
+                if bkey in s and isinstance(s[bkey], str) and s[bkey] in _STRING_BOOL_MAP:
+                    s[bkey] = _STRING_BOOL_MAP[s[bkey]]
+            kind = s.get("kind")
+            if kind != "observe" and "arm" not in s and single_arm is not None:
+                s["arm"] = single_arm
+            if kind == "move":
+                _canonicalize_alias_pair(s, "gripper_goal_normalized", "goal_normalized", numeric=True)
+            elif kind == "gripper":
+                _canonicalize_alias_pair(s, "goal_normalized", "gripper_goal_normalized", numeric=True)
+                _canonicalize_alias_pair(s, "gripper_speed_preset", "speed_preset", numeric=False)
+                _canonicalize_alias_pair(s, "gripper_speed_scale", "speed_scale", numeric=True)
+            norm_stages.append(s)
+        out["stages"] = norm_stages
+
+    overrides = out.get("stage_overrides")
+    if isinstance(overrides, dict):
+        norm_ov = {}
+        for sid, patch in overrides.items():
+            if isinstance(patch, dict):
+                p = dict(patch)
+                for bkey in _ROBOT_ACTION_BOOL_KEYS:
+                    if bkey in p and isinstance(p[bkey], str) and p[bkey] in _STRING_BOOL_MAP:
+                        p[bkey] = _STRING_BOOL_MAP[p[bkey]]
+                norm_ov[sid] = p
+            else:
+                norm_ov[sid] = patch
+        out["stage_overrides"] = norm_ov
+    return out
+
+
+def _default_action_mode(harness_or_profile=None, *, correlation=None) -> str:
+    """Resolve the default robot_action mode ('execute_if_clean' on simulated backends supporting it, else 'preview')."""
+    profile = _resolve_profile(harness_or_profile)
+    resolved_contract = getattr(harness_or_profile, "resolved_contract", None) if harness_or_profile is not None else None
+    supported_modes = (
+        set(resolved_contract.backend.supported_modes)
+        if resolved_contract is not None
+        else set(profile.supports)
+    )
+    if "execute_if_clean" not in supported_modes or profile.clock != "simulated_steps":
+        return "preview"
+    if harness_or_profile is not None and not isinstance(harness_or_profile, EmbodimentProfile):
+        caps = getattr(harness_or_profile, "capabilities", None)
+        if isinstance(caps, dict):
+            if caps.get("data_origin") == "synthetic_fixture" and "unified_action" not in caps:
+                return "preview"
+            ua = caps.get("unified_action")
+            if isinstance(ua, dict) and isinstance(ua.get("modes"), (list, tuple)) and "execute_if_clean" not in ua["modes"]:
+                return "preview"
+        programs = getattr(harness_or_profile, "programs", None)
+        prog_id = (correlation or {}).get("program_id") if isinstance(correlation, dict) else None
+        if programs is not None and prog_id:
+            entry = getattr(programs, "entries", {}).get(prog_id)
+            if isinstance(entry, dict) and not entry.get("allow_direct_actions"):
+                return "preview"
+    return "execute_if_clean"
+
+
 def compile_request(harness, args, *, obstacle_report=None):
     """Compile one robot_action preview/direct/reach request into a validated ``BatchAction``.
 
@@ -72,6 +213,7 @@ def compile_request(harness, args, *, obstacle_report=None):
     from ...robot.motion.batch_contract import validate_batch_action
     from .plan_continuation import resolve_continuation_args
     args, _ = resolve_continuation_args(harness, args)
+    args = normalize_robot_action_args(args, harness)
     stages = args.get('stages')
     if not isinstance(stages, list) or not stages:
         raise ValueError('robot_action_requires_stages')
@@ -112,6 +254,18 @@ def compile_request(harness, args, *, obstacle_report=None):
         )
     else:
         batch_clearance = None
+    chain_sym_by_arm: dict[str, bool] = {}
+    if resolved_contract is not None:
+        for ch in resolved_contract.embodiment.chains:
+            ee = ch.end_effector
+            tb_sym = ee.tool_basis.rotational_symmetry_order if ee is not None else 1
+            chain_sym_by_arm[ch.chain_id] = tb_sym == 0 or (tb_sym >= 2 and tb_sym % 2 == 0)
+    else:
+        sym_order = getattr(getattr(profile, 'gripper', None), 'rotational_symmetry_order', 2 if 'grasp_angles' in profile.pose_inputs else 1)
+        for a_id in profile.arms:
+            chain_sym_by_arm[a_id] = sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)
+    move_has_jaw_sym_prop = 'allow_jaw_symmetry' in contract.stage_schemas['move']['properties']
+    arm_closed_in_batch: set[str] = set()
     output = []
     for stage in stages:
         common = {key: deepcopy(stage[key]) for key in ('id', 'arm', 'kind', 'depends_on') if key in stage}
@@ -132,6 +286,10 @@ def compile_request(harness, args, *, obstacle_report=None):
         allowed = set(contract.stage_schemas[kind]['properties']) - set(contract.stage_common) - {'kind'}
         if set(fields)-allowed:
             raise ValueError('unsupported_robot_action_stage_fields')
+        stage_reason = fields.pop('reason', None)
+        if stage_reason is not None and not isinstance(stage_reason, str):
+            _validate_stage(stage, profile, contract=resolved_contract)
+            raise ValueError('invalid_stage_reason')
         if 'allow_jaw_symmetry' in args and not isinstance(args['allow_jaw_symmetry'], bool):
             raise ValueError('invalid_allow_jaw_symmetry')
         if 'allow_approach_tilt' in args and not isinstance(args['allow_approach_tilt'], bool):
@@ -160,12 +318,55 @@ def compile_request(harness, args, *, obstacle_report=None):
             allow_approach_tilt = args['allow_approach_tilt']
         sym_field = {'allow_jaw_symmetry': allow_jaw_symmetry} if allow_jaw_symmetry is not None else {}
         tilt_field = {'allow_approach_tilt': allow_approach_tilt} if allow_approach_tilt is not None else {}
+        raw_stage_carry_slip = {k: fields.pop(k) for k in CARRY_SLIP_GUARD_FIELDS if k in fields}
         grip_guard_fields = {k: fields.pop(k) for k in GRIP_GUARD_FIELDS if k in fields}
-        if grip_guard_fields:
-            validate_grip_guard_fields(grip_guard_fields, profile=profile)
-        for k in CARRY_SLIP_GUARD_FIELDS:
-            if k in fields:
-                grip_guard_fields[k] = fields.pop(k)
+        has_closing_jaw_on_stage = (
+            (kind == 'gripper' and isinstance(fields.get('goal_normalized'), (int, float)) and float(fields['goal_normalized']) < CLOSING_JAW_GOAL_BELOW)
+            or (kind == 'move' and isinstance(fields.get('gripper_goal_normalized'), (int, float)) and float(fields['gripper_goal_normalized']) < CLOSING_JAW_GOAL_BELOW)
+        )
+        if kind == 'move' and raw_stage_carry_slip.get('carry_slip_guard') is True and not has_closing_jaw_on_stage:
+            # Permissive auto-bind (§1.2.4): bind move-stage carry_slip_guard to the arm's prior closing jaw stage or active held grasp.
+            default_guard_patch = {}
+            if not any(k in grip_guard_fields for k in ('min_aperture_m', 'grip_guard_preset')) and not any(
+                k in args for k in ('min_aperture_m', 'grip_guard_preset')
+            ):
+                if profile.gripper.empty_close_aperture_m is not None and 'non_empty' in profile.gripper.preset_margins_m:
+                    default_guard_patch['grip_guard_preset'] = 'non_empty'
+                else:
+                    default_guard_patch['min_aperture_m'] = min(0.0015, float(profile.gripper.full_open_aperture_m) * 0.5)
+            prior_closing_stage = None
+            for prev_st in reversed(output):
+                if isinstance(prev_st, dict) and prev_st.get('arm') == arm and prev_st.get('kind') in ('gripper', 'move'):
+                    prev_goal = jaw_goal(prev_st.get('action'))
+                    if prev_goal is not None:
+                        if prev_goal < CLOSING_JAW_GOAL_BELOW:
+                            prior_closing_stage = prev_st
+                        break
+            if prior_closing_stage is not None:
+                prior_closing_stage['carry_slip_guard'] = True
+                prior_closing_stage['carry_slip_scope'] = str(raw_stage_carry_slip.get('carry_slip_scope') or 'until_release')
+                if 'slip_consecutive_steps' in raw_stage_carry_slip:
+                    prior_closing_stage['slip_consecutive_steps'] = raw_stage_carry_slip['slip_consecutive_steps']
+                for gk, gv in (*default_guard_patch.items(), *grip_guard_fields.items()):
+                    prior_closing_stage.setdefault(gk, gv)
+                validate_grip_guard_fields(
+                    {k: prior_closing_stage[k] for k in (*GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS) if k in prior_closing_stage},
+                    profile=profile,
+                )
+                grip_guard_fields = {}
+            else:
+                args = dict(args)
+                args['carry_slip_guard'] = True
+                args.setdefault('carry_slip_scope', str(raw_stage_carry_slip.get('carry_slip_scope') or 'until_release'))
+                if 'slip_consecutive_steps' in raw_stage_carry_slip:
+                    args.setdefault('slip_consecutive_steps', raw_stage_carry_slip['slip_consecutive_steps'])
+                for gk, gv in (*default_guard_patch.items(), *grip_guard_fields.items()):
+                    args.setdefault(gk, gv)
+                grip_guard_fields = {}
+        else:
+            if grip_guard_fields:
+                validate_grip_guard_fields(grip_guard_fields, profile=profile)
+            grip_guard_fields.update(raw_stage_carry_slip)
         if GRIP_SQUEEZE_FIELD in fields:
             # Holding squeeze of this jaw command (rad of the jaw joint); travels with the stage that commands the jaw.
             validate_grip_squeeze(fields, profile=profile)
@@ -215,8 +416,11 @@ def compile_request(harness, args, *, obstacle_report=None):
         grasp = 'grasp_position_m' in fields or 'angles_deg' in fields
         if kind == 'move' and (grasp and ('position_m' in fields or 'quaternion_xyzw' in fields)):
             raise ValueError('batch_move_requires_one_pose_convention')
-        if allow_jaw_symmetry is None and kind == 'move' and grasp and 'grasp_angles' in profile.pose_inputs:
-            allow_jaw_symmetry = True
+        if allow_jaw_symmetry is None and kind == 'move' and move_has_jaw_sym_prop and chain_sym_by_arm.get(arm, False):
+            if grasp and 'grasp_angles' in profile.pose_inputs:
+                allow_jaw_symmetry = True
+            elif ('position_m' in fields or 'quaternion_xyzw' in fields) and arm not in arm_closed_in_batch:
+                allow_jaw_symmetry = True
         sym_field = {'allow_jaw_symmetry': allow_jaw_symmetry} if allow_jaw_symmetry is not None else {}
         name = ('grasp' if grasp else 'move') if kind == 'move' else 'gripper'
         try:
@@ -251,9 +455,21 @@ def compile_request(harness, args, *, obstacle_report=None):
             output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields))
             output.append(dict(id=common['id'], arm=arm, kind='gripper', depends_on=[internal],
                 action=jaw_action, **chk_field, **grip_guard_fields))
+            jg_val = jaw_goal(jaw_action)
+            if jg_val is not None:
+                if jg_val < 0.5:
+                    arm_closed_in_batch.add(arm)
+                else:
+                    arm_closed_in_batch.discard(arm)
         else:
             _validate_stage(stage, profile, contract=resolved_contract)
             output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields))
+            jg_val = jaw_goal(own)
+            if jg_val is not None:
+                if jg_val < 0.5:
+                    arm_closed_in_batch.add(arm)
+                else:
+                    arm_closed_in_batch.discard(arm)
     action = dict(schema_version='0.1', **harness.identity, world_kind='observed', type='BatchAction',
         action_id=args.get('action_id') or _next(harness, 'action'), based_on_observation_id=args['observation_id'],
         mode='absolute', frame_id=harness.capabilities['frame_id'], tcp_config_id=harness.capabilities['tcp_config_id'],
@@ -1473,7 +1689,13 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
     if not isinstance(args, dict):
         return
     profile = _resolve_profile(embodiment)
-    mode = args.get('mode', 'preview')
+    args = normalize_robot_action_args(args, embodiment)
+    mode = args.get('mode', _default_action_mode(embodiment))
+    is_inline_execute = (
+        mode == 'execute'
+        and 'plan_id' not in args
+        and any(k in args for k in ('stages', 'source_plan_id'))
+    )
     is_cached_clean_confirm = (
         mode == 'execute_if_clean'
         and 'plan_id' in args
@@ -1485,7 +1707,7 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
         if set(args) - (_INSPECT_ALLOWED_FIELDS | {'plan_update', 'auto_execute_if_clean'}):
             raise ValueError('robot_action_inspect_has_command_fields')
         return
-    if mode == 'execute' or is_cached_clean_confirm:
+    if (mode == 'execute' and not is_inline_execute) or is_cached_clean_confirm:
         if 'plan_id' not in args:
             raise ValueError('robot_action_requires_plan_id')
         if set(args) - _EXECUTE_ALLOWED_FIELDS:
@@ -1504,7 +1726,7 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
                     profile=profile, allow_legacy_aliases=False,
                 )
         return
-    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean'):
+    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean') or is_inline_execute:
         if set(args) - _PLANNING_ALLOWED_FIELDS:
             raise ValueError('robot_action_preview_has_execute_or_inspect_fields')
         for field in _BATCH_PRESET_FIELDS:
@@ -1697,22 +1919,31 @@ def _dispatch(harness, args, correlation=None):
     from jsonschema import validate
     profile = embodiment_of(harness)
     resolved_contract = getattr(harness, 'resolved_contract', None)
+    contract_ns = robot_action_contract(profile, contract=resolved_contract)
+    args = coerce_schema_string_booleans(args, contract_ns.tool['inputSchema'])
+    args = normalize_robot_action_args(args, harness)
     # The run's contract: the same build(profile, contract=...) the registry publishes (fields this embodiment cannot
     # honour are absent, so they fail here instead of being accepted and rejected or ignored later).
-    validate(args, robot_action_contract(profile, contract=resolved_contract).tool['inputSchema'])
+    validate(args, contract_ns.tool['inputSchema'])
     correlation = correlation or {}
     args = dict(args)
+    default_mode = _default_action_mode(harness, correlation=correlation)
     if args.get('mode') == 'reach':
         # Read-only IK query: refused with plan_update / auto_execute_if_clean before either could act.
         if callable(getattr(getattr(harness, 'robot', None), 'reach_batch', None)):
-            validate_raw_action_presets(args, profile)
+            validate_raw_action_presets(args, harness)
         return ToolOutput(_reach(harness, args, correlation), kind="data").response()
-    validate_raw_action_presets(args, profile)
-    if 'image_delivery' in args and args.get('mode', 'preview') != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
+    validate_raw_action_presets(args, harness)
+    if 'image_delivery' in args and args.get('mode', default_mode) != 'inspect' and args['image_delivery'] not in IMAGE_DELIVERY_MODES:
         raise ValueError('invalid_image_delivery')
     plan_update = args.pop('plan_update', None)
     auto_execute_if_clean = bool(args.pop('auto_execute_if_clean', False))
-    mode = args.get('mode', 'preview')
+    mode = args.get('mode', default_mode)
+    is_inline_execute = (
+        mode == 'execute'
+        and 'plan_id' not in args
+        and any(k in args for k in ('stages', 'source_plan_id'))
+    )
     is_cached_clean_confirm = (
         mode == 'execute_if_clean'
         and 'plan_id' in args
@@ -1756,7 +1987,7 @@ def _dispatch(harness, args, correlation=None):
                     )
                     return ToolOutput(out_summary, extra_content=tuple(images), kind="plan", projection="action_plan").response()
         return _execute(harness, exec_args, correlation)
-    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean'):
+    if mode in ('preview', 'preflight', 'direct', 'execute_if_clean') or is_inline_execute:
         if set(args) - (_PLANNING_ALLOWED_FIELDS - {'plan_update', 'auto_execute_if_clean'}):
             raise ValueError('robot_action_preview_has_execute_or_inspect_fields')
         if 'observation_id' not in args:
@@ -1775,7 +2006,7 @@ def _dispatch(harness, args, correlation=None):
         if plan_update_receipt is not None and isinstance(summary, dict):
             summary['plan_update_receipt'] = plan_update_receipt
         exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery') if k in args}
-        if mode == 'direct':
+        if mode == 'direct' or is_inline_execute:
             if summary.get('status') == 'planned':
                 return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
             summary = dict(summary, receipt=dict(status=summary.get('status', 'rejected'),

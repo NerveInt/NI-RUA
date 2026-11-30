@@ -856,13 +856,13 @@ def _grep_example(path):
     return path.replace('[', '\\[').replace(']', '\\]')
 
 
-def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True):
+def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True, strip_schema_descriptions=True):
     """Append the guide of ``item['inputSchema']`` to ``item['description']`` (``compact_v1`` or a ``LAYERS`` profile).
 
     ``robot``: the run's robot model; layered profiles apply cold-field compaction across all valid embodiments.
     Once the typed ``Input field guide`` is rendered into ``item['description']``, duplicate inner JSON Schema
-    ``description`` prose is stripped from ``item['inputSchema']`` (while caching the full schema for
-    ``reference_document``). Raises ``UnsupportedSchema`` without changing ``item``."""
+    ``description`` prose is stripped from ``item['inputSchema']`` when ``strip_schema_descriptions`` is True (while
+    caching the full schema for ``reference_document``). Raises ``UnsupportedSchema`` without changing ``item``."""
     layer = LAYERS.get(profile)
     raw_schema = _restore_full_schema(item['inputSchema'])
     cold = cold_fields(item['name'], robot) if layer else None
@@ -888,7 +888,7 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True):
         text += ('\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0])) + '\n'
                  + '; '.join(path + (': ' + head if head else '') for path, head, _ in cold_entries))
     item['description'] += text
-    if text:
+    if text and layer and strip_schema_descriptions:
         stripped = strip_guided_schema_descriptions(raw_schema, item['description'])
         _remember_full_schema(stripped, raw_schema)
         item['inputSchema'] = stripped

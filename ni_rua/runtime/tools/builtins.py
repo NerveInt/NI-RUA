@@ -67,7 +67,7 @@ def unavailable(name, runtime, args):
 
 
 def action_effect(args):
-    mode = args.get('mode', 'preview')
+    mode = args.get('mode', 'execute_if_clean')
     if mode in ('preview', 'preflight') and args.get('auto_execute_if_clean'):
         return 'physical'
     # reach: IK queries from the measured joints; no plan record, no motion (unified_actions._reach).
@@ -225,12 +225,14 @@ def create_registry(extra_specs=(), *, runtime=None):
                                                                       context_delivery=delivery,
                                                                       catalog_profile=catalog_profile,
                                                                       allow_shell=allow_shell,
-                                                                      allows_depth_override=depth_promoted)
+                                                                      allows_depth_override=depth_promoted,
+                                                                      strip_schema_descriptions=False)
                    if (selected or object_table or scene3d or any(observe3d) or reanchor_tracks)
                    else public_definitions(profile=profile, contract=contract, pose_skill=pose_skill,
                                            context_delivery=delivery, catalog_profile=catalog_profile,
                                            allow_shell=allow_shell,
-                                           allows_depth_override=depth_promoted))}
+                                           allows_depth_override=depth_promoted,
+                                           strip_schema_descriptions=False))}
     effects = dict(robot_action=action_effect, robot_wait='physical', robot_policy_step='physical',
         program_run='physical', task_plan=plan_effect, operation_memory=memory_effect,
         history_annotate_action='record', depth_query=geometry_effect, geometry_query=geometry_effect,

@@ -521,10 +521,37 @@ class PreflightAndExecuteIfCleanTests(unittest.TestCase):
             ],
         )
         res_transport = typed_dispatch(self.h, transport_args, {"tool_call_id": "pass-transport"})
-        self.assertEqual(res_transport.kind, "action")
-        note_codes = {n["code"] for n in res_transport.data.get("advisory_notes", [])}
+        self.assertEqual(res_transport.kind, "plan")
+        self.assertTrue(res_transport.data["downgraded_from_execute_if_clean"])
+        self.assertIn("grasp_3d_blocking_risks", res_transport.data["downgrade_reasons"])
+        self.assertEqual(res_transport.data["blocking_risks"][0]["code"], "swept_envelope_lateral_collision")
+        self.assertEqual(self.robot.execute.call_count, 1)
+
+        # 竖直下探（横向扫掠 < 40mm）不触发 HARD(s,o)，保持中性 warn_transport_collision 并单回合直通执行
+        shallow_args = dict(
+            transport_args,
+            stages=[
+                dict(
+                    id="hover_over_wall",
+                    kind="move",
+                    arm="right",
+                    grasp_position_m=[0.10, -0.14, 0.920],
+                    angles_deg=[0.0, 0.0, 0.0],
+                ),
+                dict(
+                    id="vertical_probe",
+                    kind="move",
+                    arm="right",
+                    grasp_position_m=[0.10, -0.14, 0.855],
+                    angles_deg=[0.0, 0.0, 0.0],
+                ),
+            ],
+        )
+        res_shallow = typed_dispatch(self.h, shallow_args, {"tool_call_id": "pass-shallow-transport"})
+        self.assertEqual(res_shallow.kind, "action")
+        note_codes = {n["code"] for n in res_shallow.data.get("advisory_notes", [])}
         self.assertIn("warn_transport_collision", note_codes)
-        for note in res_transport.data.get("advisory_notes", []):
+        for note in res_shallow.data.get("advisory_notes", []):
             self.assertNotIn("raise transit z", note["message"].lower())
         self.assertEqual(self.robot.execute.call_count, 2)
 
@@ -1585,6 +1612,118 @@ class PreflightAndExecuteIfCleanTests(unittest.TestCase):
             )
         self.assertIsNone(self.h.task_planning.current(self.h.identity))
 
+    def test_step2_permissive_normalization_inline_execute_and_quaternion_symmetry(self):
+        self.set_preview_stub()
+        obs_id = self.h.latest["observation_id"]
+
+        # 1) Optional reason on move/gripper, alias canonicalization, string boolean coercion, and carry_slip_guard on move without jaw close
+        compiled = compile_request(
+            self.h,
+            dict(
+                observation_id=obs_id,
+                checkpoint_after_gripper="False",
+                stages=[
+                    dict(
+                        id="open_it",
+                        kind="gripper",
+                        arm="right",
+                        gripper_goal_normalized=1.0,
+                        speed_preset="normal",
+                        reason="open before grasp",
+                    ),
+                    dict(
+                        id="quat_open_move",
+                        kind="move",
+                        arm="right",
+                        position_m=[0.18, -0.15, 0.86],
+                        quaternion_xyzw=[1.0, 0.0, 0.0, 0.0],
+                        reason="hover with open jaw",
+                    ),
+                    dict(
+                        id="close_on_target",
+                        kind="move",
+                        arm="right",
+                        grasp_position_m=[0.10, -0.20, 0.78],
+                        angles_deg=[0.0, 0.0, 0.0],
+                        goal_normalized=0.0,
+                        reason="close on target",
+                    ),
+                    dict(
+                        id="lift_with_slip_guard",
+                        kind="move",
+                        arm="right",
+                        grasp_position_m=[0.10, -0.20, 0.88],
+                        angles_deg=[0.0, 0.0, 0.0],
+                        carry_slip_guard="True",
+                        reason="lift held object",
+                    ),
+                ],
+            ),
+        )
+        self.assertIs(compiled["checkpoint_after_gripper"], False)
+        quat_st = next(s for s in compiled["stages"] if s["id"] == "quat_open_move")
+        self.assertIs(quat_st.get("allow_jaw_symmetry"), True)
+        close_st = next(s for s in compiled["stages"] if s["id"] == "close_on_target")
+        self.assertIs(close_st.get("carry_slip_guard"), True)
+        self.assertEqual(close_st.get("grip_guard_preset"), "non_empty")
+        lift_st = next(s for s in compiled["stages"] if s["id"] == "lift_with_slip_guard")
+        self.assertNotIn("carry_slip_guard", lift_st)
+
+        # Conflicting aliases still raise
+        with self.assertRaisesRegex(ValueError, "conflicting_stage_field_aliases"):
+            compile_request(
+                self.h,
+                dict(
+                    observation_id=obs_id,
+                    stages=[dict(id="bad", kind="gripper", arm="right", goal_normalized=0.0, gripper_goal_normalized=1.0)],
+                ),
+            )
+
+        # 2) Inline stages on mode='execute' without prior plan_id
+        inline_res = self.h.invoke(
+            "robot_action",
+            dict(
+                mode="execute",
+                observation_id=obs_id,
+                stages=[
+                    dict(
+                        id="direct_exec_move",
+                        kind="move",
+                        arm="right",
+                        grasp_position_m=[0.12, -0.18, 0.84],
+                        angles_deg=[0.0, 0.0, 0.0],
+                        reason="inline execute move",
+                    )
+                ],
+            ),
+            {"tool_call_id": "inline-exec-1"},
+            role="actor",
+        )
+        self.assertEqual(inline_res.kind, "action")
+        self.assertEqual(self.robot.execute.call_count, 1)
+
+        # 3) Default mode='execute_if_clean' when backend capabilities declare execute_if_clean
+        obs_id_next = self.h.latest["observation_id"]
+        self.h.capabilities["unified_action"] = {"available": True, "modes": ["preview", "preflight", "execute", "execute_if_clean", "direct"]}
+        default_mode_res = self.h.invoke(
+            "robot_action",
+            dict(
+                observation_id=obs_id_next,
+                stages=[
+                    dict(
+                        id="one_turn_default",
+                        kind="move",
+                        arm="right",
+                        grasp_position_m=[0.12, -0.18, 0.84],
+                        angles_deg=[0.0, 0.0, 0.0],
+                    )
+                ],
+            ),
+            {"tool_call_id": "default-eic-1"},
+            role="actor",
+        )
+        self.assertEqual(default_mode_res.kind, "action")
+        self.assertEqual(self.robot.execute.call_count, 2)
 
 
 if __name__ == "__main__":

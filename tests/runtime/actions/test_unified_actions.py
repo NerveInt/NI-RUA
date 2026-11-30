@@ -231,7 +231,7 @@ class UnifiedActionTests(unittest.TestCase):
         link = dict(id='reach', kind='move', arm='left', position_m=[.2,-.1,.8], quaternion_xyzw=[0,0,0,1])
         gripper = dict(id='jaw', kind='gripper', arm='left', goal_normalized=0.)
         observe = dict(id='check', kind='observe', reason='Check retention')
-        invalid = [dict(grasp, reason='Move above the object'), dict(grasp, goal_normalized=0.),
+        invalid = [dict(grasp, bogus_field='bad'),
             {key: value for key, value in grasp.items() if key != 'arm'},
             dict(id='empty', kind='move', arm='left'),
             {key: value for key, value in grasp.items() if key != 'grasp_position_m'},
@@ -246,8 +246,8 @@ class UnifiedActionTests(unittest.TestCase):
             dict(grasp, gripper_speed_scale=1.), dict(grasp, gripper_speed_preset='normal'),
             dict(grasp, gripper_goal_normalized=0., gripper_speed_scale=1., gripper_speed_preset='normal'),
             dict(gripper, gripper_speed_scale=1., gripper_speed_preset='normal'),
-            dict(id='jaw', kind='gripper', arm='left'), dict(gripper, reason='Close jaws'),
-            dict(gripper, position_m=link['position_m']), dict(gripper, speed_scale=1.),
+            dict(id='jaw', kind='gripper', arm='left'), dict(gripper, reason=123),
+            dict(gripper, position_m=link['position_m']), dict(gripper, bogus_field=1.),
             dict(observe, position_m=link['position_m']), dict(observe, goal_normalized=0.),
             dict(id='check', kind='observe'), dict(observe, reason=' \t\n'),
             dict(observe, arm='middle')]
@@ -310,7 +310,7 @@ class UnifiedActionTests(unittest.TestCase):
 
     def test_direct_compiler_preserves_existing_error_codes(self):
         grasp = self.request()['stages'][0]
-        cases = [(dict(grasp, reason='move'), 'unsupported_robot_action_stage_fields'),
+        cases = [(dict(grasp, bogus_field='move'), 'unsupported_robot_action_stage_fields'),
             ({key: value for key, value in grasp.items() if key != 'arm'}, 'robot_action_stage_requires_arm'),
             (dict(id='check',kind='observe',reason='check',speed_scale=1.), 'observe_requires_only_reason'),
             (dict(id='check',kind='observe',reason=' \n'), 'batch_observe_requires_reason'),
@@ -327,7 +327,10 @@ class UnifiedActionTests(unittest.TestCase):
                 compile_request(self.h, dict(observation_id=self.h.latest['observation_id'], stages=[stage]))
 
     def test_move_reason_rejects_at_real_actor_and_program_ports_before_side_effects(self):
-        args = self.request(); args['stages'][0]['reason'] = 'Move above the visible object'
+        valid_with_reason = self.request(); valid_with_reason['stages'][0]['reason'] = 'Move above the visible object'
+        compiled = compile_request(self.h, valid_with_reason)
+        self.assertNotIn('reason', compiled['stages'][0])
+        args = self.request(); args['stages'][0]['reason'] = 123
         original = deepcopy(args)
         self.h.thread_id = 'thread'
         self.robot.preview_batch = Mock()

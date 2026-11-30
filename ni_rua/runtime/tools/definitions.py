@@ -746,7 +746,7 @@ def _with_input_guide(item):
     return item
 
 
-def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True):
+def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, strip_schema_descriptions=True):
     """Write the input contract of ``item`` into its description in the form ``catalog_profile`` selects
     (``features.tool_catalog_profile``): ``full_v1`` the prose field guide (also ``guide_only_v1``, which differs only
     in the schema the Codex session sends), ``compact_v1`` / ``layered_v1`` the typed guide of ``catalog_guide``.
@@ -763,13 +763,14 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True):
     if item['name'] in cold_tools(robot, catalog_profile):
         item['deferLoading'] = True
     try:
-        return with_guide(item, catalog_profile, robot, allow_shell=allow_shell)
+        return with_guide(item, catalog_profile, robot, allow_shell=allow_shell,
+                          strip_schema_descriptions=strip_schema_descriptions)
     except UnsupportedSchema:
         return _with_input_guide(item)
 
 
 def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, *, profile=None, tables=None, reanchor_tracks=None,
-                     catalog_profile='full_v1', allow_shell=True):
+                     catalog_profile='full_v1', allow_shell=True, strip_schema_descriptions=True):
     from ...core.contracts import canonical
     profile = _profile(profile)
     tables = tables or _tables(profile)
@@ -849,7 +850,8 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
     if name in tables["examples"]:
         schema["examples"] = deepcopy(tables["examples"][name])
         item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
-    return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell)
+    return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell,
+                    strip_schema_descriptions=strip_schema_descriptions)
 
 
 def _tables(profile, context_delivery="delta"):
@@ -859,7 +861,7 @@ def _tables(profile, context_delivery="delta"):
 
 def public_definitions(*, profile=None, contract=None, vggt_height=False, object_table=False, scene3d=False, observe3d=(False, False),
                        pose_skill=False, reanchor_tracks=None, context_delivery="delta", catalog_profile="full_v1",
-                       allow_shell=True, allows_depth_override=None):
+                       allow_shell=True, allows_depth_override=None, strip_schema_descriptions=True):
     """Publish the same documented input contract to actor and program callers.
 
     ``catalog_profile``: ``features.tool_catalog_profile`` (see ``_publish``); it changes how each description states
@@ -944,16 +946,18 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
             item["inputSchema"] = dict(type="object", oneOf=[image_schema, operation_schema])
         selected.append(_describe_public(item, vggt_height, object_table, scene3d, profile=profile, tables=tables,
                                          reanchor_tracks=reanchor_tracks, catalog_profile=catalog_profile,
-                                         allow_shell=allow_shell))
+                                         allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
     selected.append(_publish(deepcopy(robot_action_contract(profile, contract=contract).tool), catalog_profile,
-                             profile.robot_model_id, allow_shell=allow_shell))
+                             profile.robot_model_id, allow_shell=allow_shell,
+                             strip_schema_descriptions=strip_schema_descriptions))
     selected.append(_describe_public(dict(type="function", name="operation_memory", description=MEMORY_DESCRIPTION,
             inputSchema=dict(type="object", properties=dict(request=dict(type="object",
                 description="Required operation-memory request. kind selects help/query/record; scope selects current-task or shared experience. Read the operation_memory description for kind-specific fields and evidence requirements.")),
                 required=["request"], additionalProperties=False)), profile=profile, tables=tables,
-            catalog_profile=catalog_profile, allow_shell=allow_shell))
+            catalog_profile=catalog_profile, allow_shell=allow_shell,
+            strip_schema_descriptions=strip_schema_descriptions))
     if pose_skill:
         from ...perception.external.pose_skill import definition as pose_plan_definition
         selected.append(_publish(pose_plan_definition(profile), catalog_profile, profile.robot_model_id,
-                                 allow_shell=allow_shell))
+                                 allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
     return selected

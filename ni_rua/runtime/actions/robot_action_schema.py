@@ -432,10 +432,12 @@ def _build(profile, contract):
         move['gripper_motion'] = dict(type='object', additionalProperties=False, required=['start_fraction', 'end_fraction'],
             properties={'start_fraction': {'type': 'number', 'minimum': 0, 'exclusiveMaximum': 1},
                 'end_fraction': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1}})
+    has_jaw_symmetry = 'allow_jaw_symmetry' in contract.backend.implemented_stage_fields
+    has_approach_tilt = 'allow_approach_tilt' in contract.backend.implemented_stage_fields
     move.update({
         'checkpoint_after_gripper': {'type': 'boolean'},
-        **({'allow_jaw_symmetry': {'type': 'boolean'},
-            'allow_approach_tilt': {'type': 'boolean'}} if grasp_angles else {}),
+        **({'allow_jaw_symmetry': {'type': 'boolean'}} if has_jaw_symmetry else {}),
+        **({'allow_approach_tilt': {'type': 'boolean'}} if has_approach_tilt else {}),
         **grip_guard_schema,
         **deepcopy(squeeze_schema),
         **joint_travel_schema,
@@ -459,9 +461,11 @@ def _build(profile, contract):
             'clearance_preset': {'type': 'string', 'enum': ['none', 'low', 'normal', 'high']},
             'clearance_height_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25}})
     move.update(deepcopy(carry_slip_schema))
+    move['reason'] = {'type': 'string'}
+    req_arm = ['arm'] if multi else []
     if grasp_angles:
         grasp_fields = ('grasp_position_m', 'angles_deg', *(('contact_region', 'contact_depth_m') if sections else ()))
-        pose_rules = dict(required=['arm'], oneOf=[
+        pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=[
             {'required': ['grasp_position_m', 'angles_deg'],
                 'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}]}},
             {'required': ['position_m', 'quaternion_xyzw'],
@@ -469,7 +473,7 @@ def _build(profile, contract):
     elif jaw_grasp is not None:
         # One complete pose: the TCP pair, or the grasp centre with its width and exactly one orientation input
         # (three flat alternatives, so a schema error can name the complete field groups).
-        pose_rules = dict(required=['arm'], oneOf=[
+        pose_rules = dict(**({'required': req_arm} if req_arm else {}), oneOf=[
             {'required': ['position_m', 'quaternion_xyzw'],
                 'not': {'anyOf': [{'required': [field]} for field in JAW_GRASP_CENTRE_FIELDS]}},
             {'required': ['grasp_centre_m', 'object_width_m', 'quaternion_xyzw'],
@@ -477,7 +481,7 @@ def _build(profile, contract):
             {'required': ['grasp_centre_m', 'object_width_m', 'fixed_jaw_yaw_deg'],
                 'not': {'anyOf': [{'required': ['position_m']}, {'required': ['quaternion_xyzw']}]}}])
     else:
-        pose_rules = dict(required=['arm', 'position_m', 'quaternion_xyzw'])
+        pose_rules = dict(required=[*req_arm, 'position_m', 'quaternion_xyzw'])
     exclusive = ([_exclusive_fields('contact_region', 'contact_depth_m')] if sections else []) + [
         _exclusive_fields('speed_scale', 'speed_preset'),
         _exclusive_fields('gripper_speed_scale', 'gripper_speed_preset')] + (
@@ -494,8 +498,8 @@ def _build(profile, contract):
         'gripper': stage_schema('gripper', {
             'goal_normalized': {'type': 'number', 'minimum': 0, 'maximum': 1},
             'checkpoint_after_gripper': {'type': 'boolean'}, **grip_guard_schema, **deepcopy(squeeze_schema),
-            **jaw_speed_schema, **deepcopy(carry_slip_schema)},
-            required=['arm', 'goal_normalized'],
+            **jaw_speed_schema, **deepcopy(carry_slip_schema), 'reason': {'type': 'string'}},
+            required=[*req_arm, 'goal_normalized'],
             allOf=[_exclusive_fields('gripper_speed_scale', 'gripper_speed_preset')]),
         'observe': stage_schema('observe', {
             'reason': {'type': 'string', 'minLength': 1, 'pattern': r'\S'}}, required=['reason'])}
@@ -640,7 +644,7 @@ def _build(profile, contract):
         'max_tracking_divergence_m': f'Move only: custom real-time tracking divergence threshold in metres [{_g(divergence_low)}, {_g(divergence_high)}]; overrides stall_guard_preset.',
         'clearance_preset': 'Move only: optional obstacle-crossing vertical clearance preset (none=0 m, low=0.09 m, normal=0.13 m default, high=0.18 m) when obstacles are supplied; mutually exclusive with clearance_height_m.',
         'clearance_height_m': 'Move only: optional custom obstacle-crossing vertical clearance height in metres [0, 0.25] above obstacle top when obstacles are supplied; mutually exclusive with clearance_preset.',
-        'reason': 'Observe stage only, required nonblank text: what evidence to inspect at this checkpoint.'}
+        'reason': 'Required nonblank checkpoint note on observe; optional rationale note on move/gripper stages.'}
     if jaw_grasp is not None:
         approach_axis = _axis(gripper.approach_axis_local)
         fixed_axis = _axis(tuple(-value for value in gripper.jaw_opening_axis_local))
@@ -829,16 +833,26 @@ def _build(profile, contract):
         stall_clause = (f' per stage; stall_guard_preset="contact_stop" {profile.stall_guard_semantics} '
                         '(keep batch default "off" for free-space transits). ')
     budget = _step_budget(contract)
+    default_mode = 'execute_if_clean' if (simulated and 'execute_if_clean' in supported_modes_set) else 'preview'
+    reach_pose_extra = (
+        ', or grasp_position_m, angles_deg' + (', contact_region/contact_depth_m' if sections else '') + ','
+        if grasp_angles else
+        (', or the grasp_centre_m pose fields,' if jaw_grasp is not None else '')
+    )
     description = (
-        'Unified bounded robot action. Default mode=preview plans the COMPLETE '
-        + ('single/dual-arm ' if multi else '') + f'stage batch {preview_effect}, '
-        + preview_returns
-        + ('mode=execute_if_clean (or auto_execute_if_clean=true) ' + clean_run + clean_when + clean_else
-           if 'execute_if_clean' in supports else '')
+        'Unified bounded robot action. '
+        + (f'Default mode=execute_if_clean (or auto_execute_if_clean=true) {clean_run}{clean_when}{clean_else}'
+           f'mode=preview plans the COMPLETE ' + ('single/dual-arm ' if multi else '') + f'stage batch {preview_effect}, ' + preview_returns
+           if default_mode == 'execute_if_clean' else
+           'Default mode=preview plans the COMPLETE '
+           + ('single/dual-arm ' if multi else '') + f'stage batch {preview_effect}, '
+           + preview_returns
+           + ('mode=execute_if_clean (or auto_execute_if_clean=true) ' + clean_run + clean_when + clean_else
+              if 'execute_if_clean' in supports else ''))
         + f'mode=preflight plans {preview_effect}, caches plan_id for mode=execute, and returns numerical costs/tolerances/advisory_notes with 0 images. '
         + 'mode=direct explicitly previews and immediately executes without returning for model review. '
         + (f'mode=reach takes the current observation_id and 1..{reach_limit} move stages (id, kind, arm, '
-           'position_m, quaternion_xyzw' + (', or the grasp_centre_m pose fields,' if jaw_grasp is not None else '')
+           'position_m, quaternion_xyzw' + reach_pose_extra
            + ' and optional tolerance fields only) and solves IK for each candidate pose '
            'independently from the joints measured at the call: no plan, no cache, no motion, and every stage is answered '
            '(no stop at the first unreachable pose); use it to compare candidate grasp/place poses before preview. It '
@@ -919,7 +933,7 @@ def _build(profile, contract):
     # The per-episode obstacle registry (obstacle_policy, ignore_obstacle_ids) exists only with review proxies.
     stored_obstacles = proxies or ('obstacle_object_ids' in supports and not world)
     properties = {
-        'mode': {'type': 'string', 'enum': modes},
+        'mode': {'type': 'string', 'enum': modes, **({'default': default_mode} if default_mode != 'preview' else {})},
         'image_delivery': {'type': 'string', 'minLength': 1},
         **({'auto_execute_if_clean': {'type': 'boolean'}} if 'execute_if_clean' in supports else {}),
         'plan_update': {'type': 'object'},
@@ -935,11 +949,13 @@ def _build(profile, contract):
             'description': (f'1..{profile.max_stages} stages total, at most {profile.stages_per_arm} per arm, on one shared execution timeline. Include both arms here for simultaneous motion. List order applies within each arm, not across arms; a global observe creates a barrier between preceding and following stages. A move with an after-arrival jaw goal expands into a motion and a jaw stage and consumes two stage slots.'
                             if multi else f'1..{profile.max_stages} stages total, at most {profile.stages_per_arm} per arm, run in list order. A move with an after-arrival jaw goal expands into a motion and a jaw stage and consumes two stage slots.')
                            + (' mode=reach accepts move stages only, each with only id, kind, arm, position_m, '
-                              'quaternion_xyzw' + (' (or the grasp_centre_m pose fields)' if jaw_grasp is not None else '')
+                              'quaternion_xyzw'
+                              + (' (or grasp_position_m + angles_deg)' if grasp_angles else
+                                 ' (or the grasp_centre_m pose fields)' if jaw_grasp is not None else '')
                               + ' and optional tolerance fields.' if reach else '')},
         'checkpoint_after_gripper': {'type': 'boolean'},
-        **({'allow_jaw_symmetry': {'type': 'boolean'},
-            'allow_approach_tilt': {'type': 'boolean'}} if grasp_angles else {}),
+        **({'allow_jaw_symmetry': {'type': 'boolean'}} if has_jaw_symmetry else {}),
+        **({'allow_approach_tilt': {'type': 'boolean'}} if has_approach_tilt else {}),
         **({'grip_guard_preset': {'type': 'string', 'minLength': 1}} if presets else {}),
         'min_aperture_m': {'type': 'number', 'minimum': 0, 'maximum': _num(full)},
         'max_aperture_m': {'type': 'number', 'minimum': 0, 'maximum': _num(full)},
@@ -971,7 +987,7 @@ def _build(profile, contract):
             'target_exemption_radius_m': {'type': 'number', 'minimum': 0, 'maximum': 0.15}} if proxies else {}),
         **({'clearance_preset': {'type': 'string', 'minLength': 1},
             'clearance_height_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25}} if 'clearance' in supports else {}),
-        **({'held_objects': dict(type='object',properties={arm: deepcopy(_BOX) for arm in arms}),
+        **({'held_objects': {'type': 'object'},
             'held_object': dict(_BOX,properties=dict(_BOX['properties'],arm={'type':'string','minLength':1})),
             'contact_entity_id': {'type':'string'},
             'initial_contact': {'type': 'object'},
@@ -1004,12 +1020,17 @@ def _build(profile, contract):
                       'downgrade_reasons (no review runs on this robot)')
         auto_when = 'status is planned and downgrade_reasons is empty'
     action_field_help = {
-        'mode': f'preview (default) plans {preview_effect} and renders the trajectory overlay; '
-                + (mode_clean + ' (otherwise returns preview plan_id for inspection); ' if 'execute_if_clean' in supports else '')
-                + f'preflight plans {preview_effect} with 0 images and caches plan_id; '
-                + 'execute runs cached plan_id; direct plans and immediately executes; inspect reads saved trajectories'
-                + ('; reach solves IK of each move stage pose independently from the joints measured at the call, '
-                   'with no plan, no cache and no motion' if reach else '') + '.',
+        'mode': (
+            (f'{mode_clean} (default; otherwise returns preview plan_id for inspection); '
+             f'preview plans {preview_effect} and renders the trajectory overlay; ')
+            if default_mode == 'execute_if_clean' else
+            (f'preview (default) plans {preview_effect} and renders the trajectory overlay; '
+             + (mode_clean + ' (otherwise returns preview plan_id for inspection); ' if 'execute_if_clean' in supports else ''))
+        )
+        + f'preflight plans {preview_effect} with 0 images and caches plan_id; '
+        + 'execute runs cached plan_id (or inline stages); direct plans and immediately executes; inspect reads saved trajectories'
+        + ('; reach solves IK of each move stage pose independently from the joints measured at the call, '
+           'with no plan, no cache and no motion' if reach else '') + '.',
         'image_delivery': (
             'Optional visual image policy ("none", "on_anomaly", "focus_roi", "head_only", "all"): '
             f'omit on physical actions to use run default ("all": {overview_label} + {wrist_label} + trajectory overlay in one reply). '
@@ -1028,7 +1049,7 @@ def _build(profile, contract):
              + ': actual current observation ID grounding the complete batch.')
         ),
         'action_id': 'Optional caller-chosen unique execution ID for preview/preflight/direct/execute; inspect selects this existing executed action. Never reuse for different commands.',
-        'plan_id': 'Required for execute; inspect may select it. Use the ID returned by preview/preflight in this active run; only 16 recent plans remain cached.',
+        'plan_id': 'Cached plan ID for execute (when stages is omitted) or inspect. Use the ID returned by preview/preflight in this active run; only 16 recent plans remain cached.',
         'source_plan_id': 'Preview/direct only: existing plan_id whose stage definitions are reused for explicit continuation from start_from_stage_id. Mutually exclusive with stages.',
         'start_from_stage_id': 'Preview/direct with source_plan_id: stage ID in source_plan_id to start recompiling from (inclusive of this stage and all subsequent stages) using the current observation_id measured state.',
         'stage_overrides': 'Preview/direct with source_plan_id: optional object {stage_id: {field: value}} overriding target_pose/pose fields, position_tolerance_m, speed_preset, etc. on selected remaining stages without rewriting all stages.',
@@ -1138,9 +1159,10 @@ def _build(profile, contract):
             'carry_slip_scope': {'type': 'string', 'enum': ['next_move', 'until_release'],
                                  'description': action_field_help['carry_slip_scope']}}}},
     ]
+    held_objects_props = {arm: deepcopy(_BOX) for arm in arms} if proxies else {}
     if proxies or world:
         for box in (properties['obstacles']['items'],
-                    *(properties['held_objects']['properties'].values() if proxies else ()), properties['held_object']):
+                    *held_objects_props.values(), properties['held_object']):
             box['properties'] = {field: deepcopy(value) for field, value in box['properties'].items()}
             for field, text in {'min_m': 'World AABB lower [x,y,z] corner in metres.',
                     'max_m': 'World AABB upper [x,y,z] corner in metres; each coordinate must exceed min_m. Both corners must lie in [-3,3] metres.',
@@ -1154,7 +1176,7 @@ def _build(profile, contract):
                     box['properties'][field]['description'] = text
     if proxies:
         for arm in arms:
-            properties['held_objects']['properties'][arm]['description'] = 'Current held-object world AABB for this arm, derived from permitted evidence.'
+            held_objects_props[arm]['description'] = 'Current held-object world AABB for this arm, derived from permitted evidence.'
         initial_contact_props = {
             'entity_ids': {'type': 'array', 'items': {'type': 'string'},
                            'description': 'IDs of existing obstacles in pre-existing contact.'},
@@ -1169,6 +1191,9 @@ def _build(profile, contract):
                                   'description': 'Maximum declared placement penetration in metres, default 0.002, range 0..0.003.'},
         }
         all_of.extend([
+            {'if': {'required': ['held_objects']}, 'then': {'properties': {
+                'held_objects': dict(type='object', additionalProperties=False,
+                                     description=action_field_help['held_objects'], properties=held_objects_props)}}},
             {'if': {'required': ['held_object']}, 'then': {'properties': {
                 'held_object': {'type': 'object', 'description': action_field_help['held_object'], 'properties': {
                     'arm': {'type': 'string', 'enum': list(arms),
