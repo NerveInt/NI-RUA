@@ -523,12 +523,11 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             }
         ).features
 
-        # 1. obs3d.developer_instructions on LIBERO must never leak ARX-X5 6R IK helpers, obstacle_object_ids, or Head-camera
+        # 1. obs3d.developer_instructions on LIBERO must never leak ARX-X5 6R IK helpers or Head-camera
         libero_obs3d = obs3d.developer_instructions(features, LIBERO_FRANKA_PANDA_PROFILE)
         x5_obs3d = obs3d.developer_instructions(features, ARX_X5_PROFILE)
         for forbidden in (
             "Head-camera",
-            "obstacle_object_ids",
             "check_source_to_dest",
             "check_reachability",
             "solve_reachable_pose",
@@ -540,7 +539,18 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             "allow_approach_tilt",
         ):
             self.assertNotIn(forbidden, libero_obs3d, f"LIBERO obs3d leaked {forbidden!r}")
-        for expected in ("Agentview-camera", "pad_z_m", "80 mm", "s3.top_z", "s3.triangulate_rays", "label_px"):
+        for expected in (
+            "Agentview-camera",
+            "pad_z_m",
+            "80 mm",
+            "s3.top_z",
+            "s3.triangulate_rays",
+            "label_px",
+            "cross_view",
+            "contact_top_z",
+            "robot_occlusion",
+            "obstacle_object_ids",
+        ):
             self.assertIn(expected, libero_obs3d)
         # ARX-X5 keeps its full 6R IK & obstacle_object_ids text intact
         for expected_x5 in (
@@ -560,7 +570,6 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             "joint_travel_preset",
             "max_joint_travel_rad",
             "max_backtracking_rad",
-            "obstacle_object_ids",
             "check_source_to_dest",
             "plan_joint_safe_return",
             "handoff",
@@ -570,7 +579,13 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             "allow_approach_tilt",
         ):
             self.assertNotIn(forbidden, libero_notes, f"LIBERO operation_notes leaked {forbidden!r}")
-        for expected in ("mode='execute_if_clean'", "mode='reach'", "stall_guard_preset='contact_stop'", "max_upward_dz_m"):
+        for expected in (
+            "mode='execute_if_clean'",
+            "mode='reach'",
+            "stall_guard_preset='contact_stop'",
+            "max_upward_dz_m",
+            "obstacle_object_ids",
+        ):
             self.assertIn(expected, libero_notes)
         resolved = current_task_notes(resolve_task_notes(default_enabled=True), profile=LIBERO_FRANKA_PANDA_PROFILE)
         self.assertEqual(resolved["text"], libero_notes)
@@ -782,7 +797,7 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             self.assertNotIn("Use native shell", captured["instructions"])
             self.assertNotIn("private/actor-source", captured["instructions"])
             self.assertNotIn("joint_travel_preset", captured["prompt"])
-            self.assertNotIn("obstacle_object_ids", captured["prompt"])
+            self.assertIn("obstacle_object_ids", captured["prompt"])
             self.assertNotIn("Head-camera", captured["instructions"])
             self.assertNotIn("check_source_to_dest", captured["instructions"])
 

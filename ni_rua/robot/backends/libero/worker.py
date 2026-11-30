@@ -689,7 +689,120 @@ class LiberoAdapter:
         self._T_world_base = T_wb
         self._T_base_world = np.linalg.inv(T_wb)
 
+    def _find_primary_table_surface(self) -> tuple[tuple[float, float, float], float, float, int | None] | None:
+        """Locate the primary static MuJoCo tabletop/floor collision surface in ``franka_base``."""
+        if callable(getattr(self.sim, "forward", None)):
+            self.sim.forward()
+        m = self.sim.model
+        R_bw = self._T_base_world[:3, :3]
+        free_bodies: set[int] = set()
+        for jid in range(int(getattr(m, "njnt", 0))):
+            if int(m.jnt_type[jid]) == 0:
+                free_bodies.add(int(m.jnt_bodyid[jid]))
+
+        has_con = hasattr(m, "geom_contype") and hasattr(m, "geom_conaffinity")
+        has_xmat = hasattr(self.sim.data, "geom_xmat")
+        table_cands: list[tuple[int, float, tuple[float, float, float], float, float, int]] = []
+        floor_cands: list[tuple[int, float, tuple[float, float, float], float, float, int]] = []
+
+        for gid in range(int(getattr(m, "ngeom", 0))):
+            bid = int(m.geom_bodyid[gid]) if hasattr(m, "geom_bodyid") else 0
+            if bid in free_bodies:
+                continue
+            gname = (m.geom_id2name(gid) or "").lower()
+            bname = (m.body_id2name(bid) or "").lower() if hasattr(m, "body_id2name") and bid >= 0 else ""
+            if "leg" in gname or gname.startswith(("robot0_", "gripper0_", "mounted_")) or bname.startswith(
+                ("robot0_", "gripper0_", "mounted_")
+            ):
+                continue
+            is_col = (
+                1
+                if (not has_con or int(m.geom_contype[gid]) != 0 or int(m.geom_conaffinity[gid]) != 0)
+                else 0
+            )
+            gtype = int(m.geom_type[gid]) if hasattr(m, "geom_type") else 6
+            gpos_b = (self._T_base_world @ np.array([*self.sim.data.geom_xpos[gid], 1.0], dtype=np.float64))[:3]
+            gsize = np.asarray(m.geom_size[gid], dtype=np.float64)
+
+            if "table" in gname or "table" in bname:
+                if gtype == 6 and gsize.size >= 3 and float(gsize[0]) > 0.15 and float(gsize[1]) > 0.15:
+                    if has_xmat:
+                        R_wg = np.asarray(self.sim.data.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+                        if float(np.linalg.norm(R_wg)) > 1e-6:
+                            R_bg = R_bw @ R_wg
+                            dz_top = (
+                                abs(float(R_bg[2, 0])) * float(gsize[0])
+                                + abs(float(R_bg[2, 1])) * float(gsize[1])
+                                + abs(float(R_bg[2, 2])) * float(gsize[2])
+                            )
+                        else:
+                            dz_top = float(gsize[2])
+                    else:
+                        dz_top = float(gsize[2])
+                    top_z = float(gpos_b[2]) + dz_top
+                    table_cands.append(
+                        (
+                            is_col,
+                            top_z,
+                            (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6), round(top_z, 6)),
+                            round(float(gsize[0]), 6),
+                            round(float(gsize[1]), 6),
+                            int(gid),
+                        )
+                    )
+                elif gtype == 5 and gsize.size >= 2 and float(gsize[0]) > 0.15:
+                    top_z = float(gpos_b[2] + gsize[1])
+                    rad = round(float(gsize[0]), 6)
+                    table_cands.append(
+                        (
+                            is_col,
+                            top_z,
+                            (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6), round(top_z, 6)),
+                            rad,
+                            rad,
+                            int(gid),
+                        )
+                    )
+            elif "floor" in gname or "floor" in bname:
+                if gtype == 0:
+                    top_z = float(gpos_b[2])
+                    floor_cands.append(
+                        (
+                            is_col,
+                            top_z,
+                            (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6), round(top_z, 6)),
+                            0.60,
+                            0.60,
+                            int(gid),
+                        )
+                    )
+                elif gtype == 6 and gsize.size >= 3 and float(gsize[0]) > 0.15 and float(gsize[1]) > 0.15:
+                    top_z = float(gpos_b[2] + gsize[2])
+                    floor_cands.append(
+                        (
+                            is_col,
+                            top_z,
+                            (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6), round(top_z, 6)),
+                            round(float(gsize[0]), 6),
+                            round(float(gsize[1]), 6),
+                            int(gid),
+                        )
+                    )
+
+        if table_cands:
+            best = max(table_cands, key=lambda item: (item[0], item[1]))
+            return best[2], best[3], best[4], best[5]
+        arena = getattr(getattr(self.env.env, "model", None), "mujoco_arena", None)
+        arena_name = type(arena).__name__.lower() if arena is not None else ""
+        if floor_cands and ("floor" in arena_name or "empty" in arena_name or not table_cands):
+            best = max(floor_cands, key=lambda item: (item[0], item[1]))
+            return best[2], best[3], best[4], best[5]
+        return None
+
     def _measure_table_z_m(self) -> float:
+        primary = self._find_primary_table_surface()
+        if primary is not None:
+            return round(float(primary[0][2]), 6)
         arena = getattr(getattr(self.env.env, "model", None), "mujoco_arena", None)
         offset = getattr(arena, "table_offset", None)
         if offset is None:
@@ -701,62 +814,65 @@ class LiberoAdapter:
         return round(float(surface_world_z - float(self._T_world_base[2, 3])), 6)
 
     def _extract_mujoco_support_surfaces(self) -> tuple[SupportSurface3D, ...]:
-        """Extract multi-plane horizontal & sloped (<= 60 deg) arena/fixture surfaces in ``franka_base``."""
-        self.sim.forward()
+        """Extract anonymized multi-plane horizontal & sloped (<= 60 deg) arena/fixture surfaces in ``franka_base``."""
+        if callable(getattr(self.sim, "forward", None)):
+            self.sim.forward()
         m = self.sim.model
         R_bw = self._T_base_world[:3, :3]
-        surfaces: list[SupportSurface3D] = []
-        used_ids: set[str] = set()
 
-        # 1. Primary arena table / floor support surface
-        arena = getattr(getattr(self.env.env, "model", None), "mujoco_arena", None)
-        arena_name = type(arena).__name__.lower() if arena is not None else ""
-        primary_id = "surf_floor" if "floor" in arena_name or "empty" in arena_name else "surf_main_table"
-        table_half_u, table_half_v = 0.60, 0.60
-        table_origin_xy = (0.35, 0.0)
-        for gid in range(int(m.ngeom)):
-            gname = (m.geom_id2name(gid) or "").lower()
-            if "table" in gname and "leg" not in gname:
-                gpos_b = (self._T_base_world @ np.array([*self.sim.data.geom_xpos[gid], 1.0], dtype=np.float64))[:3]
-                gsize = np.asarray(m.geom_size[gid], dtype=np.float64)
-                if gsize.size >= 2 and float(gsize[0]) > 0.15 and float(gsize[1]) > 0.15:
-                    table_origin_xy = (round(float(gpos_b[0]), 6), round(float(gpos_b[1]), 6))
-                    table_half_u = round(float(gsize[0]), 6)
-                    table_half_v = round(float(gsize[1]), 6)
-                    break
-        surfaces.append(
-            SupportSurface3D(
-                surface_id=primary_id,
-                kind="horizontal",
-                origin_m=(table_origin_xy[0], table_origin_xy[1], float(self.table_z_m)),
-                normal_world=(0.0, 0.0, 1.0),
-                axis_u_world=(1.0, 0.0, 0.0),
-                axis_v_world=(0.0, 1.0, 0.0),
-                polygon_uv_m=(
-                    (-table_half_u, -table_half_v),
-                    (table_half_u, -table_half_v),
-                    (table_half_u, table_half_v),
-                    (-table_half_u, table_half_v),
-                ),
-                fit_rms_m=0.0,
-                parent_entity_id=primary_id,
-            )
+        # 1. Primary arena table / floor support surface (anonymized strictly as "table")
+        primary = self._find_primary_table_surface()
+        primary_gid: int | None = None
+        if primary is not None:
+            table_origin, table_half_u, table_half_v, primary_gid = primary
+            primary_origin_m = (table_origin[0], table_origin[1], float(self.table_z_m))
+        else:
+            table_half_u, table_half_v = 0.60, 0.60
+            primary_origin_m = (0.35, 0.0, float(self.table_z_m))
+
+        primary_surface = SupportSurface3D(
+            surface_id="table",
+            kind="horizontal",
+            origin_m=primary_origin_m,
+            normal_world=(0.0, 0.0, 1.0),
+            axis_u_world=(1.0, 0.0, 0.0),
+            axis_v_world=(0.0, 1.0, 0.0),
+            polygon_uv_m=(
+                (-table_half_u, -table_half_v),
+                (table_half_u, -table_half_v),
+                (table_half_u, table_half_v),
+                (-table_half_u, -table_half_v + 2.0 * table_half_v),
+            ),
+            fit_rms_m=0.0,
+            parent_entity_id=None,
         )
-        used_ids.add(primary_id)
 
-        # 2. Static/articulated fixture top & shelf surfaces (stove, cabinet, rack, caddy, microwave)
+        # 2. Static/articulated fixture top & shelf surfaces (anonymized strictly to "surf_1", "surf_2", ...)
         free_bodies: set[int] = set()
-        for jid in range(int(m.njnt)):
+        for jid in range(int(getattr(m, "njnt", 0))):
             if int(m.jnt_type[jid]) == 0:  # mjJNT_FREE (movable manipuland)
                 free_bodies.add(int(m.jnt_bodyid[jid]))
 
-        skip_body_prefixes = ("world", "robot0_", "gripper0_", "table", "floor", "mounted_")
-        for gid in range(int(m.ngeom)):
+        has_con = hasattr(m, "geom_contype") and hasattr(m, "geom_conaffinity")
+        any_col = has_con and any(
+            int(m.geom_contype[g]) != 0 or int(m.geom_conaffinity[g]) != 0
+            for g in range(int(getattr(m, "ngeom", 0)))
+        )
+        skip_body_prefixes = ("world", "robot0_", "gripper0_", "floor", "mounted_")
+        seen_planes: list[tuple[int, tuple[float, float, float]]] = []
+        extracted: list[dict[str, Any]] = []
+
+        for gid in range(int(getattr(m, "ngeom", 0))):
+            if primary_gid is not None and int(gid) == primary_gid:
+                continue
             bid = int(m.geom_bodyid[gid])
             if bid in free_bodies or bid <= 0:
                 continue
             bname = m.body_id2name(bid) or ""
-            if not bname or bname.startswith(skip_body_prefixes):
+            gname = (m.geom_id2name(gid) or "").lower()
+            if not bname or bname.startswith(skip_body_prefixes) or "leg" in gname:
+                continue
+            if any_col and int(m.geom_contype[gid]) == 0 and int(m.geom_conaffinity[gid]) == 0:
                 continue
             # Inspect box (6) and cylinder (5) collision/fixture geoms
             gtype = int(m.geom_type[gid])
@@ -803,34 +919,53 @@ class LiberoAdapter:
                 hu, hv = rad, rad
                 origin_b = p_bg + hh * normal_b
 
-            # Deduplicate co-planar duplicate visual/collision geoms on the same fixture
-            if any(
-                s.parent_entity_id == bname
-                and abs(s.origin_m[2] - float(origin_b[2])) < 0.008
-                and math.hypot(s.origin_m[0] - float(origin_b[0]), s.origin_m[1] - float(origin_b[1])) < 0.03
-                for s in surfaces
+            origin_tup = (
+                round(float(origin_b[0]), 6),
+                round(float(origin_b[1]), 6),
+                round(float(origin_b[2]), 6),
+            )
+            # Skip co-planar table slab duplicates of the primary tabletop
+            if (
+                "table" in bname.lower()
+                and abs(origin_tup[2] - primary_origin_m[2]) < 0.015
+                and math.hypot(origin_tup[0] - primary_origin_m[0], origin_tup[1] - primary_origin_m[1]) < 0.10
             ):
                 continue
-            gname = m.geom_id2name(gid) or f"g{gid}"
-            raw_sid = f"surf_{bname}_{gname}".replace(":", "_").replace(" ", "_")
-            sid = raw_sid
-            suffix = 1
-            while sid in used_ids:
-                suffix += 1
-                sid = f"{raw_sid}_{suffix}"
-            used_ids.add(sid)
+            # Deduplicate co-planar duplicate collision geoms on the same fixture body
+            if any(
+                prev_bid == bid
+                and abs(prev_org[2] - origin_tup[2]) < 0.008
+                and math.hypot(prev_org[0] - origin_tup[0], prev_org[1] - origin_tup[1]) < 0.03
+                for prev_bid, prev_org in seen_planes
+            ):
+                continue
+            seen_planes.append((bid, origin_tup))
             kind = "horizontal" if float(normal_b[2]) >= 0.985 else "sloped"
+            extracted.append(
+                {
+                    "kind": kind,
+                    "origin_m": origin_tup,
+                    "normal_world": (float(normal_b[0]), float(normal_b[1]), float(normal_b[2])),
+                    "axis_u_world": (float(u_b[0]), float(u_b[1]), float(u_b[2])),
+                    "axis_v_world": (float(v_b[0]), float(v_b[1]), float(v_b[2])),
+                    "polygon_uv_m": ((-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)),
+                }
+            )
+
+        extracted.sort(key=lambda item: (-item["origin_m"][2], item["origin_m"][0], item["origin_m"][1]))
+        surfaces: list[SupportSurface3D] = [primary_surface]
+        for idx, item in enumerate(extracted, start=1):
             surfaces.append(
                 SupportSurface3D(
-                    surface_id=sid,
-                    kind=kind,
-                    origin_m=(round(float(origin_b[0]), 6), round(float(origin_b[1]), 6), round(float(origin_b[2]), 6)),
-                    normal_world=(float(normal_b[0]), float(normal_b[1]), float(normal_b[2])),
-                    axis_u_world=(float(u_b[0]), float(u_b[1]), float(u_b[2])),
-                    axis_v_world=(float(v_b[0]), float(v_b[1]), float(v_b[2])),
-                    polygon_uv_m=((-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)),
+                    surface_id=f"surf_{idx}",
+                    kind=item["kind"],
+                    origin_m=item["origin_m"],
+                    normal_world=item["normal_world"],
+                    axis_u_world=item["axis_u_world"],
+                    axis_v_world=item["axis_v_world"],
+                    polygon_uv_m=item["polygon_uv_m"],
                     fit_rms_m=0.0,
-                    parent_entity_id=bname,
+                    parent_entity_id=None,
                 )
             )
         return tuple(surfaces)
@@ -1485,10 +1620,12 @@ class LiberoAdapter:
         tolerances: dict[str, Any],
         *,
         contact_depth_m: float = 0.0,
+        jaw_cur: float | None = None,
     ) -> tuple[list[float], dict[str, Any]]:
         pos_tol = float(tolerances["position_tolerance_m"])
         ori_tol = float(tolerances["orientation_tolerance_rad"])
-        allow_sym = bool(tolerances.get("allow_jaw_symmetry", False))
+        jaw_val = float(getattr(self, "jaw_goal", 1.0)) if jaw_cur is None else float(jaw_cur)
+        allow_sym = bool(tolerances.get("allow_jaw_symmetry", False)) and (jaw_val >= 0.5)
         allow_tilt = bool(tolerances.get("allow_approach_tilt", False))
 
         if not (allow_sym or allow_tilt):
@@ -1638,6 +1775,8 @@ class LiberoAdapter:
             }
         )
 
+    _solve_pose_ik = _solve_stage_ik
+
     def reach_batch(self, action: dict[str, Any]) -> dict[str, Any]:
         zero = {"physics_advanced": False, "executed_native_steps": 0}
         try:
@@ -1650,14 +1789,19 @@ class LiberoAdapter:
             return {"status": "failed", "reason": "reach_accepts_move_stages_only", **zero}
 
         seed = list(start["q_rad"])
+        jaw_start = float(start.get("jaw_normalized", getattr(self, "jaw_goal", 1.0)))
         results: dict[str, Any] = {}
         for stage in stages:
             leaf = stage["action"]
             pose = leaf["path"]["waypoints"][0][self.arm]
             eff_path = contract.effective_stage_path(stage, action)
             tols = self._effective_tolerances(eff_path)
+            if jaw_start < 0.5 and tols.get("allow_jaw_symmetry"):
+                tols = dict(tols, allow_jaw_symmetry=False)
             contact_depth = float((leaf.get("input_grasp_pose") or {}).get("contact_depth_m") or 0.0)
-            q_sol, record = self._solve_stage_ik(pose, seed, tols, contact_depth_m=contact_depth)
+            q_sol, record = self._solve_stage_ik(
+                pose, seed, tols, contact_depth_m=contact_depth, jaw_cur=jaw_start
+            )
             T_reached = fk(self.model, q_sol, link=TCP_LINK)
             reach_tols = {k: v for k, v in tols.items() if k not in REACH_EXCLUDED_TOLERANCES}
             reach_tols["checked_on"] = "FK of 7-DoF URDF IK solution (nothing moves)"
@@ -1744,9 +1888,11 @@ class LiberoAdapter:
                 raw_pose = leaf["path"]["waypoints"][0][self.arm]
                 eff_path = contract.effective_stage_path(stage, action)
                 tols = self._effective_tolerances(eff_path)
+                if jaw_cur < 0.5 and tols.get("allow_jaw_symmetry"):
+                    tols = dict(tols, allow_jaw_symmetry=False)
                 contact_depth = float((leaf.get("input_grasp_pose") or {}).get("contact_depth_m") or 0.0)
                 q_target, ik_rec = self._solve_stage_ik(
-                    raw_pose, q_cur, tols, contact_depth_m=contact_depth
+                    raw_pose, q_cur, tols, contact_depth_m=contact_depth, jaw_cur=jaw_cur
                 )
                 if not ik_rec["ok"]:
                     return {

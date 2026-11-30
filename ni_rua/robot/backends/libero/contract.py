@@ -170,6 +170,13 @@ def libero_execution_spec() -> BackendExecutionSpec:
             "stall_guard_preset",
             "max_tracking_divergence_m",
             "compliance",
+            "clearance_preset",
+            "clearance_height_m",
+            "target_exemption_preset",
+            "target_exemption_radius_m",
+            "obstacle_object_ids",
+            "obstacle_policy",
+            "ignore_obstacle_ids",
             *SPEED_INPUT_FIELDS,
             "timeout_s",
         }),
@@ -202,11 +209,16 @@ def libero_execution_spec() -> BackendExecutionSpec:
             "stall_guard_preset",
             "max_tracking_divergence_m",
             "compliance",
+            "clearance_preset",
+            "clearance_height_m",
             *SPEED_INPUT_FIELDS,
         }),
         emitted_receipt_fields=frozenset({
             "status",
             "reason",
+            "stop_reason",
+            "empty_grasp_warning",
+            "failure_feedback",
             "batch_status",
             "action_id",
             "batch_plan_id",
@@ -782,9 +794,9 @@ def actor_motion_instructions(
 SIMULATION-ONLY EMBODIMENT: You control ONE simulated 7-DoF Franka Emika Panda arm + parallel-jaw PandaGripper inside the LIBERO benchmark (robosuite MuJoCo OperationalSpaceController at {prof.control_hz:g} Hz). This model is strictly simulation-only and NOT calibrated for physical Franka hardware.
 Its only arm id is "{prof.arms[0]}"; any other arm id is rejected. Simulation time advances ONLY during robot_action / robot_wait execution and pauses completely while you reason.
 robot_action plans and executes 1..{prof.max_stages} sequential stages on "{prof.arms[0]}":
-- Preview (default) checks 7-DoF kinematic reachability for every move stage via URDF IK from the current measured joints (chaining planned stage joints without advancing physics), renders the 3D candidate trajectory overlay on "{prof.overview_camera}", and returns a plan_id.
-- Execute runs each move stage closed-loop at {prof.control_hz:g} Hz directly through robosuite's native OSC_POSE controller (max per-step delta 0.05 m / 0.5 rad scaled by speed_scale in [{prof.speed_scale.min:g}, {prof.speed_scale.max:g}]) and verifies measured arrival on {prof.tcp_label}.
-- mode='reach' checks up to {prof.max_stages} candidate move poses independently from the current measured joints without creating a plan or moving.
+- Use 1-turn mode='execute_if_clean' (recommended) to validate 7-DoF URDF IK and swept-envelope obstacle safety across all stages and execute closed-loop at {prof.control_hz:g} Hz directly through robosuite's native OSC_POSE controller (max per-step delta 0.05 m / 0.5 rad scaled by speed_scale in [{prof.speed_scale.min:g}, {prof.speed_scale.max:g}]), verifying measured arrival on {prof.tcp_label} (auto-downgrading to a 0-step preview with a plan_id only on hard hazards).
+- Optional mode='preview' checks 7-DoF reachability without advancing physics and renders the 3D candidate trajectory overlay on "{prof.overview_camera}" for risky checks; mode='execute' runs a reviewed plan_id or inline stages.
+- mode='reach' checks up to {prof.max_stages} candidate move poses (position_m + quaternion_xyzw or grasp_position_m + angles_deg) independently from the current measured joints without creating a plan or moving.
 - After a stage pauses (observe stage, checkpoint_after_gripper, grip_guard, carry_slip_guard) or fails, continue from current measured joints via source_plan_id + start_from_stage_id (with optional stage_overrides) or resume an awaiting_observation checkpoint with mode='execute' and the same plan_id.
 - Stall guard (move stages): stall_guard_preset (default off; {presets_txt}) or max_tracking_divergence_m in [{low_div:g}, {high_div:g}] m {prof.stall_guard_semantics}. Sustained physical stall is required over multiple {prof.control_hz:g} Hz steps so initial inertia never false-triggers.
 - Vertical arrival windows: max_upward_dz_m (0..{MAX_UPWARD_DZ_M:g} m) accepts arrivals resting above target when horizontal (dx, dy) and orientation are within tolerance (combine with stall_guard_preset='contact_stop' for gentle support/seating descents); max_downward_dz_m (0..{MAX_DOWNWARD_DZ_M:g} m) accepts deeper seated arrivals below target.

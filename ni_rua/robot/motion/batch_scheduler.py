@@ -794,7 +794,22 @@ class BatchScheduler:
             result = results[identifier]
             result["status"] = "running"
             if record["kind"] == "observe":
-                if plan["index"] + 1 < len(plan["order"]):
+                rem_ids = plan["order"][plan["index"] + 1 :]
+                leading_observe_before_move = (
+                    int(plan.get("cursor", 0)) == 0
+                    and all(plan["records"][sid]["kind"] == "observe" for sid in plan["completed"])
+                    and any(plan["records"][sid]["kind"] == "move" for sid in rem_ids)
+                )
+                if leading_observe_before_move:
+                    obs_fn = getattr(self.controller, "observe", None)
+                    if "before_observation" not in receipt and callable(obs_fn):
+                        receipt["before_observation"] = obs_fn()
+                    result["observation_captured"] = True
+                    plan["index"] += 1
+                    plan["completed"].append(identifier)
+                    result["status"] = "completed"
+                    continue
+                if rem_ids:
                     on_pause(
                         [identifier],
                         {identifier: stage["reason"]},

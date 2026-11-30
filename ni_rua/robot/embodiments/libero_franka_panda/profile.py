@@ -92,6 +92,11 @@ PANDA_SUPPORTS = frozenset({
     "execute_if_clean",
     "held_perception",
     "reach",
+    "cross_view",
+    "contact_top",
+    "robot_occlusion",
+    "clearance",
+    "obstacle_object_ids",
 })
 
 _PACKAGE = Path(__file__).resolve().parents[2] / "model" / "robot_information_data" / "libero_franka_panda"
