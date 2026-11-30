@@ -20,9 +20,11 @@ unchanged.
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import json
 import math
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 
@@ -53,16 +55,17 @@ WORKSPACE_COMPANION_MODULES = ("pose_math.py", "field_ops.py", "ik_prefilter.py"
 _KIND_SENTENCE = "scene3d ({camera}): VGGT point cloud of one RGB image in {frame_id} m for scene3d_helpers in program_run (or in-process via queries)."
 KIND_SENTENCE = _KIND_SENTENCE.format(camera="default " + DEFAULT_CAMERA, frame_id="env_origin")   # kind_sentence(None)
 FIELD_DESCRIPTIONS = {
-    "voxel_m": "3D voxel size in m (0.002..0.05, default 0.01).",
-    "include_wrist_views": "Fuse calibrated wrist RGB views (cam_left_wrist/cam_right_wrist) via dynamic FK T_world_camera (default false).",
-    "include_progress_wrist_views": (
-        "Also fuse quasi-static (<=0.8 rad/s, >=0.04 m baseline, <=0.004 m jaw change) 5 Hz wrist RGB views "
-        "cached during the last action for occluded cavities/surfaces (default false)."
-    ),
+    "voxel_m": "Voxel size in m (0.002..0.05, default 0.01).",
+    "include_wrist_views": "Fuse wrist RGB views via FK (default false).",
+    "include_progress_wrist_views": "Fuse cached action wrist views (default false).",
+    "artifact": "Optional scene3d_points ref (auto-resolved).",
+    "queries": "<5ms in-process [{op: top_z|cavity_profile|fit_surface_plane|...}].",
 }
-USAGE = ("In program_run: import scene3d_helpers as s3; s3.load(artifact). Print only needed numbers. "
-         "Points are VGGT monocular-depth estimates scaled to table_z (check conf/table_z on thin, white or transparent parts). "
-         "robot=True includes points within 6 cm of the arm (held objects).")
+USAGE = (
+    "Fast (<5ms) in-process: geometry_query(request={'kind':'scene3d','observation_id':...,'queries':[{'op':...}]}). "
+    "Or in program_run: import scene3d_helpers as s3; s3.load(artifact). "
+    "Points are VGGT monocular-depth estimates scaled to table_z; robot=True includes points within 6 cm of the arm."
+)
 API = [
     "load(artifact)->cloud; info()->n,bbox,table_z,voxel_m; table_z(xy=None,radius=0.08)->z (m)",
     "points_in_box(lo,hi) / points_in_cylinder(center_xy,radius,z_min=None,z_max=None) -> n,centroid,min,max,top_z,conf_p50",
@@ -70,13 +73,14 @@ API = [
     "nearest(p,k=5) -> xyz,dist,conf,uv; cluster_at_pixel(u,v,radius=0.015) -> n,centroid,min,max,top_z,bottom_z,seed",
     "surface_extrema(region,radius=0.04,min_conf=0.05) -> floor_z,rim_z,lowest_point_m,highest_point_m; triangulate_rays(u1,v1,K1,T1,u2,v2,K2,T2) -> point_m,skew_gap_m",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
+    "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
-    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms 6R IK; yaw+-180 deg)",
-    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms 6R IK, travel rad, clearance m)",
+    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
+    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
     "solve_reachable_pose(arm,position_m,angles_deg)->selected_angles_deg; check_source_to_dest(source_pos_m,source_angles_deg,dest_pos_m,dest_angles_deg=None)->recommended_arm,requires_handoff; plan_joint_safe_return(target_robot_state)->valid,stages",
     "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg)",
     "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg)",
-    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile=0.05; 0-1), robot=False, xyz=False",
+    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile/fit_surface_plane=0.05; 0-1), robot=False, xyz=False",
 ]
 
 
@@ -101,10 +105,10 @@ def workspace_modules(runtime):
 
 
 def _ik_staging(profile=None, *, contract=None):
-    """``(effective_profile_or_embodiment, takes grasp_angles, packaged kinematics facts or None)``."""
-    from ...core.embodiment import EmbodimentProfile
+    """``(effective_profile_or_embodiment, supports N-DoF IK prefilter, packaged kinematics facts or None)``."""
+    from ...core.embodiment import EmbodimentProfile, get_embodiment_spec, registered_robot_model_ids
     from ...robot.embodiments.arx_x5.profile import physical_facts
-    from ._embodiment_adapter import extract_run_contract
+    from ._embodiment_adapter import extract_embodiment_spec, extract_run_contract
 
     eff_contract = contract if contract is not None else extract_run_contract(profile)
     if eff_contract is not None and getattr(eff_contract, "embodiment", None) is not None:
@@ -121,15 +125,57 @@ def _ik_staging(profile=None, *, contract=None):
     try:
         raw_facts = physical_facts(robot_model_id.replace("-", "_"))
         if isinstance(raw_facts, dict) and isinstance(raw_facts.get("kinematics"), dict):
-            kin_facts = raw_facts["kinematics"]
+            kin_facts = dict(raw_facts["kinematics"])
     except Exception:
         kin_facts = None
-    supports_6r_ik = (
-        "grasp_angles" in pose_inputs
+
+    spec = extract_embodiment_spec(eff_contract or eff_target)
+    if spec is None and robot_model_id in registered_robot_model_ids():
+        try:
+            spec = get_embodiment_spec(robot_model_id)
+        except Exception:
+            spec = None
+
+    if kin_facts is None and spec is not None and spec.urdf_package_dir and spec.urdf_archive_member:
+        try:
+            from ...robot.model.universal_pinocchio import load_urdf_bundle
+
+            _, manifest, _ = load_urdf_bundle(
+                spec.robot_model_id,
+                spec.urdf_package_dir,
+                spec.urdf_archive_member,
+            )
+            primary_chain = next((ch for ch in spec.chains if ch.end_effector is not None), None)
+            if primary_chain is not None and 4 <= primary_chain.dof <= 12:
+                kin_facts = {
+                    "base_link": manifest["base_link"],
+                    "joints": manifest["joints"],
+                    "arm_joint_order": list(primary_chain.arm_joint_names),
+                    "end_effector_link": primary_chain.end_effector.tool_basis.tcp_link,
+                    "chains": {
+                        ch.chain_id: {
+                            "dof": ch.dof,
+                            "arm_joint_order": list(ch.arm_joint_names),
+                            "end_effector_link": ch.end_effector.tool_basis.tcp_link,
+                            "joint_lower_rad": list(ch.joint_lower_rad),
+                            "joint_upper_rad": list(ch.joint_upper_rad),
+                            "home_q_rad": list(ch.home_q_rad),
+                        }
+                        for ch in spec.chains
+                        if ch.end_effector is not None
+                    },
+                }
+        except Exception:
+            kin_facts = None
+
+    arm_order = kin_facts.get("arm_joint_order") if isinstance(kin_facts, dict) else None
+    supports_ndof_ik = (
+        bool(pose_inputs)
         and isinstance(kin_facts, dict)
-        and len(kin_facts.get("arm_joint_order") or ()) == 6
+        and isinstance(arm_order, (list, tuple))
+        and 4 <= len(arm_order) <= 12
     )
-    return eff_target, supports_6r_ik, kin_facts
+    return eff_target, supports_ndof_ik, kin_facts
 
 
 def ik_prefilter_staged(profile=None, *, contract=None) -> bool:
@@ -240,6 +286,8 @@ def copy_workspace_modules(modules, workspace, *, profile=None, contract=None) -
                             payload["base_link"] = kin_facts["base_link"]
                         if "default_mounts" in kin_facts:
                             payload["default_mounts"] = kin_facts["default_mounts"]
+                        if "chains" in kin_facts:
+                            payload["chains"] = kin_facts["chains"]
                         (workspace / kin_json_name).write_text(json.dumps(payload), encoding="utf-8")
                         if kin_json_name != "_kinematics.json":
                             (workspace / "_kinematics.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -278,15 +326,12 @@ def describe_branch(geometry_schema, profile=None):
     p = profile if profile is not None else embodiment_of(None)
     wrists = list(p.wrist_cameras.values())
     wrist_text = (
-        f"Fuse calibrated wrist RGB views ({'/'.join(wrists)}) via dynamic FK T_world_camera (default false)."
+        f"Fuse wrist RGB views ({'/'.join(wrists)}) via FK (default false)."
         if wrists
-        else "Fuse calibrated wrist RGB views via dynamic FK T_world_camera (default false)."
+        else "Fuse wrist RGB views via FK (default false)."
     )
     period_hz = f"{int(p.control_hz) if float(p.control_hz).is_integer() else p.control_hz} Hz" if p.clock != "simulated_steps" else "5 Hz"
-    progress_text = (
-        f"Also fuse quasi-static (<=0.8 rad/s, >=0.04 m baseline, <=0.004 m jaw change) {period_hz} wrist RGB views "
-        "cached during the last action for occluded cavities/surfaces (default false)."
-    )
+    progress_text = f"Fuse cached {period_hz} action wrist views (default false)."
     for branch in geometry_schema["oneOf"]:
         if branch.get("properties", {}).get("kind", {}).get("const") == KIND:
             branch["properties"]["kind"]["description"] = kind_sentence(p)
@@ -606,6 +651,7 @@ def _resolve_arm_grasp_center(runtime, arm, observation_id=None, q=None):
 
 
 def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
+    from copy import deepcopy
     from . import scene3d_helpers as s3
     if not isinstance(q, dict):
         raise ValueError("scene3d_query_item_must_be_object")
@@ -719,16 +765,97 @@ def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
         return dict(
             op=op,
             **s3.cavity_profile(
-                target,
+                region_or_obj_id=target,
                 radius=float(q.get("radius", q.get("radius_m", 0.06))),
                 cloud=cloud,
                 objects=objs,
+                min_conf=float(q.get("min_conf", 0.05)),
+                robot=bool(q.get("robot", False)),
+                xyz=bool(q.get("xyz", False)),
+            ),
+        )
+    if op == "fit_surface_plane":
+        target = q.get("target_id") or q.get("object") or _extract_region(q)
+        if not target:
+            target = q.get("center") if "center" in q else (q.get("xy") if "xy" in q else q.get("p"))
+        eff_obs_id = _resolve_observation_id(runtime, observation_id=observation_id, q=q)
+        objs = q.get("objects") or q.get("object_table")
+        if objs is None and eff_obs_id:
+            from .obs3d import attached_table
+            objs = attached_table(runtime, eff_obs_id)
+        return dict(
+            op=op,
+            **s3.fit_surface_plane(
+                region_or_obj_id=target,
+                radius=float(q.get("radius", q.get("radius_m", 0.08))),
+                cloud=cloud,
+                objects=objs,
+                min_conf=float(q.get("min_conf", 0.05)),
+                robot=bool(q.get("robot", False)),
+            ),
+        )
+    if op in ("check_reachability", "check_pose_reachability"):
+        prof = embodiment_of(runtime)
+        arm = q.get("arm") or (prof.arms[0] if len(prof.arms) == 1 else None)
+        pos = q.get("position_m") if "position_m" in q else q.get("grasp_position_m")
+        if not arm or pos is None:
+            raise ValueError("check_reachability_requires_arm_and_position_m")
+        return dict(
+            op=op,
+            **s3.check_reachability(
+                arm=str(arm),
+                position_m=pos,
+                angles_deg=q.get("angles_deg"),
+                contact_region=str(q.get("contact_region", "pad_center")),
+                quaternion_xyzw=q.get("quaternion_xyzw"),
+                pose_kind=str(q.get("pose_kind", "flange" if "quaternion_xyzw" in q and "angles_deg" not in q else "grasp")),
+                contact_depth_m=q.get("contact_depth_m"),
+                q_seed=q.get("q_seed"),
+                robot_model=prof,
+                table_z_m=q.get("table_z_m"),
+            ),
+        )
+    if op == "solve_reachable_pose":
+        prof = embodiment_of(runtime)
+        arm = q.get("arm") or (prof.arms[0] if len(prof.arms) == 1 else None)
+        pos = q.get("position_m") if "position_m" in q else q.get("grasp_position_m")
+        ang = q.get("angles_deg")
+        if not arm or pos is None or ang is None:
+            raise ValueError("solve_reachable_pose_requires_arm_position_m_and_angles_deg")
+        return dict(
+            op=op,
+            **s3.solve_reachable_pose(
+                arm=str(arm),
+                position_m=pos,
+                angles_deg=ang,
+                contact_region=str(q.get("contact_region", "pad_center")),
+                q_seed=q.get("q_seed"),
+                robot_model=prof,
+                table_z_m=q.get("table_z_m"),
+            ),
+        )
+    if op == "se3_screw":
+        start_pose = q.get("start_pose")
+        axis = q.get("axis") if "axis" in q else q.get("axis_dir")
+        if start_pose is None or axis is None:
+            raise ValueError("se3_screw_requires_start_pose_and_axis")
+        return dict(
+            op=op,
+            waypoints=s3.se3_screw(
+                start_pose,
+                axis,
+                pivot_m=q.get("pivot_m"),
+                angle_rad=float(q.get("angle_rad", 0.0)),
+                distance_m=float(q.get("distance_m", 0.0)),
+                pitch_m_per_rad=float(q.get("pitch_m_per_rad", 0.0)),
+                n_steps=int(q.get("n_steps", 4)),
             ),
         )
     raise ValueError(f"unsupported_scene3d_op:{op}")
 
 
 def execute_cloud_queries(runtime, data_bytes, raw_queries, observation_id=None):
+    from copy import deepcopy
     from . import scene3d_helpers as s3
     cloud = data_bytes if isinstance(data_bytes, s3.Cloud) else s3.from_bytes(data_bytes)
     results = []
@@ -1254,3 +1381,656 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
                                  multiview_residual_m=answer.get("multiview_residual_m"))
     result["duration_s"] = time.monotonic() - started
     return result, data
+
+
+def _build_rgbd_cloud_from_runtime(runtime, obs_id: str, profile) -> tuple[Any, str] | None:
+    """When calibrated metric RGB-D is available on ``obs_id``, back-project into an ``s3.Cloud``."""
+    try:
+        from ...core.observation_policy import allows_depth
+        from ...robot.model.geometry import GeometryTools
+        from ..depth.depth_capture import validate_depth_archive
+        from . import scene3d_helpers as s3
+        from .object_table import LINK_RADIUS_M, default_camera, effective_support_z_m, robot_segments
+        import cv2
+    except Exception:
+        return None
+
+    obs_prof = getattr(runtime, "observation_profile", None)
+    if obs_prof is not None and not allows_depth(obs_prof):
+        return None
+    scene = getattr(runtime, "scene", None)
+    identity = getattr(runtime, "identity", None) or {}
+    if scene is None:
+        return None
+    try:
+        observation = scene.observation(identity, obs_id)
+    except Exception:
+        return None
+    cam_id = default_camera(runtime, observation)
+    cams = [c for c in (observation.get("cameras") or []) if isinstance(c, dict)]
+    if not any(c.get("camera_id") == cam_id and c.get("depth_ref") for c in cams):
+        depth_cams = [c["camera_id"] for c in cams if c.get("camera_id") and c.get("depth_ref")]
+        if not depth_cams:
+            return None
+        cam_id = depth_cams[0]
+    try:
+        tools = GeometryTools(scene, settings=getattr(runtime, "image_settings", None), profile=profile)
+        cam = tools.camera({**identity, "observation_id": obs_id, "camera_id": cam_id}, obs_id, cam_id)
+        frame = cam.get("frame") or {}
+        depth_ref = frame.get("depth_ref")
+        if not depth_ref:
+            return None
+        meta, raw = scene.resolve_artifact(depth_ref)
+        if meta.get("access_scope") not in (None, "actor"):
+            return None
+        depth, valid = validate_depth_archive(raw, frame)
+    except Exception:
+        return None
+
+    vs, us = np.nonzero(valid & np.isfinite(depth) & (depth > 0.05) & (depth < 2.5))
+    if len(us) == 0:
+        return None
+    max_pts = 8192
+    if len(us) > max_pts:
+        idx = np.linspace(0, len(us) - 1, max_pts, dtype=int)
+        us, vs = us[idx], vs[idx]
+    pixels = np.column_stack((us.astype(np.float64), vs.astype(np.float64)))
+    z_vals = depth[vs, us].astype(np.float64)
+    uv_norm = cv2.undistortPoints(pixels.reshape(-1, 1, 2), np.asarray(cam["K"], dtype=np.float64), np.asarray(cam.get("D") if cam.get("D") is not None else np.zeros(5), dtype=np.float64)).reshape(-1, 2)
+    local_pts = np.column_stack((uv_norm, np.ones(len(uv_norm), dtype=np.float64))) * z_vals[:, None]
+    t_wc = np.asarray(cam["T"], dtype=np.float64)
+    xyz = local_pts @ t_wc[:3, :3].T + t_wc[:3, 3]
+
+    robot_mask = np.zeros(len(xyz), dtype=bool)
+    try:
+        segs = robot_segments(tools, {**identity, "observation_id": obs_id}, observation, profile.gripper.mask_segment)
+        for seg in segs:
+            p0 = np.asarray(seg[0], dtype=np.float64)
+            p1 = np.asarray(seg[1], dtype=np.float64)
+            ab = p1 - p0
+            denom = float(np.dot(ab, ab))
+            if denom <= 1e-12:
+                d = np.linalg.norm(xyz - p0[None, :], axis=1)
+            else:
+                t_proj = np.clip(((xyz - p0[None, :]) @ ab) / denom, 0.0, 1.0)
+                proj = p0[None, :] + t_proj[:, None] * ab[None, :]
+                d = np.linalg.norm(xyz - proj, axis=1)
+            robot_mask |= d <= float(LINK_RADIUS_M)
+    except Exception:
+        pass
+
+    features = getattr(getattr(runtime, "config", None), "features", None)
+    sup_z = effective_support_z_m(features, cam, profile) if features is not None else float(np.percentile(xyz[~robot_mask, 2], 15) if np.any(~robot_mask) else np.min(xyz[:, 2]))
+    cloud = s3.Cloud(
+        dict(
+            xyz=xyz.astype(np.float32),
+            conf=np.full(len(xyz), 240, dtype=np.uint8),
+            uv=pixels.astype(np.uint16),
+            count=np.ones(len(xyz), dtype=np.uint16),
+            robot=robot_mask,
+            support_z=float(sup_z),
+            voxel_m=0.005,
+            image_size=[int(cam["width"]), int(cam["height"])],
+        )
+    )
+    return cloud, "calibrated_rgbd"
+
+
+def compute_placement_candidates(
+    *,
+    runtime_or_cloud,
+    target_surface_or_object_id,
+    held_dims_m=(0.05, 0.05, 0.05),
+    observation_id=None,
+    profile=None,
+    contract=None,
+    arm=None,
+    max_candidates=5,
+) -> dict:
+    """Compute collision-free, N-DoF IK-screened placement candidates on a surface or hollow container.
+
+    Works seamlessly on both calibrated RGB-D clouds and VGGT ``scene3d`` clouds, enforces
+    Rim-Safe Hollow-Cavity Carving (§1.2.3: ``r_cav >= max(0.015 m, 0.5 * r_held)`` & ``N >= 6``),
+    and strictly anonymizes/filters ``support_surfaces`` (Gate 7: ``inlier_count >= min_inliers``,
+    zero ``surf_<mujoco>`` body/geom identifiers).
+    """
+    from copy import deepcopy
+    from . import scene3d_helpers as s3
+    from ._embodiment_adapter import extract_embodiment_spec, extract_run_contract
+    from .clearance_oracle import evaluate_rim_safe_hollow_cavity
+    from .geometry_ops import OBB3D, obb_to_points_signed_distance
+    from .object_table import sanitize_support_surfaces_payload
+    from .pointcloud_field import PointCloudSpatialField
+    from .pose_math import matrix_to_quat_xyzw, quat_xyzw_to_angles_deg
+
+    target_raw = str(target_surface_or_object_id or "").strip()
+    if not target_raw or (
+        target_raw.startswith("surf_")
+        and not (len(target_raw) > 5 and target_raw[5:].isdigit())
+    ):
+        return dict(
+            status="invalid_target",
+            target_id=None,
+            reason="unknown_or_unverified_target_id",
+            candidates=[],
+        )
+
+    dims = list(held_dims_m) if isinstance(held_dims_m, (list, tuple, np.ndarray)) and len(held_dims_m) >= 3 else [0.05, 0.05, 0.05]
+    held_l = max(0.004, float(dims[0]))
+    held_w = max(0.004, float(dims[1]))
+    held_h = max(0.004, float(dims[2]))
+    r_held = 0.5 * max(held_l, held_w)
+    max_k = max(1, min(16, int(max_candidates)))
+
+    cloud_obj = None
+    cloud_source = "point_cloud"
+    ot_dict: dict | None = None
+    raw_surfaces: list = []
+    robot_state: dict | None = None
+    t_world_bases: dict[str, np.ndarray] = {}
+    eff_contract = contract
+    eff_profile = profile
+
+    is_runtime = (
+        runtime_or_cloud is not None
+        and not isinstance(runtime_or_cloud, (dict, bytes, bytearray, str, s3.Cloud, PointCloudSpatialField, np.ndarray))
+        and (hasattr(runtime_or_cloud, "scene") or hasattr(runtime_or_cloud, "store") or hasattr(runtime_or_cloud, "latest"))
+    )
+
+    if is_runtime:
+        rt = runtime_or_cloud
+        if eff_contract is None:
+            eff_contract = extract_run_contract(rt)
+        if eff_profile is None:
+            eff_profile = embodiment_of(rt)
+        latest = getattr(rt, "latest", None)
+        obs_id = observation_id or (latest.get("observation_id") if isinstance(latest, dict) else None)
+        obs_bundle = latest if (isinstance(latest, dict) and latest.get("observation_id") == obs_id) else None
+        if obs_bundle is None and obs_id and hasattr(rt, "store"):
+            try:
+                obs_bundle = rt.store.read("observation", obs_id)
+            except Exception:
+                obs_bundle = None
+        if obs_bundle is None and obs_id and hasattr(rt, "scene"):
+            try:
+                obs_bundle = rt.scene.observation(getattr(rt, "identity", {}), obs_id)
+            except Exception:
+                obs_bundle = None
+        if isinstance(obs_bundle, dict):
+            robot_state = obs_bundle.get("robot_state")
+            rm = obs_bundle.get("robot_model")
+            if isinstance(rm, dict) and rm.get("T_world_base") is not None:
+                tb = np.asarray(rm["T_world_base"], dtype=np.float64).reshape(4, 4)
+                for a_id in getattr(eff_profile, "arms", ("right",)):
+                    t_world_bases[str(a_id)] = tb
+
+        if obs_id:
+            wobs = None
+            memo_entry = {}
+            try:
+                from ..world_model import get_world_observation
+
+                wobs = get_world_observation(rt, obs_id)
+                wobs_tbl = getattr(wobs, "raw_table_dict", None) or getattr(wobs, "table_dict", None) if wobs is not None else None
+                if isinstance(wobs_tbl, dict):
+                    ot_dict = dict(wobs_tbl)
+            except Exception:
+                wobs = None
+
+            try:
+                from .obs3d import _memo
+
+                memo_entry = _memo(rt, obs_id) or {}
+                if ot_dict is None and isinstance(memo_entry.get("object_table"), tuple) and memo_entry["object_table"]:
+                    if isinstance(memo_entry["object_table"][0], dict):
+                        ot_dict = dict(memo_entry["object_table"][0])
+                if ot_dict is not None and isinstance(ot_dict.get("support_surfaces"), list):
+                    raw_surfaces = list(ot_dict["support_surfaces"])
+            except Exception:
+                pass
+
+            try:
+                rgbd_pair = _build_rgbd_cloud_from_runtime(rt, obs_id, eff_profile)
+                if rgbd_pair is not None:
+                    cloud_obj, cloud_source = rgbd_pair
+                else:
+                    art_ref = None
+                    wobs_art = getattr(wobs, "cloud_artifact_ref", None) if wobs is not None else None
+                    if wobs_art:
+                        art_ref = wobs_art
+                    elif isinstance(memo_entry.get("scene3d"), tuple) and memo_entry["scene3d"] and isinstance(memo_entry["scene3d"][0], dict):
+                        art_ref = memo_entry["scene3d"][0].get("artifact")
+                    if art_ref is not None:
+                        cloud_obj = s3.from_bytes(_resolve_cloud_artifact(rt, art_ref))
+                        cloud_source = "vggt_scene3d"
+                    elif getattr(getattr(getattr(rt, "config", None), "features", None), "vggt_endpoint", None):
+                        q_res, q_bytes = scene3d_query(rt, {"observation_id": obs_id})
+                        if q_bytes is not None:
+                            cloud_obj = s3.from_bytes(q_bytes)
+                            cloud_source = "vggt_scene3d"
+            except Exception:
+                pass
+    elif isinstance(runtime_or_cloud, PointCloudSpatialField):
+        field_in = runtime_or_cloud
+        cloud_obj = field_in.cloud if isinstance(field_in.cloud, s3.Cloud) else (s3.load(field_in.cloud) if field_in.cloud is not None else None)
+        ot_dict = dict(
+            rows=[o.to_dict() for o in field_in.objects.values()],
+            table_z=field_in.table_z,
+            grasp_hints={k: {"cavity_depth_m": v} for k, v in field_in.cavity_depths_m.items()},
+            surface_slices_m=deepcopy(field_in.surface_slices_m),
+        )
+    elif isinstance(runtime_or_cloud, dict):
+        cloud_in = runtime_or_cloud.get("cloud", runtime_or_cloud.get("cloud_npz"))
+        if isinstance(cloud_in, s3.Cloud):
+            cloud_obj = cloud_in
+        elif cloud_in is not None:
+            cloud_obj = s3.load(cloud_in)
+        elif "xyz" in runtime_or_cloud:
+            xyz_arr = np.asarray(runtime_or_cloud["xyz"], dtype=np.float32).reshape(-1, 3)
+            sup = float(runtime_or_cloud.get("table_z", runtime_or_cloud.get("support_z", np.min(xyz_arr[:, 2]) if len(xyz_arr) else 0.0)))
+            cloud_obj = s3.Cloud(
+                dict(
+                    xyz=xyz_arr,
+                    conf=np.full(len(xyz_arr), 240, dtype=np.uint8),
+                    uv=np.zeros((len(xyz_arr), 2), dtype=np.uint16),
+                    count=np.ones(len(xyz_arr), dtype=np.uint16),
+                    robot=np.zeros(len(xyz_arr), dtype=bool),
+                    support_z=sup,
+                    voxel_m=float(runtime_or_cloud.get("voxel_m", 0.005)),
+                    image_size=[256, 256],
+                )
+            )
+        cloud_source = str(runtime_or_cloud.get("cloud_source") or "point_cloud")
+        if isinstance(runtime_or_cloud.get("object_table"), dict):
+            ot_dict = dict(runtime_or_cloud["object_table"])
+        if isinstance(runtime_or_cloud.get("support_surfaces"), list):
+            raw_surfaces = list(runtime_or_cloud["support_surfaces"])
+        elif ot_dict is not None and isinstance(ot_dict.get("support_surfaces"), list):
+            raw_surfaces = list(ot_dict["support_surfaces"])
+        if isinstance(runtime_or_cloud.get("robot_state"), dict):
+            robot_state = runtime_or_cloud["robot_state"]
+        if isinstance(runtime_or_cloud.get("T_world_bases"), dict):
+            t_world_bases = {str(k): np.asarray(v, dtype=np.float64).reshape(4, 4) for k, v in runtime_or_cloud["T_world_bases"].items()}
+    elif isinstance(runtime_or_cloud, s3.Cloud):
+        cloud_obj = runtime_or_cloud
+    elif runtime_or_cloud is not None:
+        cloud_obj = s3.load(runtime_or_cloud)
+
+    if eff_contract is None and eff_profile is not None:
+        eff_contract = extract_run_contract(eff_profile)
+    spec = extract_embodiment_spec(eff_contract if eff_contract is not None else eff_profile)
+
+    sanitized_surfaces, _ = sanitize_support_surfaces_payload(raw_surfaces, min_inliers=24)
+    table_z_est = (
+        float(ot_dict["table_z"])
+        if isinstance(ot_dict, dict) and isinstance(ot_dict.get("table_z"), (int, float))
+        else (float(cloud_obj.table) if cloud_obj is not None else None)
+    )
+    if table_z_est is None and sanitized_surfaces:
+        table_surf = next((s for s in sanitized_surfaces if s["surface_id"] == "table"), sanitized_surfaces[0])
+        table_z_est = float(table_surf.get("z_m", table_surf["origin_m"][2]))
+
+    pc_field = PointCloudSpatialField(
+        objects=ot_dict,
+        cloud=cloud_obj,
+        table_z=table_z_est,
+        robot_state=robot_state,
+        surface_slices_m=(ot_dict.get("surface_slices_m") if isinstance(ot_dict, dict) else None),
+        profile=eff_profile,
+    )
+
+    is_hollow = False
+    cavity_guard_reason = None
+    inner_safe_r = None
+    normal_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    support_z_m: float = float(table_z_est) if table_z_est is not None else 0.0
+    sample_xy_list: list[np.ndarray] = []
+    plane_origin = np.array([0.0, 0.0, support_z_m], dtype=np.float64)
+
+    if target_raw == "table" or (target_raw.startswith("surf_") and target_raw[5:].isdigit()):
+        matched_surf = next((s for s in sanitized_surfaces if s["surface_id"] == target_raw), None)
+        if matched_surf is None and target_raw != "table":
+            return dict(
+                status="unavailable",
+                target_id=target_raw,
+                reason="target_surface_not_verified",
+                cloud_source=cloud_source,
+                support_surfaces=sanitized_surfaces,
+                candidates=[],
+            )
+        if matched_surf is not None:
+            plane_origin = np.asarray(matched_surf["origin_m"], dtype=np.float64)
+            normal_w = np.asarray(matched_surf["normal_world"], dtype=np.float64)
+            n_norm = float(np.linalg.norm(normal_w))
+            normal_w = (normal_w / n_norm) if n_norm > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if normal_w[2] < 0.0:
+                normal_w = -normal_w
+            support_z_m = float(matched_surf.get("z_m", matched_surf["origin_m"][2]))
+            poly = matched_surf.get("polygon_xy_m")
+            if isinstance(poly, list) and len(poly) >= 3:
+                poly_arr = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+                lo_xy = np.min(poly_arr, axis=0) + max(0.010, r_held)
+                hi_xy = np.max(poly_arr, axis=0) - max(0.010, r_held)
+            elif isinstance(matched_surf.get("polygon_uv_m"), list) and len(matched_surf["polygon_uv_m"]) >= 3:
+                uv_arr = np.asarray(matched_surf["polygon_uv_m"], dtype=np.float64).reshape(-1, 2)
+                span_uv = np.max(uv_arr, axis=0) - np.min(uv_arr, axis=0)
+                lo_xy = plane_origin[:2] - np.maximum(0.02, 0.5 * span_uv - r_held)
+                hi_xy = plane_origin[:2] + np.maximum(0.02, 0.5 * span_uv - r_held)
+            else:
+                sx, sy = (matched_surf.get("span_xy_m") or [0.30, 0.30])[:2]
+                lo_xy = plane_origin[:2] - np.array([max(0.02, 0.5 * float(sx) - r_held), max(0.02, 0.5 * float(sy) - r_held)])
+                hi_xy = plane_origin[:2] + np.array([max(0.02, 0.5 * float(sx) - r_held), max(0.02, 0.5 * float(sy) - r_held)])
+        else:
+            if cloud_obj is not None and len(cloud_obj.xyz) >= 6:
+                try:
+                    pf = s3.fit_surface_plane(cloud_obj, radius=0.25)
+                    plane_origin = np.asarray(pf["centroid_m"], dtype=np.float64)
+                    normal_w = np.asarray(pf["normal_world"], dtype=np.float64)
+                    support_z_m = float(plane_origin[2])
+                except Exception:
+                    pass
+                valid_pts = cloud_obj.xyz[~cloud_obj.robot]
+                if len(valid_pts) > 0:
+                    lo_xy = np.percentile(valid_pts[:, :2], 15, axis=0) + r_held
+                    hi_xy = np.percentile(valid_pts[:, :2], 85, axis=0) - r_held
+                else:
+                    lo_xy = np.array([-0.15, -0.25], dtype=np.float64)
+                    hi_xy = np.array([0.25, 0.15], dtype=np.float64)
+            else:
+                lo_xy = np.array([-0.15, -0.25], dtype=np.float64)
+                hi_xy = np.array([0.25, 0.15], dtype=np.float64)
+
+        center_xy = 0.5 * (lo_xy + hi_xy)
+        sample_xy_list.append(center_xy)
+        if np.all(hi_xy > lo_xy + 1e-4):
+            gx = np.linspace(float(lo_xy[0]), float(hi_xy[0]), 5)
+            gy = np.linspace(float(lo_xy[1]), float(hi_xy[1]), 5)
+            for xv in gx:
+                for yv in gy:
+                    sample_xy_list.append(np.array([xv, yv], dtype=np.float64))
+    else:
+        target_obj = pc_field.objects.get(target_raw)
+        if target_obj is None:
+            return dict(
+                status="unavailable",
+                target_id=target_raw,
+                reason=f"target_object_not_found:{target_raw}",
+                cloud_source=cloud_source,
+                candidates=[],
+            )
+        cav_eval = evaluate_rim_safe_hollow_cavity(pc_field, target_obj, r_held_m=r_held)
+        if cav_eval["carved"]:
+            is_hollow = True
+            inner_safe_r = float(cav_eval["r_cav_m"])
+            support_z_m = float(cav_eval["floor_z_m"])
+            open_xy = np.asarray(cav_eval["opening_center_xy_m"], dtype=np.float64)
+            plane_origin = np.array([float(open_xy[0]), float(open_xy[1]), support_z_m], dtype=np.float64)
+            normal_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            sample_xy_list.append(open_xy)
+            usable_r = max(0.0, inner_safe_r - 0.5 * min(held_l, held_w))
+            if usable_r >= 0.004:
+                for ring_r in (0.5 * usable_r, usable_r):
+                    for ang_i in range(8):
+                        th = 2.0 * math.pi * float(ang_i) / 8.0
+                        sample_xy_list.append(open_xy + ring_r * np.array([math.cos(th), math.sin(th)], dtype=np.float64))
+        elif cav_eval["is_cavity_candidate"]:
+            is_hollow = False
+            cavity_guard_reason = str(cav_eval["reason"])
+            inner_safe_r = float(cav_eval["r_cav_m"])
+            return dict(
+                status="no_collision_free_candidates",
+                target_id=target_raw,
+                cloud_source=cloud_source,
+                is_hollow_cavity=False,
+                cavity_guard_reason=cavity_guard_reason,
+                inner_safe_radius_m=round(inner_safe_r, 4),
+                support_z_m=round(float(target_obj.top_z), 4),
+                surface_normal_world=[0.0, 0.0, 1.0],
+                candidates=[],
+            )
+        else:
+            support_z_m = float(target_obj.top_z)
+            plane_origin = np.array([float(target_obj.centre_m[0]), float(target_obj.centre_m[1]), support_z_m], dtype=np.float64)
+            if cloud_obj is not None and len(cloud_obj.xyz) >= 6:
+                try:
+                    pf = s3.fit_surface_plane(cloud_obj, target_raw, objects=ot_dict)
+                    normal_w = np.asarray(pf["normal_world"], dtype=np.float64)
+                    plane_origin = np.asarray(pf["centroid_m"], dtype=np.float64)
+                    support_z_m = float(plane_origin[2])
+                except Exception:
+                    normal_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            sample_xy_list.append(plane_origin[:2].copy())
+            hx = max(0.0, 0.5 * float(target_obj.length) - max(0.008, 0.5 * held_l))
+            hy = max(0.0, 0.5 * float(target_obj.width) - max(0.008, 0.5 * held_w))
+            if hx > 0.004 or hy > 0.004:
+                axes_2d = target_obj.world_axes()[:2, :2]
+                for sx_f in (-hx, 0.0, hx):
+                    for sy_f in (-hy, 0.0, hy):
+                        if sx_f == 0.0 and sy_f == 0.0:
+                            continue
+                        off = axes_2d @ np.array([sx_f, sy_f], dtype=np.float64)
+                        sample_xy_list.append(plane_origin[:2] + off)
+
+    # Deduplicate XY samples deterministically
+    unique_xy: list[np.ndarray] = []
+    seen_keys: set[tuple[int, int]] = set()
+    for xy in sample_xy_list:
+        key = (int(round(float(xy[0]) * 500.0)), int(round(float(xy[1]) * 500.0)))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_xy.append(xy)
+
+    # Build orthonormal frame on support plane
+    up_n = normal_w / max(float(np.linalg.norm(normal_w)), 1e-9)
+    ref_x = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(up_n[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    tan_x = ref_x - float(np.dot(ref_x, up_n)) * up_n
+    tan_x /= max(float(np.linalg.norm(tan_x)), 1e-9)
+    tan_y = np.cross(up_n, tan_x)
+    tan_y /= max(float(np.linalg.norm(tan_y)), 1e-9)
+    cand_axes = np.column_stack([tan_x, tan_y, up_n])
+
+    # Clutter cloud points above support surface (excluding target object itself)
+    clutter_pts = np.empty((0, 3), dtype=np.float64)
+    if cloud_obj is not None and len(cloud_obj.xyz) > 0 and (target_raw == "table" or target_raw.startswith("surf_")):
+        valid_m = (~cloud_obj.robot) & (cloud_obj.conf >= 0.1)
+        pts_all = np.asarray(cloud_obj.xyz[valid_m], dtype=np.float64)
+        if len(pts_all) > 0:
+            signed_h = (pts_all - plane_origin[None, :]) @ up_n
+            clutter_pts = pts_all[(signed_h > 0.014) & (signed_h < 0.30)]
+
+    # Optional N-DoF Pinocchio IK model
+    pin_model = None
+    pose_forms = frozenset(
+        getattr(spec, "pose_input_forms", None)
+        or getattr(eff_profile, "pose_inputs", None)
+        or ("grasp_angles",)
+    )
+    max_chain_dof = max((ch.dof for ch in spec.chains if ch.end_effector is not None), default=6) if spec is not None else 6
+    if "jaw_grasp_centre" in pose_forms:
+        pose_mode = "jaw_grasp_centre"
+    elif max_chain_dof <= 4 or "position_m_only" in pose_forms:
+        pose_mode = "position_m_only"
+    elif "grasp_angles" in pose_forms:
+        pose_mode = "grasp_angles"
+    else:
+        pose_mode = "quaternion_xyzw"
+    arm_ids = [str(arm)] if arm else ["right"]
+    if spec is not None:
+        if not arm:
+            arm_ids = list(spec.arm_ids) if spec.arm_ids else ["right"]
+        try:
+            from ...robot.model.universal_pinocchio import get_universal_pinocchio_model
+            pin_model = get_universal_pinocchio_model(spec)
+        except Exception:
+            pin_model = None
+
+    q_live_by_arm: dict[str, np.ndarray] = {}
+    if isinstance(robot_state, dict) and isinstance(robot_state.get("arms"), dict):
+        for a_id in arm_ids:
+            ad = robot_state["arms"].get(a_id)
+            if isinstance(ad, dict) and isinstance(ad.get("q_rad"), (list, tuple)):
+                q_live_by_arm[a_id] = np.asarray(ad["q_rad"], dtype=np.float64)
+
+    scored_candidates: list[tuple[tuple, dict]] = []
+    release_gap_m = 0.005
+    nz_safe = float(up_n[2]) if abs(float(up_n[2])) > 0.15 else 1.0
+
+    for xy in unique_xy:
+        z_surf = float(plane_origin[2]) - (
+            float(up_n[0]) * (float(xy[0]) - float(plane_origin[0]))
+            + float(up_n[1]) * (float(xy[1]) - float(plane_origin[1]))
+        ) / nz_safe
+        support_pt = np.array([float(xy[0]), float(xy[1]), z_surf], dtype=np.float64)
+        place_center = support_pt + (0.5 * held_h + release_gap_m) * up_n
+        held_obb = OBB3D(
+            place_center,
+            cand_axes,
+            np.array([0.5 * held_l, 0.5 * held_w, 0.5 * held_h], dtype=np.float64),
+            label="held_preview",
+        )
+
+        min_clr = 0.25
+        blocked = False
+        for oid, other in pc_field.objects.items():
+            if other.held_by_arm is not None:
+                continue
+            if oid == target_raw and not is_hollow:
+                continue
+            d_obj = pc_field.object_signed_distance(held_obb, other)
+            if d_obj < min_clr:
+                min_clr = float(d_obj)
+            if d_obj < -0.001:
+                blocked = True
+                break
+        if blocked:
+            continue
+        if len(clutter_pts) > 0:
+            d_clut = float(obb_to_points_signed_distance(held_obb, clutter_pts, voxel_radius_m=0.005))
+            if d_clut < min_clr:
+                min_clr = d_clut
+            if d_clut < -0.001:
+                continue
+
+        # Screen IK reachability across candidate arms
+        reachable = True
+        chosen_arm = arm_ids[0]
+        joint_travel = 0.0
+        pose_fields: dict[str, Any] = {}
+        app_w = -up_n
+        close_w = tan_y
+        third_w = np.cross(app_w, close_w)
+        r_world_des = np.column_stack([app_w, close_w, third_w])
+
+        if pin_model is not None and spec is not None:
+            best_arm_ik = None
+            for a_id in arm_ids:
+                try:
+                    chain = spec.chain(a_id)
+                except KeyError:
+                    continue
+                ee = chain.end_effector
+                tb_mat = t_world_bases.get(a_id, np.eye(4, dtype=np.float64))
+                r_local = np.eye(3, dtype=np.float64)
+                if ee is not None:
+                    a_loc = np.asarray(ee.tool_basis.approach_axis_local, dtype=np.float64)
+                    c_loc = np.asarray(ee.tool_basis.closing_axis_local, dtype=np.float64)
+                    r_local = np.column_stack([a_loc, c_loc, np.cross(a_loc, c_loc)])
+                r_world_tcp = r_world_des @ r_local.T
+                off_m = float(ee.tool_basis.grasp_point_offset_m) if ee is not None else 0.0
+                app_world_tcp = r_world_tcp @ (
+                    np.asarray(ee.tool_basis.approach_axis_local, dtype=np.float64)
+                    if ee is not None
+                    else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                )
+                p_tcp_w = place_center - off_m * app_world_tcp
+                t_tcp_w = np.eye(4, dtype=np.float64)
+                t_tcp_w[:3, :3] = r_world_tcp
+                t_tcp_w[:3, 3] = p_tcp_w
+
+                q_seed = q_live_by_arm.get(a_id)
+                if q_seed is None:
+                    q_seed = np.asarray(chain.home_q_rad, dtype=np.float64)
+                ik_res = pin_model.solve_ik(
+                    a_id,
+                    t_tcp_w,
+                    q_seed,
+                    T_world_base=tb_mat,
+                    position_tolerance_m=0.008,
+                    orientation_tolerance_rad=0.15 if chain.dof >= 6 else 0.55,
+                    restarts=2,
+                )
+                if ik_res.get("converged") or float(ik_res.get("pos_err_m", 1.0)) <= 0.012:
+                    q_sol = np.asarray(ik_res["q_rad"], dtype=np.float64)
+                    travel = float(np.linalg.norm(q_sol - q_seed)) if len(q_seed) == len(q_sol) else float(np.linalg.norm(q_sol))
+                    t_sel = ik_res.get("T_target_world")
+                    r_sel = np.asarray(t_sel[:3, :3], dtype=np.float64) if t_sel is not None else r_world_tcp
+                    if best_arm_ik is None or travel < best_arm_ik[0]:
+                        best_arm_ik = (travel, a_id, r_sel)
+            if best_arm_ik is None:
+                reachable = False
+            else:
+                joint_travel, chosen_arm, r_world_tcp = best_arm_ik
+                q_xyzw = matrix_to_quat_xyzw(r_world_tcp)
+                if pose_mode == "grasp_angles":
+                    tb_ee = None
+                    try:
+                        ch_ee = spec.chain(chosen_arm).end_effector
+                        tb_ee = ch_ee.tool_basis if ch_ee is not None else None
+                    except Exception:
+                        tb_ee = None
+                    angs = quat_xyzw_to_angles_deg(q_xyzw, tool_basis=tb_ee)
+                    pose_fields = dict(
+                        grasp_position_m=[round(float(v), 4) for v in place_center],
+                        angles_deg=[round(float(v), 1) for v in angs],
+                    )
+                elif pose_mode == "jaw_grasp_centre":
+                    pose_fields = dict(
+                        grasp_centre_m=[round(float(v), 4) for v in place_center],
+                        fixed_jaw_yaw_deg=round(math.degrees(math.atan2(float(close_w[1]), float(close_w[0]))), 1),
+                    )
+                elif pose_mode == "position_m_only":
+                    pose_fields = dict(position_m=[round(float(v), 4) for v in place_center])
+                else:
+                    pose_fields = dict(
+                        position_m=[round(float(v), 4) for v in place_center],
+                        quaternion_xyzw=[round(float(v), 5) for v in q_xyzw],
+                    )
+        else:
+            pose_fields = dict(
+                grasp_position_m=[round(float(v), 4) for v in place_center],
+                angles_deg=[0.0, 0.0, 0.0],
+            )
+
+        dist_center = float(np.linalg.norm(xy - plane_origin[:2]))
+        cand_entry = {
+            "position_m": [round(float(v), 4) for v in support_pt],
+            "release_position_m": [round(float(v), 4) for v in place_center],
+            "normal_world": [round(float(v), 5) for v in up_n],
+            "clearance_m": round(float(min_clr), 4),
+            "reachable": bool(reachable),
+            "arm": chosen_arm,
+            "joint_travel_rad": round(float(joint_travel), 4),
+            **pose_fields,
+        }
+        sort_key = (0 if reachable else 1, -round(float(min_clr), 3), round(dist_center, 3), round(float(joint_travel), 3))
+        scored_candidates.append((sort_key, cand_entry))
+
+    scored_candidates.sort(key=lambda item: item[0])
+    chosen_list = [item[1] for item in scored_candidates[:max_k]]
+
+    out: dict[str, Any] = dict(
+        status="ok" if chosen_list else "no_collision_free_candidates",
+        target_id=target_raw,
+        cloud_source=cloud_source,
+        support_z_m=round(float(support_z_m), 4),
+        surface_normal_world=[round(float(v), 5) for v in up_n],
+        is_hollow_cavity=bool(is_hollow),
+        candidates=chosen_list,
+    )
+    if inner_safe_r is not None:
+        out["inner_safe_radius_m"] = round(float(inner_safe_r), 4)
+    if cavity_guard_reason is not None:
+        out["cavity_guard_reason"] = cavity_guard_reason
+    if sanitized_surfaces:
+        out["support_surfaces"] = sanitized_surfaces
+    return out

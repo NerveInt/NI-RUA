@@ -22,8 +22,8 @@ import numpy as np
 # API entries whose functions need the 6R IK prefilter (ik_prefilter.py, staged only for an embodiment that takes
 # grasp_angles and has packaged kinematics). The only place that says which entries those are.
 IK_API = (
-    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms 6R IK; yaw+-180 deg)",
-    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms 6R IK, travel rad, clearance m)",
+    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
+    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
     "solve_reachable_pose(arm,position_m,angles_deg)->selected_angles_deg; check_source_to_dest(source_pos_m,source_angles_deg,dest_pos_m,dest_angles_deg=None)->recommended_arm,requires_handoff; plan_joint_safe_return(target_robot_state)->valid,stages",
 )
 API = (  # 与 ni_rua/perception/external/scene3d.py API 逐字符一致（由 tests/test_obs3d.py 严格校验）
@@ -33,11 +33,12 @@ API = (  # 与 ni_rua/perception/external/scene3d.py API 逐字符一致（由 t
     "nearest(p,k=5) -> xyz,dist,conf,uv; cluster_at_pixel(u,v,radius=0.015) -> n,centroid,min,max,top_z,bottom_z,seed",
     "surface_extrema(region,radius=0.04,min_conf=0.05) -> floor_z,rim_z,lowest_point_m,highest_point_m; triangulate_rays(u1,v1,K1,T1,u2,v2,K2,T2) -> point_m,skew_gap_m",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
+    "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
     *IK_API,
     "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg)",
     "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg)",
-    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile=0.05; 0-1), robot=False, xyz=False",
+    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile/fit_surface_plane=0.05; 0-1), robot=False, xyz=False",
 )
 _API_ALL = API   # API itself loses IK_API below when ik_prefilter is not staged in this workspace
 
@@ -268,14 +269,36 @@ def _summary(c, keep, xyz=False):
     return out
 
 
+def _is_box_region(region) -> bool:
+    """Return True if ``region`` is a 2D/3D ``(lo, hi)`` pair or flat 4-scalar ``[x0, y0, x1, y1]`` XY box."""
+    if isinstance(region, (tuple, list, np.ndarray)):
+        if len(region) == 2 and isinstance(region[0], (tuple, list, np.ndarray)) and isinstance(region[1], (tuple, list, np.ndarray)):
+            return np.size(region[0]) in (2, 3) and np.size(region[0]) == np.size(region[1])
+        if len(region) == 4 and all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in region):
+            return True
+    return False
+
+
+def _unpack_box_bounds(region) -> tuple[np.ndarray, np.ndarray]:
+    if len(region) == 4 and all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in region):
+        return (
+            np.array([float(region[0]), float(region[1])], dtype=np.float64),
+            np.array([float(region[2]), float(region[3])], dtype=np.float64),
+        )
+    lo = np.asarray(region[0], dtype=np.float64).reshape(-1)
+    hi = np.asarray(region[1], dtype=np.float64).reshape(-1)
+    return lo, hi
+
+
 def _region_mask(c, region):
-    """region = (lo, hi) | {'center': [x, y], 'radius': r} | {'polygon': [[x, y], ...]}, optional 'z_min'/'z_max'."""
+    """region = (lo, hi) (2D or 3D) | [x0, y0, x1, y1] | {'center': [x, y], 'radius': r} | {'polygon': [[x, y], ...]}."""
     P = c.xyz
-    if isinstance(region, (tuple, list)) and len(region) == 2 and np.size(region[0]) == 3:
-        lo, hi = np.asarray(region[0], float), np.asarray(region[1], float)
-        return np.all((P >= lo) & (P <= hi), axis=1)
+    if _is_box_region(region):
+        lo, hi = _unpack_box_bounds(region)
+        dims = len(lo)
+        return np.all((P[:, :dims] >= lo) & (P[:, :dims] <= hi), axis=1)
     if not isinstance(region, dict):
-        raise ValueError("region must be (lo, hi), {'center','radius'} or {'polygon'}")
+        raise ValueError("region must be (lo, hi), [x0, y0, x1, y1], {'center','radius'} or {'polygon'}")
     if "center" in region:
         centre = np.asarray(region["center"], float)[:2]
         keep = np.linalg.norm(P[:, :2] - centre, axis=1) <= float(region["radius"])
@@ -312,34 +335,58 @@ def _in_polygon(xy, poly):
     return inside
 
 
-def points_in_box(lo, hi=None, z_or_hi=None, cloud=None, min_conf=0.1, robot=False, xyz=False):
-    if isinstance(lo, Cloud):
-        cloud, lo, hi = lo, hi, z_or_hi
+def points_in_box(*args, lo=None, hi=None, cloud=None, min_conf=0.1, robot=False, xyz=False):
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        lo = args[0]
+    if len(args) >= 2:
+        hi = args[1]
+    if len(args) >= 3 and cloud is None:
+        cloud = args[2]
     c = _cloud(cloud)
-    return _summary(c, _region_mask(c, (lo, hi)) & c.mask(min_conf, robot), xyz)
+    region = lo if (hi is None and _is_box_region(lo)) else (lo, hi)
+    return _summary(c, _region_mask(c, region) & c.mask(min_conf, robot), xyz)
 
 
-def points_in_cylinder(center_xy, radius=0.05, z_min=None, z_max=None, cloud=None, min_conf=0.1, robot=False, xyz=False):
-    if isinstance(center_xy, Cloud):
-        cloud, center_xy, radius, z_min = center_xy, radius, (0.05 if z_min is None else z_min), z_max
-        z_max = None
+def points_in_cylinder(*args, center_xy=None, radius=0.05, z_min=None, z_max=None, cloud=None, min_conf=0.1, robot=False, xyz=False):
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        center_xy = args[0]
+    if len(args) >= 2:
+        radius = args[1]
+    if len(args) >= 3:
+        z_min = args[2]
+    if len(args) >= 4:
+        z_max = args[3]
     c = _cloud(cloud)
     region = dict(center=center_xy, radius=radius, z_min=z_min, z_max=z_max)
     return _summary(c, _region_mask(c, region) & c.mask(min_conf, robot), xyz)
 
 
-def top_z(region, q=98, cloud=None, min_conf=0.1, robot=False, above=ABOVE_M, xyz=False, radius=None, z_min=None, z_max=None):
+def top_z(*args, region=None, q=98, cloud=None, min_conf=0.1, robot=False, above=ABOVE_M, xyz=False, radius=None, z_min=None, z_max=None):
     """q-th percentile z of the points above the table (table_z + above) in region; top_z None when there are none."""
-    if isinstance(region, Cloud):
-        cloud, region, q = region, q, 98
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        region = args[0]
+    if len(args) >= 2:
+        q = args[1]
     c = _cloud(cloud)
-    if not isinstance(region, dict) and not (isinstance(region, (tuple, list)) and len(region) == 2 and np.size(region[0]) == 3):
+    if not isinstance(region, dict) and not _is_box_region(region):
         pt = np.asarray(region, dtype=float).reshape(-1)
         if len(pt) in (2, 3):
             rad = float(radius) if radius is not None else (float(q) if isinstance(q, float) and q < 1.0 else 0.05)
             if isinstance(q, float) and q < 1.0 and radius is None:
                 q = 98
             region = dict(center=pt[:2].tolist(), radius=rad, z_min=z_min, z_max=z_max)
+    elif _is_box_region(region) and (z_min is not None or z_max is not None):
+        lo_b, hi_b = _unpack_box_bounds(region)
+        region = dict(min_m=lo_b.tolist(), max_m=hi_b.tolist(), z_min=z_min, z_max=z_max)
     elif isinstance(region, dict) and (z_min is not None or z_max is not None):
         region = {**region, **({"z_min": z_min} if z_min is not None else {}), **({"z_max": z_max} if z_max is not None else {})}
     keep = _region_mask(c, region) & c.mask(min_conf, robot) & (c.xyz[:, 2] > c.table + above)
@@ -352,14 +399,16 @@ def top_z(region, q=98, cloud=None, min_conf=0.1, robot=False, above=ABOVE_M, xy
     return out
 
 
-def table_z(xy=None, radius=0.08, cloud=None, min_conf=0.1):
+def table_z(*args, xy=None, radius=0.08, cloud=None, min_conf=0.1):
     """Without xy: the table plane z the cloud was scaled to. With xy: median z of the near-table points
     (|z - table| < 1.5 cm) within radius of xy, i.e. the local table height of this reconstruction."""
-    if isinstance(xy, Cloud):
-        cloud = xy
-        xy = radius if isinstance(radius, (list, tuple, np.ndarray)) else None
-        if xy is not None:
-            radius = 0.08
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        xy = args[0]
+    if len(args) >= 2:
+        radius = args[1]
     c = _cloud(cloud)
     if xy is None:
         return c.table
@@ -370,9 +419,14 @@ def table_z(xy=None, radius=0.08, cloud=None, min_conf=0.1):
                 z_p10_p90=[_r(np.percentile(z, 10)), _r(np.percentile(z, 90))] if len(z) else None)
 
 
-def nearest(p, k=5, cloud=None, min_conf=0.1, robot=False):
-    if isinstance(p, Cloud):
-        cloud, p, k = p, k, (cloud if isinstance(cloud, int) else 5)
+def nearest(*args, p=None, k=5, cloud=None, min_conf=0.1, robot=False):
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        p = args[0]
+    if len(args) >= 2:
+        k = args[1]
     c = _cloud(cloud)
     keep = np.flatnonzero(c.mask(min_conf, robot))
     p = np.asarray(p, float).reshape(-1)
@@ -384,17 +438,26 @@ def nearest(p, k=5, cloud=None, min_conf=0.1, robot=False):
                 uv=c.uv[order].tolist())
 
 
-def cluster_at_pixel(u, v=None, radius=0.015, cloud=None, min_conf=0.1, robot=False, above=ABOVE_M, max_extent=0.4,
+def cluster_at_pixel(*args, u=None, v=None, radius=0.015, cloud=None, min_conf=0.1, robot=False, above=ABOVE_M, max_extent=0.4,
                      xyz=False):
     """Points above the table connected (link distance <= radius) to the cloud point whose source pixel is nearest to
     (u, v). Growth stops at max_extent from the seed. Returns n, centroid, min, max, top_z, bottom_z, seed."""
-    if isinstance(u, Cloud):
-        cloud = u
-        if isinstance(v, (list, tuple, np.ndarray)) and len(v) == 2:
-            u, v = v[0], v[1]
-        else:
-            u, v, radius = v, radius, 0.015
-    elif isinstance(u, (list, tuple, np.ndarray)) and len(u) == 2 and v is None:
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) == 1 and isinstance(args[0], (list, tuple, np.ndarray)) and len(args[0]) == 2 and v is None:
+        u, v = args[0][0], args[0][1]
+    elif len(args) >= 2 and isinstance(args[0], (list, tuple, np.ndarray)) and len(args[0]) == 2 and v is None:
+        u, v = args[0][0], args[0][1]
+        radius = args[1]
+    else:
+        if len(args) >= 1:
+            u = args[0]
+        if len(args) >= 2:
+            v = args[1]
+        if len(args) >= 3:
+            radius = args[2]
+    if isinstance(u, (list, tuple, np.ndarray)) and len(u) == 2 and v is None:
         u, v = u[0], u[1]
     c = _cloud(cloud)
     keep = np.flatnonzero(c.mask(min_conf, robot) & (c.xyz[:, 2] > c.table + above))
@@ -522,13 +585,17 @@ def in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1, above=0
 in_hand_geometry = in_hand_axis
 
 
-def surface_extrema(region, radius=0.04, cloud=None, min_conf=0.05, robot=False, xyz=False):
+def surface_extrema(*args, region=None, radius=0.04, cloud=None, min_conf=0.05, robot=False, xyz=False):
     """无固定高度截断的局部表面 3D 高程极值分析（直接返回槽底/孔位 lowest_point_m 与边缘/最高点 highest_point_m）。"""
-    if isinstance(region, Cloud):
-        cloud, region = region, radius
-        radius = 0.04
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        region = args[0]
+    if len(args) >= 2:
+        radius = args[1]
     c = _cloud(cloud)
-    if not isinstance(region, dict) and not (isinstance(region, (tuple, list)) and len(region) == 2 and np.size(region[0]) == 3):
+    if not isinstance(region, dict) and not _is_box_region(region):
         pt = np.asarray(region, dtype=float).reshape(-1)
         region = dict(center=pt[:2].tolist(), radius=float(radius))
     keep = _region_mask(c, region) & c.mask(min_conf, robot)
@@ -906,7 +973,8 @@ def _parse_object_map(objects, *, fallback_snap: dict | None = None) -> tuple[di
 
 
 def cavity_profile(
-    region_or_obj_id,
+    *args,
+    region_or_obj_id=None,
     radius=0.06,
     cloud=None,
     objects=None,
@@ -936,9 +1004,15 @@ def cavity_profile(
         `s3.cavity_profile('o2', radius=0.06)`
         `s3.cavity_profile({'center': [0.22, -0.10], 'radius': 0.05})`
     """
-    if isinstance(region_or_obj_id, Cloud):
-        cloud, region_or_obj_id = region_or_obj_id, radius
-        radius = 0.06
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        region_or_obj_id = args[0]
+    if len(args) >= 2:
+        radius = args[1]
+    if len(args) >= 3 and cloud is None:
+        cloud = args[2]
     if field is not None and hasattr(field, "inspect_cavity"):
         return field.inspect_cavity(region_or_obj_id, radius_m=float(radius))
 
@@ -1015,17 +1089,13 @@ def cavity_profile(
             if "z_max" in region_or_obj_id:
                 m &= valid_xyz[:, 2] <= float(region_or_obj_id["z_max"])
             pts = valid_xyz[m]
-    elif (
-        isinstance(region_or_obj_id, (list, tuple))
-        and len(region_or_obj_id) == 2
-        and isinstance(region_or_obj_id[0], (list, tuple, np.ndarray))
-    ):
-        lo = np.asarray(region_or_obj_id[0], dtype=np.float64).reshape(3)
-        hi = np.asarray(region_or_obj_id[1], dtype=np.float64).reshape(3)
+    elif _is_box_region(region_or_obj_id):
+        lo, hi = _unpack_box_bounds(region_or_obj_id)
         ref_xy = 0.5 * (lo[:2] + hi[:2])
         search_r = 0.5 * float(max(hi[0] - lo[0], hi[1] - lo[1]))
         if len(valid_xyz) > 0:
-            pts = valid_xyz[np.all((valid_xyz >= lo[None, :]) & (valid_xyz <= hi[None, :]), axis=1)]
+            dims = len(lo)
+            pts = valid_xyz[np.all((valid_xyz[:, :dims] >= lo[None, :]) & (valid_xyz[:, :dims] <= hi[None, :]), axis=1)]
     else:
         c_raw = np.asarray(region_or_obj_id, dtype=np.float64).ravel()
         if len(c_raw) < 2:
@@ -1142,24 +1212,201 @@ def cavity_profile(
 Cloud.cavity_profile = lambda self, *a, **kw: cavity_profile(*a, cloud=self, **kw)
 
 
-def _coerce_grasp_pose(pose) -> tuple[np.ndarray, np.ndarray]:
-    """解析起始刚体夹爪位姿为 `(pos_m (3,), R (3,3))`（位置单位 `m`，姿态角单位 `deg`）。"""
+def fit_surface_plane(
+    *args,
+    region_or_obj_id=None,
+    radius=0.08,
+    cloud=None,
+    objects=None,
+    min_conf=0.05,
+    robot=False,
+    inlier_thresh_m: float = 0.008,
+) -> dict:
+    """Fit a 3D planar surface via RANSAC + SVD refinement, returning normal, tilt, and slope basis axes."""
+    if args and isinstance(args[0], Cloud):
+        cloud = args[0]
+        args = args[1:]
+    if len(args) >= 1:
+        region_or_obj_id = args[0]
+    if len(args) >= 2:
+        radius = args[1]
+
+    c_obj = _cloud(cloud)
+    base_mask = c_obj.mask(float(min_conf), robot=bool(robot))
+    valid_xyz = c_obj.xyz[base_mask]
+
+    pts = valid_xyz
+    if region_or_obj_id is not None and len(valid_xyz) > 0:
+        if isinstance(region_or_obj_id, str):
+            snap = None if _is_workspace_cleared() else _load_workspace_snapshot_dict()
+            obj_map, _, _ = _parse_object_map(objects, fallback_snap=snap)
+            m_track = re.fullmatch(r"o(\d+)", region_or_obj_id.strip())
+            mask_pts = (
+                c_obj.xyz[base_mask & (c_obj.obj_id == int(m_track.group(1)))]
+                if m_track and np.any(c_obj.obj_id == int(m_track.group(1)))
+                else np.empty((0, 3), dtype=np.float64)
+            )
+            if len(mask_pts) >= 3:
+                pts = mask_pts
+            elif region_or_obj_id in obj_map:
+                obj = obj_map[region_or_obj_id]
+                yaw_rad = math.radians(float(obj["yaw_deg"]))
+                cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+                dx = valid_xyz[:, 0] - float(obj["centre_m"][0])
+                dy = valid_xyz[:, 1] - float(obj["centre_m"][1])
+                rx = cy * dx + sy * dy
+                ry = -sy * dx + cy * dy
+                in_foot = (
+                    (np.abs(rx) <= 0.5 * float(obj["length"]) + 0.015)
+                    & (np.abs(ry) <= 0.5 * float(obj["width"]) + 0.015)
+                    & (valid_xyz[:, 2] >= float(obj["bottom_z"]) - 0.010)
+                    & (valid_xyz[:, 2] <= float(obj["top_z"]) + 0.020)
+                )
+                pts = valid_xyz[in_foot]
+            else:
+                raise ValueError(f"target_object_not_found:{region_or_obj_id}")
+        elif isinstance(region_or_obj_id, dict) or _is_box_region(region_or_obj_id):
+            pts = c_obj.xyz[_region_mask(c_obj, region_or_obj_id) & base_mask]
+        else:
+            pt = np.asarray(region_or_obj_id, dtype=np.float64).ravel()
+            if len(pt) < 2:
+                raise ValueError("region_or_obj_id must be object id, region dict, box bounds, or [x, y]")
+            d_xy = np.hypot(valid_xyz[:, 0] - pt[0], valid_xyz[:, 1] - pt[1])
+            pts = valid_xyz[d_xy <= float(radius)]
+
+    n_pts = int(len(pts))
+    if n_pts < 3:
+        return dict(
+            centroid_m=None,
+            normal_world=None,
+            tilt_deg=None,
+            down_slope_axis_world=None,
+            across_slope_axis_world=None,
+            planarity_score=0.0,
+            n_points=n_pts,
+        )
+
+    thr = max(1e-4, float(inlier_thresh_m))
+    best_inl = np.ones(n_pts, dtype=bool)
+    if n_pts >= 6:
+        rng = np.random.default_rng(0)
+        sub_idx = np.arange(n_pts) if n_pts <= 4000 else rng.choice(n_pts, size=4000, replace=False)
+        pts_sub = pts[sub_idx]
+        best_cnt = -1
+        best_nd: tuple[np.ndarray, float] | None = None
+        for _ in range(min(180, max(24, n_pts * 2))):
+            i3 = rng.choice(len(pts_sub), size=3, replace=False)
+            a, b, c_pt = pts_sub[i3[0]], pts_sub[i3[1]], pts_sub[i3[2]]
+            cand_n = np.cross(b - a, c_pt - a)
+            nn = float(np.linalg.norm(cand_n))
+            if nn <= 1e-12:
+                continue
+            cand_n = cand_n / nn
+            if cand_n[2] < 0.0:
+                cand_n = -cand_n
+            cand_d = float(-np.dot(cand_n, a))
+            cnt = int((np.abs(pts_sub @ cand_n + cand_d) <= thr).sum())
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_nd = (cand_n, cand_d)
+        if best_nd is not None and best_cnt >= 3:
+            inl_cand = np.abs(pts @ best_nd[0] + best_nd[1]) <= thr
+            if int(inl_cand.sum()) >= 3:
+                best_inl = inl_cand
+
+    q_pts = pts[best_inl]
+    cen = q_pts.mean(axis=0)
+    centered = q_pts - cen[None, :]
+    cov = (centered.T @ centered) / max(len(q_pts) - 1, 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    n_vec = eigvecs[:, 0].copy()
+    if n_vec[2] < 0.0 or (abs(n_vec[2]) < 1e-9 and n_vec[0] < 0.0):
+        n_vec = -n_vec
+    n_vec = n_vec / max(float(np.linalg.norm(n_vec)), 1e-12)
+
+    # Re-evaluate inliers after SVD refinement
+    resid_all = np.abs((pts - cen[None, :]) @ n_vec)
+    inl_ref = resid_all <= thr
+    if int(inl_ref.sum()) >= 3:
+        q_pts = pts[inl_ref]
+        cen = q_pts.mean(axis=0)
+        centered = q_pts - cen[None, :]
+        cov = (centered.T @ centered) / max(len(q_pts) - 1, 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        n_vec = eigvecs[:, 0].copy()
+        if n_vec[2] < 0.0 or (abs(n_vec[2]) < 1e-9 and n_vec[0] < 0.0):
+            n_vec = -n_vec
+        n_vec = n_vec / max(float(np.linalg.norm(n_vec)), 1e-12)
+
+    resid_q = (q_pts - cen[None, :]) @ n_vec
+    rms = float(np.sqrt(np.mean(resid_q * resid_q)))
+    tilt_deg = float(math.degrees(math.acos(min(1.0, max(-1.0, float(n_vec[2]))))))
+
+    g_hat = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    g_tan = g_hat - float(np.dot(g_hat, n_vec)) * n_vec
+    g_tan_norm = float(np.linalg.norm(g_tan))
+    if tilt_deg > 1.5 and g_tan_norm > 1e-4:
+        down_slope = g_tan / g_tan_norm
+    else:
+        major = eigvecs[:, 2].copy()
+        major = major - float(np.dot(major, n_vec)) * n_vec
+        mn = float(np.linalg.norm(major))
+        if mn > 1e-6:
+            down_slope = major / mn
+            if down_slope[0] < -1e-6 or (abs(down_slope[0]) <= 1e-6 and down_slope[1] < 0.0):
+                down_slope = -down_slope
+        else:
+            ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            down_slope = ref - float(np.dot(ref, n_vec)) * n_vec
+            down_slope = down_slope / max(float(np.linalg.norm(down_slope)), 1e-12)
+
+    across_slope = np.cross(n_vec, down_slope)
+    across_slope = across_slope / max(float(np.linalg.norm(across_slope)), 1e-12)
+    inl_frac = float(len(q_pts)) / float(n_pts)
+    planarity = float(np.clip(inl_frac * math.exp(-rms / 0.010), 0.0, 1.0))
+
+    return dict(
+        centroid_m=_r(cen, 4),
+        normal_world=_r(n_vec, 5),
+        tilt_deg=round(tilt_deg, 2),
+        down_slope_axis_world=_r(down_slope, 5),
+        across_slope_axis_world=_r(across_slope, 5),
+        planarity_score=round(planarity, 4),
+        fit_rms_m=round(rms, 5),
+        inlier_count=int(len(q_pts)),
+        n_points=n_pts,
+    )
+
+
+Cloud.fit_surface_plane = lambda self, *a, **kw: fit_surface_plane(*a, cloud=self, **kw)
+
+
+def _coerce_grasp_pose(pose) -> tuple[np.ndarray, np.ndarray, str]:
+    """解析起始刚体夹爪位姿为 ``(pos_m (3,), R (3,3), pose_form)``（支持 ``angles_deg`` 与 ``quaternion_xyzw``）。"""
     if isinstance(pose, dict):
         pos_raw = pose.get("grasp_position_m") if "grasp_position_m" in pose else pose.get("position_m")
         ang_raw = pose.get("angles_deg")
-        if pos_raw is None or ang_raw is None:
-            raise ValueError("start_pose dict must contain grasp_position_m/position_m and angles_deg")
-        pos = np.asarray(pos_raw, dtype=np.float64).reshape(3)
-        ang = np.asarray(ang_raw, dtype=np.float64).reshape(3)
-        return pos, quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(ang[0], ang[1], ang[2]))
+        quat_raw = pose.get("quaternion_xyzw")
+        if pos_raw is not None and ang_raw is not None:
+            pos = np.asarray(pos_raw, dtype=np.float64).reshape(3)
+            ang = np.asarray(ang_raw, dtype=np.float64).reshape(3)
+            return pos, quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(ang[0], ang[1], ang[2])), "angles_deg"
+        if pos_raw is not None and quat_raw is not None:
+            pos = np.asarray(pos_raw, dtype=np.float64).reshape(3)
+            q_xyzw = np.asarray(quat_raw, dtype=np.float64).reshape(4)
+            return pos, quat_xyzw_to_matrix(q_xyzw), "quaternion_xyzw"
+        raise ValueError("start_pose dict must contain (grasp_position_m/position_m + angles_deg) or (position_m + quaternion_xyzw)")
     if isinstance(pose, (list, tuple)) and len(pose) == 2:
         pos = np.asarray(pose[0], dtype=np.float64).reshape(3)
-        ang = np.asarray(pose[1], dtype=np.float64).reshape(3)
-        return pos, quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(ang[0], ang[1], ang[2]))
+        ori = np.asarray(pose[1], dtype=np.float64).reshape(-1)
+        if ori.size == 3:
+            return pos, quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(ori[0], ori[1], ori[2])), "angles_deg"
+        if ori.size == 4:
+            return pos, quat_xyzw_to_matrix(ori), "quaternion_xyzw"
     mat = np.asarray(pose, dtype=np.float64)
     if mat.shape == (4, 4):
-        return mat[:3, 3].copy(), mat[:3, :3].copy()
-    raise ValueError("start_pose must be (pos_m, angles_deg), pose dict, or 4x4 matrix")
+        return mat[:3, 3].copy(), mat[:3, :3].copy(), "angles_deg"
+    raise ValueError("start_pose must be (pos_m, angles_deg|quat_xyzw), pose dict, or 4x4 matrix")
 
 
 def _matrix_to_angles_deg(R: np.ndarray) -> list[float]:
@@ -1209,7 +1456,7 @@ def se3_screw(
     steps = int(n_steps)
     if steps < 1:
         raise ValueError("n_steps must be >= 1")
-    pos0, R0 = _coerce_grasp_pose(start_pose)
+    pos0, R0, pose_form = _coerce_grasp_pose(start_pose)
     piv = pos0.copy() if pivot_m is None else np.asarray(pivot_m, dtype=np.float64).reshape(3)
     tot_ang = float(angle_rad)
     tot_slide = (float(translation_m) if translation_m is not None else float(distance_m)) + float(pitch_m_per_rad) * tot_ang
@@ -1219,13 +1466,23 @@ def se3_screw(
         d_rot = _fo_so3_exp(u * (s * tot_ang))
         p_s = piv + d_rot @ (pos0 - piv) + (s * tot_slide) * u
         R_s = d_rot @ R0
-        out.append(
-            dict(
-                s=round(s, 4),
-                grasp_position_m=_r(p_s, 4),
-                angles_deg=_matrix_to_angles_deg(R_s),
+        if pose_form == "quaternion_xyzw":
+            q_xyzw = matrix_to_quat_xyzw(R_s)
+            out.append(
+                dict(
+                    s=round(s, 4),
+                    position_m=_r(p_s, 4),
+                    quaternion_xyzw=[round(float(v), 5) for v in q_xyzw],
+                )
             )
-        )
+        else:
+            out.append(
+                dict(
+                    s=round(s, 4),
+                    grasp_position_m=_r(p_s, 4),
+                    angles_deg=_matrix_to_angles_deg(R_s),
+                )
+            )
     return out
 
 

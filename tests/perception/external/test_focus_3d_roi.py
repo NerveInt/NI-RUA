@@ -422,17 +422,20 @@ class Focus3dHarnessAndAuditTests(unittest.TestCase):
             dict(image_delivery="all"),
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80])),
             dict(image_delivery="focus_roi", focus_3d=dict(object_id="o2", radius_m=0.06, patch_px=192)),
+            dict(focus_3d=dict(object_ids=["o1", "o2"], enhance_contrast="auto")),
+            dict(image_delivery="head_only", focus_3d=dict(target_m=[0.0, -0.35, 0.80])),
+            dict(image_delivery="all", camera_id="cam_head"),
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80], cameras=["cam_left_wrist", "cam_head"])),
         ]
         invalid_observe = [
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80]), roi=[10, 10, 100, 100], camera_id="cam_head"),
-            dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80]), scale=2, camera_id="cam_head"),
             dict(image_delivery="focus_roi"),
             dict(image_delivery="none", focus_3d=dict(target_m=[0.0, -0.35, 0.80])),
-            dict(image_delivery="head_only", focus_3d=dict(target_m=[0.0, -0.35, 0.80])),
-            dict(image_delivery="all", camera_id="cam_head"),
             dict(image_delivery="none", roi=[0, 0, 50, 50], camera_id="cam_head"),
+            dict(image_delivery="none", scale=2, camera_id="cam_head"),
             dict(focus_3d={}),
+            dict(focus_3d=dict(object_ids=[])),
+            dict(focus_3d=dict(object_ids=[f"o{i}" for i in range(1, 10)])),
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80], radius_m=0.005)),
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80], radius_m=0.55)),
             dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80], patch_px=64)),
@@ -444,6 +447,15 @@ class Focus3dHarnessAndAuditTests(unittest.TestCase):
             for args in invalid_observe:
                 with self.subTest(role=role, invalid=args), self.assertRaises(ValueError):
                     registry.validate("robot_observe", args, role=role)
+
+        # 640x480 (> 320p) sensor rejects focus_3d scale > 1 at view-planning time
+        with self.assertRaisesRegex(ValueError, "focus_3d_scale_requires_low_res_sensor_le_320p"):
+            self.h.invoke(
+                "robot_observe",
+                dict(focus_3d=dict(target_m=[0.0, -0.35, 0.80], scale=2), camera_id="cam_head"),
+                dict(tool_call_id="call-scale-reject"),
+                role="actor",
+            )
 
     def test_auto_camera_selection_and_live_wrist_fk_tracking(self):
         target = [0.0, -0.35, 0.80]

@@ -959,9 +959,10 @@ print(json.dumps({{"samples": results, "reg": reg, "screw_len": len(screw), "sta
             self.assertEqual(loaded, rc.to_sandbox_contract_dict())
 
         panda_prof = embodiments.LIBERO_FRANKA_PANDA_PROFILE
-        eff_prof, supports_6r_ik, _ = scene3d._ik_staging(panda_prof)
+        eff_prof, supports_ndof_ik, panda_kin = scene3d._ik_staging(panda_prof)
         self.assertEqual(eff_prof, panda_prof)
-        self.assertFalse(supports_6r_ik)
+        self.assertTrue(supports_ndof_ik)
+        self.assertIsNotNone(panda_kin)
         eff_emb, supports_6r_rc, _ = scene3d._ik_staging(contract=rc)
         self.assertEqual(eff_emb, rc.embodiment)
         self.assertFalse(supports_6r_rc)

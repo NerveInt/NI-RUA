@@ -136,12 +136,10 @@ _KIND_SENTENCE = ("object_table (this run; {camera}): estimated table of the obj
                   "VGGT monocular depth + automatic SAM masks, estimates not measurements) and an id overlay image per camera.")
 KIND_SENTENCE = _KIND_SENTENCE.format(camera="camera_id optional, default " + DEFAULT_CAMERA)   # kind_sentence(None)
 FIELD_DESCRIPTIONS = {
-    "pixels": "Optional for object_table: up to 16 [u,v] pixels on objects you want included even if the automatic "
-              "segmentation missed them (one mask per pixel).",
-    "target_camera_ids": "Optional for object_table: up to 3 other cameras of the same observation (such as wrist views) "
-                         "on which the same ids are drawn at the projected object centres.",
-    "labels": "Optional for object_table: noun phrases for the objects you need; each is segmented by text and its rows "
-              "get column label.",
+    "pixels": "Up to 16 [u,v] pixels on objects to include.",
+    "target_camera_ids": "Up to 3 other cameras (e.g. wrist) to project ids onto.",
+    "labels": "Noun phrases segmented by text into column label.",
+    "query_intent": "Scene focus: manipuland (default), fixture_container, articulated_part, full_scene.",
 }
 
 
@@ -308,6 +306,7 @@ def schema_branch():
         camera_id=dict(type="string", minLength=1),
         pixels=dict(type="array", items=v2, minItems=1, maxItems=MAX_PIXELS),
         labels=dict(type="array", items=dict(type="string"), maxItems=MAX_LABELS),
+        query_intent=dict(type="string", enum=["manipuland", "fixture_container", "articulated_part", "full_scene"]),
         target_camera_ids=dict(type="array", items=dict(type="string", minLength=1), minItems=1, maxItems=MAX_TARGETS,
                                uniqueItems=True)),
         required=["kind", "observation_id"], additionalProperties=False)
@@ -596,10 +595,689 @@ def is_horizontally_elongated_graspable(length, width, top_z=None, bottom_z=None
 
 
 MIN_CAVITY_DEPTH_M: float = 0.004
+MIN_SUPPORT_SURFACE_INLIERS: int = 12
+_TABLE_SURFACE_PRIOR_IDS = frozenset({"table", "surf_main_table", "main_table"})
 
 
 def _finite_num(val) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_public_oid(val) -> bool:
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    return len(s) >= 2 and s[0] == "o" and s[1:].isdigit()
+
+
+def _is_table_surface_id(val) -> bool:
+    return str(val or "").strip().lower() in _TABLE_SURFACE_PRIOR_IDS
+
+
+def _map_public_parent_id(raw_parent, valid_public_ids: set[str], parent_id_map: dict | None = None) -> str | None:
+    if raw_parent is None:
+        return None
+    cand = (parent_id_map or {}).get(raw_parent, raw_parent)
+    if isinstance(cand, str):
+        s = cand.strip()
+        if s in valid_public_ids and _is_public_oid(s):
+            return s
+    return None
+
+
+def sanitize_support_surfaces_payload(
+    raw_surfaces,
+    *,
+    min_inliers: int = MIN_SUPPORT_SURFACE_INLIERS,
+    support_z_m: float | None = None,
+    valid_public_ids: set[str] | None = None,
+    parent_id_map: dict | None = None,
+) -> tuple[list[dict], dict[str, str]]:
+    """Benchmark-legality guard for model-visible ``support_surfaces``:
+
+    1. Filters strictly to visually RANSAC-verified planes (``inlier_count >= min_inliers``).
+    2. Sorts deterministically by ``(-z_m, x_m, y_m)`` so ordering never leaks simulator geom iteration order.
+    3. Anonymizes ``surface_id`` strictly to ``"table"``, ``"surf_1"``, ``"surf_2"``, ... (zero MuJoCo body/geom names).
+    4. Maps ``parent_entity_id`` strictly to public ``o1..oN`` IDs.
+    """
+    if not isinstance(raw_surfaces, (list, tuple)) or not raw_surfaces:
+        return [], {}
+    eff_min = max(1, int(min_inliers))
+    pub_ids = valid_public_ids or set()
+    kept: list[dict] = []
+    for item in raw_surfaces:
+        if hasattr(item, "to_dict") and callable(item.to_dict):
+            item = item.to_dict()
+        if not isinstance(item, dict):
+            continue
+        inl_raw = item.get("inlier_count")
+        if not isinstance(inl_raw, (int, float)) or isinstance(inl_raw, bool) or int(inl_raw) < eff_min:
+            continue
+        origin = item.get("origin_m")
+        normal = item.get("normal_world")
+        if (
+            not isinstance(origin, (list, tuple))
+            or len(origin) != 3
+            or not all(_finite_num(v) for v in origin)
+            or not isinstance(normal, (list, tuple))
+            or len(normal) != 3
+            or not all(_finite_num(v) for v in normal)
+        ):
+            continue
+        nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+        nn = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nn <= 1e-9:
+            continue
+        nx, ny, nz = nx / nn, ny / nn, nz / nn
+        if nz < 0.0:
+            nx, ny, nz = -nx, -ny, -nz
+        tilt = (
+            float(item["tilt_deg"])
+            if _finite_num(item.get("tilt_deg"))
+            else math.degrees(math.acos(min(1.0, abs(nz))))
+        )
+        kept.append(
+            {
+                "_raw_id": str(item.get("surface_id") or ""),
+                "kind": str(item.get("kind") or ("horizontal" if tilt <= 10.0 else "sloped")),
+                "origin_m": [round(float(origin[0]), 4), round(float(origin[1]), 4), round(float(origin[2]), 4)],
+                "normal_world": [round(nx, 5), round(ny, 5), round(nz, 5)],
+                "axis_u_world": (
+                    [round(float(v), 5) for v in item["axis_u_world"]]
+                    if isinstance(item.get("axis_u_world"), (list, tuple)) and len(item["axis_u_world"]) == 3
+                    else None
+                ),
+                "axis_v_world": (
+                    [round(float(v), 5) for v in item["axis_v_world"]]
+                    if isinstance(item.get("axis_v_world"), (list, tuple)) and len(item["axis_v_world"]) == 3
+                    else None
+                ),
+                "polygon_uv_m": (
+                    [[round(float(pt[0]), 4), round(float(pt[1]), 4)] for pt in item["polygon_uv_m"] if len(pt) == 2]
+                    if isinstance(item.get("polygon_uv_m"), (list, tuple))
+                    else None
+                ),
+                "fit_rms_m": round(float(item["fit_rms_m"]), 5) if _finite_num(item.get("fit_rms_m")) else 0.0,
+                "tilt_deg": round(tilt, 2),
+                "inlier_count": int(inl_raw),
+                "parent_entity_id": _map_public_parent_id(item.get("parent_entity_id"), pub_ids, parent_id_map),
+            }
+        )
+    if not kept:
+        return [], {}
+
+    table_idx: int | None = None
+    explicit_tables = [i for i, s in enumerate(kept) if _is_table_surface_id(s["_raw_id"])]
+    if explicit_tables:
+        table_idx = max(explicit_tables, key=lambda i: kept[i]["inlier_count"])
+    elif _finite_num(support_z_m):
+        z_ref = float(support_z_m)
+        near_sup = [
+            i for i, s in enumerate(kept)
+            if float(s["tilt_deg"]) <= 12.0 and abs(float(s["origin_m"][2]) - z_ref) <= 0.035
+        ]
+        if near_sup:
+            table_idx = max(near_sup, key=lambda i: kept[i]["inlier_count"])
+    if table_idx is None:
+        horiz = [i for i, s in enumerate(kept) if float(s["tilt_deg"]) <= 10.0]
+        if horiz:
+            table_idx = min(horiz, key=lambda i: (round(float(kept[i]["origin_m"][2]), 3), -kept[i]["inlier_count"]))
+
+    order = sorted(
+        range(len(kept)),
+        key=lambda i: (
+            round(-float(kept[i]["origin_m"][2]), 5),
+            round(float(kept[i]["origin_m"][0]), 5),
+            round(float(kept[i]["origin_m"][1]), 5),
+            -int(kept[i]["inlier_count"]),
+            round(float(kept[i]["tilt_deg"]), 4),
+        ),
+    )
+    sanitized: list[dict] = []
+    id_map: dict[str, str] = {}
+    surf_seq = 0
+    for i in order:
+        s = dict(kept[i])
+        raw_id = s.pop("_raw_id", "")
+        if i == table_idx:
+            new_id = "table"
+        else:
+            surf_seq += 1
+            new_id = f"surf_{surf_seq}"
+        if raw_id:
+            id_map[raw_id] = new_id
+        out_entry = {"surface_id": new_id, **s}
+        if out_entry.get("axis_u_world") is None:
+            out_entry.pop("axis_u_world", None)
+        if out_entry.get("axis_v_world") is None:
+            out_entry.pop("axis_v_world", None)
+        sanitized.append(out_entry)
+    return sanitized, id_map
+
+
+_ALLOWED_SUPPRESSED_ENTITY_ROLES: frozenset[str] = frozenset({
+    "articulated_part",
+    "manipuland",
+    "fixture_container",
+    "part_knob",
+    "part_button",
+    "part_handle",
+    "part_lid",
+    "control_element",
+})
+_ALLOWED_SUBMASK_REASONS: frozenset[str] = frozenset({
+    "control_element",
+    "control_element_lab_contrast",
+    "quadratic_collar_step",
+    "concave_containment",
+    "explicit_semantic_match",
+    "suppressed_subpart",
+})
+
+
+def sanitize_suppressed_parts_payload(
+    raw_parts,
+    *,
+    valid_public_ids: set[str],
+    parent_id_map: dict | None = None,
+    rectified: Rectified | None = None,
+) -> list[dict]:
+    """Sanitize ``suppressed_parts`` (knobs/buttons/handles) with strict role/reason allowlists and ``(-z, x, y)`` order."""
+    if not isinstance(raw_parts, (list, tuple)) or not raw_parts:
+        return []
+    out: list[dict] = []
+    for sp in raw_parts:
+        if not isinstance(sp, dict):
+            continue
+        cm = sp.get("centre_m")
+        if not isinstance(cm, (list, tuple)) or len(cm) != 3 or not all(_finite_num(v) for v in cm):
+            continue
+        raw_role = str(sp.get("entity_role") or "").strip()
+        safe_role = raw_role if raw_role in _ALLOWED_SUPPRESSED_ENTITY_ROLES else "articulated_part"
+        raw_reason = str(sp.get("submask_reason") or "").strip()
+        safe_reason = raw_reason if raw_reason in _ALLOWED_SUBMASK_REASONS else "control_element"
+        entry: dict = {
+            "centre_m": [_r(v, 4) for v in cm],
+            "entity_role": safe_role,
+            "submask_reason": safe_reason,
+            "parent_entity_id": _map_public_parent_id(sp.get("parent_entity_id"), valid_public_ids, parent_id_map),
+        }
+        if _finite_num(sp.get("delta_e_lab")):
+            entry["delta_e_lab"] = _r(sp["delta_e_lab"], 2)
+        for opt_k in ("top_z_m", "bottom_z_m", "length_m", "width_m"):
+            if _finite_num(sp.get(opt_k)):
+                entry[opt_k] = _r(sp[opt_k], 4)
+        if _finite_num(sp.get("yaw_deg")):
+            entry["yaw_deg"] = _r(sp["yaw_deg"], 1)
+        lpx = sp.get("label_px")
+        if isinstance(lpx, (list, tuple)) and len(lpx) == 2 and all(_finite_num(v) for v in lpx):
+            pt = [float(lpx[0]), float(lpx[1])]
+            if rectified is not None and rectified.active:
+                pt = list(rectified.to_original([pt])[0])
+            entry["label_px"] = [int(round(pt[0])), int(round(pt[1]))]
+        bpx = sp.get("bbox_px")
+        if isinstance(bpx, (list, tuple)) and len(bpx) == 4 and all(_finite_num(v) for v in bpx):
+            p0 = [float(bpx[0]), float(bpx[1])]
+            p1 = [float(bpx[2]), float(bpx[3])]
+            if rectified is not None and rectified.active:
+                mapped = rectified.to_original([p0, p1])
+                p0, p1 = list(mapped[0]), list(mapped[1])
+            entry["bbox_px"] = [int(round(p0[0])), int(round(p0[1])), int(round(p1[0])), int(round(p1[1]))]
+        out.append(entry)
+    out.sort(
+        key=lambda e: (
+            round(-float(e["centre_m"][2]), 5),
+            round(float(e["centre_m"][0]), 5),
+            round(float(e["centre_m"][1]), 5),
+            str(e["entity_role"]),
+            str(e.get("parent_entity_id") or ""),
+        )
+    )
+    return out
+
+
+def _sample_rim_ring_points(
+    item: dict,
+    wall_t_m: float,
+    max_samples: int = 8,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict | None]:
+    """Extract rim contact candidates ``(xy_m, outward_normal_xy)`` + ``cavity_aabb_m`` from ``surface_slices_m`` or OBB."""
+    cx, cy, cz = (float(v) for v in item["centre_m"])
+    length = float(item["length_m"])
+    width = float(item["width_m"])
+    yaw_rad = math.radians(float(item["yaw_deg"]))
+    top_z = float(item["top_z_m"]) if _finite_num(item.get("top_z_m")) else (cz + 0.02)
+    bot_z = float(item["bottom_z_m"]) if _finite_num(item.get("bottom_z_m")) else (cz - 0.02)
+    cav_raw = float(item["cavity_depth_m"]) if _finite_num(item.get("cavity_depth_m")) else 0.0
+    eff_cav = cav_raw if cav_raw >= MIN_CAVITY_DEPTH_M else max(0.0, 0.6 * (top_z - bot_z))
+    floor_z = max(bot_z, top_z - eff_cav)
+
+    slices = item.get("surface_slices_m")
+    top_hull: np.ndarray | None = None
+    if isinstance(slices, (list, tuple)) and slices:
+        valid_slices = [
+            s for s in slices
+            if isinstance(s, dict)
+            and _finite_num(s.get("z_m"))
+            and isinstance(s.get("hull_xy_m"), (list, tuple))
+            and len(s["hull_xy_m"]) >= 3
+        ]
+        if valid_slices:
+            best_s = max(valid_slices, key=lambda s: float(s["z_m"]))
+            pts = np.asarray(best_s["hull_xy_m"], dtype=np.float64).reshape(-1, 2)
+            if len(pts) >= 3 and np.isfinite(pts).all():
+                top_hull = pts
+                top_z = max(top_z, float(best_s["z_m"]))
+
+    candidates: list[tuple[np.ndarray, np.ndarray]] = []
+    if top_hull is not None:
+        hull_cen = top_hull.mean(axis=0)
+        n_v = len(top_hull)
+        edge_pts: list[tuple[float, np.ndarray, np.ndarray]] = []
+        for idx in range(n_v):
+            a = top_hull[idx]
+            b = top_hull[(idx + 1) % n_v]
+            seg = b - a
+            seg_len = float(np.linalg.norm(seg))
+            if seg_len < 1e-4:
+                continue
+            mid = 0.5 * (a + b)
+            rad = mid - hull_cen
+            rad_n = float(np.linalg.norm(rad))
+            t_hat = seg / seg_len
+            n_perp = np.array([t_hat[1], -t_hat[0]], dtype=np.float64)
+            if rad_n > 1e-6 and float(np.dot(n_perp, rad)) < 0.0:
+                n_perp = -n_perp
+            rim_pt = mid - 0.5 * wall_t_m * n_perp
+            edge_pts.append((seg_len, rim_pt, n_perp))
+        edge_pts.sort(key=lambda tup: -tup[0])
+        for _, r_pt, n_out in edge_pts[:max_samples]:
+            candidates.append((r_pt, n_out))
+        lo_xy = top_hull.min(axis=0) + wall_t_m
+        hi_xy = top_hull.max(axis=0) - wall_t_m
+        if np.any(hi_xy <= lo_xy):
+            lo_xy = hull_cen - 0.005
+            hi_xy = hull_cen + 0.005
+    else:
+        u_long = np.array([math.cos(yaw_rad), math.sin(yaw_rad)], dtype=np.float64)
+        u_short = np.array([-u_long[1], u_long[0]], dtype=np.float64)
+        a_r = max(0.010, 0.5 * length - 0.5 * wall_t_m)
+        b_r = max(0.010, 0.5 * width - 0.5 * wall_t_m)
+        cen_xy = np.array([cx, cy], dtype=np.float64)
+        for k in range(max_samples):
+            theta = (2.0 * math.pi * k) / float(max_samples)
+            ct, st = math.cos(theta), math.sin(theta)
+            offset = (a_r * ct) * u_long + (b_r * st) * u_short
+            # Exact outward normal of oriented ellipse
+            grad = (ct / max(a_r, 1e-4)) * u_long + (st / max(b_r, 1e-4)) * u_short
+            gn = float(np.linalg.norm(grad))
+            n_out = grad / gn if gn > 1e-9 else np.array([1.0, 0.0], dtype=np.float64)
+            candidates.append((cen_xy + offset, n_out))
+        corners = np.array(
+            [
+                cen_xy + sx * max(0.005, 0.5 * length - wall_t_m) * u_long + sy * max(0.005, 0.5 * width - wall_t_m) * u_short
+                for sx in (-1.0, 1.0)
+                for sy in (-1.0, 1.0)
+            ],
+            dtype=np.float64,
+        )
+        lo_xy = corners.min(axis=0)
+        hi_xy = corners.max(axis=0)
+
+    cavity_aabb = None
+    if top_z - floor_z >= MIN_CAVITY_DEPTH_M:
+        cavity_aabb = {
+            "min_m": [_r(lo_xy[0], 4), _r(lo_xy[1], 4), _r(floor_z, 4)],
+            "max_m": [_r(hi_xy[0], 4), _r(hi_xy[1], 4), _r(top_z, 4)],
+        }
+    return candidates, cavity_aabb
+
+
+def _resolve_default_mounts_and_seeds(
+    spec,
+    robot_state: dict | None,
+    T_world_bases: dict | None,
+    contract=None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    mounts: dict[str, np.ndarray] = {}
+    seeds: dict[str, np.ndarray] = {}
+    contract_bases = getattr(contract, "T_world_bases", None) if contract is not None else None
+    if isinstance(contract_bases, dict):
+        for k, m in contract_bases.items():
+            arr = np.asarray(m, dtype=np.float64)
+            if arr.shape == (4, 4):
+                mounts[str(k)] = arr.copy()
+    if isinstance(T_world_bases, dict):
+        for k, m in T_world_bases.items():
+            arr = np.asarray(m, dtype=np.float64)
+            if arr.shape == (4, 4):
+                mounts[str(k)] = arr.copy()
+    if not mounts and spec is not None:
+        slug = str(spec.robot_model_id).strip().replace("-", "_")
+        try:
+            from ...robot.embodiments.arx_x5.profile import physical_facts
+            from ...robot.model.kinematics import quat_wxyz_to_matrix
+
+            kin_d = (physical_facts(slug) or {}).get("kinematics") or {}
+            for item in kin_d.get("default_mounts") or ():
+                tf = np.eye(4, dtype=np.float64)
+                tf[:3, :3] = quat_wxyz_to_matrix(item["quaternion_wxyz"])
+                tf[:3, 3] = [float(v) for v in item["position_environment_m"]]
+                mounts[str(item["arm"])] = tf
+        except Exception:
+            pass
+    arms_rs = (robot_state or {}).get("arms") if isinstance(robot_state, dict) else None
+    if spec is not None:
+        for ch in spec.chains:
+            aid = ch.chain_id
+            mounts.setdefault(aid, np.eye(4, dtype=np.float64))
+            q_cand = None
+            if isinstance(arms_rs, dict) and isinstance(arms_rs.get(aid), dict):
+                arm_d = arms_rs[aid]
+                tb_rs = arm_d.get("T_world_base")
+                if tb_rs is not None:
+                    arr_tb = np.asarray(tb_rs, dtype=np.float64)
+                    if arr_tb.shape == (4, 4):
+                        mounts[aid] = arr_tb.copy()
+                q_raw = arm_d.get("q_rad")
+                j_names = arm_d.get("joint_names")
+                if isinstance(q_raw, (list, tuple)):
+                    if isinstance(j_names, (list, tuple)) and len(j_names) == len(q_raw):
+                        by_n = {str(n): float(v) for n, v in zip(j_names, q_raw) if _finite_num(v)}
+                        if all(jn in by_n for jn in ch.arm_joint_names):
+                            q_cand = np.array([by_n[jn] for jn in ch.arm_joint_names], dtype=np.float64)
+                    elif len(q_raw) >= ch.dof and all(_finite_num(v) for v in q_raw[:ch.dof]):
+                        q_cand = np.asarray(q_raw[:ch.dof], dtype=np.float64)
+            if q_cand is None:
+                q_cand = np.asarray(ch.home_q_rad, dtype=np.float64)
+            seeds[aid] = q_cand
+    return mounts, seeds
+
+
+def _compute_rim_grasp_anchors(
+    item: dict,
+    *,
+    max_opening_m: float,
+    fingertip_m: float,
+    support_z_m: float | None,
+    profile,
+    contract=None,
+    robot_state: dict | None = None,
+    T_world_bases: dict | None = None,
+    max_anchors: int = 4,
+) -> tuple[dict | None, list[dict]]:
+    """Compute N-DoF IK-screened ``rim_grasp_anchors`` + ``cavity_aabb_m`` strictly gated on ``pose_input_forms``."""
+    from scipy.spatial.transform import Rotation
+    from ...core.specs.embodiment_spec import quat_wxyz_to_rotmat, rotmat_to_quat_wxyz
+    from ._embodiment_adapter import extract_embodiment_spec, extract_run_contract
+
+    eff_contract = contract if contract is not None else extract_run_contract(profile)
+    spec = extract_embodiment_spec(eff_contract or profile)
+    if spec is None:
+        try:
+            from ...core.embodiment import get_embodiment_spec
+
+            spec = get_embodiment_spec(str(profile.robot_model_id))
+        except Exception:
+            spec = None
+
+    if eff_contract is not None and getattr(eff_contract, "embodiment", None) is not None:
+        pose_forms = frozenset(eff_contract.embodiment.pose_input_forms)
+    elif spec is not None:
+        pose_forms = frozenset(spec.pose_input_forms)
+    else:
+        pose_forms = frozenset(profile.pose_inputs)
+
+    width = float(item["width_m"])
+    length = float(item["length_m"])
+    wall_t_m = min(max(0.008, 0.10 * min(length, width)), max(0.010, min(0.022, 0.55 * float(max_opening_m))))
+    rim_ring, cavity_aabb = _sample_rim_ring_points(item, wall_t_m=wall_t_m, max_samples=8)
+    if not rim_ring:
+        return cavity_aabb, []
+
+    top_z = float(item["top_z_m"]) if _finite_num(item.get("top_z_m")) else float(item["centre_m"][2]) + 0.02
+    bot_z = float(item["bottom_z_m"]) if _finite_num(item.get("bottom_z_m")) else (
+        float(support_z_m) if _finite_num(support_z_m) else float(item["centre_m"][2]) - 0.02
+    )
+    cav_d = float(item["cavity_depth_m"]) if _finite_num(item.get("cavity_depth_m")) else max(0.0, 0.5 * (top_z - bot_z))
+    bite_m = min(0.018, max(0.008, 0.45 * max(cav_d, 0.018)))
+    floor_guard_z = bot_z + max(0.0, float(fingertip_m)) + 0.004
+    z_contact = min(top_z - 0.003, max(floor_guard_z, top_z - bite_m))
+
+    mounts, seeds = _resolve_default_mounts_and_seeds(spec, robot_state, T_world_bases, contract=eff_contract)
+    uni_model = None
+    if spec is not None:
+        try:
+            from ...robot.model.universal_pinocchio import get_universal_pinocchio_model
+
+            uni_model = get_universal_pinocchio_model(spec)
+        except Exception:
+            uni_model = None
+
+    chains = list(spec.chains) if spec is not None else []
+    max_dof = max((ch.dof for ch in chains if ch.end_effector is not None), default=6)
+    use_jaw_centre = "jaw_grasp_centre" in pose_forms
+    use_constrained_4dof = (not use_jaw_centre) and max_dof <= 4
+    use_grasp_angles = (not use_jaw_centre) and (not use_constrained_4dof) and ("grasp_angles" in pose_forms)
+
+    so101_offset_fn = None
+    if use_jaw_centre:
+        try:
+            from ...robot.embodiments.so101.gripper_cad import grasp_centre_tcp_offset_m as _so101_off
+
+            so101_offset_fn = _so101_off
+        except Exception:
+            so101_offset_fn = None
+
+    scored_anchors: list[tuple[float, float, int, dict]] = []
+    for r_idx, (xy_m, n_out_xy) in enumerate(rim_ring):
+        p_rim = np.array([float(xy_m[0]), float(xy_m[1]), float(z_contact)], dtype=np.float64)
+        c_dir = np.array([float(n_out_xy[0]), float(n_out_xy[1]), 0.0], dtype=np.float64)
+        cn = float(np.linalg.norm(c_dir))
+        if cn <= 1e-9:
+            continue
+        c_dir = c_dir / cn
+
+        if not chains:
+            yaw_d = round(wrap90(math.degrees(math.atan2(c_dir[1], c_dir[0]))), 1)
+            entry = {"rim_normal_xy": [_r(c_dir[0], 3), _r(c_dir[1], 3)], "reachable": True}
+            if use_grasp_angles:
+                entry.update(grasp_position_m=[_r(v, 4) for v in p_rim], angles_deg=[0.0, 0.0, yaw_d])
+            elif use_jaw_centre:
+                entry.update(
+                    grasp_centre_m=[_r(v, 4) for v in p_rim],
+                    object_width_m=_r(wall_t_m, 3),
+                    fixed_jaw_yaw_deg=round(wrap180(math.degrees(math.atan2(c_dir[1], c_dir[0]))), 1),
+                )
+            else:
+                entry.update(position_m=[_r(v, 4) for v in p_rim])
+            scored_anchors.append((0.0, float(r_idx), r_idx, entry))
+            continue
+
+        for ch in chains:
+            if ch.end_effector is None:
+                continue
+            aid = ch.chain_id
+            tb = ch.end_effector.tool_basis
+            T_wb = mounts.get(aid, np.eye(4, dtype=np.float64))
+            q_seed = seeds.get(aid, np.asarray(ch.home_q_rad, dtype=np.float64))
+            base_dist = float(np.linalg.norm(p_rim - T_wb[:3, 3]))
+
+            if use_jaw_centre:
+                # Score both +c_dir (fixed jaw outside rim) and -c_dir (fixed jaw inside cavity) on 5-DoF rotary jaw
+                best_jaw_cand: tuple[float, dict] | None = None
+                for sign in (1.0, -1.0):
+                    jaw_vec = sign * c_dir
+                    fj_yaw = round(wrap180(math.degrees(math.atan2(jaw_vec[1], jaw_vec[0]))), 1)
+                    R_tcp = tb.top_down_rot_world_tcp(
+                        world_down=(0.0, 0.0, -1.0),
+                        world_closing_ref=(float(jaw_vec[0]), float(jaw_vec[1]), 0.0),
+                    )
+                    off_local = (
+                        np.asarray(so101_offset_fn(wall_t_m), dtype=np.float64)
+                        if so101_offset_fn is not None
+                        else np.array([0.5 * wall_t_m, 0.0, 0.0], dtype=np.float64)
+                    )
+                    T_tcp = np.eye(4, dtype=np.float64)
+                    T_tcp[:3, :3] = R_tcp
+                    T_tcp[:3, 3] = p_rim + R_tcp @ off_local
+                    if uni_model is not None:
+                        ik = uni_model.solve_ik(
+                            aid,
+                            T_tcp,
+                            q_seed,
+                            T_world_base=T_wb,
+                            position_tolerance_m=0.004,
+                            orientation_tolerance_rad=0.38,
+                            restarts=2,
+                        )
+                        if not ik["converged"]:
+                            continue
+                        travel = float(np.max(np.abs(np.asarray(ik["q_rad"], dtype=np.float64) - q_seed)))
+                    else:
+                        travel = base_dist
+                    cand_d = {
+                        "arm": aid,
+                        "grasp_centre_m": [_r(v, 4) for v in p_rim],
+                        "object_width_m": _r(wall_t_m, 3),
+                        "fixed_jaw_yaw_deg": fj_yaw,
+                        "rim_normal_xy": [_r(c_dir[0], 3), _r(c_dir[1], 3)],
+                        "joint_travel_rad": _r(travel, 4),
+                        "reachable": True,
+                    }
+                    if best_jaw_cand is None or travel < best_jaw_cand[0]:
+                        best_jaw_cand = (travel, cand_d)
+                if best_jaw_cand is not None:
+                    scored_anchors.append((best_jaw_cand[0], base_dist, r_idx, best_jaw_cand[1]))
+                continue
+
+            if use_constrained_4dof:
+                # Restrict 4-DoF rim points to radial normals aligned with the fixed world closing axis
+                R_home = T_wb[:3, :3] @ tb.top_down_rot_world_tcp()
+                c_fixed_w = R_home @ np.asarray(tb.closing_axis_local, dtype=np.float64)
+                cf_xy = c_fixed_w[:2]
+                cf_n = float(np.linalg.norm(cf_xy))
+                if cf_n > 1e-6:
+                    cf_xy = cf_xy / cf_n
+                    if abs(float(np.dot(c_dir[:2], cf_xy))) < math.cos(math.radians(30.0)):
+                        continue
+                p_tcp_4d = tb.tcp_position_from_contact_point(p_rim, rotmat_to_quat_wxyz(R_home))
+                if uni_model is not None:
+                    T_tcp = np.eye(4, dtype=np.float64)
+                    T_tcp[:3, :3] = R_home
+                    T_tcp[:3, 3] = p_tcp_4d
+                    ik = uni_model.solve_ik(
+                        aid,
+                        T_tcp,
+                        q_seed,
+                        T_world_base=T_wb,
+                        position_tolerance_m=0.004,
+                        orientation_tolerance_rad=math.pi,
+                        restarts=2,
+                    )
+                    if not ik["converged"]:
+                        continue
+                    travel = float(np.max(np.abs(np.asarray(ik["q_rad"], dtype=np.float64) - q_seed)))
+                else:
+                    if eff_contract is not None and getattr(eff_contract, "scene", None) is not None:
+                        w_lo = np.asarray(eff_contract.scene.workspace_min_m, dtype=np.float64)
+                        w_hi = np.asarray(eff_contract.scene.workspace_max_m, dtype=np.float64)
+                        if not bool(np.all((p_tcp_4d >= w_lo) & (p_tcp_4d <= w_hi))):
+                            continue
+                    travel = base_dist
+                scored_anchors.append(
+                    (
+                        travel,
+                        base_dist,
+                        r_idx,
+                        {
+                            "arm": aid,
+                            "position_m": [_r(v, 4) for v in p_tcp_4d],
+                            "rim_normal_xy": [_r(c_dir[0], 3), _r(c_dir[1], 3)],
+                            "joint_travel_rad": _r(travel, 4),
+                            "reachable": True,
+                        },
+                    )
+                )
+                continue
+
+            # 6/7-DoF arm (Panda, ARX-X5, etc.)
+            R_0 = tb.top_down_rot_world_tcp(
+                world_down=(0.0, 0.0, -1.0),
+                world_closing_ref=(float(c_dir[0]), float(c_dir[1]), 0.0),
+            )
+            q_0 = rotmat_to_quat_wxyz(R_0)
+            p_tcp_0 = tb.tcp_position_from_contact_point(p_rim, q_0)
+            T_tcp_0 = np.eye(4, dtype=np.float64)
+            T_tcp_0[:3, :3] = R_0
+            T_tcp_0[:3, 3] = p_tcp_0
+
+            allow_sym = tb.rotational_symmetry_order == 0 or (
+                tb.rotational_symmetry_order >= 2 and tb.rotational_symmetry_order % 2 == 0
+            )
+            if uni_model is not None:
+                ik = uni_model.solve_ik(
+                    aid,
+                    T_tcp_0,
+                    q_seed,
+                    T_world_base=T_wb,
+                    position_tolerance_m=0.003,
+                    orientation_tolerance_rad=0.03,
+                    restarts=2,
+                    allow_symmetry=allow_sym,
+                    tilt_candidates_deg=(0.0, 20.0, -20.0),
+                )
+                if not ik["converged"]:
+                    continue
+                T_sel = ik["T_target_world"]
+                q_sel = rotmat_to_quat_wxyz(T_sel[:3, :3])
+                p_sel_contact = tb.contact_point_from_tcp_pose(T_sel[:3, 3], q_sel)
+                travel = float(np.max(np.abs(np.asarray(ik["q_rad"], dtype=np.float64) - q_seed)))
+            else:
+                T_sel = T_tcp_0
+                q_sel = q_0
+                p_sel_contact = p_rim
+                travel = base_dist
+
+            if use_grasp_angles:
+                p_d, r_d, y_d = tb.quat_wxyz_to_angles_deg(q_sel)
+                pose_fields = {
+                    "grasp_position_m": [_r(v, 4) for v in p_sel_contact],
+                    "angles_deg": [round(wrap180(p_d), 1), round(float(np.clip(r_d, -90.0, 90.0)), 1), round(wrap180(y_d), 1)],
+                }
+            else:
+                q_xyzw = Rotation.from_matrix(quat_wxyz_to_rotmat(q_sel)).as_quat(scalar_first=False)
+                pose_fields = {
+                    "position_m": [_r(v, 4) for v in T_sel[:3, 3]],
+                    "quaternion_xyzw": [round(float(v), 5) for v in q_xyzw],
+                }
+            scored_anchors.append(
+                (
+                    travel,
+                    base_dist,
+                    r_idx,
+                    {
+                        "arm": aid,
+                        **pose_fields,
+                        "rim_normal_xy": [_r(c_dir[0], 3), _r(c_dir[1], 3)],
+                        "joint_travel_rad": _r(travel, 4),
+                        "reachable": True,
+                    },
+                )
+            )
+
+    scored_anchors.sort(key=lambda tup: (round(tup[0], 5), round(tup[1], 5), tup[2]))
+    deduped: list[dict] = []
+    seen_r: set[tuple[str, int]] = set()
+    for _, _, r_idx, entry in scored_anchors:
+        key = (str(entry.get("arm", "")), r_idx)
+        if key in seen_r:
+            continue
+        seen_r.add(key)
+        deduped.append(entry)
+        if len(deduped) >= max_anchors:
+            break
+    return cavity_aabb, deduped
 
 
 def height_hint_field(profile):
@@ -640,7 +1318,15 @@ def jaw_line_hints(yaw_deg, length_m, width_m, jaw_grasp):
     return lines
 
 
-def grasp_hints_from(objects, support_z_m=None, profile=None):
+def grasp_hints_from(
+    objects,
+    support_z_m=None,
+    profile=None,
+    *,
+    contract=None,
+    robot_state=None,
+    T_world_bases=None,
+):
     """为每个识别到的物体预计算零回合税抓取几何提示（仅对水平细长可抓单体输出 across_yaw_deg 及平躺立起 3D 姿态）。
 
     Per object id (rows of held objects and rows without numeric yaw / width / length get none), computed from the
@@ -708,12 +1394,47 @@ def grasp_hints_from(objects, support_z_m=None, profile=None):
             too_wide_hint = dict(opening_check="too_wide", elongated=False)
             if has_cavity:
                 too_wide_hint["cavity_depth_m"] = _r(cav_raw, 3)
+            snap_c = item.get("support_snapped_centre_m")
+            if isinstance(snap_c, (list, tuple)) and len(snap_c) == 3 and all(_finite_num(v) for v in snap_c):
+                too_wide_hint["support_snapped_centre_m"] = [_r(v, 4) for v in snap_c]
+            p_eid = item.get("parent_entity_id")
+            if _is_public_oid(p_eid):
+                too_wide_hint["parent_entity_id"] = str(p_eid).strip()
+            has_rim_evidence = (
+                has_cavity
+                or bool(item.get("surface_slices_m"))
+                or bool(item.get("contour_px"))
+                or contract is not None
+                or robot_state is not None
+                or T_world_bases is not None
+            )
+            if has_rim_evidence:
+                cav_aabb, rim_anchors = _compute_rim_grasp_anchors(
+                    item,
+                    max_opening_m=max_opening,
+                    fingertip_m=fingertip_m,
+                    support_z_m=support,
+                    profile=profile,
+                    contract=contract,
+                    robot_state=robot_state,
+                    T_world_bases=T_world_bases,
+                )
+                if cav_aabb is not None:
+                    too_wide_hint["cavity_aabb_m"] = cav_aabb
+                if rim_anchors:
+                    too_wide_hint["rim_grasp_anchors"] = rim_anchors
             hints[oid] = too_wide_hint
             continue
         elongated = is_horizontally_elongated_graspable(length, width, top, bottom, tilt, max_opening_m=max_opening)
         hint = {height_field: _r(pad_z, 3), "opening_check": fit, "elongated": bool(elongated)}
         if has_cavity:
             hint["cavity_depth_m"] = _r(cav_raw, 3)
+        snap_c = item.get("support_snapped_centre_m")
+        if isinstance(snap_c, (list, tuple)) and len(snap_c) == 3 and all(_finite_num(v) for v in snap_c):
+            hint["support_snapped_centre_m"] = [_r(v, 4) for v in snap_c]
+        p_eid = item.get("parent_entity_id")
+        if _is_public_oid(p_eid):
+            hint["parent_entity_id"] = str(p_eid).strip()
         if isinstance(support, (int, float)):
             # fingertips reach fingertip_beyond_reference_m beyond the grasp point; negative clearance means they reach
             # the support before the grasp point reaches the centre, which is normal for thin objects. No "safe floor"
@@ -1124,6 +1845,17 @@ def object_table_query(
         labels = [str(text).strip()[:80] for text in request.get("labels") or [] if str(text).strip()]
         if labels:
             body["labels"] = labels
+        raw_qi = request.get("query_intent")
+        if raw_qi is not None:
+            from ..intent_extraction import infer_query_intent
+
+            body["query_intent"] = infer_query_intent(labels, explicit_intent=raw_qi).value
+        elif labels:
+            from ..intent_extraction import infer_query_intent
+
+            inferred_qi = infer_query_intent(labels)
+            if inferred_qi.value != "manipuland":
+                body["query_intent"] = inferred_qi.value
         if body.get("session_id"):
             mark_active = getattr(runtime, "mark_perception_session_active", None)
             if callable(mark_active):
@@ -1187,12 +1919,83 @@ def object_table_query(
         return result, []
     finally:
         _notify_before_send()
-    objects = rectified.map_objects(answer.get("objects") or [])
+    raw_svc_objs = answer.get("objects") or []
+    raw_idx_to_pre_tid = {
+        idx: str(item.get("track_id") or f"o{idx + 1}").strip()
+        for idx, item in enumerate(raw_svc_objs)
+        if isinstance(item, dict)
+    }
+    objects = rectified.map_objects(raw_svc_objs)
     held_meta = {}
     if prepared is not None:
         rectified.map_objects([item for item in answer.get("held") or [] if isinstance(item, dict)])
         objects, held_meta = prepared.apply(objects, answer, features.vggt_endpoint, limit, record=track_held)
     objects = _normalize_persistent_ids(objects, held_meta=held_meta)
+
+    public_ids = {_object_id(o, idx) for idx, o in enumerate(objects) if isinstance(o, dict)}
+    parent_id_map: dict = {}
+    for idx, o in enumerate(objects):
+        if not isinstance(o, dict):
+            continue
+        pub_oid = _object_id(o, idx)
+        parent_id_map[idx] = pub_oid
+        parent_id_map[pub_oid] = pub_oid
+        if idx in raw_idx_to_pre_tid:
+            parent_id_map[raw_idx_to_pre_tid[idx]] = pub_oid
+
+    sanitized_surfaces, surf_id_map = sanitize_support_surfaces_payload(
+        answer.get("support_surfaces"),
+        min_inliers=MIN_SUPPORT_SURFACE_INLIERS,
+        support_z_m=answer.get("support_z_m", support_z),
+        valid_public_ids=public_ids,
+        parent_id_map=parent_id_map,
+    )
+    sanitized_parts = sanitize_suppressed_parts_payload(
+        answer.get("suppressed_parts"),
+        valid_public_ids=public_ids,
+        parent_id_map=parent_id_map,
+        rectified=rectified,
+    )
+
+    # Sanitize object-level support / support_surface_id / parent_entity_id against raw MuJoCo surf_* leaks
+    cleaned_objects: list[dict] = []
+    slices_by_oid: dict[str, list[dict]] = {}
+    snapped_by_oid: dict[str, list[float]] = {}
+    for idx, o in enumerate(objects):
+        if not isinstance(o, dict):
+            cleaned_objects.append(o)
+            continue
+        oid = _object_id(o, idx)
+        co = dict(o)
+        co["parent_entity_id"] = _map_public_parent_id(co.get("parent_entity_id"), public_ids, parent_id_map)
+        sup_val = co.get("support")
+        if isinstance(sup_val, str) and not sup_val.startswith("held_") and sup_val not in ("table", "unknown") and not _is_public_oid(sup_val):
+            if sup_val in surf_id_map:
+                co["support"] = surf_id_map[sup_val]
+            elif _is_table_surface_id(sup_val):
+                co["support"] = "table"
+            elif sup_val in parent_id_map:
+                co["support"] = parent_id_map[sup_val]
+            else:
+                co["support"] = "unknown"
+        ssid = co.get("support_surface_id")
+        if isinstance(ssid, str):
+            if ssid in surf_id_map:
+                co["support_surface_id"] = surf_id_map[ssid]
+            elif _is_table_surface_id(ssid):
+                co["support_surface_id"] = "table"
+            else:
+                co.pop("support_surface_id", None)
+                co.pop("support_gap_m", None)
+                co["support_snapped_centre_m"] = None
+        s_slices = co.get("surface_slices_m")
+        if isinstance(s_slices, list) and s_slices:
+            slices_by_oid[oid] = deepcopy(s_slices)
+        s_snap = co.get("support_snapped_centre_m")
+        if isinstance(s_snap, (list, tuple)) and len(s_snap) == 3 and all(_finite_num(v) for v in s_snap):
+            snapped_by_oid[oid] = [_r(v, 4) for v in s_snap]
+        cleaned_objects.append(co)
+    objects = cleaned_objects
     occlusion = occlusion_diagnostics = None
     if track_held and ROBOT_OCCLUSION_TAG in profile.supports:   # a model-facing table: report the arm's silhouette
         occlusion, occlusion_diagnostics = _robot_occlusion(runtime, tools, full, observation, camera, camera_id,
@@ -1222,13 +2025,37 @@ def object_table_query(
         requested.append(dict(pixel=pixel, status=item.get("status"), id=req_oid))
     with_label = bool(body.get("labels"))
     track_meta = _build_track_meta(answer, objects)
+    from ._embodiment_adapter import extract_run_contract
     from .local_kdtree_field import derive_table_spatial_meta
+
+    obs_robot_state = observation.get("robot_state") if isinstance(observation, dict) else None
+    if not isinstance(obs_robot_state, dict) and isinstance(observation, dict) and observation.get("robot_state_ref"):
+        try:
+            _, rs_bytes = runtime.scene.resolve_artifact(observation["robot_state_ref"])
+            obs_robot_state = json.loads(rs_bytes)
+        except Exception:
+            obs_robot_state = None
+    run_contract = extract_run_contract(runtime)
     spatial_meta = derive_table_spatial_meta(objects, answer.get("support_z_m"))
     value = dict(source=SOURCE, measured=False, camera_id=camera_id, support_z_m=_r(answer.get("support_z_m")),
                  columns=COLUMNS + ["label"] if with_label else COLUMNS, rows=rows_from(objects, with_label),
-                 grasp_hints=grasp_hints_from(objects, answer.get("support_z_m"), profile),
+                 grasp_hints=grasp_hints_from(
+                     objects,
+                     answer.get("support_z_m"),
+                     profile,
+                     contract=run_contract,
+                     robot_state=obs_robot_state,
+                 ),
                  track_meta=track_meta,
                  omitted=answer.get("omitted", 0), overlay_cameras=[name for name, _, _ in overlays])
+    if sanitized_surfaces or "support_surfaces" in answer:
+        value["support_surfaces"] = sanitized_surfaces
+    if sanitized_parts or "suppressed_parts" in answer:
+        value["suppressed_parts"] = sanitized_parts
+    if slices_by_oid:
+        value["surface_slices_m"] = slices_by_oid
+    if snapped_by_oid:
+        value["support_snapped_centres_m"] = snapped_by_oid
     if spatial_meta:
         value["spatial_meta"] = spatial_meta
     if requested:

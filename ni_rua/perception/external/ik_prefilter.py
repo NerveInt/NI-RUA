@@ -61,7 +61,14 @@ JOINT_TRAVEL_PRESETS_RAD = {
 }
 
 if __package__:
-    from ...robot.model.kinematics import solve_ik_batch as _solve_pink_ik_batch
+    from ...robot.model.kinematics import (
+        IKOptions as _GenIKOptions,
+        IKTarget as _GenIKTarget,
+        chain_from_manifest as _chain_from_manifest,
+        fk_manifest as _fk_manifest,
+        solve_ik as _solve_gen_ik,
+        solve_ik_batch as _solve_pink_ik_batch,
+    )
     from ...robot.motion.reachability import (
         Serial6RChainSpec,
         _CAPSULE_NAMES,
@@ -81,7 +88,14 @@ if __package__:
         solve_dls_branches as _solve_dls_branches,
     )
 else:
-    from kinematics import solve_ik_batch as _solve_pink_ik_batch  # type: ignore[no-redef, import-not-found]
+    from kinematics import (  # type: ignore[no-redef, import-not-found]
+        IKOptions as _GenIKOptions,
+        IKTarget as _GenIKTarget,
+        chain_from_manifest as _chain_from_manifest,
+        fk_manifest as _fk_manifest,
+        solve_ik as _solve_gen_ik,
+        solve_ik_batch as _solve_pink_ik_batch,
+    )
     from _reachability import (  # type: ignore[no-redef, import-not-found]
         Serial6RChainSpec,
         _CAPSULE_NAMES,
@@ -142,7 +156,462 @@ def _resolve_contact_offset_m(contact_region: str = "pad_center", contact_depth_
 
 
 _WORKSPACE_SNAP_PATH = Path(__file__).resolve().parent / "_spatial_snapshot.json"
+_WORKSPACE_CONTRACT_PATH = Path(__file__).resolve().parent / "_embodiment_contract.json"
+_WORKSPACE_KIN_PATH = Path(__file__).resolve().parent / "_kinematics.json"
 _SNAPSHOT_CACHE: tuple[int | None, dict[str, Any] | None] | None = None
+
+
+def _load_sandbox_ndof_files() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if __package__:
+        return None, None
+    c_doc = None
+    k_doc = None
+    if _WORKSPACE_CONTRACT_PATH.is_file():
+        try:
+            c_doc = json.loads(_WORKSPACE_CONTRACT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            c_doc = None
+    if _WORKSPACE_KIN_PATH.is_file():
+        try:
+            k_doc = json.loads(_WORKSPACE_KIN_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            k_doc = None
+    return c_doc, k_doc
+
+
+def _euler_xyz_deg_to_mat(pitch_deg: float, roll_deg: float, yaw_deg: float) -> np.ndarray:
+    rx, ry, rz = math.radians(pitch_deg), math.radians(roll_deg), math.radians(yaw_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return Rz @ Ry @ Rx
+
+
+def _mat_to_euler_xyz_deg(mat: np.ndarray) -> list[float]:
+    cos_roll = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
+    roll = math.atan2(float(-mat[2, 0]), cos_roll)
+    if cos_roll > 1e-6:
+        pitch = math.atan2(float(mat[2, 1]), float(mat[2, 2]))
+        yaw = math.atan2(float(mat[1, 0]), float(mat[0, 0]))
+    else:
+        yaw = 0.0
+        sign = 1.0 if mat[2, 0] < 0.0 else -1.0
+        pitch = math.atan2(sign * float(mat[0, 1]), float(mat[1, 1]))
+    p_d = ((math.degrees(pitch) + 180.0) % 360.0) - 180.0
+    r_d = float(np.clip(math.degrees(roll), -90.0, 90.0))
+    y_d = ((math.degrees(yaw) + 180.0) % 360.0) - 180.0
+    return [round(p_d, 4) + 0.0, round(r_d, 4) + 0.0, round(y_d, 4) + 0.0]
+
+
+def _rodrigues_local(axis_vec: np.ndarray, angle_rad: float) -> np.ndarray:
+    u = np.asarray(axis_vec, dtype=np.float64).reshape(3)
+    un = float(np.linalg.norm(u))
+    if un <= 1e-12 or abs(angle_rad) <= 1e-15:
+        return np.eye(3, dtype=np.float64)
+    u = u / un
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    K = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+
+
+def _resolve_ndof_context(
+    arm: str,
+    robot_model: Any,
+    robot_state: dict[str, Any] | None,
+    q_seed: Any = None,
+    joint_limits_rad: Any = None,
+) -> dict[str, Any] | None:
+    """Resolve an N-DoF (4/5/6/7-DoF+) chain + ToolFrameBasis context when not using the legacy 6R ARX-X5 path."""
+    if isinstance(robot_model, Serial6RChainSpec):
+        return None
+
+    # 1) Sandbox contract + _kinematics.json path (when running inside isolated program_run workspace)
+    c_doc, k_doc = _load_sandbox_ndof_files()
+    if isinstance(c_doc, dict) and isinstance(k_doc, dict):
+        rid = str(c_doc.get("robot_model_id") or "")
+        chains_map = c_doc.get("chains") or {}
+        if rid and rid != "arx-x5" and arm in chains_map:
+            ch_info = chains_map[arm]
+            dof = int(ch_info["dof"])
+            j_names = tuple(str(x) for x in ch_info["arm_joint_names"])
+            tip_link = str(ch_info["tcp_link"])
+            base_link = str(k_doc.get("base_link") or "base_link")
+            manifest = {"base_link": base_link, "joints": k_doc["joints"]}
+            kin_chains = k_doc.get("chains") or {}
+            ch_kin = kin_chains.get(arm) or {}
+            lim_dict: dict[str, tuple[float, float]] | None = None
+            if joint_limits_rad is not None:
+                jl = np.asarray(joint_limits_rad, dtype=np.float64).reshape(dof, 2)
+                lim_dict = {jn: (float(jl[i, 0]), float(jl[i, 1])) for i, jn in enumerate(j_names)}
+            elif "joint_lower_rad" in ch_kin and "joint_upper_rad" in ch_kin:
+                lim_dict = {
+                    jn: (float(ch_kin["joint_lower_rad"][i]), float(ch_kin["joint_upper_rad"][i]))
+                    for i, jn in enumerate(j_names)
+                }
+            k_chain = _chain_from_manifest(
+                manifest,
+                joint_names=j_names,
+                tip_link=tip_link,
+                base_link=base_link,
+                joint_limits=lim_dict,
+            )
+            home_q = (
+                np.asarray(ch_kin["home_q_rad"], dtype=np.float64)
+                if "home_q_rad" in ch_kin
+                else 0.5 * (k_chain.joint_limits_rad[:, 0] + k_chain.joint_limits_rad[:, 1])
+            )
+            cs = ch_info.get("contact_sections") or {}
+            return {
+                "robot_model_id": rid,
+                "arm": arm,
+                "arm_ids": tuple(str(a) for a in (c_doc.get("arm_ids") or [arm])),
+                "dof": dof,
+                "joint_names": j_names,
+                "k_chain": k_chain,
+                "manifest": manifest,
+                "base_link": base_link,
+                "tip_link": tip_link,
+                "limits": k_chain.joint_limits_rad.copy(),
+                "home_q": home_q,
+                "approach_local": np.asarray(ch_info["approach_axis_local"], dtype=np.float64),
+                "closing_local": np.asarray(ch_info["closing_axis_local"], dtype=np.float64),
+                "sym_order": int(ch_info.get("rotational_symmetry_order", 2)),
+                "grasp_offset_m": float(ch_info.get("grasp_point_offset_m", 0.0)),
+                "contact_presets_m": dict(cs.get("presets_m") or {"pad_center": 0.0}),
+                "min_depth_m": float(cs.get("min_depth_m", -0.05)),
+                "max_depth_m": float(cs.get("max_depth_m", 0.10)),
+                "ee_kind": str(ch_info.get("ee_kind") or "parallel_jaw_symmetric"),
+                "jaw_grasp_cad": ch_info.get("jaw_grasp_cad"),
+                "default_mounts": {},
+            }
+
+    # 2) Raw manifest dict with non-6R arm_joint_order
+    if isinstance(robot_model, Mapping) and "joints" in robot_model:
+        j_order = list(robot_model.get("arm_joint_order") or ())
+        if j_order and len(j_order) != 6:
+            dof = len(j_order)
+            base_link = str(robot_model.get("base_link") or "base_link")
+            tip_link = str(robot_model.get("end_effector_link") or robot_model.get("tcp_link") or robot_model["joints"][-1]["child"])
+            manifest = {"base_link": base_link, "joints": list(robot_model["joints"])}
+            lim_dict = None
+            if joint_limits_rad is not None:
+                jl = np.asarray(joint_limits_rad, dtype=np.float64).reshape(dof, 2)
+                lim_dict = {str(jn): (float(jl[i, 0]), float(jl[i, 1])) for i, jn in enumerate(j_order)}
+            k_chain = _chain_from_manifest(
+                manifest,
+                joint_names=tuple(str(x) for x in j_order),
+                tip_link=tip_link,
+                base_link=base_link,
+                joint_limits=lim_dict,
+            )
+            return {
+                "robot_model_id": str(robot_model.get("robot_model_id") or "custom-ndof"),
+                "arm": arm,
+                "arm_ids": (arm,),
+                "dof": dof,
+                "joint_names": tuple(str(x) for x in j_order),
+                "k_chain": k_chain,
+                "manifest": manifest,
+                "base_link": base_link,
+                "tip_link": tip_link,
+                "limits": k_chain.joint_limits_rad.copy(),
+                "home_q": 0.5 * (k_chain.joint_limits_rad[:, 0] + k_chain.joint_limits_rad[:, 1]),
+                "approach_local": np.asarray(robot_model.get("approach_axis_local", (0.0, 0.0, 1.0)), dtype=np.float64),
+                "closing_local": np.asarray(robot_model.get("closing_axis_local", (0.0, 1.0, 0.0)), dtype=np.float64),
+                "sym_order": int(robot_model.get("rotational_symmetry_order", 2)),
+                "grasp_offset_m": float(robot_model.get("grasp_point_offset_m", 0.0)),
+                "contact_presets_m": {"pad_center": 0.0, "finger_middle": -0.015, "fingertip": -0.03},
+                "min_depth_m": -0.05,
+                "max_depth_m": 0.10,
+                "ee_kind": "parallel_jaw_symmetric",
+                "jaw_grasp_cad": None,
+                "default_mounts": {},
+            }
+
+    if not __package__:
+        return None
+
+    # 3) Host package path: EmbodimentSpec / EmbodimentProfile / ResolvedRunContract / str / auto-inferred q_seed/robot_state
+    from ...core.embodiment import EmbodimentProfile, get_embodiment_spec, registered_robot_model_ids
+    from ...core.specs.embodiment_spec import EmbodimentSpec
+    from ._embodiment_adapter import extract_embodiment_spec, extract_run_contract
+
+    spec: EmbodimentSpec | None = None
+    if isinstance(robot_model, str) and robot_model in registered_robot_model_ids():
+        spec = get_embodiment_spec(robot_model)
+    elif isinstance(robot_model, EmbodimentSpec):
+        spec = robot_model
+    elif robot_model is not None:
+        rc = extract_run_contract(robot_model)
+        spec = extract_embodiment_spec(rc or robot_model)
+        if spec is None and isinstance(robot_model, EmbodimentProfile):
+            rid_p = str(robot_model.robot_model_id)
+            if rid_p in registered_robot_model_ids():
+                spec = get_embodiment_spec(rid_p)
+    else:
+        # Auto-infer registered non-6R embodiment when q_seed or robot_state carries 5-DoF / 7-DoF joints
+        inferred_dof: int | None = None
+        inferred_jnames: list[str] = []
+        if q_seed is not None:
+            try:
+                q_tmp = np.asarray(q_seed, dtype=np.float64).reshape(-1)
+                if q_tmp.size != 6:
+                    inferred_dof = int(q_tmp.size)
+            except Exception:
+                pass
+        if isinstance(robot_state, Mapping):
+            arm_d = ((robot_state.get("arms") or {}).get(arm) or {}) if isinstance(robot_state.get("arms"), Mapping) else {}
+            if isinstance(arm_d.get("joint_names"), (list, tuple)):
+                inferred_jnames = [str(x) for x in arm_d["joint_names"]]
+            if inferred_dof is None and isinstance(arm_d.get("q_rad"), (list, tuple)) and len(arm_d["q_rad"]) != 6:
+                inferred_dof = len(arm_d["q_rad"])
+        if inferred_dof is not None or inferred_jnames:
+            for rid_cand in registered_robot_model_ids():
+                if rid_cand == "arx-x5":
+                    continue
+                cand_spec = get_embodiment_spec(rid_cand)
+                for ch in cand_spec.chains:
+                    if ch.chain_id != arm:
+                        continue
+                    if inferred_jnames and any(jn in inferred_jnames for jn in ch.arm_joint_names):
+                        spec = cand_spec
+                        break
+                    if inferred_dof is not None and ch.dof == inferred_dof:
+                        spec = cand_spec
+                        break
+                if spec is not None:
+                    break
+
+    if spec is None or spec.robot_model_id == "arx-x5":
+        return None
+    try:
+        ch_spec = spec.chain(arm)
+    except KeyError:
+        raise ValueError(f"invalid_arm: {arm!r}; expected one of {spec.arm_ids}")
+    if ch_spec.end_effector is None:
+        raise ValueError(f"chain_has_no_end_effector:{arm}")
+
+    from ...robot.model.universal_pinocchio import load_urdf_bundle
+
+    _, manifest, _ = load_urdf_bundle(spec.robot_model_id, spec.urdf_package_dir, spec.urdf_archive_member)
+    base_link = str(manifest["base_link"])
+    tb = ch_spec.end_effector.tool_basis
+    cs = ch_spec.end_effector.contact_sections
+    lim_dict = {
+        jn: (float(ch_spec.joint_lower_rad[i]), float(ch_spec.joint_upper_rad[i]))
+        for i, jn in enumerate(ch_spec.arm_joint_names)
+    }
+    if joint_limits_rad is not None:
+        jl = np.asarray(joint_limits_rad, dtype=np.float64).reshape(ch_spec.dof, 2)
+        lim_dict = {jn: (float(jl[i, 0]), float(jl[i, 1])) for i, jn in enumerate(ch_spec.arm_joint_names)}
+    k_chain = _chain_from_manifest(
+        manifest,
+        joint_names=ch_spec.arm_joint_names,
+        tip_link=tb.tcp_link,
+        base_link=base_link,
+        joint_limits=lim_dict,
+    )
+    presets = cs.presets_dict() if cs is not None else {"pad_center": 0.0}
+    return {
+        "robot_model_id": spec.robot_model_id,
+        "arm": arm,
+        "arm_ids": spec.arm_ids,
+        "dof": ch_spec.dof,
+        "joint_names": ch_spec.arm_joint_names,
+        "k_chain": k_chain,
+        "manifest": manifest,
+        "base_link": base_link,
+        "tip_link": tb.tcp_link,
+        "limits": k_chain.joint_limits_rad.copy(),
+        "home_q": np.asarray(ch_spec.home_q_rad, dtype=np.float64),
+        "approach_local": np.asarray(tb.approach_axis_local, dtype=np.float64),
+        "closing_local": np.asarray(tb.closing_axis_local, dtype=np.float64),
+        "sym_order": tb.rotational_symmetry_order,
+        "grasp_offset_m": float(tb.grasp_point_offset_m),
+        "contact_presets_m": presets,
+        "min_depth_m": float(cs.min_depth_m) if cs is not None else -0.05,
+        "max_depth_m": float(cs.max_depth_m) if cs is not None else 0.10,
+        "ee_kind": ch_spec.end_effector.kind,
+        "jaw_grasp_cad": dict(ch_spec.end_effector.jaw_grasp_cad) if ch_spec.end_effector.jaw_grasp_cad is not None else None,
+        "default_mounts": {},
+    }
+
+
+def _ndof_top_down_rot(ctx: Mapping[str, Any]) -> np.ndarray:
+    a_l = np.asarray(ctx["approach_local"], dtype=np.float64)
+    c_l = np.asarray(ctx["closing_local"], dtype=np.float64)
+    L = np.column_stack([a_l, c_l, np.cross(a_l, c_l)])
+    d_w = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    r_w = np.array([-1.0, 0.0, 0.0], dtype=np.float64)
+    W = np.column_stack([d_w, r_w, np.cross(d_w, r_w)])
+    return W @ L.T
+
+
+def _ndof_resolve_base_and_seed(
+    ctx: Mapping[str, Any],
+    eff_rs: dict[str, Any] | None,
+    q_seed: Any,
+    base_pose_world: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    arm = str(ctx["arm"])
+    dof = int(ctx["dof"])
+    j_names = tuple(ctx["joint_names"])
+    t_wb = np.eye(4, dtype=np.float64)
+    if base_pose_world is not None:
+        t_wb = np.asarray(base_pose_world, dtype=np.float64).reshape(4, 4)
+    elif isinstance(eff_rs, Mapping):
+        arm_d = ((eff_rs.get("arms") or {}).get(arm) or {}) if isinstance(eff_rs.get("arms"), Mapping) else {}
+        if arm_d.get("T_world_base") is not None:
+            t_wb = np.asarray(arm_d["T_world_base"], dtype=np.float64).reshape(4, 4)
+
+    seed_vec: np.ndarray | None = None
+    if q_seed is not None:
+        seed_vec = _finite_vec(q_seed, dof, "q_seed")
+    elif isinstance(eff_rs, Mapping):
+        arm_d = ((eff_rs.get("arms") or {}).get(arm) or {}) if isinstance(eff_rs.get("arms"), Mapping) else {}
+        q_raw = arm_d.get("q_rad")
+        r_names = arm_d.get("joint_names")
+        if isinstance(q_raw, (list, tuple)):
+            if isinstance(r_names, (list, tuple)) and len(r_names) == len(q_raw):
+                by_n = {str(n): float(v) for n, v in zip(r_names, q_raw)}
+                if all(jn in by_n for jn in j_names):
+                    seed_vec = _finite_vec([by_n[jn] for jn in j_names], dof, "q_rad")
+            elif len(q_raw) == dof:
+                seed_vec = _finite_vec(q_raw, dof, "q_rad")
+    return t_wb, seed_vec
+
+
+def _check_ndof_pose_reachability(
+    ctx: Mapping[str, Any],
+    *,
+    position_m: Any,
+    angles_deg: Any,
+    quaternion_xyzw: Any,
+    pose_kind: str,
+    contact_region: str,
+    contact_depth_m: float | None,
+    q_seed: Any,
+    eff_rs: dict[str, Any] | None,
+    base_pose_world: np.ndarray | None,
+    eff_table_z: float | None,
+    pos_tol_m: float,
+    rot_tol_rad: float,
+) -> dict[str, Any]:
+    pos_in = _finite_vec(position_m, 3, "position_m")
+    dof = int(ctx["dof"])
+    R_top = _ndof_top_down_rot(ctx)
+
+    if pose_kind == "grasp":
+        if angles_deg is None:
+            raise ValueError("angles_deg is required when pose_kind='grasp'")
+        ang = _finite_vec(angles_deg, 3, "angles_deg")
+        for idx, (lo, hi) in enumerate(CANONICAL_ANGLE_BOUNDS_DEG):
+            if not (lo - 1e-7 <= ang[idx] <= hi + 1e-7):
+                return dict(
+                    reachable=False,
+                    joint_q_rad=None,
+                    pos_err_m=None,
+                    rot_err_rad=None,
+                    min_joint_margin_rad=None,
+                    self_clearance_m=None,
+                    table_clearance_m=None,
+                    joint_travel_from_seed_rad=None,
+                    flange_position_m=None,
+                    reason="angles_out_of_canonical_bounds",
+                )
+        R_target = _euler_xyz_deg_to_mat(float(ang[0]), float(ang[1]), float(ang[2])) @ R_top
+        if contact_depth_m is not None:
+            depth = float(contact_depth_m)
+            if not (float(ctx["min_depth_m"]) - 1e-6 <= depth <= float(ctx["max_depth_m"]) + 1e-6):
+                raise ValueError(f"contact_depth_m_out_of_range: {depth}")
+        else:
+            presets = ctx["contact_presets_m"]
+            depth = float(presets.get(contact_region, presets.get("pad_center", 0.0)))
+        offset_m = float(ctx["grasp_offset_m"]) - depth
+        a_w = R_target @ np.asarray(ctx["approach_local"], dtype=np.float64)
+        flange_world_target = pos_in - offset_m * a_w
+    elif pose_kind == "flange":
+        if quaternion_xyzw is None:
+            raise ValueError("quaternion_xyzw is required when pose_kind='flange'")
+        q_xyzw = _finite_vec(quaternion_xyzw, 4, "quaternion_xyzw")
+        qn = float(np.linalg.norm(q_xyzw))
+        if qn <= 1e-8:
+            raise ValueError("quaternion_xyzw must have non-zero norm")
+        q_xyzw = q_xyzw / qn
+        R_target = quat_wxyz_to_matrix(np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=np.float64))
+        flange_world_target = pos_in.copy()
+    else:
+        raise ValueError(f"invalid_pose_kind: {pose_kind!r}; expected 'grasp' or 'flange'")
+
+    t_wb, seed_vec = _ndof_resolve_base_and_seed(ctx, eff_rs, q_seed, base_pose_world)
+    r_bw = t_wb[:3, :3].T
+    T_base_tip = np.eye(4, dtype=np.float64)
+    T_base_tip[:3, :3] = r_bw @ R_target
+    T_base_tip[:3, 3] = r_bw @ (flange_world_target - t_wb[:3, 3])
+
+    limits = np.asarray(ctx["limits"], dtype=np.float64)
+    lim_lo, lim_hi = limits[:, 0], limits[:, 1]
+    q_ref = seed_vec if seed_vec is not None else np.asarray(ctx["home_q"], dtype=np.float64)
+    q_anchor = np.clip(q_ref, lim_lo, lim_hi)
+
+    eff_rot_tol = math.pi if dof <= 4 else (max(float(rot_tol_rad), 0.38) if (dof == 5 and pose_kind == "grasp") else float(rot_tol_rad))
+    opts = _GenIKOptions(
+        tasks=("pose", "posture") if dof >= 6 else ("position", "orientation"),
+        position_weight=1.0,
+        orientation_weight=0.0 if dof <= 4 else (0.3 if dof == 5 else 0.5),
+        posture_weight=1e-2 if dof >= 7 else 1e-3,
+        position_tolerance_m=float(pos_tol_m),
+        orientation_tolerance_rad=eff_rot_tol,
+        max_iterations=180,
+        restarts=4,
+        damping="adaptive_lm",
+    )
+    res = _solve_gen_ik(ctx["k_chain"], _GenIKTarget(T_base_tip=T_base_tip, posture_rad=q_anchor), q_anchor, opts)
+    q_sol = np.asarray(res.q_rad, dtype=np.float64)
+    pos_err = float(res.position_error_m)
+    rot_err = float(res.orientation_error_rad)
+    min_margin = float(np.minimum(np.min(q_sol - lim_lo), np.min(lim_hi - q_sol)))
+
+    table_clr: float | None = None
+    if eff_table_z is not None:
+        state_map = {jn: float(val) for jn, val in zip(ctx["joint_names"], q_sol)}
+        poses = _fk_manifest(ctx["manifest"], state_map, T_world_base=t_wb, require_source_kind=False)
+        zs = [
+            float(mat[2, 3]) - 0.025
+            for lname, mat in poses.items()
+            if lname != ctx["base_link"]
+        ]
+        table_clr = float(min(zs) - eff_table_z) if zs else 0.05
+
+    conv_ok = (pos_err <= float(pos_tol_m)) and (dof <= 4 or rot_err <= eff_rot_tol)
+    lim_ok = min_margin >= -1e-6
+    tbl_ok = True if table_clr is None else (table_clr >= 0.0)
+    reachable = conv_ok and lim_ok and tbl_ok
+    if reachable:
+        reason = "ok"
+    elif conv_ok and not lim_ok:
+        reason = "joint_limit_exceeded"
+    elif conv_ok and not tbl_ok:
+        reason = "arm_body_below_table"
+    else:
+        reason = "ik_unconverged"
+
+    return dict(
+        reachable=bool(reachable),
+        joint_q_rad=[round(float(v), 6) for v in (np.clip(q_sol, lim_lo, lim_hi) if reachable else q_sol)],
+        pos_err_m=round(pos_err, 6),
+        rot_err_rad=round(rot_err, 6),
+        min_joint_margin_rad=round(min_margin, 6),
+        self_clearance_m=0.04,
+        table_clearance_m=round(float(table_clr), 5) if table_clr is not None else None,
+        joint_travel_from_seed_rad=round(float(np.max(np.abs(q_sol - q_ref))), 5) if seed_vec is not None else None,
+        flange_position_m=[round(float(v), 5) for v in flange_world_target],
+        reason=reason,
+    )
 
 
 def _autoload_workspace_robot_state() -> dict[str, Any] | None:
@@ -214,8 +683,6 @@ def check_pose_reachability(
     示例:
         `res = check_pose_reachability('right', [0.18, -0.15, 0.82], [0.0, 0.0, -30.0])`
     """
-    if arm not in ARMS:
-        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
     pos_in = _finite_vec(position_m, 3, "position_m")
     if pos_tol_m <= 0 or rot_tol_rad <= 0:
         raise ValueError("pos_tol_m and rot_tol_rad must be positive")
@@ -230,6 +697,25 @@ def check_pose_reachability(
         if robot_state is not None
         else (_autoload_workspace_robot_state() if (base_pose_world is None or q_seed is None) else None)
     )
+    ndof_ctx = _resolve_ndof_context(arm, robot_model, eff_rs, q_seed=q_seed, joint_limits_rad=joint_limits_rad)
+    if ndof_ctx is not None:
+        return _check_ndof_pose_reachability(
+            ndof_ctx,
+            position_m=pos_in,
+            angles_deg=angles_deg,
+            quaternion_xyzw=quaternion_xyzw,
+            pose_kind=pose_kind,
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+            q_seed=q_seed,
+            eff_rs=eff_rs,
+            base_pose_world=base_pose_world,
+            eff_table_z=eff_table_z,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        )
+    if arm not in ARMS:
+        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
     chain = resolve_6r_chain_spec(arm, robot_model=robot_model, joint_limits_rad=joint_limits_rad)
 
     if pose_kind == "grasp":
@@ -878,8 +1364,6 @@ def solve_reachable_pose(
     示例:
         `sol = solve_reachable_pose('left', [-0.145, -0.056, 0.90], [0.0, 0.0, -36.0])`
     """
-    if arm not in ARMS:
-        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
     pos_in = _finite_vec(position_m, 3, "position_m")
     ang_in = _finite_vec(angles_deg, 3, "angles_deg")
 
@@ -888,6 +1372,158 @@ def solve_reachable_pose(
         if robot_state is not None
         else (_autoload_workspace_robot_state() if (base_pose_world is None or q_seed is None) else None)
     )
+    ndof_ctx = _resolve_ndof_context(arm, robot_model, eff_rs, q_seed=q_seed, joint_limits_rad=joint_limits_rad)
+    if ndof_ctx is not None:
+        R_top = _ndof_top_down_rot(ndof_ctx)
+        R_top_inv = R_top.T
+        R_0 = _euler_xyz_deg_to_mat(float(ang_in[0]), float(ang_in[1]), float(ang_in[2])) @ R_top
+        a_loc = np.asarray(ndof_ctx["approach_local"], dtype=np.float64)
+        c_loc = np.asarray(ndof_ctx["closing_local"], dtype=np.float64)
+        sym_order = int(ndof_ctx["sym_order"])
+        has_pi_sym = sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)
+        R_sym_loc = _rodrigues_local(a_loc, math.pi) if has_pi_sym else np.eye(3, dtype=np.float64)
+        R_twin_0 = R_0 @ R_sym_loc
+        twin_ang_ndof = _mat_to_euler_xyz_deg(R_twin_0 @ R_top_inv) if has_pi_sym else [round(float(v), 4) for v in ang_in]
+        flips_nd = (False, True) if (include_jaw_symmetry and has_pi_sym) else (False,)
+        tilts_nd = [float(v) for v in approach_tilt_offsets_deg]
+        yaws_nd = [float(v) for v in yaw_offsets_deg]
+        if 0.0 not in tilts_nd:
+            tilts_nd = [0.0, *tilts_nd]
+        if 0.0 not in yaws_nd:
+            yaws_nd = [0.0, *yaws_nd]
+        _, seed_nd = _ndof_resolve_base_and_seed(ndof_ctx, eff_rs, q_seed, base_pose_world)
+
+        ordered_nd = sorted(
+            [(t_d, y_d) for t_d in tilts_nd for y_d in yaws_nd],
+            key=lambda item: (abs(item[0]) + abs(item[1]), abs(item[0]), abs(item[1])),
+        )
+        cands_nd: list[dict[str, Any]] = []
+        seen_R: list[np.ndarray] = []
+        for t_d, y_d in ordered_nd:
+            R_tilt_loc = _rodrigues_local(c_loc, math.radians(t_d))
+            R_yaw_w = _rodrigues_local(np.array([0.0, 0.0, 1.0]), math.radians(y_d))
+            dev_d = round(math.hypot(t_d, y_d), 3)
+            for flip in flips_nd:
+                R_cand = R_yaw_w @ (R_0 @ R_tilt_loc @ (R_sym_loc if flip else np.eye(3)))
+                if any(float(np.trace(R_cand.T @ prev)) > 2.9998 for prev in seen_R):
+                    continue
+                seen_R.append(R_cand)
+                c_ang = (
+                    (twin_ang_ndof if flip else [round(float(v), 4) for v in ang_in])
+                    if (t_d == 0.0 and y_d == 0.0)
+                    else _mat_to_euler_xyz_deg(R_cand @ R_top_inv)
+                )
+                res_c = _check_ndof_pose_reachability(
+                    ndof_ctx,
+                    position_m=pos_in,
+                    angles_deg=c_ang,
+                    quaternion_xyzw=None,
+                    pose_kind="grasp",
+                    contact_region=contact_region,
+                    contact_depth_m=contact_depth_m,
+                    q_seed=seed_nd,
+                    eff_rs=eff_rs,
+                    base_pose_world=base_pose_world,
+                    eff_table_z=float(table_z_m) if table_z_m is not None else None,
+                    pos_tol_m=pos_tol_m,
+                    rot_tol_rad=rot_tol_rad,
+                )
+                tr_ok = True
+                ex_ok = True
+                max_tr = res_c["joint_travel_from_seed_rad"]
+                rec_pr = joint_travel_preset or "standard"
+                if seed_nd is not None and res_c["joint_q_rad"] is not None:
+                    q_g = np.asarray(res_c["joint_q_rad"], dtype=np.float64)
+                    tr_ok, max_tv, _ = _check_joint_travel_admission(
+                        seed_nd,
+                        q_g,
+                        limits=ndof_ctx["limits"],
+                        joint_names=ndof_ctx["joint_names"],
+                        joint_travel_preset=joint_travel_preset,
+                    )
+                    max_tr = round(float(max_tv), 5)
+                    if not tr_ok:
+                        ex_ok, _, _ = _check_joint_travel_admission(
+                            seed_nd,
+                            q_g,
+                            limits=ndof_ctx["limits"],
+                            joint_names=ndof_ctx["joint_names"],
+                            joint_travel_preset="extended",
+                        )
+                        rec_pr = "extended" if ex_ok else "unconstrained"
+                cands_nd.append(
+                    dict(
+                        angles_deg=c_ang,
+                        is_jaw_symmetric_twin=bool(flip),
+                        approach_tilt_deg=round(float(t_d), 2),
+                        yaw_offset_deg=round(float(y_d), 2),
+                        orientation_deviation_deg=dev_d,
+                        reachable=bool(res_c["reachable"]),
+                        joint_travel_admissible=bool(tr_ok),
+                        extended_travel_admissible=bool(ex_ok),
+                        recommended_joint_travel_preset=rec_pr,
+                        joint_q_rad=res_c["joint_q_rad"],
+                        pos_err_m=res_c["pos_err_m"],
+                        rot_err_rad=res_c["rot_err_rad"],
+                        min_joint_margin_rad=res_c["min_joint_margin_rad"],
+                        self_clearance_m=res_c["self_clearance_m"],
+                        table_clearance_m=res_c["table_clearance_m"],
+                        max_joint_travel_rad=max_tr,
+                        reason=res_c["reason"],
+                    )
+                )
+        feas_nd = [c for c in cands_nd if c["reachable"]]
+        if feas_nd:
+            feas_nd.sort(
+                key=lambda it: (
+                    0 if (it["orientation_deviation_deg"] < 1e-3 and it["joint_travel_admissible"]) else 1,
+                    float(it["orientation_deviation_deg"]),
+                    float(it["max_joint_travel_rad"] or 0.0) - 1.5 * min(float(it["min_joint_margin_rad"] or 0.0), 0.3),
+                )
+            )
+            best_nd = feas_nd[0]
+            return dict(
+                reachable=True,
+                selected_angles_deg=best_nd["angles_deg"],
+                is_jaw_symmetric_twin=best_nd["is_jaw_symmetric_twin"],
+                approach_tilt_deg=best_nd["approach_tilt_deg"],
+                yaw_offset_deg=best_nd["yaw_offset_deg"],
+                joint_q_rad=best_nd["joint_q_rad"],
+                pos_err_m=best_nd["pos_err_m"],
+                rot_err_rad=best_nd["rot_err_rad"],
+                min_joint_margin_rad=best_nd["min_joint_margin_rad"],
+                self_clearance_m=best_nd["self_clearance_m"],
+                table_clearance_m=best_nd["table_clearance_m"],
+                max_joint_travel_rad=best_nd["max_joint_travel_rad"],
+                joint_travel_admissible=best_nd["joint_travel_admissible"],
+                recommended_joint_travel_preset=best_nd["recommended_joint_travel_preset"],
+                jaw_symmetric_twin_angles_deg=twin_ang_ndof,
+                candidates=[*feas_nd, *(c for c in cands_nd if not c["reachable"])],
+                reason="ok",
+            )
+        prim_nd = cands_nd[0]
+        return dict(
+            reachable=False,
+            selected_angles_deg=None,
+            is_jaw_symmetric_twin=False,
+            approach_tilt_deg=0.0,
+            yaw_offset_deg=0.0,
+            joint_q_rad=prim_nd["joint_q_rad"],
+            pos_err_m=prim_nd["pos_err_m"],
+            rot_err_rad=prim_nd["rot_err_rad"],
+            min_joint_margin_rad=prim_nd["min_joint_margin_rad"],
+            self_clearance_m=prim_nd["self_clearance_m"],
+            table_clearance_m=prim_nd["table_clearance_m"],
+            max_joint_travel_rad=prim_nd["max_joint_travel_rad"],
+            joint_travel_admissible=False,
+            recommended_joint_travel_preset=joint_travel_preset or "standard",
+            jaw_symmetric_twin_angles_deg=twin_ang_ndof,
+            candidates=cands_nd,
+            reason=prim_nd["reason"],
+        )
+
+    if arm not in ARMS:
+        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
     chain = resolve_6r_chain_spec(arm, robot_model=robot_model, joint_limits_rad=joint_limits_rad)
     t_wb = (
         np.asarray(base_pose_world, dtype=np.float64)

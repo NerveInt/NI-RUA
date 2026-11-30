@@ -82,6 +82,8 @@ try:
         build_detected_surfaces_from_metric_planes,
         compute_local_support_snap,
         extract_sequential_planes_ransac,
+        is_table_prior_id,
+        sanitize_detected_surfaces,
         solve_multi_surface_scale_and_graph,
     )
 except ImportError:
@@ -99,6 +101,8 @@ except ImportError:
         build_detected_surfaces_from_metric_planes,
         compute_local_support_snap,
         extract_sequential_planes_ransac,
+        is_table_prior_id,
+        sanitize_detected_surfaces,
         solve_multi_surface_scale_and_graph,
     )
 
@@ -414,15 +418,22 @@ def _reconstruct_from_depth(
         Pc_m = np.stack([(uu - K[0, 2]) / K[0, 0] * d_m, (vv - K[1, 2]) / K[1, 1] * d_m, d_m], -1)
         X = T[:3, 3] + (Pc_m @ T[:3, :3].T)
         valid_m = np.isfinite(d_m) & (d_m > 1e-4)
+        min_inl_rgbd = max(20, min(80, int(0.01 * H * W)))
         planes = extract_sequential_planes_ransac(
             X,
             valid_m,
             max_planes=4,
             max_tilt_deg=60.0,
             abs_thr_m=0.008,
-            min_inliers=max(20, min(80, int(0.01 * H * W))),
+            min_inliers=min_inl_rgbd,
         )
-        surfaces = build_detected_surfaces_from_metric_planes(planes, X, prior_surfaces=prior_support_surfaces)
+        surfaces = build_detected_surfaces_from_metric_planes(
+            planes,
+            X,
+            prior_surfaces=prior_support_surfaces,
+            min_inliers=min_inl_rgbd,
+            support_z_m=support_z,
+        )
         table = dict(
             scale_source="calibrated_rgbd",
             tilt_deg=float(surfaces[0].tilt_deg) if surfaces else 0.0,
@@ -493,18 +504,21 @@ def _reconstruct_from_depth(
             p10_c = float(np.percentile(conf, 10))
             conf_ok_c = ((conf >= p10_c) & (conf > 0)) if float(np.max(conf)) <= p10_c + 1e-6 else (conf > p10_c)
             valid_c = conf_ok_c & np.isfinite(Xw_tmp).all(axis=-1)
+            min_inl_mono = max(20, min(80, int(0.01 * H * W)))
             planes = extract_sequential_planes_ransac(
                 Xw_tmp,
                 valid_c,
                 max_planes=4,
                 max_tilt_deg=60.0,
                 abs_thr_m=0.010,
-                min_inliers=max(20, min(80, int(0.01 * H * W))),
+                min_inliers=min_inl_mono,
             )
             surfaces = build_detected_surfaces_from_metric_planes(
                 planes,
                 Xw_tmp,
-                prior_surfaces=[{"surface_id": "surf_main_table", "kind": "horizontal", "origin_m": [T[0, 3], T[1, 3], support_z], "normal_world": [0.0, 0.0, 1.0]}],
+                prior_surfaces=[{"surface_id": "table", "kind": "horizontal", "origin_m": [T[0, 3], T[1, 3], support_z], "normal_world": [0.0, 0.0, 1.0]}],
+                min_inliers=min_inl_mono,
+                support_z_m=support_z,
             )
             p50 = float(table.get("residual_p50_m", 0.004))
             sigma_fit_m = max(0.002, 1.4826 * p50)
@@ -1379,9 +1393,22 @@ def object_table(req):
             cand_a["collar_step_m"] = round(dec.collar_step_m, 5)
             cand_a["suppressed_until_queried"] = bool(dec.suppressed_until_queried)
             if dec.suppressed_until_queried:
+                sp_mask = cand_a["mask"]
+                sp_cols, sp_rows = np.nonzero(sp_mask.any(0))[0], np.nonzero(sp_mask.any(1))[0]
                 suppressed_parts.append(
                     dict(
                         centre_m=[*cand_a["centre_xy"], (cand_a["top_z_m"] + cand_a["bottom_z_m"]) / 2],
+                        top_z_m=float(cand_a["top_z_m"]),
+                        bottom_z_m=float(cand_a["bottom_z_m"]),
+                        length_m=float(cand_a["length_m"]),
+                        width_m=float(cand_a["width_m"]),
+                        yaw_deg=float(cand_a["yaw_deg"]),
+                        label_px=_label_px(sp_mask),
+                        bbox_px=(
+                            [int(sp_cols[0]), int(sp_rows[0]), int(sp_cols[-1]), int(sp_rows[-1])]
+                            if len(sp_cols) and len(sp_rows)
+                            else None
+                        ),
                         entity_role=dec.entity_role,
                         submask_reason=dec.reason,
                         delta_e_lab=round(dec.delta_e_lab, 2),
@@ -1518,7 +1545,11 @@ def object_table(req):
                 chosen[best]["top_z_m"] < c["low_z_m"] + cfg["support_gap"]
                 and chosen[best]["top_z_m"] < c["top_z_m"] - 0.004
             ) else c["low_z_m"]
-    det_surfaces = list(rec.get("surfaces") or [])
+    det_surfaces, _ = sanitize_detected_surfaces(
+        list(rec.get("surfaces") or []),
+        min_inliers=12,
+        support_z_m=support_z,
+    )
     sigma_fit_m = float(rec.get("sigma_fit_m", 0.005))
     scale_unc_rel = float(rec.get("scale_uncertainty_rel", 0.0))
     cam_origin = T[:3, 3]
@@ -1572,7 +1603,7 @@ def object_table(req):
             )
             if snap_info["support_snapped_centre_m"] is not None and c["support"] == "unknown":
                 sid = str(snap_info["support_surface_id"] or "table")
-                c["support"] = "table" if sid == "surf_main_table" else sid
+                c["support"] = "table" if is_table_prior_id(sid) else sid
                 c["floating"] = False
 
         is_fixture_role = c.get("entity_role") == QueryIntent.FIXTURE_CONTAINER.value
@@ -2442,6 +2473,11 @@ def reconstruct_endpoint(req):
     H, W = rec["hw"]
     total = time.time() - t_all
     STATS["total_s"].append(total)
+    recon_surfaces, _ = sanitize_detected_surfaces(
+        list(rec.get("surfaces") or []),
+        min_inliers=12,
+        support_z_m=support_z,
+    )
     return dict(
         status="ok",
         version=VERSION,
@@ -2451,7 +2487,7 @@ def reconstruct_endpoint(req):
         scale=rec["s"],
         scale_source=rec.get("scale_source", "multi_surface_ransac"),
         support_fit=rec["table"],
-        support_surfaces=[s.to_dict() for s in (rec.get("surfaces") or [])],
+        support_surfaces=[s.to_dict() for s in recon_surfaces],
         timing=dict(vggt_s=None if hit else rec["vggt_s"], total_s=total),
     )
 

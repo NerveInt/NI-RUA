@@ -21,17 +21,21 @@ if __package__:
         quat_wxyz_to_angles_deg,
         quat_wxyz_to_matrix,
     )
-    from .geometry_ops import OBB3D, _num, _r, obb_signed_distance
+    from .geometry_ops import MIN_CAVITY_DEPTH_M, OBB3D, _num, _r, obb_signed_distance
     from .clearance_oracle import (
         DEFAULT_ARM_POSES,
         DEFAULT_JAW_GEOMETRY,
         ParallelJawGeometry,
         VirtualObject,
+        _coerce_cloud_data,
         _extract_measured_support_z,
         _extract_stage_spec as _oracle_extract_stage_spec,
         _parse_virtual_object,
+        build_hollow_shell_obbs,
         evaluate_grasp_clearance,
+        evaluate_rim_safe_hollow_cavity,
         gripper_obbs,
+        object_signed_distance as _oracle_object_signed_distance,
         simulate_stage_clearances,
     )
 else:
@@ -44,17 +48,21 @@ else:
         quat_wxyz_to_angles_deg,
         quat_wxyz_to_matrix,
     )
-    from geometry_ops import OBB3D, _num, _r, obb_signed_distance  # type: ignore[no-redef]
+    from geometry_ops import MIN_CAVITY_DEPTH_M, OBB3D, _num, _r, obb_signed_distance  # type: ignore[no-redef]
     from clearance_oracle import (  # type: ignore[no-redef]
         DEFAULT_ARM_POSES,
         DEFAULT_JAW_GEOMETRY,
         ParallelJawGeometry,
         VirtualObject,
+        _coerce_cloud_data,
         _extract_measured_support_z,
         _extract_stage_spec as _oracle_extract_stage_spec,
         _parse_virtual_object,
+        build_hollow_shell_obbs,
         evaluate_grasp_clearance,
+        evaluate_rim_safe_hollow_cavity,
         gripper_obbs,
+        object_signed_distance as _oracle_object_signed_distance,
         simulate_stage_clearances,
     )
 
@@ -79,8 +87,20 @@ class VirtualSpatialField:
         self.jaw_geometry = resolved_jg if resolved_jg is not None else DEFAULT_JAW_GEOMETRY
         self.table_z: float | None = float(table_z) if _num(table_z) else None
         self.cloud = cloud
-        if cloud is not None and hasattr(cloud, "table") and self.table_z is None and _num(getattr(cloud, "table", None)):
-            self.table_z = float(cloud.table)
+        if not hasattr(self, "_cloud_data"):
+            self._cloud_data: dict | None = None
+        if not hasattr(self, "cavity_depths_m"):
+            self.cavity_depths_m: dict[str, float] = {}
+        if not hasattr(self, "surface_slices_m"):
+            self.surface_slices_m: dict[str, list[dict]] = {}
+        if cloud is not None:
+            coerced = _coerce_cloud_data(cloud)
+            if coerced is not None:
+                self._cloud_data = coerced
+                if self.table_z is None and coerced.get("table_z") is not None:
+                    self.table_z = float(coerced["table_z"])
+            if hasattr(cloud, "table") and self.table_z is None and _num(getattr(cloud, "table", None)):
+                self.table_z = float(cloud.table)
         self.objects: dict[str, Any] = {}
         self.historical_unobserved_objects: dict[str, Any] = {}
         arms = self.jaw_geometry.arms if self.jaw_geometry is not None else ("left", "right")
@@ -108,6 +128,9 @@ class VirtualSpatialField:
         copied.supported = self.supported
         copied.observation_id = self.observation_id
         copied.cloud = self.cloud
+        copied._cloud_data = self._cloud_data
+        copied.cavity_depths_m = dict(self.cavity_depths_m)
+        copied.surface_slices_m = deepcopy(self.surface_slices_m)
         copied.objects = deepcopy(self.objects)
         copied.historical_unobserved_objects = deepcopy(self.historical_unobserved_objects)
         copied.arm_poses = deepcopy(self.arm_poses)
@@ -200,6 +223,11 @@ class VirtualSpatialField:
         """随真实机械臂移动与新观测实时融合更新虚拟空间场。"""
         if cloud is not None:
             self.cloud = cloud
+            coerced = _coerce_cloud_data(cloud)
+            if coerced is not None:
+                self._cloud_data = coerced
+                if self.table_z is None and coerced.get("table_z") is not None:
+                    self.table_z = float(coerced["table_z"])
             if hasattr(cloud, "table") and _num(getattr(cloud, "table", None)):
                 self.table_z = float(cloud.table)
         self._update_robot_state(robot_state)
@@ -226,6 +254,15 @@ class VirtualSpatialField:
             raw_items = list(object_table.get("rows") or object_table.get("objects") or [])
             if isinstance(object_table.get("spatial_meta"), dict):
                 spatial_meta_map = object_table["spatial_meta"]
+            hints = object_table.get("grasp_hints")
+            if isinstance(hints, dict):
+                for oid, h in hints.items():
+                    if isinstance(h, dict) and _num(h.get("cavity_depth_m")) and float(h["cavity_depth_m"]) >= MIN_CAVITY_DEPTH_M:
+                        self.cavity_depths_m[str(oid)] = float(h["cavity_depth_m"])
+            if isinstance(object_table.get("surface_slices_m"), dict):
+                for oid, sl in object_table["surface_slices_m"].items():
+                    if isinstance(sl, (list, tuple)) and sl:
+                        self.surface_slices_m[str(oid)] = [deepcopy(dict(s)) for s in sl if isinstance(s, dict)]
         elif isinstance(object_table, (list, tuple)):
             raw_items = list(object_table)
 
@@ -359,6 +396,23 @@ class VirtualSpatialField:
             contact_region=contact_region,
             contact_depth_m=contact_depth_m,
         )
+
+    def object_signed_distance(self, query_obb: Any, obj: Any) -> float:
+        """计算运动部件 `query_obb` 到环境物体 `obj` 的三维有符号距离（单位 `m`）。"""
+        return _oracle_object_signed_distance(self, query_obb, obj)
+
+    def evaluate_hollow_cavity(
+        self,
+        target_id_or_obj: Any,
+        *,
+        r_held_m: float = 0.0,
+        r_finger_m: float | None = None,
+    ) -> dict[str, Any]:
+        """评估目标容器是否满足 Rim-Safe Hollow-Cavity Carving 条件 (§1.2.3)。"""
+        obj = self.find_target_object(target_id_or_obj)
+        if obj is None:
+            raise ValueError(f"target_object_not_found:{target_id_or_obj}")
+        return evaluate_rim_safe_hollow_cavity(self, obj, r_held_m=r_held_m, r_finger_m=r_finger_m)
 
     def simulate_stages(
         self,
