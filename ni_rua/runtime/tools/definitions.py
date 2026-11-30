@@ -644,8 +644,8 @@ def _geometry_request_schema(profile=None):
                 approach_axis_world=deepcopy(v3_num),
                 closing_axis_world=deepcopy(v3_num),
                 cradle_plane_normal=deepcopy(v3_num),
-                contact_region=dict(type='string', minLength=1),
-                contact_depth_m=dict(type='number'),
+                **({'contact_region': dict(type='string', minLength=1), 'contact_depth_m': dict(type='number')}
+                   if _contact_sections(prof_resolved) else {}),
                 object_width_m=dict(type='number', minimum=0),
                 allow_symmetry=dict(type='boolean'),
                 allow_tilt=dict(type='boolean'),

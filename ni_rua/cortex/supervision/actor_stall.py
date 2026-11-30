@@ -129,6 +129,9 @@ ACTOR_EPOCH_VIEW_CREDIT_LIMIT = 2
 ACTOR_EPISODE_VIEW_CREDIT_LIMIT = 8
 _VIEW_CREDIT_PREFIXES = (
     "robot_observe:",
+    "depth_query:",
+    "robot_information:",
+    "history_list_actions:",
     "robotic_view:",
     "look_at:",
     "wrist_inspect_pose:",

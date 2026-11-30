@@ -819,7 +819,7 @@ def _build(profile, contract):
             'target_ref': f'Compile-time affordance reference {{id, anchor?, offset_m?, approach_axis_world?, closing_axis_world?}} pinned to current observation_id (anchors: grasp_center, rim_nearest, part_handle, top_surface in {frame}).',
             'align_held_center_to_m': f'Move/place_at: target [x,y,z] support point in {frame} metres where the held object centre/bottom lands using coupled in-hand SE(3) offset compensation.',
             'preserve_held_yaw': 'Move/place_at with align_held_center_to_m: optional boolean (default true) preserving held object yaw and blocking 180 deg wrist flips.',
-            'hover_dz_m': 'grasp_at/place_at: pre-grasp hover or transit vertical clearance in metres [0, 0.25] (default 0.08 m, auto-raised over chord obstacles).',
+            'hover_dz_m': 'grasp_at/place_at: pre-grasp hover or transit vertical clearance in metres [0, 0.25] (default 0.08 m, auto-raised over chord clutter).',
             'lift_dz_m': 'grasp_at/place_at: post-grasp lift or post-release retract height in metres [0, 0.25] (default 0.08 m).',
             'release_clearance_m': 'place_at: gentle release clearance along outward support surface normal in metres [0, 0.1] (default 0.005 m).',
             **({

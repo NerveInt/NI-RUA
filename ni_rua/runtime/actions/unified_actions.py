@@ -496,7 +496,7 @@ def ergonomic_compute_in_hand_offset(
     grasp_off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
 
     cad = ee.jaw_grasp_cad if (ee is not None and isinstance(ee.jaw_grasp_cad, dict)) else None
-    is_asymmetric = (ee is not None and ee.kind == "asymmetric_jaw") or cad is not None
+    is_asymmetric = (ee is not None and ee.kind in ("asymmetric_jaw", "rotary_linkage_jaw")) or cad is not None
     if is_asymmetric:
         d_fix = abs(float((cad or {}).get("fixed_face_x_m", 0.0) or 0.0))
         w_meas = float(measured_aperture_m if measured_aperture_m is not None else 0.03)
@@ -680,10 +680,12 @@ def ergonomic_resolve_compliance_preset(
     support_normal_world=None,
     ee_approach_world=None,
     supports_variable_stiffness: bool = True,
+    max_position_tolerance_m: float = 0.05,
 ):
     """Resolve intent-level compliance_preset into TaskComplianceSpec (never dp/||dp|| on touchdown; §1.2.3)."""
     if preset_name == "none":
         return None
+    max_lat = max(0.002, float(max_position_tolerance_m))
     try:
         from ...robot.motion.ergonomic_solvers import resolve_compliance_preset
         spec = resolve_compliance_preset(
@@ -692,9 +694,11 @@ def ergonomic_resolve_compliance_preset(
             support_normal_world=support_normal_world,
             ee_approach_world=ee_approach_world,
         )
-        if not supports_variable_stiffness and getattr(spec, "impedance_overdrive_m", 0.0) > 0.0:
-            import dataclasses
-            spec = dataclasses.replace(spec, impedance_overdrive_m=0.0)
+        import dataclasses
+        new_imp = 0.0 if not supports_variable_stiffness else float(getattr(spec, "impedance_overdrive_m", 0.0))
+        new_lat = min(float(getattr(spec, "lateral_tolerance_m", 0.015)), max_lat)
+        if new_imp != getattr(spec, "impedance_overdrive_m", 0.0) or new_lat != getattr(spec, "lateral_tolerance_m", 0.015):
+            spec = dataclasses.replace(spec, impedance_overdrive_m=new_imp, lateral_tolerance_m=new_lat)
         return spec
     except ImportError:
         pass
@@ -726,7 +730,7 @@ def ergonomic_resolve_compliance_preset(
             contact_direction_world=(float(d_c[0]), float(d_c[1]), float(d_c[2])),
             max_overshoot_past_nominal_m=0.025 if is_seat else 0.020,
             max_early_shortfall_m=0.030 if is_seat else 0.040,
-            lateral_tolerance_m=0.010 if is_seat else 0.015,
+            lateral_tolerance_m=min(0.010 if is_seat else 0.015, max_lat),
             impedance_overdrive_m=(0.015 if is_seat else 0.010) if supports_variable_stiffness else 0.0,
             retain_contact_preload_on_hold=bool(is_seat),
         )
@@ -741,7 +745,7 @@ def ergonomic_resolve_compliance_preset(
             contact_direction_world=(float(t_hat[0]), float(t_hat[1]), float(t_hat[2])),
             max_overshoot_past_nominal_m=0.030,
             max_early_shortfall_m=0.050,
-            lateral_tolerance_m=0.025,
+            lateral_tolerance_m=min(0.025, max_lat),
             impedance_overdrive_m=0.015 if supports_variable_stiffness else 0.0,
             retain_contact_preload_on_hold=False,
         )
@@ -754,7 +758,7 @@ def ergonomic_resolve_compliance_preset(
             contact_direction_world=(float(t0[0]), float(t0[1]), float(t0[2])),
             max_overshoot_past_nominal_m=0.030,
             max_early_shortfall_m=0.060,
-            lateral_tolerance_m=0.035,
+            lateral_tolerance_m=min(0.035, max_lat),
             impedance_overdrive_m=0.010 if supports_variable_stiffness else 0.0,
             retain_contact_preload_on_hold=True,
         )
@@ -1917,6 +1921,7 @@ def compile_request(harness, args, *, obstacle_report=None):
                         support_normal_world=(0.0, 0.0, 1.0),
                         ee_approach_world=(0.0, 0.0, -1.0),
                         supports_variable_stiffness=var_stiff,
+                        max_position_tolerance_m=float(profile.max_position_tolerance_m),
                     )
             if eff_comp_raw is not None:
                 if not isinstance(eff_comp_raw, dict):

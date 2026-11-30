@@ -257,7 +257,11 @@ def _standalone_placement_candidates(
         sigma_rim = 0.003
         r_finger = 0.008
         r_cav = r_rim_inner - (3.0 * sigma_rim + r_finger)
-        cav_ok = bool(ent.get('cavity_aabb_m') is not None or r_cav >= max(0.015, 0.5 * r_held))
+        min_req_r = max(0.015, 0.5 * r_held)
+        cav_ok = bool(
+            ent.get('cavity_aabb_m') is not None
+            or (math.isfinite(r_cav) and math.isfinite(min_req_r) and r_cav >= min_req_r)
+        )
         z_place = float(ent.get('bottom_z', cen[2] - 0.02)) + 0.01 if cav_ok else top_z
         pt = np.asarray([float(cen[0]), float(cen[1]), float(z_place)], dtype=np.float64)
         solved = ergonomic_solve_grasp_pose(embodiment_spec=emb_spec, contact_point_m=pt, arm=arm_id)

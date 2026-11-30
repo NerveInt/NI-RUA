@@ -227,6 +227,80 @@ def _is_exploratory_contact_exempt_stage(harness, action, stage) -> bool:
     )
 
 
+def compute_wiener_shrunk_nudge_standalone(
+    target_pos_world_m,
+    closed_mid_world_m,
+    *,
+    R_world_camera=None,
+    noise_std_camera_m=(0.008, 0.008, 0.018),
+    depth_scale_source=None,
+    consecutive_misses_on_object: int = 0,
+    prev_camera_delta_m=None,
+) -> dict:
+    """NaN-safe Wiener/Stein ray-shrunk directional nudge with 2-strike / sign-flip suppression (§1.2.6)."""
+    try:
+        from ...robot.motion.contact_diagnostics import compute_wiener_shrunk_directional_nudge
+        return compute_wiener_shrunk_directional_nudge(
+            target_pos_world_m,
+            closed_mid_world_m,
+            R_world_camera=R_world_camera,
+            noise_std_camera_m=noise_std_camera_m,
+            depth_scale_source=depth_scale_source,
+            consecutive_misses_on_object=consecutive_misses_on_object,
+            prev_camera_delta_m=prev_camera_delta_m,
+        )
+    except ImportError:
+        pass
+
+    t_arr = np.asarray(target_pos_world_m, dtype=np.float64).reshape(3)
+    m_arr = np.asarray(closed_mid_world_m, dtype=np.float64).reshape(3)
+    R_mat = np.eye(3, dtype=np.float64) if R_world_camera is None else np.asarray(R_world_camera, dtype=np.float64).reshape(3, 3)
+    s_arr = np.asarray(noise_std_camera_m, dtype=np.float64).reshape(3)
+    d_w = t_arr - m_arr
+    if not (np.isfinite(d_w).all() and np.isfinite(R_mat).all()):
+        return {
+            "raw_offset_in_planning_frame_m": [0.0, 0.0, 0.0],
+            "offset_in_planning_frame_m": [0.0, 0.0, 0.0],
+            "camera_frame_delta_m": [0.0, 0.0, 0.0],
+            "shrinkage_gains_camera": [0.0, 0.0, 0.0],
+            "recommend_wrist_zoom": True,
+        }
+    d_c = R_mat.T @ d_w
+    gains = np.zeros(3, dtype=np.float64)
+    sign_flip = False
+    non_finite_noise = False
+    prev_arr = (
+        np.asarray(prev_camera_delta_m, dtype=np.float64).reshape(3)
+        if isinstance(prev_camera_delta_m, (list, tuple)) and len(prev_camera_delta_m) == 3
+        else None
+    )
+    for j in range(3):
+        dc_j = float(d_c[j])
+        sj = float(s_arr[j])
+        if not math.isfinite(sj) or sj < 0.0:
+            gains[j] = 0.0
+            non_finite_noise = True
+            continue
+        if not math.isfinite(dc_j) or abs(dc_j) <= sj or (j == 2 and depth_scale_source == "unscaled_relative"):
+            gains[j] = 0.0
+        else:
+            gains[j] = max(0.0, 1.0 - (sj / dc_j) ** 2)
+        if prev_arr is not None and math.isfinite(prev_arr[j]) and abs(dc_j) > sj and abs(float(prev_arr[j])) > sj:
+            if dc_j * float(prev_arr[j]) < 0.0:
+                sign_flip = True
+    recommend_zoom = bool(int(consecutive_misses_on_object) >= 2 or sign_flip or non_finite_noise)
+    if recommend_zoom:
+        gains[:] = 0.0
+    nudge_w = R_mat @ (gains * d_c)
+    return {
+        "raw_offset_in_planning_frame_m": [round(float(v), 5) + 0.0 for v in d_w],
+        "offset_in_planning_frame_m": [0.0, 0.0, 0.0] if recommend_zoom else [round(float(v), 5) + 0.0 for v in nudge_w],
+        "camera_frame_delta_m": [round(float(v), 5) + 0.0 for v in d_c],
+        "shrinkage_gains_camera": [round(float(v), 4) + 0.0 for v in gains],
+        "recommend_wrist_zoom": recommend_zoom,
+    }
+
+
 def compute_empty_grasp_wiener_diagnosis(harness, action, receipt, *, object_table=None, fallback_pos=None):
     """Compute NaN-safe Wiener/Stein ray-shrunk empty_grasp_diagnosis in planning_frame_id (Roadmap §1.2.6)."""
     if not isinstance(receipt, dict):
@@ -319,61 +393,16 @@ def compute_empty_grasp_wiener_diagnosis(harness, action, receipt, *, object_tab
                     R_wc = None
 
     tier = table.get("depth_scale_source") if isinstance(table, dict) else None
-    try:
-        from ...robot.motion.contact_diagnostics import compute_wiener_shrunk_directional_nudge
-        diag = compute_wiener_shrunk_directional_nudge(
-            target_pos,
-            closed_mid,
-            R_world_camera=R_wc,
-            depth_scale_source=tier,
-            consecutive_misses_on_object=consec,
-            prev_camera_delta_m=prev_cam_delta,
-        )
-    except Exception:
-        t_arr = np.asarray(target_pos, dtype=np.float64).reshape(3)
-        m_arr = np.asarray(closed_mid, dtype=np.float64).reshape(3)
-        R_mat = np.eye(3, dtype=np.float64) if R_wc is None else np.asarray(R_wc, dtype=np.float64).reshape(3, 3)
-        d_w = t_arr - m_arr
-        if not (np.isfinite(d_w).all() and np.isfinite(R_mat).all()):
-            diag = {
-                "raw_offset_in_planning_frame_m": [0.0, 0.0, 0.0],
-                "offset_in_planning_frame_m": [0.0, 0.0, 0.0],
-                "shrinkage_gains_camera": [0.0, 0.0, 0.0],
-                "recommend_wrist_zoom": True,
-            }
-        else:
-            d_c = R_mat.T @ d_w
-            s_arr = np.array([0.008, 0.008, 0.018], dtype=np.float64)
-            gains = np.zeros(3, dtype=np.float64)
-            sign_flip = False
-            prev_arr = (
-                np.asarray(prev_cam_delta, dtype=np.float64).reshape(3)
-                if isinstance(prev_cam_delta, (list, tuple)) and len(prev_cam_delta) == 3
-                else None
-            )
-            for j in range(3):
-                dc_j = float(d_c[j])
-                sj = float(s_arr[j])
-                if not math.isfinite(dc_j) or abs(dc_j) <= sj or (j == 2 and tier == "unscaled_relative"):
-                    gains[j] = 0.0
-                else:
-                    gains[j] = max(0.0, 1.0 - (sj / dc_j) ** 2)
-                if prev_arr is not None and math.isfinite(prev_arr[j]) and abs(dc_j) > sj and abs(float(prev_arr[j])) > sj:
-                    if dc_j * float(prev_arr[j]) < 0.0:
-                        sign_flip = True
-            prev_cam_map[obj_key] = [round(float(v), 5) for v in d_c]
-            nudge_w = R_mat @ (gains * d_c)
-            diag = {
-                "raw_offset_in_planning_frame_m": [round(float(v), 5) + 0.0 for v in d_w],
-                "offset_in_planning_frame_m": [round(float(v), 5) + 0.0 for v in nudge_w],
-                "shrinkage_gains_camera": [round(float(v), 4) + 0.0 for v in gains],
-                "recommend_wrist_zoom": bool(consec >= 2 or sign_flip),
-            }
-    if obj_key not in prev_cam_map and isinstance(diag.get("raw_offset_in_planning_frame_m"), list):
-        R_mat = np.eye(3, dtype=np.float64) if R_wc is None else np.asarray(R_wc, dtype=np.float64).reshape(3, 3)
-        raw_vec = np.asarray(diag["raw_offset_in_planning_frame_m"], dtype=np.float64)
-        if np.isfinite(raw_vec).all() and np.isfinite(R_mat).all():
-            prev_cam_map[obj_key] = [round(float(v), 5) for v in (R_mat.T @ raw_vec)]
+    diag = compute_wiener_shrunk_nudge_standalone(
+        target_pos,
+        closed_mid,
+        R_world_camera=R_wc,
+        depth_scale_source=tier,
+        consecutive_misses_on_object=consec,
+        prev_camera_delta_m=prev_cam_delta,
+    )
+    if isinstance(diag.get("camera_frame_delta_m"), list):
+        prev_cam_map[obj_key] = list(diag["camera_frame_delta_m"])
 
     frame_id = str((action or {}).get("frame_id") or getattr(getattr(harness, "embodiment", None), "frame_id", "world"))
     out = dict(
