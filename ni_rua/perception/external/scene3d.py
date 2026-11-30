@@ -53,16 +53,17 @@ WORKSPACE_COMPANION_MODULES = ("pose_math.py", "field_ops.py", "ik_prefilter.py"
 _KIND_SENTENCE = "scene3d ({camera}): VGGT point cloud of one RGB image in {frame_id} m for scene3d_helpers in program_run (or in-process via queries)."
 KIND_SENTENCE = _KIND_SENTENCE.format(camera="default " + DEFAULT_CAMERA, frame_id="env_origin")   # kind_sentence(None)
 FIELD_DESCRIPTIONS = {
-    "voxel_m": "3D voxel size in m (0.002..0.05, default 0.01).",
-    "include_wrist_views": "Fuse calibrated wrist RGB views (cam_left_wrist/cam_right_wrist) via dynamic FK T_world_camera (default false).",
-    "include_progress_wrist_views": (
-        "Also fuse quasi-static (<=0.8 rad/s, >=0.04 m baseline, <=0.004 m jaw change) 5 Hz wrist RGB views "
-        "cached during the last action for occluded cavities/surfaces (default false)."
-    ),
+    "voxel_m": "Voxel size in m (0.002..0.05, default 0.01).",
+    "include_wrist_views": "Fuse wrist RGB views via FK (default false).",
+    "include_progress_wrist_views": "Fuse cached action wrist views (default false).",
+    "artifact": "Optional scene3d_points ref (auto-resolved).",
+    "queries": "<5ms in-process [{op: top_z|cavity_profile|fit_surface_plane|...}].",
 }
-USAGE = ("In program_run: import scene3d_helpers as s3; s3.load(artifact). Print only needed numbers. "
-         "Points are VGGT monocular-depth estimates scaled to table_z (check conf/table_z on thin, white or transparent parts). "
-         "robot=True includes points within 6 cm of the arm (held objects).")
+USAGE = (
+    "Fast (<5ms) in-process: geometry_query(request={'kind':'scene3d','observation_id':...,'queries':[{'op':...}]}). "
+    "Or in program_run: import scene3d_helpers as s3; s3.load(artifact). "
+    "Points are VGGT monocular-depth estimates scaled to table_z; robot=True includes points within 6 cm of the arm."
+)
 API = [
     "load(artifact)->cloud; info()->n,bbox,table_z,voxel_m; table_z(xy=None,radius=0.08)->z (m)",
     "points_in_box(lo,hi) / points_in_cylinder(center_xy,radius,z_min=None,z_max=None) -> n,centroid,min,max,top_z,conf_p50",
@@ -70,13 +71,14 @@ API = [
     "nearest(p,k=5) -> xyz,dist,conf,uv; cluster_at_pixel(u,v,radius=0.015) -> n,centroid,min,max,top_z,bottom_z,seed",
     "surface_extrema(region,radius=0.04,min_conf=0.05) -> floor_z,rim_z,lowest_point_m,highest_point_m; triangulate_rays(u1,v1,K1,T1,u2,v2,K2,T2) -> point_m,skew_gap_m",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
+    "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
-    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms 6R IK; yaw+-180 deg)",
-    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms 6R IK, travel rad, clearance m)",
+    "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
+    "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
     "solve_reachable_pose(arm,position_m,angles_deg)->selected_angles_deg; check_source_to_dest(source_pos_m,source_angles_deg,dest_pos_m,dest_angles_deg=None)->recommended_arm,requires_handoff; plan_joint_safe_return(target_robot_state)->valid,stages",
     "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg)",
     "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg)",
-    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile=0.05; 0-1), robot=False, xyz=False",
+    "kwargs: min_conf=0.1 (surface_extrema/cavity_profile/fit_surface_plane=0.05; 0-1), robot=False, xyz=False",
 ]
 
 
@@ -101,10 +103,10 @@ def workspace_modules(runtime):
 
 
 def _ik_staging(profile=None, *, contract=None):
-    """``(effective_profile_or_embodiment, takes grasp_angles, packaged kinematics facts or None)``."""
-    from ...core.embodiment import EmbodimentProfile
+    """``(effective_profile_or_embodiment, supports N-DoF IK prefilter, packaged kinematics facts or None)``."""
+    from ...core.embodiment import EmbodimentProfile, get_embodiment_spec, registered_robot_model_ids
     from ...robot.embodiments.arx_x5.profile import physical_facts
-    from ._embodiment_adapter import extract_run_contract
+    from ._embodiment_adapter import extract_embodiment_spec, extract_run_contract
 
     eff_contract = contract if contract is not None else extract_run_contract(profile)
     if eff_contract is not None and getattr(eff_contract, "embodiment", None) is not None:
@@ -121,15 +123,57 @@ def _ik_staging(profile=None, *, contract=None):
     try:
         raw_facts = physical_facts(robot_model_id.replace("-", "_"))
         if isinstance(raw_facts, dict) and isinstance(raw_facts.get("kinematics"), dict):
-            kin_facts = raw_facts["kinematics"]
+            kin_facts = dict(raw_facts["kinematics"])
     except Exception:
         kin_facts = None
-    supports_6r_ik = (
-        "grasp_angles" in pose_inputs
+
+    spec = extract_embodiment_spec(eff_contract or eff_target)
+    if spec is None and robot_model_id in registered_robot_model_ids():
+        try:
+            spec = get_embodiment_spec(robot_model_id)
+        except Exception:
+            spec = None
+
+    if kin_facts is None and spec is not None and spec.urdf_package_dir and spec.urdf_archive_member:
+        try:
+            from ...robot.model.universal_pinocchio import load_urdf_bundle
+
+            _, manifest, _ = load_urdf_bundle(
+                spec.robot_model_id,
+                spec.urdf_package_dir,
+                spec.urdf_archive_member,
+            )
+            primary_chain = next((ch for ch in spec.chains if ch.end_effector is not None), None)
+            if primary_chain is not None and 4 <= primary_chain.dof <= 12:
+                kin_facts = {
+                    "base_link": manifest["base_link"],
+                    "joints": manifest["joints"],
+                    "arm_joint_order": list(primary_chain.arm_joint_names),
+                    "end_effector_link": primary_chain.end_effector.tool_basis.tcp_link,
+                    "chains": {
+                        ch.chain_id: {
+                            "dof": ch.dof,
+                            "arm_joint_order": list(ch.arm_joint_names),
+                            "end_effector_link": ch.end_effector.tool_basis.tcp_link,
+                            "joint_lower_rad": list(ch.joint_lower_rad),
+                            "joint_upper_rad": list(ch.joint_upper_rad),
+                            "home_q_rad": list(ch.home_q_rad),
+                        }
+                        for ch in spec.chains
+                        if ch.end_effector is not None
+                    },
+                }
+        except Exception:
+            kin_facts = None
+
+    arm_order = kin_facts.get("arm_joint_order") if isinstance(kin_facts, dict) else None
+    supports_ndof_ik = (
+        bool(pose_inputs)
         and isinstance(kin_facts, dict)
-        and len(kin_facts.get("arm_joint_order") or ()) == 6
+        and isinstance(arm_order, (list, tuple))
+        and 4 <= len(arm_order) <= 12
     )
-    return eff_target, supports_6r_ik, kin_facts
+    return eff_target, supports_ndof_ik, kin_facts
 
 
 def ik_prefilter_staged(profile=None, *, contract=None) -> bool:
@@ -240,6 +284,8 @@ def copy_workspace_modules(modules, workspace, *, profile=None, contract=None) -
                             payload["base_link"] = kin_facts["base_link"]
                         if "default_mounts" in kin_facts:
                             payload["default_mounts"] = kin_facts["default_mounts"]
+                        if "chains" in kin_facts:
+                            payload["chains"] = kin_facts["chains"]
                         (workspace / kin_json_name).write_text(json.dumps(payload), encoding="utf-8")
                         if kin_json_name != "_kinematics.json":
                             (workspace / "_kinematics.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -278,15 +324,12 @@ def describe_branch(geometry_schema, profile=None):
     p = profile if profile is not None else embodiment_of(None)
     wrists = list(p.wrist_cameras.values())
     wrist_text = (
-        f"Fuse calibrated wrist RGB views ({'/'.join(wrists)}) via dynamic FK T_world_camera (default false)."
+        f"Fuse wrist RGB views ({'/'.join(wrists)}) via FK (default false)."
         if wrists
-        else "Fuse calibrated wrist RGB views via dynamic FK T_world_camera (default false)."
+        else "Fuse wrist RGB views via FK (default false)."
     )
     period_hz = f"{int(p.control_hz) if float(p.control_hz).is_integer() else p.control_hz} Hz" if p.clock != "simulated_steps" else "5 Hz"
-    progress_text = (
-        f"Also fuse quasi-static (<=0.8 rad/s, >=0.04 m baseline, <=0.004 m jaw change) {period_hz} wrist RGB views "
-        "cached during the last action for occluded cavities/surfaces (default false)."
-    )
+    progress_text = f"Fuse cached {period_hz} action wrist views (default false)."
     for branch in geometry_schema["oneOf"]:
         if branch.get("properties", {}).get("kind", {}).get("const") == KIND:
             branch["properties"]["kind"]["description"] = kind_sentence(p)
@@ -719,10 +762,90 @@ def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
         return dict(
             op=op,
             **s3.cavity_profile(
-                target,
+                region_or_obj_id=target,
                 radius=float(q.get("radius", q.get("radius_m", 0.06))),
                 cloud=cloud,
                 objects=objs,
+                min_conf=float(q.get("min_conf", 0.05)),
+                robot=bool(q.get("robot", False)),
+                xyz=bool(q.get("xyz", False)),
+            ),
+        )
+    if op == "fit_surface_plane":
+        target = q.get("target_id") or q.get("object") or _extract_region(q)
+        if not target:
+            target = q.get("center") if "center" in q else (q.get("xy") if "xy" in q else q.get("p"))
+        eff_obs_id = _resolve_observation_id(runtime, observation_id=observation_id, q=q)
+        objs = q.get("objects") or q.get("object_table")
+        if objs is None and eff_obs_id:
+            from .obs3d import attached_table
+            objs = attached_table(runtime, eff_obs_id)
+        return dict(
+            op=op,
+            **s3.fit_surface_plane(
+                region_or_obj_id=target,
+                radius=float(q.get("radius", q.get("radius_m", 0.08))),
+                cloud=cloud,
+                objects=objs,
+                min_conf=float(q.get("min_conf", 0.05)),
+                robot=bool(q.get("robot", False)),
+            ),
+        )
+    if op in ("check_reachability", "check_pose_reachability"):
+        prof = embodiment_of(runtime)
+        arm = q.get("arm") or (prof.arms[0] if len(prof.arms) == 1 else None)
+        pos = q.get("position_m") if "position_m" in q else q.get("grasp_position_m")
+        if not arm or pos is None:
+            raise ValueError("check_reachability_requires_arm_and_position_m")
+        return dict(
+            op=op,
+            **s3.check_reachability(
+                arm=str(arm),
+                position_m=pos,
+                angles_deg=q.get("angles_deg"),
+                contact_region=str(q.get("contact_region", "pad_center")),
+                quaternion_xyzw=q.get("quaternion_xyzw"),
+                pose_kind=str(q.get("pose_kind", "flange" if "quaternion_xyzw" in q and "angles_deg" not in q else "grasp")),
+                contact_depth_m=q.get("contact_depth_m"),
+                q_seed=q.get("q_seed"),
+                robot_model=prof,
+                table_z_m=q.get("table_z_m"),
+            ),
+        )
+    if op == "solve_reachable_pose":
+        prof = embodiment_of(runtime)
+        arm = q.get("arm") or (prof.arms[0] if len(prof.arms) == 1 else None)
+        pos = q.get("position_m") if "position_m" in q else q.get("grasp_position_m")
+        ang = q.get("angles_deg")
+        if not arm or pos is None or ang is None:
+            raise ValueError("solve_reachable_pose_requires_arm_position_m_and_angles_deg")
+        return dict(
+            op=op,
+            **s3.solve_reachable_pose(
+                arm=str(arm),
+                position_m=pos,
+                angles_deg=ang,
+                contact_region=str(q.get("contact_region", "pad_center")),
+                q_seed=q.get("q_seed"),
+                robot_model=prof,
+                table_z_m=q.get("table_z_m"),
+            ),
+        )
+    if op == "se3_screw":
+        start_pose = q.get("start_pose")
+        axis = q.get("axis") if "axis" in q else q.get("axis_dir")
+        if start_pose is None or axis is None:
+            raise ValueError("se3_screw_requires_start_pose_and_axis")
+        return dict(
+            op=op,
+            waypoints=s3.se3_screw(
+                start_pose,
+                axis,
+                pivot_m=q.get("pivot_m"),
+                angle_rad=float(q.get("angle_rad", 0.0)),
+                distance_m=float(q.get("distance_m", 0.0)),
+                pitch_m_per_rad=float(q.get("pitch_m_per_rad", 0.0)),
+                n_steps=int(q.get("n_steps", 4)),
             ),
         )
     raise ValueError(f"unsupported_scene3d_op:{op}")

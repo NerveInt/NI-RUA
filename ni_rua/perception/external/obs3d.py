@@ -75,7 +75,10 @@ _OBJECT_TABLE_NOTE = ("{camera} camera, VGGT monocular-depth estimates in {frame
 _NOTE_IDS_PER_OBS = "ids are per observation"
 _NOTE_IDS_PERSISTENT = "ids are persistent episode tracks (see track_meta)"
 _NOTE_OVERLAY = " and drawn on the next image"   # only in a reply that carries the id overlay image
-SCENE3D_USE = "program_run: import scene3d_helpers as s3; s3.load(artifact); print(s3.API) lists the queries"
+SCENE3D_USE = (
+    "geometry_query(kind='scene3d', queries=[{'op':...}]) (<5ms in-process), "
+    "or program_run: import scene3d_helpers as s3; s3.load(artifact) (s3.API)"
+)
 _CATALOGUE_PREFIX = " {camera}-camera observations here and in robot_action / robot_wait replies also carry the frame's "
 # Default-robot (ARX-X5) renderings under their historical names; the code renders per profile.
 CAMERA = "cam_head"
@@ -246,7 +249,7 @@ def developer_instructions(features, profile=None) -> str:
     dual_arm = len(profile.arms) > 1
     has_obstacles = "obstacle_object_ids" in profile.supports
     if getattr(features, "object_table_observe", False):
-        if angles and ik_staged:
+        if angles and ik_staged and dual_arm:
             id_desc = (
                 "persistent episode `track_id`s o1..oN with `track_meta`"
                 if persistent_tracking
@@ -334,42 +337,45 @@ def developer_instructions(features, profile=None) -> str:
             "and `seen_in` (the observation that listed it). In action deltas, `unmatched_under_arm` lists "
             "unmatched rows from the before observation whose earlier box overlaps the arm; their movement is unknown.")
     if getattr(features, "scene3d_observe", False) or getattr(features, "scene3d", False):
-        if ik_staged:
+        if angles and ik_staged and dual_arm:
             parts.append(
-                "Use `import scene3d_helpers as s3` in `program_run` on demand for dense 3D point-cloud queries, 6R kinematic "
-                "screening, rigid feature alignment, or multi-step 3D geometry and action coordination "
-                "(`s3.load(artifact)` loads the point cloud in m: `s3.top_z`, `s3.table_z`, `s3.points_in_box`, "
-                "`s3.points_in_cylinder`, `s3.nearest`, `s3.cluster_at_pixel`, `s3.surface_extrema(region, radius=0.04, min_conf=0.05)` for slot/hole/rim "
-                "height extrema, `s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05)` for hollow rim_z_m/floor_z_m/cavity_depth_m, "
-                "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True` for held-object 3D "
-                "axis/bottom_point_m, and `s3.triangulate_rays(...)` for two-camera stereo depth). "
-                "Optional 6R kinematics & rigid SE(3) helpers in `program_run`: "
-                "`s3.check_source_to_dest(source_pos_m, source_angles_deg, dest_pos_m, dest_angles_deg=None)` (verify whether one single arm "
-                "reaches both source and destination before picking), "
-                "`s3.check_reachability(arm, position_m, angles_deg, contact_region='pad_center')` (6R IK in m/deg/rad; "
-                "check `yaw +- 180`), `s3.solve_reachable_pose(arm, position_m, angles_deg, contact_region='pad_center')` "
-                "(prioritizes zero-tilt `[0,0,yaw]` and SO(3) jaw symmetry `s3.jaw_symmetric_angles_deg` before approach tilts), "
+                "For fast (<5 ms) in-process 3D point-cloud queries without spawning Python, call "
+                "`geometry_query(request={'kind':'scene3d', 'observation_id':..., 'queries':[{'op':'top_z'|'table_z'|"
+                "'points_in_box'|'points_in_cylinder'|'nearest'|'cluster_at_pixel'|'surface_extrema'|'cavity_profile'|"
+                "'fit_surface_plane'|'in_hand_axis'|'triangulate_rays'|'check_reachability'|'solve_reachable_pose', ...}]})` "
+                "(omitted `artifact` auto-resolves from `observation_id`). "
+                "For custom multi-step 3D geometry, kinematic screening, or rigid alignment, use `import scene3d_helpers as s3` in `program_run` "
+                "(`s3.load(artifact)`: `s3.top_z`, `s3.table_z`, `s3.points_in_box`, `s3.points_in_cylinder`, `s3.nearest`, "
+                "`s3.cluster_at_pixel`, `s3.surface_extrema(region, radius=0.04, min_conf=0.05)`, "
+                "`s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05)`, "
+                "`s3.fit_surface_plane(region_or_obj_id, radius=0.08, min_conf=0.05)`, "
+                "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
+                "`s3.triangulate_rays(...)`, "
+                "`s3.check_source_to_dest(source_pos_m, source_angles_deg, dest_pos_m, dest_angles_deg=None)`, "
+                "`s3.check_reachability(arm, position_m, angles_deg, contact_region='pad_center')` (check `yaw +- 180`), "
+                "`s3.solve_reachable_pose(arm, position_m, angles_deg, contact_region='pad_center')` (`s3.jaw_symmetric_angles_deg`), "
                 "`s3.plan_joint_safe_return(target_robot_state)`, "
-                "`s3.prefilter_stages(stages)` (batch IK, travel rad, `min_bimanual_clearance_m`), "
-                "`s3.align_feature_to_target(grasp_pos_m, grasp_angles_deg, feature_point_m, feature_axis, target_point_m, target_axis)` "
-                "(returns `{target_grasp_position_m, target_pos_m, target_angles_deg, flange_position_m, quaternion_xyzw, rotation_angle_deg, feature_pos_err_m, feature_axis_err_deg}` in m/deg), "
-                "and `s3.se3_screw(start_pose, axis, pivot_m=None, angle_rad=0.0, distance_m=0.0, pitch_m_per_rad=0.0, n_steps=4)` "
-                "(samples rigid arc/helical waypoints `[{s, grasp_position_m, angles_deg}]` in m/rad/deg). "
+                "`s3.prefilter_stages(stages)` (`min_bimanual_clearance_m`), "
+                "`s3.align_feature_to_target(grasp_pos_m, grasp_angles_deg, feature_point_m, feature_axis, target_point_m, target_axis)`, "
+                "and `s3.se3_screw(start_pose, axis, pivot_m=None, angle_rad=0.0, distance_m=0.0, pitch_m_per_rad=0.0, n_steps=4)`). "
                 + ("Pass `obstacle_object_ids=['o1',...]` in `robot_action` only for non-target intermediate `object_table` obstacles (observation-scoped solid AABBs)."
                    if "obstacle_object_ids" in profile.supports else "")
             )
         else:
             parts.append(
-                "When a scene3d point-cloud artifact handle is attached (or created via geometry_query kind='scene3d'), "
-                "you can inspect local 3D surface geometry in program_run with `import scene3d_helpers as s3; s3.load(artifact)` "
-                "(queries: s3.top_z, s3.table_z, s3.points_in_box, s3.points_in_cylinder, s3.nearest, s3.cluster_at_pixel, "
-                "s3.surface_extrema(region, radius=0.04, min_conf=0.05) for unfiltered slot/hole/rim height extrema, "
-                "s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05) for hollow rim_z_m/floor_z_m/cavity_depth_m, "
-                "s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1) for 3D PCA yaw/tilt/posture and bottom_point_m / tip_offset_from_grasp_m "
-                "of a held object near the fingertips using robot=True, "
-                "and s3.triangulate_rays(...) for two-camera stereo depth anchoring)."
+                "For fast (<5 ms) in-process 3D surface, cavity, or plane queries without spawning Python, call "
+                "`geometry_query(request={'kind':'scene3d', 'observation_id':..., 'queries':[{'op':'top_z'|'table_z'|"
+                "'surface_extrema'|'cavity_profile'|'fit_surface_plane'|'in_hand_axis'|'triangulate_rays', ...}]})` "
+                "(omitted `artifact` auto-resolves from `observation_id`). "
+                "For custom multi-step geometry in `program_run`, use `import scene3d_helpers as s3; s3.load(artifact)` "
+                "(queries: `s3.top_z`, `s3.table_z`, `s3.points_in_box`, `s3.points_in_cylinder`, `s3.nearest`, `s3.cluster_at_pixel`, "
+                "`s3.surface_extrema(region, radius=0.04, min_conf=0.05)`, "
+                "`s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05)`, "
+                "`s3.fit_surface_plane(region_or_obj_id, radius=0.08, min_conf=0.05)`, "
+                "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
+                "and `s3.triangulate_rays(...)`)."
                 + (" Pass `obstacle_object_ids=['o1',...]` in `robot_action` when you want specific 3D objects from "
-                   "`object_table` converted into AABB obstacles." if "obstacle_object_ids" in profile.supports else "")
+                   "`object_table` converted into AABB obstacles." if (dual_arm and "obstacle_object_ids" in profile.supports) else "")
             )
     if getattr(features, "vggt_height", False):
         mode = getattr(features, "vggt_height_mode", "optional")

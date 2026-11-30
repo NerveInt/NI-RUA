@@ -556,8 +556,8 @@ class Scene3dTool(unittest.TestCase):
         self.assertAlmostEqual(s3.top_z({"center": [-0.10, 0.10], "radius": 0.03}, cloud=cloud)["top_z"], TABLE + 0.10, places=3)
 
     def test_api_lists_only_what_the_embodiment_workspace_can_call(self):
-        """An embodiment whose workspace gets no ik_prefilter.py (SO-101: no grasp_angles input) is told of no IK
-        function, by the scene3d reply or by s3.API in its program workspace; ARX-X5 keeps the full list."""
+        """N-DoF embodiments with packaged URDF kinematics (ARX-X5 6-DoF, Panda 7-DoF, SO-101 5-DoF) stage ik_prefilter;
+        an embodiment without pose inputs / packaged kinematics gets the reduced API."""
         import os
         import subprocess
         from dataclasses import replace
@@ -565,12 +565,20 @@ class Scene3dTool(unittest.TestCase):
         from ni_rua.robot.model import embodiments
         from robot.so101.test_so101_backend import deployment
 
+        from ni_rua.core.embodiment import RobotDescription
         x5 = embodiments.ARX_X5_PROFILE
+        panda = embodiments.LIBERO_FRANKA_PANDA_PROFILE
         so101 = embodiment_profile(deployment())
-        # The ARX-X5 fixture scene without the grasp_angles input: the same staging decision as SO-101.
-        no_ik = replace(x5, pose_inputs=x5.pose_inputs - {"grasp_angles"})
-        self.assertEqual([scene3d.ik_prefilter_staged(profile) for profile in (None, x5, so101, no_ik)],
-                         [True, True, False, False])
+        no_ik = replace(
+            x5,
+            robot=RobotDescription(
+                robot_model_id="unregistered-rig",
+                frame_id=x5.frame_id,
+                tcp_config_id=x5.tcp_config_id,
+            ),
+        )
+        self.assertEqual([scene3d.ik_prefilter_staged(profile) for profile in (None, x5, panda, so101, no_ik)],
+                         [True, True, True, True, False])
 
         def workspace_api(profile):
             """(s3.API, public functions that call the IK prefilter) as a program job of ``profile`` sees them."""
@@ -589,16 +597,19 @@ class Scene3dTool(unittest.TestCase):
         full, ik_functions = workspace_api(x5)
         self.assertEqual(full, scene3d.API)
         self.assertTrue(ik_functions)
+        for ndof_prof in (panda, so101):
+            ndof_listed, ndof_ik = workspace_api(ndof_prof)
+            self.assertEqual((ndof_listed, ndof_ik), (scene3d.API, ik_functions), ndof_prof.robot_model_id)
         names_ik = lambda entry: any(name + "(" in entry for name in ik_functions)
         # IK_API is exactly the entries that name a function calling the IK prefilter.
         self.assertEqual([entry for entry in full if names_ik(entry)], list(s3.IK_API))
         self.assertEqual(list(s3.api_for(True)), scene3d.API)
         reduced = [entry for entry in scene3d.API if entry not in s3.IK_API]
-        for profile in (so101, no_ik):
+        for profile in (no_ik,):
             listed, unstaged_ik = workspace_api(profile)
             self.assertEqual((listed, unstaged_ik), (reduced, ik_functions), profile.robot_model_id)
         fake = FakePoints(); self.addCleanup(fake.close)
-        for profile, expected in ((no_ik, reduced), (x5, scene3d.API)):
+        for profile, expected in ((no_ik, reduced), (x5, scene3d.API), (panda, scene3d.API), (so101, scene3d.API)):
             runtime = self.runtime(endpoint=fake.url)
             runtime.embodiment = profile
             value = handlers.geometry_query(runtime, {"request": self.request()}, {}).data["value"]
