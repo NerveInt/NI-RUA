@@ -8,15 +8,17 @@
 
 <p><b>An Agent Harness for Embodied Robot Manipulation</b></p>
 
+[![Blog](https://img.shields.io/badge/Blog-NI--RUA-EA580C)](https://nerveint.com/blog/ni-rua/)
 [![npm](https://img.shields.io/npm/v/%40nerveint%2Fni-rua-plugin?label=npm&color=CB3837)](https://www.npmjs.com/package/@nerveint/ni-rua-plugin)
 [![PyPI](https://img.shields.io/pypi/v/ni-rua-harness?label=PyPI&color=3775A9)](https://pypi.org/project/ni-rua-harness/)
-[![Python](https://img.shields.io/badge/Python-%3E%3D3.12-3776AB)](pyproject.toml)
-[![Node](https://img.shields.io/badge/Node-%3E%3D18-339933)](agent-plugin/package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [License (MIT)](LICENSE)
+**[Blog](https://nerveint.com/blog/ni-rua/)** · [English](README.md) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [License (MIT)](LICENSE)
 
 </div>
+
+> [!TIP]
+> **Read the NI-RUA blog post:** **[https://nerveint.com/blog/ni-rua/](https://nerveint.com/blog/ni-rua/)**
 
 ---
 

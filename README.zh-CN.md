@@ -8,15 +8,17 @@
 
 <p><b>面向具身机器人操作的智能体执行框架</b></p>
 
+[![Blog](https://img.shields.io/badge/Blog-NI--RUA-EA580C)](https://nerveint.com/blog/ni-rua/)
 [![npm](https://img.shields.io/npm/v/%40nerveint%2Fni-rua-plugin?label=npm&color=CB3837)](https://www.npmjs.com/package/@nerveint/ni-rua-plugin)
 [![PyPI](https://img.shields.io/pypi/v/ni-rua-harness?label=PyPI&color=3775A9)](https://pypi.org/project/ni-rua-harness/)
-[![Python](https://img.shields.io/badge/Python-%3E%3D3.12-3776AB)](pyproject.toml)
-[![Node](https://img.shields.io/badge/Node-%3E%3D18-339933)](agent-plugin/package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [文档索引](docs/README.zh-CN.md) · [许可证 (MIT)](LICENSE)
+**[博客](https://nerveint.com/blog/ni-rua/)** · [English](README.md) · [简体中文](README.zh-CN.md) · [文档索引](docs/README.zh-CN.md) · [许可证 (MIT)](LICENSE)
 
 </div>
+
+> [!TIP]
+> **阅读 NI-RUA 技术博客：** **[https://nerveint.com/blog/ni-rua/](https://nerveint.com/blog/ni-rua/)**
 
 ---
 
