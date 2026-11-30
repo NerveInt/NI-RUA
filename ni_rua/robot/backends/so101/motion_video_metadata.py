@@ -1113,6 +1113,9 @@ def resolve_header_metadata(
     run_dir: Path | None = None,
     model_override: str | None = None,
     label_override: str | None = None,
+    tokens_override: int | None = None,
+    cost_override: float | None = None,
+    currency_override: str | None = None,
     include_header: bool = True,
     runtime_state: dict[str, dict] | None = None,
     events: list[dict] | None = None,
@@ -1138,10 +1141,26 @@ def resolve_header_metadata(
         price_card=price_card,
         use_fallback_price_card=use_fallback_price_card,
     )
+    total_tokens = usage_info["total_tokens"]
+    tokens_source = usage_info["tokens_source"]
+    parsed_tok_ov = _nonneg_int(tokens_override)
+    if parsed_tok_ov is not None:
+        total_tokens = parsed_tok_ov
+        tokens_source = "explicit_override"
+
+    cost_usd = usage_info["cost_usd"]
+    currency = usage_info["currency"]
+    cost_source = usage_info["cost_source"]
+    parsed_cost_ov = _finite_nonneg_float(cost_override)
+    if parsed_cost_ov is not None:
+        cost_usd = parsed_cost_ov
+        currency = _clean_str(currency_override) or currency or "USD"
+        cost_source = "explicit_override"
+
     if (
         label_info is None
-        and usage_info["total_tokens"] is None
-        and usage_info["cost_usd"] is None
+        and total_tokens is None
+        and cost_usd is None
     ):
         return None
     summary = {
@@ -1149,11 +1168,11 @@ def resolve_header_metadata(
         "backend": label_info["backend"] if label_info is not None else None,
         "model": label_info["model"] if label_info is not None else None,
         "effort": label_info["effort"] if label_info is not None else None,
-        "total_tokens": usage_info["total_tokens"],
-        "cost_usd": usage_info["cost_usd"],
-        "currency": usage_info["currency"],
-        "tokens_source": usage_info["tokens_source"],
-        "cost_source": usage_info["cost_source"],
+        "total_tokens": total_tokens,
+        "cost_usd": cost_usd,
+        "currency": currency,
+        "tokens_source": tokens_source,
+        "cost_source": cost_source,
     }
     breakdown = usage_info.get("token_breakdown")
     if isinstance(breakdown, dict):

@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recording", help="Recording dir; default: newest private/robot/videos/*/manifest.json")
     parser.add_argument("--model-label", help="Override the prettified model display name")
     parser.add_argument("--header-label", help="Override the full left header text")
+    parser.add_argument("--tokens", type=int, help="Explicit total token count override")
+    parser.add_argument("--cost-usd", type=float, help="Explicit USD cost override (e.g. estimated from cache)")
     parser.add_argument(
         "--price-card",
         help="Explicit price-card JSON path used when API/CLI billing feedback is absent",
@@ -77,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         threads=args.threads,
         model_label=args.model_label,
         header_label=args.header_label,
+        tokens_override=args.tokens,
+        cost_override=args.cost_usd,
         include_header=True,
         price_card=args.price_card,
         use_fallback_price_card=not args.no_fallback_price_card,

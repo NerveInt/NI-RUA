@@ -753,6 +753,9 @@ def compose(
     threads: int = DEFAULT_THREADS,
     model_label: str | None = None,
     header_label: str | None = None,
+    tokens_override: int | None = None,
+    cost_override: float | None = None,
+    currency_override: str | None = None,
     include_header: bool = True,
     price_card=None,
     use_fallback_price_card: bool = True,
@@ -783,6 +786,8 @@ def compose(
         or crf is not None
         or model_label is not None
         or header_label is not None
+        or tokens_override is not None
+        or cost_override is not None
         or not include_header
     )
     target_dir = Path(directory) if directory is not None else None
@@ -795,6 +800,9 @@ def compose(
         run_dir=resolved_run_root,
         model_override=model_label,
         label_override=header_label,
+        tokens_override=tokens_override,
+        cost_override=cost_override,
+        currency_override=currency_override,
         include_header=include_header,
         runtime_state=runtime_state,
         events=sqlite_events,
@@ -1079,6 +1087,8 @@ def main(argv=None):
     parser.add_argument("--overwrite", action="store_true", help="Regenerate combined.mp4 even if already complete.")
     parser.add_argument("--model-label", help="Override the prettified model display name in the header.")
     parser.add_argument("--header-label", help="Override the entire left header text.")
+    parser.add_argument("--tokens", type=int, help="Explicit total token count override for offline re-export.")
+    parser.add_argument("--cost-usd", type=float, help="Explicit estimated/billed USD cost override for offline re-export.")
     parser.add_argument("--no-header", action="store_true", help="Omit the top model/usage header band.")
     parser.add_argument(
         "--price-card",
@@ -1118,6 +1128,8 @@ def main(argv=None):
         threads=arguments.threads,
         model_label=arguments.model_label,
         header_label=arguments.header_label,
+        tokens_override=arguments.tokens,
+        cost_override=arguments.cost_usd,
         include_header=not arguments.no_header,
         price_card=arguments.price_card,
         use_fallback_price_card=not arguments.no_fallback_price_card,
