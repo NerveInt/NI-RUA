@@ -18,6 +18,8 @@ from .grip_guard import (
     CLOSING_JAW_GOAL_BELOW,
     CarrySlipMonitor,
     after_stage_grip_guard,
+    empty_grasp_aperture_threshold_m,
+    evaluate_prehensile_empty_grasp,
     format_effective_grip_guard,
     jaw_checkpoints,
 )
@@ -760,6 +762,8 @@ class BatchScheduler:
         guard_parameters: Mapping[str, Any],
         on_after_stage_facts: Callable[[str, dict[str, Any], dict[str, Any], Any], None] | None = None,
         adapt_grip_evaluation: Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any], list[str], dict[str, Any], bool], tuple[dict[str, Any], bool]] | None = None,
+        evaluate_prehensile: Callable[[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], list[str], Any, Any], dict[str, Any] | None] | None = None,
+        on_prehensile_missed_stop: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None = None,
         on_stage_failed: Callable[[str, str | None, dict[str, Any]], None] | None = None,
         on_batch_failed: Callable[[], None] | None = None,
     ) -> None:
@@ -886,7 +890,18 @@ class BatchScheduler:
             )
             if evaluation is not None:
                 result["grip_guard"] = evaluation
+            pre_eval = (
+                evaluate_prehensile(identifier, stage, record, result, facts, remaining, begin_sample, end_sample)
+                if evaluate_prehensile is not None
+                else None
+            )
+            if isinstance(pre_eval, dict) and pre_eval.get("empty_grasp_warning"):
+                result["empty_grasp_warning"] = True
+                receipt["empty_grasp_warning"] = True
             if triggered and evaluation is not None:
+                if isinstance(pre_eval, dict) and pre_eval.get("should_abort"):
+                    result["stop_reason"] = "grasp_missed"
+                    receipt["stop_reason"] = "grasp_missed"
                 if remaining:
                     plan["jaw_pauses"].pop(remaining[0], None)
                 on_pause(
@@ -902,6 +917,33 @@ class BatchScheduler:
                 )
                 plan["completed"].append(identifier)
                 plan["index"] += 1
+                break
+            if isinstance(pre_eval, dict) and pre_eval.get("should_abort"):
+                if remaining:
+                    plan["jaw_pauses"].pop(remaining[0], None)
+                carry_monitors.pop(arm, None)
+                stop_conf = (
+                    on_prehensile_missed_stop(identifier, result, pre_eval)
+                    if on_prehensile_missed_stop is not None
+                    else self.hold()
+                )
+                result.update(
+                    status="completed",
+                    stop_reason="grasp_missed",
+                    empty_grasp_warning=True,
+                    prehensile_guard=pre_eval,
+                )
+                plan["completed"].append(identifier)
+                plan["index"] += 1
+                plan["status"] = "stopped"
+                receipt.update(
+                    status="stopped",
+                    reason="grasp_missed",
+                    stop_reason="grasp_missed",
+                    empty_grasp_warning=True,
+                    failed_stage_id=identifier,
+                    stop_confirmation=stop_conf,
+                )
                 break
             result["status"] = "completed"
             plan["completed"].append(identifier)

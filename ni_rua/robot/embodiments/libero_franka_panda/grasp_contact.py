@@ -113,29 +113,46 @@ def _vector(value, size: int) -> np.ndarray:
 
 
 def contact_target_feedback(action: dict, robot_state: dict) -> dict:
-    """Compare final requested contact references to terminal measured ``gripper0_grip_site`` pose."""
-    metadata = action.get("input_grasp_pose")
-    if not isinstance(metadata, dict):
-        return {}
-    points = action.get("path", {}).get("waypoints", [])
+    """Compare final requested contact references to terminal measured ``gripper0_grip_site`` pose.
+
+    Supports both ``angles_deg`` (``input_grasp_pose``) and ``quaternion_xyzw`` (``path.waypoints``) moves,
+    always emitting signed 3D ``[dx, dy, dz]`` contact vectors.
+    """
+    points = action.get("path", {}).get("waypoints", []) if isinstance(action, dict) else []
     if not points:
         return {}
+    metadata = action.get("input_grasp_pose")
+    has_grasp_meta = isinstance(metadata, dict)
     output = {}
-    for arm in dict.fromkeys(arm for point in points for arm in point):
-        grasp = metadata.get(arm) if arm in metadata else metadata
-        if not isinstance(grasp, dict) or "position_m" not in grasp:
-            continue
-        frames = grasp.get("waypoint_contact_frames")
-        if frames:
-            spec = _validated_spec(frames[-1])
+    for arm in dict.fromkeys(arm for point in points if isinstance(point, dict) for arm in point):
+        grasp = (metadata.get(arm) if arm in metadata else metadata) if has_grasp_meta else None
+        if isinstance(grasp, dict) and "position_m" in grasp and "angles_deg" in grasp:
+            frames = grasp.get("waypoint_contact_frames")
+            if frames:
+                spec = _validated_spec(frames[-1])
+            else:
+                spec = resolve_contact_spec({})
+                if abs(grasp.get("offset_m", spec["offset_m"]) - spec["offset_m"]) > 1e-12:
+                    raise ValueError("contact_feedback_missing_selected_frame")
+            target = _vector(grasp["position_m"], 3)
+            angles = _vector(grasp["angles_deg"], 3)
+            wanted_q = pose_convention.angles_to_quat(*angles)
+            target_axis = pose_convention.tool_axis(wanted_q)
         else:
+            wp_pose = points[-1].get(arm) if isinstance(points[-1], dict) else None
+            if not isinstance(wp_pose, dict) or "position_m" not in wp_pose or "quaternion_xyzw" not in wp_pose:
+                continue
             spec = resolve_contact_spec({})
-            if abs(grasp.get("offset_m", spec["offset_m"]) - spec["offset_m"]) > 1e-12:
-                raise ValueError("contact_feedback_missing_selected_frame")
-        target = _vector(grasp["position_m"], 3)
-        angles = _vector(grasp["angles_deg"], 3)
-        wanted_q = pose_convention.angles_to_quat(*angles)
-        target_axis = pose_convention.tool_axis(wanted_q)
+            wp_pos = _vector(wp_pose["position_m"], 3)
+            wp_xyzw = _vector(wp_pose["quaternion_xyzw"], 4)
+            wanted_q = np.array([wp_xyzw[3], *wp_xyzw[:3]], dtype=float)
+            q_norm = float(np.linalg.norm(wanted_q))
+            if q_norm <= 1e-12:
+                raise ValueError("invalid_contact_feedback_pose")
+            wanted_q = wanted_q / q_norm
+            target_axis = pose_convention.tool_axis(wanted_q)
+            target = wp_pos + spec["offset_m"] * target_axis
+
         entry = dict(**spec, requested_contact_position_m=target.tolist(), available=False)
         pose = robot_state.get("arms", {}).get(arm, {}).get("ee_pose", {})
         if (
@@ -151,10 +168,12 @@ def contact_target_feedback(action: dict, robot_state: dict) -> dict:
         actual_q = np.array([xyzw[3], *xyzw[:3]])
         actual = ee_position + spec["offset_m"] * pose_convention.tool_axis(actual_q)
         error = actual - target
+        signed_vec = [float(error[0]), float(error[1]), float(error[2])]
         entry.update(
             available=True,
             actual_contact_position_m=actual.tolist(),
-            position_error_vector_m=error.tolist(),
+            position_error_vector_m=signed_vec,
+            signed_contact_offset_m=signed_vec,
             position_error_m=float(np.linalg.norm(error)),
             orientation_error_rad=math.radians(pose_convention.orientation_error_deg(wanted_q, actual_q)),
             approach_shortfall_m=float(np.dot(-error, target_axis)),

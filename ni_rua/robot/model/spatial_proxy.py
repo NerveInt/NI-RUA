@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from ...core.embodiment import get_embodiment_spec
-from ...core.specs.embodiment_spec import EmbodimentSpec
+from ...core.specs.embodiment_spec import EmbodimentSpec, rotmat_to_quat_wxyz
 from .ee_models import (
     ContactFrame3D,
     EndEffectorModel,
@@ -21,6 +21,35 @@ from .ee_models import (
     build_end_effector_model,
 )
 from .universal_pinocchio import UniversalPinocchioModel, get_universal_pinocchio_model
+
+
+def compute_saturated_joints(
+    joint_names: Sequence[str],
+    q_rad: Sequence[float] | np.ndarray,
+    joint_lower_rad: Sequence[float] | np.ndarray,
+    joint_upper_rad: Sequence[float] | np.ndarray,
+    *,
+    margin_rad: float = 0.035,
+) -> list[dict[str, Any]]:
+    """Identify joints pinned near their lower/upper limits on an attempted IK solution."""
+    q_arr = np.asarray(q_rad, dtype=np.float64).reshape(-1)
+    lo_arr = np.asarray(joint_lower_rad, dtype=np.float64).reshape(-1)
+    hi_arr = np.asarray(joint_upper_rad, dtype=np.float64).reshape(-1)
+    saturated: list[dict[str, Any]] = []
+    m_tol = max(1e-4, float(margin_rad))
+    for jname, val, lo, hi in zip(joint_names, q_arr, lo_arr, hi_arr):
+        d_lo = abs(float(val) - float(lo))
+        d_hi = abs(float(hi) - float(val))
+        if float(val) <= float(lo) + m_tol or float(val) >= float(hi) - m_tol:
+            saturated.append(
+                {
+                    "joint": str(jname),
+                    "value_rad": round(float(val), 5),
+                    "limit_rad": [round(float(lo), 5), round(float(hi), 5)],
+                    "bound": "lower" if d_lo <= d_hi else "upper",
+                }
+            )
+    return saturated
 
 
 class SilhouetteRender(NamedTuple):
@@ -170,7 +199,7 @@ class EmbodimentSpatialProxy:
         contact_depth_m: float = 0.0,
     ) -> dict[str, Any]:
         """Solve single-target IK with optional jaw-symmetry & approach-tilt search."""
-        return self._pin_model.solve_ik(
+        sol = self._pin_model.solve_ik(
             arm,
             target_T_world_tcp,
             q_seed_rad,
@@ -183,6 +212,87 @@ class EmbodimentSpatialProxy:
             tilt_candidates_deg=tilt_candidates_deg,
             contact_depth_m=contact_depth_m,
         )
+        if not sol.get("converged"):
+            chain_spec = self.spec.chain(arm)
+            sat = compute_saturated_joints(
+                chain_spec.arm_joint_names,
+                sol["q_rad"],
+                chain_spec.joint_lower_rad,
+                chain_spec.joint_upper_rad,
+                margin_rad=max(0.025, float(joint_limit_margin_rad) + 0.005),
+            )
+            tb = chain_spec.end_effector.tool_basis if chain_spec.end_effector is not None else None
+            has_even_sym = tb is not None and (
+                tb.rotational_symmetry_order == 0
+                or (tb.rotational_symmetry_order >= 2 and tb.rotational_symmetry_order % 2 == 0)
+            )
+            sym_ok = False
+            resolved_quat: list[float] | None = None
+            if has_even_sym and not allow_symmetry:
+                sym_sol = self._pin_model.solve_ik(
+                    arm,
+                    target_T_world_tcp,
+                    q_seed_rad,
+                    T_world_base=T_world_base,
+                    position_tolerance_m=position_tolerance_m,
+                    orientation_tolerance_rad=orientation_tolerance_rad,
+                    joint_limit_margin_rad=joint_limit_margin_rad,
+                    restarts=0,
+                    allow_symmetry=True,
+                    tilt_candidates_deg=(0.0,),
+                    contact_depth_m=contact_depth_m,
+                )
+                if sym_sol.get("converged"):
+                    sym_ok = True
+                    q_wxyz = rotmat_to_quat_wxyz(sym_sol["T_target_world"][:3, :3])
+                    resolved_quat = [round(float(q_wxyz[1]), 5), round(float(q_wxyz[2]), 5), round(float(q_wxyz[3]), 5), round(float(q_wxyz[0]), 5)]
+            tilt_ok = False
+            if 15.0 not in tuple(abs(float(t)) for t in (tilt_candidates_deg or ())):
+                tilt_sol = self._pin_model.solve_ik(
+                    arm,
+                    target_T_world_tcp,
+                    q_seed_rad,
+                    T_world_base=T_world_base,
+                    position_tolerance_m=position_tolerance_m,
+                    orientation_tolerance_rad=orientation_tolerance_rad,
+                    joint_limit_margin_rad=joint_limit_margin_rad,
+                    restarts=0,
+                    allow_symmetry=allow_symmetry or has_even_sym,
+                    tilt_candidates_deg=(-15.0, 15.0),
+                    contact_depth_m=contact_depth_m,
+                )
+                if tilt_sol.get("converged"):
+                    tilt_ok = True
+                    if resolved_quat is None:
+                        q_wxyz = rotmat_to_quat_wxyz(tilt_sol["T_target_world"][:3, :3])
+                        resolved_quat = [round(float(q_wxyz[1]), 5), round(float(q_wxyz[2]), 5), round(float(q_wxyz[3]), 5), round(float(q_wxyz[0]), 5)]
+            pos_only = self._pin_model.solve_ik(
+                arm,
+                target_T_world_tcp,
+                q_seed_rad,
+                T_world_base=T_world_base,
+                position_tolerance_m=position_tolerance_m,
+                orientation_tolerance_rad=3.14159265,
+                joint_limit_margin_rad=joint_limit_margin_rad,
+                restarts=0,
+                allow_symmetry=False,
+                tilt_candidates_deg=(0.0,),
+                contact_depth_m=contact_depth_m,
+            )
+            nearest_pos = [round(float(v), 5) for v in pos_only["T_achieved_world"][:3, 3]]
+            alts = {
+                "jaw_symmetry_180_ok": sym_ok,
+                "resolved_quaternion_xyzw": resolved_quat,
+                "approach_tilt_15_ok": tilt_ok,
+                "nearest_reachable_position_m": nearest_pos,
+            }
+            sol = {
+                **sol,
+                "saturated_joints": sat,
+                "feasible_alternatives": alts,
+                **alts,
+            }
+        return sol
 
     def solve_ik_batch(
         self,

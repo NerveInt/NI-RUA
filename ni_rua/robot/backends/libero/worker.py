@@ -91,6 +91,8 @@ from ni_rua.robot.motion.grip_guard import (
     CLOSING_JAW_GOAL_BELOW,
     DOWNWARD_MOVE_DZ_M,
     JAW_NOT_CLOSED_DELTA,
+    PREHENSILE_MIN_OPEN_MARGIN_M,
+    evaluate_prehensile_empty_grasp,
     grip_facts_from_measurements,
     stage_grip_guard,
     validate_batch_carry_slip_guard,
@@ -1609,9 +1611,128 @@ class LiberoAdapter:
             "orientation_error_rad": round(ori_err, 6),
             "iterations": int(res["iterations"]),
         }
-        if not ok and pos_prio_summary is not None:
-            record["position_priority"] = pos_prio_summary
+        if not ok:
+            if pos_prio_summary is not None:
+                record["position_priority"] = pos_prio_summary
+                record["nearest_reachable_position_m"] = [round(float(v), 5) for v in T_pp[:3, 3]]
+            limits = joint_limits_rad(self.model)
+            saturated: list[dict[str, Any]] = []
+            for jname, q_val in zip(ARM_JOINTS, q_sol):
+                lo, hi = limits[jname]
+                if float(q_val) <= float(lo) + 0.035 or float(q_val) >= float(hi) - 0.035:
+                    saturated.append(
+                        {
+                            "joint": jname,
+                            "value_rad": round(float(q_val), 5),
+                            "limit_rad": [round(float(lo), 5), round(float(hi), 5)],
+                            "bound": "lower" if abs(float(q_val) - float(lo)) <= abs(float(hi) - float(q_val)) else "upper",
+                        }
+                    )
+            record["saturated_joints"] = saturated
         return q_sol, record
+
+    def _augment_ik_failure_counterfactuals(
+        self,
+        pose: dict[str, Any],
+        seed_q: list[float],
+        pos_tol: float,
+        ori_tol: float,
+        record: dict[str, Any],
+        *,
+        contact_depth_m: float = 0.0,
+        jaw_val: float = 1.0,
+        already_tried_sym: bool = False,
+        already_tried_tilt: bool = False,
+    ) -> dict[str, Any]:
+        """Compute <1 ms counterfactual 180-deg symmetry & +/-15-deg tilt feasibility on IK failure."""
+        ee_spec = self.embodiment_spec.chain(self.arm).end_effector
+        assert ee_spec is not None
+        tb = ee_spec.tool_basis
+        xyzw = np.asarray(pose["quaternion_xyzw"], dtype=np.float64)
+        q_wxyz = np.array([xyzw[3], xyzw[0], xyzw[1], xyzw[2]], dtype=np.float64)
+        T0 = _pose_to_matrix(pose)
+        a_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
+        axial_shift = float(tb.grasp_point_offset_m) - float(contact_depth_m)
+        p_contact = np.asarray(pose["position_m"], dtype=np.float64) + axial_shift * (T0[:3, :3] @ a_local)
+
+        ik_pos_tol = min(pos_tol, 1e-3)
+        ik_ori_tol = min(ori_tol, 1e-2)
+        sym_ok = False
+        resolved_quat: list[float] | None = None
+        sym_quats = tb.symmetry_quats_local_wxyz()
+        if jaw_val >= 0.5 and len(sym_quats) >= 2 and not already_tried_sym:
+            q_twin = quat_multiply_wxyz(q_wxyz, np.asarray(sym_quats[1], dtype=np.float64))
+            R_twin = quat_wxyz_to_rotmat(q_twin)
+            p_twin = p_contact - axial_shift * (R_twin @ a_local)
+            T_twin = np.eye(4, dtype=np.float64)
+            T_twin[:3, :3] = R_twin
+            T_twin[:3, 3] = p_twin
+            r_sym = ik(
+                self.model,
+                T_twin,
+                seed_q,
+                position_tolerance_m=ik_pos_tol,
+                orientation_tolerance_rad=ik_ori_tol,
+                restarts=0,
+            )
+            if float(r_sym["position_error_m"]) <= pos_tol and float(r_sym["orientation_error_rad"]) <= ori_tol:
+                sym_ok = True
+                resolved_quat = [
+                    round(float(q_twin[1]), 5),
+                    round(float(q_twin[2]), 5),
+                    round(float(q_twin[3]), 5),
+                    round(float(q_twin[0]), 5),
+                ]
+
+        tilt_ok = False
+        if not already_tried_tilt:
+            check_syms = sym_quats if (jaw_val >= 0.5 and len(sym_quats) >= 2) else (sym_quats[0],)
+            for t_deg in (-15.0, 15.0):
+                q_tilt = np.asarray(tb.tilt_quat_local_wxyz(t_deg), dtype=np.float64)
+                for q_s in check_syms:
+                    q_c = quat_multiply_wxyz(quat_multiply_wxyz(q_wxyz, q_tilt), np.asarray(q_s, dtype=np.float64))
+                    R_c = quat_wxyz_to_rotmat(q_c)
+                    p_c = p_contact - axial_shift * (R_c @ a_local)
+                    T_c = np.eye(4, dtype=np.float64)
+                    T_c[:3, :3] = R_c
+                    T_c[:3, 3] = p_c
+                    r_t = ik(
+                        self.model,
+                        T_c,
+                        seed_q,
+                        position_tolerance_m=ik_pos_tol,
+                        orientation_tolerance_rad=ik_ori_tol,
+                        restarts=0,
+                    )
+                    if float(r_t["position_error_m"]) <= pos_tol and float(r_t["orientation_error_rad"]) <= ori_tol:
+                        tilt_ok = True
+                        if resolved_quat is None:
+                            resolved_quat = [
+                                round(float(q_c[1]), 5),
+                                round(float(q_c[2]), 5),
+                                round(float(q_c[3]), 5),
+                                round(float(q_c[0]), 5),
+                            ]
+                        break
+                if tilt_ok:
+                    break
+
+        nearest_pos = record.get("nearest_reachable_position_m")
+        if nearest_pos is None:
+            pp = ik_position_priority(self.model, T0, seed_q, position_tolerance_m=ik_pos_tol)
+            T_pp = fk(self.model, [float(v) for v in pp["q_rad"]], link=TCP_LINK)
+            nearest_pos = [round(float(v), 5) for v in T_pp[:3, 3]]
+        alts = {
+            "jaw_symmetry_180_ok": sym_ok,
+            "resolved_quaternion_xyzw": resolved_quat,
+            "approach_tilt_15_ok": tilt_ok,
+            "nearest_reachable_position_m": nearest_pos,
+        }
+        return {
+            **record,
+            "feasible_alternatives": alts,
+            **alts,
+        }
 
     def _solve_stage_ik(
         self,
@@ -1629,7 +1750,20 @@ class LiberoAdapter:
         allow_tilt = bool(tolerances.get("allow_approach_tilt", False))
 
         if not (allow_sym or allow_tilt):
-            return self._solve_single_pose_ik(pose, seed_q, pos_tol, ori_tol)
+            q_sol, rec = self._solve_single_pose_ik(pose, seed_q, pos_tol, ori_tol)
+            if not rec["ok"]:
+                rec = self._augment_ik_failure_counterfactuals(
+                    pose,
+                    seed_q,
+                    pos_tol,
+                    ori_tol,
+                    rec,
+                    contact_depth_m=contact_depth_m,
+                    jaw_val=jaw_val,
+                    already_tried_sym=False,
+                    already_tried_tilt=False,
+                )
+            return q_sol, rec
 
         ee_spec = self.embodiment_spec.chain(self.arm).end_effector
         assert ee_spec is not None
@@ -1682,7 +1816,19 @@ class LiberoAdapter:
         if best_ok is not None:
             return best_ok[1], best_ok[2]
         assert fallback_first is not None
-        return fallback_first
+        fb_q, fb_rec = fallback_first
+        fb_rec = self._augment_ik_failure_counterfactuals(
+            pose,
+            seed_q,
+            pos_tol,
+            ori_tol,
+            fb_rec,
+            contact_depth_m=contact_depth_m,
+            jaw_val=jaw_val,
+            already_tried_sym=allow_sym,
+            already_tried_tilt=allow_tilt,
+        )
+        return fb_q, fb_rec
 
     @staticmethod
     def _estimate_move_steps(p_start: np.ndarray, R_start: np.ndarray, T_target: np.ndarray, speed_scale: float) -> int:
@@ -1895,12 +2041,22 @@ class LiberoAdapter:
                     raw_pose, q_cur, tols, contact_depth_m=contact_depth, jaw_cur=jaw_cur
                 )
                 if not ik_rec["ok"]:
+                    failure_fb = {
+                        "ik": ik_rec,
+                        "effective_tolerances": tols,
+                        "saturated_joints": ik_rec.get("saturated_joints", []),
+                        "feasible_alternatives": ik_rec.get("feasible_alternatives", {}),
+                        "jaw_symmetry_180_ok": bool(ik_rec.get("jaw_symmetry_180_ok", False)),
+                        "resolved_quaternion_xyzw": ik_rec.get("resolved_quaternion_xyzw"),
+                        "approach_tilt_15_ok": bool(ik_rec.get("approach_tilt_15_ok", False)),
+                        "nearest_reachable_position_m": ik_rec.get("nearest_reachable_position_m"),
+                    }
                     return {
                         "status": "failed",
                         "reason": "planning_failed",
                         "failed_stage_id": sid,
                         "failed_arm": self.arm,
-                        "failure_feedback": {"ik": ik_rec, "effective_tolerances": tols},
+                        "failure_feedback": failure_fb,
                         **zero,
                     }
                 pose = ik_rec.get("resolved_pose", raw_pose)
@@ -2275,9 +2431,15 @@ class LiberoAdapter:
         planned_steps: int,
     ) -> dict[str, Any]:
         pos_tol = float(tols["position_tolerance_m"])
+        dx, dy, dz = float(errs["dx_m"]), float(errs["dy_m"]), float(errs["dz_m"])
         return {
             "measured_position_m": [round(float(v), 5) for v in cur["position_m"]],
             "target_position_m": [round(float(v), 5) for v in target_T[:3, 3]],
+            "dx_m": dx,
+            "dy_m": dy,
+            "dz_m": dz,
+            "signed_offset_m": [round(dx, 5), round(dy, 5), round(dz, 5)],
+            "target_minus_measured_m": [round(-dx, 5), round(-dy, 5), round(-dz, 5)],
             "vertical_shortfall_m": errs["dz_m"],
             "horizontal_offset_m": errs["xy_error_m"],
             "approach_shortfall_m": errs["approach_shortfall_m"],
@@ -3089,6 +3251,95 @@ class LiberoAdapter:
             receipt["stop_confirmation"] = result.get("hold_confirmation") or self.hold(run, settle_steps=1)
             self._mirror_failure(receipt, result)
 
+        by_stage_id = {st["id"]: st for st in action["stages"]}
+        ee_spec = self.embodiment_spec.chain(self.arm).end_effector
+        a_local = (
+            np.asarray(ee_spec.tool_basis.approach_axis_local, dtype=np.float64)
+            if ee_spec is not None
+            else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        )
+        open_state: dict[str, Any] = plan.setdefault(
+            "prehensile_open_state",
+            {
+                "is_open": float(measured["aperture_m"]) >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M,
+                "p_open_start_m": list(measured["position_m"]),
+            },
+        )
+
+        def _evaluate_prehensile(sid, stage_obj, record, result, facts, remaining, begin_sample, end_sample):
+            end_s = self.read() if end_sample is None else end_sample
+            beg_s = measured if begin_sample is None else begin_sample
+            ap_before = float(beg_s["aperture_m"])
+            ap_after = float(end_s["aperture_m"])
+            if not open_state.get("is_open") and ap_before >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M:
+                open_state["is_open"] = True
+                open_state["p_open_start_m"] = list(beg_s["position_m"])
+
+            goal_val = record.get("goal_normalized")
+            goal_f = None if goal_val is None else float(goal_val)
+            if goal_f is not None and goal_f >= CLOSING_JAW_GOAL_BELOW:
+                if ap_after >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M:
+                    open_state["is_open"] = True
+                    open_state["p_open_start_m"] = list(end_s["position_m"])
+                return None
+
+            if goal_f is None or goal_f >= CLOSING_JAW_GOAL_BELOW:
+                return None
+
+            T_k = np.asarray(end_s["T_base_tcp"], dtype=np.float64)
+            a_w = T_k[:3, :3] @ a_local
+            next_goal: float | None = None
+            next_comp_mode: str | None = None
+            next_target_pos: list[float] | None = None
+            for rem_sid in remaining:
+                rem_rec = plan["records"][rem_sid]
+                if rem_rec["kind"] == "observe":
+                    break
+                if rem_rec.get("arm") not in (None, self.arm):
+                    continue
+                if rem_rec["kind"] == "move":
+                    next_target_pos = list(rem_rec["pose"]["position_m"])
+                    rem_goal = rem_rec.get("goal_normalized")
+                    next_goal = float(rem_goal) if rem_goal is not None else None
+                    rem_stage = by_stage_id[rem_sid]
+                    rem_path = rem_rec.get("effective_path") or contract.effective_stage_path(rem_stage, action)
+                    rem_tols = self._effective_tolerances(rem_path)
+                    rem_comp = self._resolve_task_compliance(rem_path, rem_tols)
+                    next_comp_mode = rem_comp.mode
+                elif rem_rec["kind"] == "gripper":
+                    next_goal = float(rem_rec["goal_normalized"])
+                break
+
+            explicit_preset = (
+                stage_obj.get("grip_guard_preset")
+                if stage_obj.get("grip_guard_preset") is not None
+                else action.get("grip_guard_preset")
+            )
+            g_exec = result.get("gripper_execution")
+            settled = bool(g_exec.get("jaw_settled", True)) if isinstance(g_exec, dict) else True
+            ev = evaluate_prehensile_empty_grasp(
+                goal_k=goal_f,
+                aperture_before_m=ap_before,
+                measured_aperture_m=ap_after,
+                empty_close_aperture_m=PANDA_EMPTY_CLOSE_APERTURE_M,
+                p_k_m=end_s["position_m"],
+                p_open_run_start_m=open_state["p_open_start_m"],
+                approach_axis_world=a_w,
+                next_stage_goal_normalized=next_goal,
+                next_stage_compliance_mode=next_comp_mode,
+                next_stage_target_pos_m=next_target_pos,
+                grip_guard_preset=str(explicit_preset) if explicit_preset is not None else None,
+                jaw_settled=settled,
+            )
+            open_state["is_open"] = ap_after >= PANDA_EMPTY_CLOSE_APERTURE_M + PREHENSILE_MIN_OPEN_MARGIN_M
+            return ev
+
+        def _on_prehensile_missed_stop(_sid, _res, _ev):
+            stop = self.hold(run, settle_steps=1)
+            plan["start_q"] = list(self.read()["q_rad"])
+            plan["cursor"] = self.native_actions_dispatched - start_native + int(plan.get("cursor", 0))
+            return stop
+
         scheduler.run_stage_plan(
             plan_id=plan_id,
             plan=plan,
@@ -3114,6 +3365,8 @@ class LiberoAdapter:
             ),
             post_grasp_recheck=True,
             guard_parameters=guard_params,
+            evaluate_prehensile=_evaluate_prehensile,
+            on_prehensile_missed_stop=_on_prehensile_missed_stop,
             on_stage_failed=_on_stage_failed,
             on_batch_failed=lambda: None,
         )
