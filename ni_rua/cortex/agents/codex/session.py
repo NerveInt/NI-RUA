@@ -88,12 +88,112 @@ def require_codex_version():
         )
 
 
-def write_direct_model_catalog(path, *, supports_search_tool=False):
-    """保留固定模型元数据，统一使用直连工具模式并按通道支持情况设置 ``supports_search_tool``。"""
+DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW = 262144
+DEFAULT_CUSTOM_TOOL_OUTPUT_TOKEN_LIMIT = 10000
+
+
+def synthesize_direct_model_entry(
+    slug,
+    *,
+    context_window=DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
+    max_context_window=None,
+    supports_search_tool=False,
+    template=None,
+    **overrides,
+):
+    """Build a direct-tool Codex catalogue entry for a custom relay model slug (e.g. ``Qwen/Qwen3.8-27B``)."""
+    if template is None:
+        base_catalog = json.loads((_SESSION_DATA_DIR / "codex_models.json").read_text())
+        template = next(
+            (item for item in base_catalog["models"] if item.get("slug") == "gpt-6.1-sol"),
+            base_catalog["models"][0],
+        )
+    entry = deepcopy(template)
+    ctx_win = int(context_window)
+    max_ctx_win = int(ctx_win if max_context_window is None else max_context_window)
+    entry.update(
+        slug=str(slug),
+        display_name=str(overrides.get("display_name") or slug),
+        context_window=ctx_win,
+        max_context_window=max_ctx_win,
+        auto_compact_token_limit=overrides.get("auto_compact_token_limit", None),
+        truncation_policy=deepcopy(
+            overrides.get("truncation_policy")
+            or {"mode": "tokens", "limit": DEFAULT_CUSTOM_TOOL_OUTPUT_TOKEN_LIMIT}
+        ),
+        prefer_websockets=False,
+        use_responses_lite=False,
+        visibility=str(overrides.get("visibility") or "hide"),
+    )
+    for key, val in overrides.items():
+        if key not in {"display_name", "auto_compact_token_limit", "truncation_policy", "visibility"}:
+            entry[key] = deepcopy(val)
+    entry["tool_mode"] = "direct"
+    entry["supports_search_tool"] = bool(supports_search_tool)
+    return entry
+
+
+def write_direct_model_catalog(
+    path,
+    *,
+    supports_search_tool=False,
+    extra_models=None,
+    ensure_model=None,
+    context_window=DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
+):
+    """保留固定模型元数据，统一使用直连工具模式并按通道支持情况设置 ``supports_search_tool``；
+    当配置自定义中继模型（如 ``Qwen/Qwen3.8-27B``）不在固定目录时，支持通过 ``extra_models`` / ``ensure_model``
+    自动合成直连工具目录项（默认 ``context_window=262144``）。"""
     catalog = json.loads((_SESSION_DATA_DIR / "codex_models.json").read_text())
+    template = next(
+        (item for item in catalog["models"] if item.get("slug") == "gpt-6.1-sol"),
+        catalog["models"][0],
+    )
     for model in catalog["models"]:
         model["tool_mode"] = "direct"
         model["supports_search_tool"] = bool(supports_search_tool)
+
+    by_slug = {model.get("slug"): idx for idx, model in enumerate(catalog["models"])}
+    if extra_models:
+        for raw in extra_models:
+            if isinstance(raw, str):
+                synth = synthesize_direct_model_entry(
+                    raw,
+                    context_window=context_window,
+                    supports_search_tool=supports_search_tool,
+                    template=template,
+                )
+            elif isinstance(raw, dict) and isinstance(raw.get("slug"), str) and raw["slug"].strip():
+                rest = {k: v for k, v in raw.items() if k != "slug"}
+                item_ctx = rest.pop("context_window", context_window)
+                item_max_ctx = rest.pop("max_context_window", None)
+                synth = synthesize_direct_model_entry(
+                    raw["slug"],
+                    context_window=item_ctx,
+                    max_context_window=item_max_ctx,
+                    supports_search_tool=supports_search_tool,
+                    template=template,
+                    **rest,
+                )
+            else:
+                raise ValueError("invalid_extra_codex_model_entry")
+            slug = synth["slug"]
+            if slug in by_slug:
+                catalog["models"][by_slug[slug]] = synth
+            else:
+                by_slug[slug] = len(catalog["models"])
+                catalog["models"].append(synth)
+
+    if isinstance(ensure_model, str) and ensure_model.strip() and ensure_model not in by_slug:
+        synth = synthesize_direct_model_entry(
+            ensure_model,
+            context_window=context_window,
+            supports_search_tool=supports_search_tool,
+            template=template,
+        )
+        by_slug[ensure_model] = len(catalog["models"])
+        catalog["models"].append(synth)
+
     path = Path(path)
     path.write_text(json.dumps(catalog, ensure_ascii=False) + "\n")
     return path
@@ -106,11 +206,17 @@ TOOL_OUTPUT_SERIALIZATION_FACTOR = 1.2
 TOOL_OUTPUT_BYTES_PER_TOKEN = 4
 
 
-def codex_tool_output_token_limit(model):
+def codex_tool_output_token_limit(model, *, catalog_path=None):
     """``truncation_policy.limit`` (tokens) of ``model`` (catalogue slug) in the pinned model catalogue that
-    ``write_direct_model_catalog`` hands to Codex, or None when the model is not listed or its policy is not in
-    tokens. This catalogue entry is what Codex applies, so it is the one source of the Harness's budget."""
-    catalog = json.loads((_SESSION_DATA_DIR / "codex_models.json").read_text())
+    ``write_direct_model_catalog`` hands to Codex (or ``catalog_path`` when given), or None when the model is not
+    listed or its policy is not in tokens. This catalogue entry is what Codex applies, so it is the one source of
+    the Harness's budget."""
+    source_path = (
+        Path(catalog_path)
+        if catalog_path is not None and Path(catalog_path).is_file()
+        else (_SESSION_DATA_DIR / "codex_models.json")
+    )
+    catalog = json.loads(source_path.read_text())
     for entry in catalog["models"]:
         if entry.get("slug") == model:
             policy = entry.get("truncation_policy")
@@ -120,10 +226,10 @@ def codex_tool_output_token_limit(model):
     return None
 
 
-def codex_tool_output_budget_bytes(model):
+def codex_tool_output_budget_bytes(model, *, catalog_path=None):
     """UTF-8 bytes of text Codex keeps of one tool output for ``model`` (48,000 for a 10,000-token limit), or None
     when ``codex_tool_output_token_limit`` is None."""
-    limit = codex_tool_output_token_limit(model)
+    limit = codex_tool_output_token_limit(model, catalog_path=catalog_path)
     if limit is None:
         return None
     return int(limit * TOOL_OUTPUT_SERIALIZATION_FACTOR) * TOOL_OUTPUT_BYTES_PER_TOKEN
@@ -468,6 +574,9 @@ class CodexSession(CodexModelListingMixin, AgentSession):
         config=None,
         task_planning=None,
         verbosity=None,
+        allow_shell=True,
+        context_window=None,
+        extra_models=None,
     ):
         from ....core.config import Config
         from ....core.presentation.actor_presentation import ActorPresentation
@@ -484,6 +593,10 @@ class CodexSession(CodexModelListingMixin, AgentSession):
         self.effort = self.config.model.effort if effort is None else effort
         self._explicit_verbosity = verbosity
         self.verbosity = self._resolve_verbosity()
+        self.allow_shell = bool(allow_shell)
+        self.context_window = int(context_window) if context_window is not None else None
+        self.extra_models = tuple(extra_models) if extra_models else None
+        self._model_catalog_path = None
         self.provider = None
         self.upstream_profile = None
         self.price_card = price_card
@@ -593,14 +706,18 @@ class CodexSession(CodexModelListingMixin, AgentSession):
 
     def tool_output_text_budget_bytes(self):
         """Codex's text budget for one tool output of the session model (``codex_tool_output_budget_bytes``)."""
-        return codex_tool_output_budget_bytes(self.model)
+        return codex_tool_output_budget_bytes(self.model, catalog_path=getattr(self, "_model_catalog_path", None))
 
     def _tool_output_limit_lines(self):
         """With ``features.budgeted_action_reply`` (default) the catalogue limit is also written as
         ``tool_output_token_limit``, so the number the Harness fits replies to is stated in the native configuration
         itself. Off: no line."""
         features = getattr(getattr(self, "config", None), "features", None)
-        limit = codex_tool_output_token_limit(self.model) if getattr(features, "budgeted_action_reply", False) else None
+        limit = (
+            codex_tool_output_token_limit(self.model, catalog_path=getattr(self, "_model_catalog_path", None))
+            if getattr(features, "budgeted_action_reply", False)
+            else None
+        )
         return () if limit is None else (f"tool_output_token_limit = {limit}",)
 
     def _present_model_request(self, request):
@@ -887,10 +1004,20 @@ class CodexSession(CodexModelListingMixin, AgentSession):
             raise ValueError("account_control_requires_default_chatgpt_backend")
         verbosity = self._resolve_verbosity()
         self.verbosity = verbosity
+        eff_ctx = (
+            int(self.context_window)
+            if getattr(self, "context_window", None) is not None
+            else DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW
+        )
         model_catalog = write_direct_model_catalog(
             self.codex_home / "models.json",
             supports_search_tool=self.supports_search_tool,
+            extra_models=getattr(self, "extra_models", None),
+            ensure_model=self.model,
+            context_window=eff_ctx,
         )
+        self._model_catalog_path = model_catalog
+        shell_flag = str(bool(getattr(self, "allow_shell", True))).lower()
         lines = [
             f"model = {json.dumps(self.model)}",
             f"model_provider = {json.dumps(MODEL_PROXY_PROVIDER)}",
@@ -906,8 +1033,8 @@ class CodexSession(CodexModelListingMixin, AgentSession):
             *self._tool_output_limit_lines(),
             "[features]",
             "code_mode_host = false",
-            "shell_tool = true",
-            "unified_exec = true",
+            f"shell_tool = {shell_flag}",
+            f"unified_exec = {shell_flag}",
             "browser_use = false",
             "browser_use_external = false",
             "computer_use = false",

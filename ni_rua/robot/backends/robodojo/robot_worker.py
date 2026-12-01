@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -231,6 +232,20 @@ class RoboDojoAdapter:
                     "planning": "complete stage graph, future starts from prior commanded endpoints without physics"},
                 "versions": self.versions}
 
+    def _snapshot_initial_process_score(self):
+        if not hasattr(self.env, "get_score"):
+            return None
+        try:
+            rm = getattr(self.env, "reward_manager", None)
+            if rm is None or not callable(getattr(rm, "get_score", None)):
+                return None
+            init_reward = 0.0
+            if callable(getattr(rm, "get_reward", None)):
+                init_reward = float(rm.get_reward(final_check=False)[0])
+            return float(rm.get_score([init_reward])[0])
+        except Exception:
+            return None
+
     def _initialize_evaluator(self):
         # EvalEnv.reset already reset and initialized RewardManager. Register the
         # task predicates exactly where native run_eval would register them.
@@ -239,6 +254,7 @@ class RoboDojoAdapter:
             self.env.get_score()
         self.evaluator_actions = 0
         self.evaluator_failure = None
+        self._initial_process_score = self._snapshot_initial_process_score()
 
     def reset(self, seed=0, layout_id=0):
         raise ValueError("native_reset_requires_fresh_worker_use_RobotBackend_reset")
@@ -322,12 +338,49 @@ class RoboDojoAdapter:
         # (for example, when a support-arm demonstration finishes). Read the
         # live flags without rerunning stability checks or task predicates.
         native_validity = self._native_validity()
+        valid_ep = bool(self.layout_acceptance["valid"] and self.layout_acceptance["stable"]
+                        and native_validity["valid"])
+        raw_init_score = getattr(self, "_initial_process_score", None)
+        if process_score is None or not math.isfinite(float(process_score)):
+            subgoal_summary = {
+                "total_clauses": 0,
+                "initial_unsatisfied_count": 0,
+                "newly_satisfied_count": 0,
+                "delta_process_ratio": 0.0,
+                "all_initial_maintained": True,
+                "workspace_bounds_ok": valid_ep,
+            }
+        else:
+            init_score = (
+                float(process_score)
+                if (raw_init_score is None or not math.isfinite(float(raw_init_score)))
+                else float(raw_init_score)
+            )
+            all_initial_maintained = bool(process_score >= init_score - 1e-6)
+            delta_ratio = round(
+                float(min(1.0, max(0.0, (process_score - init_score) / max(1.0, 100.0 - init_score)))),
+                6,
+            )
+            init_unsat = max(0, int(round(100.0 - init_score)))
+            newly_sat = (
+                max(1, int(round(process_score - init_score)))
+                if process_score > init_score + 1e-6
+                else 0
+            )
+            subgoal_summary = {
+                "total_clauses": 100,
+                "initial_unsatisfied_count": init_unsat,
+                "newly_satisfied_count": min(init_unsat, newly_sat) if init_unsat > 0 else newly_sat,
+                "delta_process_ratio": delta_ratio,
+                "all_initial_maintained": all_initial_maintained,
+                "workspace_bounds_ok": valid_ep,
+            }
         result = {"schema_version": "0.1", "evaluation_id": str(uuid.uuid4()), "task": self.task,
                   "seed": self.seed, "layout_id": self.layout_id, "episode_index": self.episode_index,
                   "task_success": task_success, "native_reward": reward, "native_process_score": process_score,
+                  "subgoal_summary": subgoal_summary,
                   "normalized_score": 1.0 if task_success else (process_score / 100.0 if process_score is not None else 0.0),
-                  "valid_episode": (self.layout_acceptance["valid"] and self.layout_acceptance["stable"]
-                                    and native_validity["valid"]),
+                  "valid_episode": valid_ep,
                   "layout_acceptance": self.layout_acceptance,
                   "native_validity": native_validity,
                   "authority": "installed RoboDojo task.run_reward / RewardManager", "audience": "observer_only",

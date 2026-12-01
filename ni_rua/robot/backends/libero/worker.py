@@ -437,6 +437,8 @@ class LiberoAdapter:
         self.arm = ARM_ID
         self._active_preload_T_hold: np.ndarray | None = None
         self._prior_support_surfaces: tuple[SupportSurface3D, ...] = ()
+        self._initial_goal_mask: list[bool] = []
+        self._initial_object_z_base: dict[str, float] = {}
         self.open_episode(arguments)
 
     # ----------------------------------------------------- episode setup ---
@@ -671,6 +673,10 @@ class LiberoAdapter:
         self._prior_support_surfaces = self._extract_mujoco_support_surfaces()
         self.camera_calibration = self._build_camera_calibration() if self.calibrated else None
         self.active_init_state_id = chosen_idx
+        self._initial_object_z_base = {
+            name: float(pos[2]) for name, pos in self._movable_object_positions_base().items()
+        }
+        self._initial_goal_mask = self._eval_bddl_goal_clauses()
         return chosen_idx
 
     def _bind_mujoco_handles(self) -> None:
@@ -3480,6 +3486,131 @@ class LiberoAdapter:
             "reset_strategy": "libero_set_init_state",
         }
 
+    def _eval_bddl_goal_clauses(self) -> list[bool]:
+        """Safely evaluate top-level atomic BDDL goal clauses, returning ``[]`` on any unexpected structure."""
+        try:
+            if self.env is None:
+                return []
+            domain = getattr(self.env, "env", None)
+            if domain is None or not hasattr(domain, "parsed_problem"):
+                domain = self.env
+            sim = getattr(self, "sim", None) or getattr(domain, "sim", None)
+            if sim is not None and callable(getattr(sim, "forward", None)):
+                sim.forward()
+            parsed_problem = getattr(domain, "parsed_problem", None)
+            eval_fn = getattr(domain, "_eval_predicate", None)
+            if not isinstance(parsed_problem, dict) or not callable(eval_fn):
+                return []
+            raw_clauses = parsed_problem.get("goal_state", [])
+            if not isinstance(raw_clauses, (list, tuple)) or len(raw_clauses) == 0:
+                return []
+            clauses: list[Any] | tuple[Any, ...] = raw_clauses
+            if isinstance(clauses[0], str) and clauses[0].lower() == "and":
+                clauses = clauses[1:]
+            elif (
+                len(clauses) == 1
+                and isinstance(clauses[0], (list, tuple))
+                and len(clauses[0]) >= 2
+                and isinstance(clauses[0][0], str)
+                and clauses[0][0].lower() == "and"
+            ):
+                clauses = clauses[0][1:]
+            if len(clauses) == 0:
+                return []
+            mask: list[bool] = []
+            for state in clauses:
+                if not isinstance(state, (list, tuple)) or len(state) < 2:
+                    return []
+                if any(isinstance(tok, (list, tuple, dict)) for tok in state):
+                    return []
+                val = eval_fn(state)
+                if val is None:
+                    return []
+                mask.append(bool(val))
+            return mask
+        except Exception:
+            return []
+
+    def _movable_object_positions_base(self) -> dict[str, np.ndarray]:
+        """Return tracked movable object positions in ``franka_base`` (empty dict if unavailable)."""
+        try:
+            sim = getattr(self, "sim", None)
+            if sim is None:
+                return {}
+            if callable(getattr(sim, "forward", None)):
+                sim.forward()
+            m = getattr(sim, "model", None)
+            data = getattr(sim, "data", None)
+            if m is None or data is None or not hasattr(data, "body_xpos"):
+                return {}
+            T_bw = getattr(self, "_T_base_world", None)
+            T_bw_mat = np.asarray(T_bw, dtype=np.float64) if T_bw is not None else np.eye(4, dtype=np.float64)
+            skip_prefixes = ("world", "robot0_", "gripper0_", "table", "floor", "mounted_")
+            tracked_bids: list[int] = []
+            if hasattr(m, "njnt") and hasattr(m, "jnt_type") and hasattr(m, "jnt_bodyid"):
+                seen: set[int] = set()
+                for jid in range(int(m.njnt)):
+                    if int(m.jnt_type[jid]) == 0:
+                        bid = int(m.jnt_bodyid[jid])
+                        if bid > 0 and bid not in seen:
+                            seen.add(bid)
+                            tracked_bids.append(bid)
+            elif hasattr(m, "nbody"):
+                for bid in range(1, int(m.nbody)):
+                    bname = (m.body_id2name(bid) or "") if callable(getattr(m, "body_id2name", None)) else f"body_{bid}"
+                    if bname and not bname.startswith(skip_prefixes):
+                        tracked_bids.append(int(bid))
+            positions: dict[str, np.ndarray] = {}
+            for bid in tracked_bids:
+                bname = (
+                    (m.body_id2name(bid) or f"body_{bid}")
+                    if callable(getattr(m, "body_id2name", None))
+                    else f"body_{bid}"
+                )
+                if bname.startswith(skip_prefixes):
+                    continue
+                p_w = np.asarray(data.body_xpos[bid], dtype=np.float64).reshape(3)
+                p_b = (T_bw_mat @ np.array([p_w[0], p_w[1], p_w[2], 1.0], dtype=np.float64))[:3]
+                positions[str(bname)] = p_b
+            return positions
+        except Exception:
+            return {}
+
+    def _check_workspace_bounds_ok(self) -> bool:
+        """Check that tracked movable objects stay within arena bounds and have not fallen off the table."""
+        try:
+            positions = self._movable_object_positions_base()
+            if not positions:
+                return True
+            ws_min = getattr(contract, "WORKSPACE_MIN_M", (-1.2, -1.2, -0.6))
+            ws_max = getattr(contract, "WORKSPACE_MAX_M", (1.6, 1.2, 1.6))
+            table_z = getattr(self, "table_z_m", None)
+            init_z_map = getattr(self, "_initial_object_z_base", None) or {}
+            has_table_z = isinstance(table_z, (int, float)) and math.isfinite(float(table_z))
+            tz = float(table_z) if has_table_z else 0.0
+
+            for name, pos in positions.items():
+                arr = np.asarray(pos, dtype=np.float64).reshape(-1)
+                if arr.size != 3 or not np.isfinite(arr).all():
+                    return False
+                x, y, z = float(arr[0]), float(arr[1]), float(arr[2])
+                if not (
+                    float(ws_min[0]) <= x <= float(ws_max[0])
+                    and float(ws_min[1]) <= y <= float(ws_max[1])
+                    and float(ws_min[2]) <= z <= float(ws_max[2])
+                ):
+                    return False
+                if has_table_z:
+                    init_z = init_z_map.get(name)
+                    if init_z is None or float(init_z) >= tz - 0.05:
+                        if z < tz - 0.15:
+                            return False
+                    elif z < float(init_z) - 0.15:
+                        return False
+            return True
+        except Exception:
+            return True
+
     def evaluate(self, final_check: bool = True, settle_steps: int = 10) -> dict[str, Any]:
         terminal = self.episode_terminal()
         if final_check and not terminal["ended"] and int(settle_steps) > 0:
@@ -3499,6 +3630,46 @@ class LiberoAdapter:
         raw_success = bool(self.env.check_success())
         task_success = bool(terminal["success"]) if (terminal["ended"] and terminal["success"] is not None) else raw_success
         reward = 1.0 if task_success else 0.0
+
+        final_goal_mask = self._eval_bddl_goal_clauses()
+        raw_initial_mask = getattr(self, "_initial_goal_mask", None)
+        if isinstance(raw_initial_mask, (list, tuple)) and len(raw_initial_mask) == len(final_goal_mask):
+            initial_goal_mask = [bool(v) for v in raw_initial_mask]
+        else:
+            initial_goal_mask = list(final_goal_mask)
+
+        total_clauses = len(final_goal_mask)
+        initial_unsatisfied_count = sum(1 for init_ok in initial_goal_mask if not init_ok)
+        newly_satisfied_count = sum(
+            1
+            for init_ok, fin_ok in zip(initial_goal_mask, final_goal_mask)
+            if (not init_ok) and fin_ok
+        )
+        all_initial_maintained = all(
+            fin_ok
+            for init_ok, fin_ok in zip(initial_goal_mask, final_goal_mask)
+            if init_ok
+        )
+        workspace_bounds_ok = self._check_workspace_bounds_ok()
+        subgoal_summary = {
+            "total_clauses": int(total_clauses),
+            "initial_unsatisfied_count": int(initial_unsatisfied_count),
+            "newly_satisfied_count": int(newly_satisfied_count),
+            "all_initial_maintained": bool(all_initial_maintained),
+            "workspace_bounds_ok": bool(workspace_bounds_ok),
+        }
+        if task_success:
+            native_process_score = 100.0
+        elif (
+            initial_unsatisfied_count >= 2
+            and newly_satisfied_count > 0
+            and all_initial_maintained
+            and workspace_bounds_ok
+        ):
+            native_process_score = round(100.0 * newly_satisfied_count / initial_unsatisfied_count, 4)
+        else:
+            native_process_score = 0.0
+
         eval_id = str(uuid.uuid4())
         result = {
             "schema_version": "0.1",
@@ -3515,7 +3686,8 @@ class LiberoAdapter:
             "episode_index": self.episode_index,
             "task_success": task_success,
             "native_reward": reward,
-            "native_process_score": None,
+            "native_process_score": native_process_score,
+            "subgoal_summary": subgoal_summary,
             "normalized_score": reward,
             "valid_episode": True,
             "authority": "installed LIBERO BDDL _check_success",
