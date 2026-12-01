@@ -683,6 +683,73 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                         "ps:5|grip:closed_open|sec:L2_1_3.R2_-2_3",
                     )
                     self.assertAlmostEqual(adapter._observer_anchor_timeline[1]["wall_time_s"], 50.0, places=5)
+                    # Intra-motion `_cache_next_observe=True` progress polling inside `dispatch()` MUST NOT
+                    # invoke `reward_manager` or append transient mid-motion sectors, whereas actor-boundary
+                    # `_cache_next_observe=False` `observe()` records the settled post-action anchor.
+                    adapter._step_capture_cache = None
+                    adapter.legacy_png_ipc = True
+                    adapter.observation_profile = "state_only"
+                    adapter.robot_description = SimpleNamespace(robot_model_id="test_bot", frame_id="base")
+                    adapter.env.dt = 0.04
+                    adapter.env.sim = SimpleNamespace(sim=SimpleNamespace(current_time=1.4))
+                    adapter.versions = {}
+                    adapter.camera_calibration = None
+                    adapter.recording = False
+                    adapter.recorded_frames = []
+                    adapter.obs = SimpleNamespace(
+                        render_for_capture=lambda: None,
+                        get_obs=lambda _idx: [{"vision": {}, "instruction": "test"}],
+                    )
+                    transient_state = {
+                        "arms": {
+                            "left": {
+                                "ee_pose": {"position_m": [0.49, 0.35, 0.52]},
+                                "gripper": {"goal_normalized": 0.5, "command_normalized": 0.5},
+                            },
+                            "right": {
+                                "ee_pose": {"position_m": [0.11, -0.35, 0.42]},
+                                "gripper": {"goal_normalized": 0.5, "command_normalized": 0.5},
+                            },
+                        },
+                        "sim_step": 35,
+                    }
+                    adapter.state = lambda: transient_state
+                    adapter.control_step = 35
+                    adapter.env.take_action_cnt = [35]
+                    calls_before_intra = int(adapter.env.reward_manager.get_reward.call_count)
+                    adapter._cache_next_observe = True
+                    try:
+                        adapter.observe()
+                    finally:
+                        adapter._cache_next_observe = False
+                    self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_before_intra)
+                    self.assertEqual(len(adapter._observer_anchor_timeline), 2)
+
+                    settled_state = {
+                        "arms": {
+                            "left": {
+                                "ee_pose": {"position_m": [0.34, 0.12, 0.21]},
+                                "gripper": {"goal_normalized": 0.0, "command_normalized": 0.02},
+                            },
+                            "right": {
+                                "ee_pose": {"position_m": [0.34, -0.15, 0.21]},
+                                "gripper": {"goal_normalized": 0.0, "command_normalized": 0.02},
+                            },
+                        },
+                        "sim_step": 40,
+                    }
+                    state["score"] = 80.0
+                    adapter._step_capture_cache = None
+                    adapter.state = lambda: settled_state
+                    adapter.control_step = 40
+                    adapter.env.take_action_cnt = [40]
+                    adapter.observe()
+                    self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_before_intra + 1)
+                    self.assertEqual(len(adapter._observer_anchor_timeline), 3)
+                    self.assertEqual(
+                        adapter._observer_anchor_timeline[2]["anchor_key"],
+                        "ps:8|grip:closed_closed|sec:L3_1_2.R3_-2_2",
+                    )
                     # Actor state snapshot never contains observer_anchor_timeline
                     self.assertNotIn("observer_anchor_timeline", json.dumps(mock_state))
 

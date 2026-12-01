@@ -751,7 +751,8 @@ class RoboDojoAdapter:
                         **{key: value for key, value in self._camera_pose(item["camera_id"]).items()
                            if key != "native_usd_pose_diagnostic"}, "frame_id": item["frame_id"]} for item in cameras}})
         if not video_only:
-            self._record_observer_anchor(state_snapshot=raw_state)
+            if not getattr(self, "_cache_next_observe", False):
+                self._record_observer_anchor(state_snapshot=raw_state)
             if getattr(self, "scene_truth", None) is not None:
                 self.scene_truth.record(observation_id, self.control_step, observation["robot_state"], observation["sim_time_s"])
         if self.recording and (not self.recorded_frames or self.recorded_frames[-1]["sim_step"] != self.control_step):
