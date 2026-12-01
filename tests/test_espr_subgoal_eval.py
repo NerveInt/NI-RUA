@@ -172,7 +172,10 @@ def _make_mock_libero_adapter(
         "q_rad": [0.0] * 7,
         "qdot_rad_s": [0.0] * 7,
         "finger_q_m": [0.04, -0.04],
+        "aperture_m": 0.08,
         "jaw_normalized": 1.0,
+        "position_m": [0.30, 0.0, 0.25],
+        "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
         "T_base_tcp": np.eye(4, dtype=np.float64),
     }
     adapter._snapshot_pristine_scene()
@@ -551,6 +554,140 @@ class CodexCustomModelCatalogTests(unittest.TestCase):
                 else:
                     os.environ["XDG_RUNTIME_DIR"] = old_xdg
                 server.close()
+
+
+class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
+    def test_libero_observer_anchor_timeline_determinism_dedup_cap_and_gate5_isolation(self) -> None:
+        clauses = [["in", "mug_1", "microwave_1_region"], ["close", "microwave_1"]]
+        init_t0_anchors: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for r_idx in range(8):
+                run_dir = Path(tmp) / f"rollout_{r_idx}"
+                adapter, live_preds, _ = _make_mock_libero_adapter(
+                    run_dir,
+                    goal_clauses=clauses,
+                    predicate_values={
+                        ("in", "mug_1", "microwave_1_region"): False,
+                        ("close", "microwave_1"): True,
+                    },
+                )
+                # Gate 5: actor-visible state/read payloads MUST NEVER expose observer_anchor_timeline or BDDL clauses.
+                actor_st = json.dumps(adapter.robot_state())
+                self.assertNotIn("observer_anchor_timeline", actor_st)
+                self.assertNotIn("sg:", actor_st)
+                self.assertNotIn("observer_only", actor_st)
+
+                ev0 = adapter.evaluate(final_check=False, settle_steps=0)
+                self.assertEqual(ev0["audience"], "observer_only")
+                tl0 = ev0["observer_anchor_timeline"]
+                self.assertEqual(len(tl0), 1)
+                self.assertEqual(tl0[0]["sim_step"], 0)
+                init_t0_anchors.append(tl0[0]["anchor_key"])
+
+                if r_idx == 0:
+                    # Step transition: grasp mug at (0.32, 0.04, 0.21) -> holding in sector 3_0_2
+                    tcp_pos = [0.32, 0.04, 0.21]
+                    jaw_val = [0.18]
+                    adapter.jaw_goal = 0.0
+
+                    def _read_mock(_tcp: list[float] = tcp_pos, _jaw: list[float] = jaw_val) -> dict[str, object]:
+                        return {
+                            "q_rad": [0.0] * 7,
+                            "qdot_rad_s": [0.0] * 7,
+                            "finger_q_m": [0.015, -0.015],
+                            "aperture_m": 0.030,
+                            "jaw_normalized": _jaw[0],
+                            "position_m": list(_tcp),
+                            "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
+                            "T_base_tcp": np.eye(4, dtype=np.float64),
+                        }
+
+                    adapter.read = _read_mock
+                    adapter.control_step = 12
+                    adapter.native_actions_dispatched = 12
+                    adapter._record_observer_anchor(now=100.5)
+                    # Consecutive identical state at step 16 MUST deduplicate while retaining earliest wall_time_s!
+                    adapter.control_step = 16
+                    adapter._record_observer_anchor(now=102.0)
+                    self.assertEqual(len(adapter._observer_anchor_timeline), 2)
+                    self.assertEqual(adapter._observer_anchor_timeline[1]["anchor_key"], "sg:02|grip:holding|sec:3_0_2")
+                    self.assertAlmostEqual(adapter._observer_anchor_timeline[1]["wall_time_s"], 100.5, places=5)
+
+                    # Satisfy subgoal 0 and open gripper at sector 3_1_2
+                    live_preds[("in", "mug_1", "microwave_1_region")] = True
+                    adapter.jaw_goal = 1.0
+                    jaw_val[0] = 0.95
+                    tcp_pos[:] = [0.34, 0.14, 0.22]
+                    adapter.control_step = 30
+                    adapter.native_actions_dispatched = 30
+                    adapter._record_observer_anchor(now=105.25)
+
+                    ev_mid = adapter.evaluate(final_check=False, settle_steps=0)
+                    self.assertEqual(
+                        [e["anchor_key"] for e in ev_mid["observer_anchor_timeline"]],
+                        ["sg:02|init", "sg:02|grip:holding|sec:3_0_2", "sg:03|grip:open|sec:3_1_2"],
+                    )
+
+                    # Verify hard cap <= 256 transitions while preserving t=0 init entry:
+                    for extra_i in range(300):
+                        tcp_pos[:] = [0.10 * (extra_i % 9), 0.10 * ((extra_i // 9) % 9), 0.10 * ((extra_i // 81) % 5)]
+                        adapter.control_step = 40 + extra_i
+                        adapter._record_observer_anchor(now=200.0 + extra_i)
+                    ev_capped = adapter.evaluate(final_check=False, settle_steps=0)
+                    self.assertLessEqual(len(ev_capped["observer_anchor_timeline"]), 256)
+                    self.assertEqual(ev_capped["observer_anchor_timeline"][0]["anchor_key"], "sg:02|init")
+
+            # All 8 sibling rollouts sharing (task, seed) produce the exact same canonical t=0 anchor!
+            self.assertEqual(len(set(init_t0_anchors)), 1)
+            self.assertEqual(init_t0_anchors[0], "sg:02|init")
+
+    def test_robodojo_observer_anchor_timeline_determinism_and_gate5_isolation(self) -> None:
+        helper = RoboDojoEsprSubgoalEvaluationTests()
+        t0_anchors: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for r_idx in range(8):
+                rd_dir = Path(tmp) / f"rd_{r_idx}"
+                rd_dir.mkdir(parents=True, exist_ok=True)
+                adapter, state = helper._make_robodojo_adapter(rd_dir, initial_score=20.0)
+                ev0 = adapter.evaluate(final_check=True)
+                self.assertEqual(ev0["audience"], "observer_only")
+                tl0 = ev0["observer_anchor_timeline"]
+                self.assertEqual(len(tl0), 1)
+                self.assertEqual(tl0[0]["sim_step"], 0)
+                t0_anchors.append(tl0[0]["anchor_key"])
+
+                if r_idx == 0:
+                    mock_state = {
+                        "arms": {
+                            "left": {
+                                "ee_pose": {"position_m": [0.24, 0.12, 0.31]},
+                                "gripper": {"goal_normalized": 0.0, "command_normalized": 0.05},
+                            },
+                            "right": {
+                                "ee_pose": {"position_m": [0.24, -0.15, 0.31]},
+                                "gripper": {"goal_normalized": 1.0, "command_normalized": 0.95},
+                            },
+                        },
+                        "sim_step": 25,
+                    }
+                    state["score"] = 60.0  # (60 - 20) / (100 - 20) = 0.5 -> bucket 5
+                    adapter.control_step = 25
+                    adapter.env.take_action_cnt = [25]
+                    adapter._record_observer_anchor(state_snapshot=mock_state, now=50.0)
+                    # Duplicate state deduplicates cleanly
+                    adapter.control_step = 30
+                    adapter._record_observer_anchor(state_snapshot=mock_state, now=52.0)
+                    self.assertEqual(len(adapter._observer_anchor_timeline), 2)
+                    self.assertEqual(
+                        adapter._observer_anchor_timeline[1]["anchor_key"],
+                        "ps:5|grip:closed_open|sec:L2_1_3.R2_-2_3",
+                    )
+                    self.assertAlmostEqual(adapter._observer_anchor_timeline[1]["wall_time_s"], 50.0, places=5)
+                    # Actor state snapshot never contains observer_anchor_timeline
+                    self.assertNotIn("observer_anchor_timeline", json.dumps(mock_state))
+
+            self.assertEqual(len(set(t0_anchors)), 1)
+            self.assertEqual(t0_anchors[0], "ps:0|init")
 
 
 if __name__ == "__main__":

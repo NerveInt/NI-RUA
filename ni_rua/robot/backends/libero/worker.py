@@ -118,6 +118,7 @@ LIBERO_SUITES: tuple[str, ...] = (
 )
 PATH_OVERLAY_SAMPLES = 8
 DEPTH_CLIP_M: tuple[float, float] = (0.02, 5.0)
+MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
 REACH_EXCLUDED_TOLERANCES = frozenset({
     "checked_on",
     "max_upward_dz_m",
@@ -439,6 +440,7 @@ class LiberoAdapter:
         self._prior_support_surfaces: tuple[SupportSurface3D, ...] = ()
         self._initial_goal_mask: list[bool] = []
         self._initial_object_z_base: dict[str, float] = {}
+        self._observer_anchor_timeline: list[dict[str, Any]] = []
         self.open_episode(arguments)
 
     # ----------------------------------------------------- episode setup ---
@@ -677,6 +679,8 @@ class LiberoAdapter:
             name: float(pos[2]) for name, pos in self._movable_object_positions_base().items()
         }
         self._initial_goal_mask = self._eval_bddl_goal_clauses()
+        self._observer_anchor_timeline = []
+        self._record_observer_anchor(is_reset=True, sample=sample, goal_mask=self._initial_goal_mask)
         return chosen_idx
 
     def _bind_mujoco_handles(self) -> None:
@@ -1155,6 +1159,8 @@ class LiberoAdapter:
             task_stiffness_scale=cmd.task_stiffness_scale,
             count_actor_step=bool(cmd.count_actor_step),
         )
+        if cmd.count_actor_step:
+            self._record_observer_anchor()
         return self.read_snapshot()
 
     def step_raw_policy_chunk(
@@ -1184,6 +1190,7 @@ class LiberoAdapter:
                 )
             else:
                 raise ValueError(f"unsupported_policy_chunk_representation:{representation}:{row.shape}")
+        self._record_observer_anchor()
         return snapshots
 
     def evaluate_episode(self) -> dict[str, Any]:
@@ -1505,6 +1512,7 @@ class LiberoAdapter:
                     "cameras": poses,
                 },
             )
+        self._record_observer_anchor(sample=sample)
         return observation
 
     # ---------------------------------------------- IK & preview / reach ---
@@ -3611,6 +3619,82 @@ class LiberoAdapter:
         except Exception:
             return True
 
+    def _compute_observer_anchor_key(
+        self,
+        *,
+        is_reset: bool = False,
+        sample: dict[str, Any] | None = None,
+        goal_mask: list[bool] | None = None,
+    ) -> str:
+        """Compute canonical symbolic physical state-anchor key (strictly observer-only)."""
+        clauses = (
+            goal_mask
+            if goal_mask is not None
+            else (getattr(self, "_initial_goal_mask", None) if is_reset else self._eval_bddl_goal_clauses())
+        ) or []
+        bitmask = sum((1 << idx) for idx, ok in enumerate(clauses) if ok)
+        sg_hex = f"{bitmask:02x}"
+        step_now = int(getattr(self, "control_step", 0))
+        act_now = int(getattr(self, "native_actions_dispatched", 0))
+        if is_reset or (step_now == 0 and act_now == 0):
+            return f"sg:{sg_hex}|init"
+
+        s = sample
+        if s is None:
+            try:
+                s = self.read()
+            except Exception:
+                s = {}
+        jaw_norm = float(s.get("jaw_normalized", getattr(self, "jaw_goal", 1.0)))
+        jaw_goal = float(getattr(self, "jaw_goal", jaw_norm))
+        if jaw_norm >= 0.65:
+            grip_state = "open"
+        elif jaw_goal < 0.5 and jaw_norm >= 0.08:
+            grip_state = "holding"
+        elif jaw_norm < 0.08:
+            grip_state = "closed"
+        else:
+            grip_state = "part"
+
+        pos = s.get("position_m")
+        if pos is None and "T_base_tcp" in s:
+            T_bt = np.asarray(s["T_base_tcp"], dtype=np.float64)
+            pos = [float(T_bt[0, 3]), float(T_bt[1, 3]), float(T_bt[2, 3])]
+        if pos is not None and len(pos) >= 3 and np.isfinite(np.asarray(pos[:3], dtype=np.float64)).all():
+            sx = math.floor(float(pos[0]) / 0.10 + 1e-9)
+            sy = math.floor(float(pos[1]) / 0.10 + 1e-9)
+            sz = math.floor(float(pos[2]) / 0.10 + 1e-9)
+            sec_str = f"{sx}_{sy}_{sz}"
+        else:
+            sec_str = "0_0_0"
+        return f"sg:{sg_hex}|grip:{grip_state}|sec:{sec_str}"
+
+    def _record_observer_anchor(
+        self,
+        *,
+        is_reset: bool = False,
+        sample: dict[str, Any] | None = None,
+        goal_mask: list[bool] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Record deduplicated observer-only physical state anchor (`<= 256` entries)."""
+        timeline = getattr(self, "_observer_anchor_timeline", None)
+        if not isinstance(timeline, list) or is_reset:
+            timeline = []
+            self._observer_anchor_timeline = timeline
+        key = self._compute_observer_anchor_key(is_reset=is_reset, sample=sample, goal_mask=goal_mask)
+        if timeline and timeline[-1].get("anchor_key") == key:
+            return
+        entry = {
+            "sim_step": int(getattr(self, "control_step", 0)),
+            "wall_time_s": round(time.time() if now is None else float(now), 6),
+            "anchor_key": key,
+        }
+        if len(timeline) >= MAX_OBSERVER_ANCHOR_TIMELINE_LEN:
+            timeline[:] = [timeline[0], *timeline[-(MAX_OBSERVER_ANCHOR_TIMELINE_LEN - 2) :], entry]
+        else:
+            timeline.append(entry)
+
     def evaluate(self, final_check: bool = True, settle_steps: int = 10) -> dict[str, Any]:
         terminal = self.episode_terminal()
         if final_check and not terminal["ended"] and int(settle_steps) > 0:
@@ -3670,6 +3754,11 @@ class LiberoAdapter:
         else:
             native_process_score = 0.0
 
+        if not getattr(self, "_observer_anchor_timeline", None):
+            self._record_observer_anchor(is_reset=(int(getattr(self, "control_step", 0)) == 0), goal_mask=final_goal_mask)
+        elif int(getattr(self, "control_step", 0)) > 0:
+            self._record_observer_anchor(goal_mask=final_goal_mask)
+
         eval_id = str(uuid.uuid4())
         result = {
             "schema_version": "0.1",
@@ -3688,6 +3777,7 @@ class LiberoAdapter:
             "native_reward": reward,
             "native_process_score": native_process_score,
             "subgoal_summary": subgoal_summary,
+            "observer_anchor_timeline": deepcopy(self._observer_anchor_timeline),
             "normalized_score": reward,
             "valid_episode": True,
             "authority": "installed LIBERO BDDL _check_success",
@@ -3858,6 +3948,7 @@ class LiberoAdapter:
         self.recording = False
         self.recorded_frames = []
         self.video_export = None
+        self._observer_anchor_timeline = []
         return {"closed": True, "pooled_worker_retained": True}
 
     def close(self, progress: Any = None) -> None:

@@ -33,6 +33,7 @@ from ni_rua.robot.backends.robodojo.environment import (
 
 protocol_output = sys.stdout
 protocol_lock = threading.Lock()
+MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
 # Keep extracted setup and robot bindings in the native adapter's provenance.
 ADAPTER_SOURCE_SHA256 = hashlib.sha256(b"\0".join(
     (Path(__file__).parent / name).read_bytes()
@@ -255,6 +256,104 @@ class RoboDojoAdapter:
         self.evaluator_actions = 0
         self.evaluator_failure = None
         self._initial_process_score = self._snapshot_initial_process_score()
+        self._observer_anchor_timeline = []
+        self._record_observer_anchor(is_reset=True, read_live_score=False)
+
+    def _compute_observer_anchor_key(
+        self,
+        *,
+        is_reset=False,
+        state_snapshot=None,
+        process_score_override=None,
+        read_live_score=True,
+    ):
+        """Compute canonical observer-only physical state-anchor signature for RoboDojo."""
+        step_now = int(getattr(self, "control_step", 0))
+        act_list = getattr(getattr(self, "env", None), "take_action_cnt", None)
+        act_now = int(act_list[0]) if isinstance(act_list, (list, tuple)) and act_list else 0
+        if is_reset or (step_now == 0 and act_now == 0 and process_score_override is None):
+            return "ps:0|init"
+
+        raw_init = getattr(self, "_initial_process_score", None)
+        cur_score = (
+            process_score_override
+            if process_score_override is not None
+            else (self._snapshot_initial_process_score() if read_live_score else None)
+        )
+        if cur_score is None or not math.isfinite(float(cur_score)):
+            ps_bucket = "0"
+        else:
+            init_s = (
+                float(cur_score)
+                if (raw_init is None or not math.isfinite(float(raw_init)))
+                else float(raw_init)
+            )
+            if float(cur_score) < init_s - 1e-6:
+                ps_bucket = "neg"
+            else:
+                delta_ratio = min(1.0, max(0.0, (float(cur_score) - init_s) / max(1.0, 100.0 - init_s)))
+                ps_bucket = str(int(round(delta_ratio * 10.0)))
+
+        st = state_snapshot
+        if not isinstance(st, dict) and hasattr(getattr(self, "robot", None), "robot_list"):
+            try:
+                st = self.state()
+            except Exception:
+                st = None
+        arms = st.get("arms") if isinstance(st, dict) else None
+        if isinstance(arms, dict) and arms:
+            arm_names = sorted(arms.keys())
+            g_parts = []
+            sec_parts = []
+            for arm_name in arm_names:
+                arm_d = arms.get(arm_name) or {}
+                grip_d = arm_d.get("gripper") or {}
+                g_val = float(grip_d.get("command_normalized", grip_d.get("goal_normalized", 1.0)))
+                g_parts.append("open" if g_val >= 0.65 else ("closed" if g_val <= 0.15 else "part"))
+                pos = ((arm_d.get("ee_pose") or {}).get("position_m")) or (0.0, 0.0, 0.0)
+                sx = math.floor(float(pos[0]) / 0.10 + 1e-9)
+                sy = math.floor(float(pos[1]) / 0.10 + 1e-9)
+                sz = math.floor(float(pos[2]) / 0.10 + 1e-9)
+                prefix = f"{arm_name[0].upper()}" if len(arm_names) > 1 else ""
+                sec_parts.append(f"{prefix}{sx}_{sy}_{sz}")
+            grip_str = "_".join(g_parts)
+            sec_str = ".".join(sec_parts)
+        else:
+            grip_str = "na"
+            sec_str = "0_0_0"
+        return f"ps:{ps_bucket}|grip:{grip_str}|sec:{sec_str}"
+
+    def _record_observer_anchor(
+        self,
+        *,
+        is_reset=False,
+        state_snapshot=None,
+        process_score_override=None,
+        read_live_score=True,
+        now=None,
+    ):
+        """Record deduplicated observer-only physical state anchor (`<= 256` transitions)."""
+        timeline = getattr(self, "_observer_anchor_timeline", None)
+        if not isinstance(timeline, list) or is_reset:
+            timeline = []
+            self._observer_anchor_timeline = timeline
+        key = self._compute_observer_anchor_key(
+            is_reset=is_reset,
+            state_snapshot=state_snapshot,
+            process_score_override=process_score_override,
+            read_live_score=read_live_score,
+        )
+        if timeline and timeline[-1].get("anchor_key") == key:
+            return
+        entry = {
+            "sim_step": int(getattr(self, "control_step", 0)),
+            "wall_time_s": round(time.time() if now is None else float(now), 6),
+            "anchor_key": key,
+        }
+        if len(timeline) >= MAX_OBSERVER_ANCHOR_TIMELINE_LEN:
+            timeline[:] = [timeline[0], *timeline[-(MAX_OBSERVER_ANCHOR_TIMELINE_LEN - 2) :], entry]
+        else:
+            timeline.append(entry)
 
     def reset(self, seed=0, layout_id=0):
         raise ValueError("native_reset_requires_fresh_worker_use_RobotBackend_reset")
@@ -375,10 +474,19 @@ class RoboDojoAdapter:
                 "all_initial_maintained": all_initial_maintained,
                 "workspace_bounds_ok": valid_ep,
             }
+        if not getattr(self, "_observer_anchor_timeline", None):
+            self._record_observer_anchor(
+                is_reset=(int(getattr(self, "control_step", 0)) == 0),
+                process_score_override=process_score if int(getattr(self, "control_step", 0)) > 0 else None,
+                read_live_score=False,
+            )
+        elif int(getattr(self, "control_step", 0)) > 0:
+            self._record_observer_anchor(process_score_override=process_score, read_live_score=False)
         result = {"schema_version": "0.1", "evaluation_id": str(uuid.uuid4()), "task": self.task,
                   "seed": self.seed, "layout_id": self.layout_id, "episode_index": self.episode_index,
                   "task_success": task_success, "native_reward": reward, "native_process_score": process_score,
                   "subgoal_summary": subgoal_summary,
+                  "observer_anchor_timeline": deepcopy(self._observer_anchor_timeline),
                   "normalized_score": 1.0 if task_success else (process_score / 100.0 if process_score is not None else 0.0),
                   "valid_episode": valid_ep,
                   "layout_acceptance": self.layout_acceptance,
@@ -628,9 +736,10 @@ class RoboDojoAdapter:
                                                       (height, width), camera.get_clipping_range()))
         if video_only or getattr(self, "_cache_next_observe", False) or cached is not None:
             self._cache_step_capture(raw, cameras, legacy_png)
+        raw_state = self.state()
         observation = {"raw_observation_id": observation_id, "data_origin": "robodojo_runtime", "world_kind": "observed",
                 "observation_profile": self.observation_profile, "robot_model_id": self.robot_description.robot_model_id, "cameras": cameras,
-                "robot_state": actor_robot_state(self.state(), "rgb_proprio_v1") if self.observation_profile == "rgb_proprio_v1" else self.state(),
+                "robot_state": actor_robot_state(raw_state, "rgb_proprio_v1") if self.observation_profile == "rgb_proprio_v1" else raw_state,
                 "sim_step": self.control_step, "step_domain": "adapter_control_step",
                 "control_dt_s": float(self.env.dt), "sim_time_s": float(self.env.sim.sim.current_time),
                 "captured_at": datetime.now(timezone.utc).isoformat(), "instruction": raw.get("instruction"),
@@ -641,8 +750,10 @@ class RoboDojoAdapter:
                     "step_domain": "adapter_control_step", "cameras": {item["camera_id"]: {
                         **{key: value for key, value in self._camera_pose(item["camera_id"]).items()
                            if key != "native_usd_pose_diagnostic"}, "frame_id": item["frame_id"]} for item in cameras}})
-        if not video_only and getattr(self, "scene_truth", None) is not None:
-            self.scene_truth.record(observation_id, self.control_step, observation["robot_state"], observation["sim_time_s"])
+        if not video_only:
+            self._record_observer_anchor(state_snapshot=raw_state)
+            if getattr(self, "scene_truth", None) is not None:
+                self.scene_truth.record(observation_id, self.control_step, observation["robot_state"], observation["sim_time_s"])
         if self.recording and (not self.recorded_frames or self.recorded_frames[-1]["sim_step"] != self.control_step):
             self.recorded_frames.append({"raw_observation_id": observation_id, "sim_step": self.control_step,
                                          "step_domain": observation["step_domain"], "sim_time_s": observation["sim_time_s"],
@@ -2058,6 +2169,10 @@ class RoboDojoAdapter:
             if not terminal_sample_captured:
                 receipt["trace_sampling"].update(actual_boundary_samples=False,
                     terminal_state_sample_error=str(error))
+            try:
+                self._record_observer_anchor()
+            except Exception:
+                pass
         try:
             episode_directory = getattr(self, "directory", None)
             if episode_directory is not None:
