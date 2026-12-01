@@ -577,6 +577,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
         allow_shell=True,
         context_window=None,
         extra_models=None,
+        runtime_dir=None,
     ):
         from ....core.config import Config
         from ....core.presentation.actor_presentation import ActorPresentation
@@ -605,7 +606,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
         self.private = self.root / "private"
         self.codex_home = self.private / "codex-home"
         longest = "sandbox-owner.sock" if self.sandbox_enabled else "codex.sock"
-        self.transport = AppServerTransport(self.root, longest=longest)
+        self.transport = AppServerTransport(self.root, longest=longest, runtime_dir=runtime_dir)
         self.ipc_runtime_dir = self.transport.layout.runtime_dir
         self.ipc_base = self.transport.layout.base
         self.ipc = self.transport.layout.ipc

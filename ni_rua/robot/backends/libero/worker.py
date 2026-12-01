@@ -439,6 +439,7 @@ class LiberoAdapter:
         self._active_preload_T_hold: np.ndarray | None = None
         self._prior_support_surfaces: tuple[SupportSurface3D, ...] = ()
         self._initial_goal_mask: list[bool] = []
+        self._last_goal_mask: list[bool] = []
         self._initial_object_z_base: dict[str, float] = {}
         self._observer_anchor_timeline: list[dict[str, Any]] = []
         self.open_episode(arguments)
@@ -679,8 +680,9 @@ class LiberoAdapter:
             name: float(pos[2]) for name, pos in self._movable_object_positions_base().items()
         }
         self._initial_goal_mask = self._eval_bddl_goal_clauses()
+        self._last_goal_mask = list(self._initial_goal_mask)
         self._observer_anchor_timeline = []
-        self._record_observer_anchor(is_reset=True, sample=sample, goal_mask=self._initial_goal_mask)
+        self._record_observer_anchor(is_reset=True, sample=sample, goal_mask=self._last_goal_mask)
         return chosen_idx
 
     def _bind_mujoco_handles(self) -> None:
@@ -1160,7 +1162,8 @@ class LiberoAdapter:
             count_actor_step=bool(cmd.count_actor_step),
         )
         if cmd.count_actor_step:
-            self._record_observer_anchor()
+            self._last_goal_mask = self._eval_bddl_goal_clauses()
+            self._record_observer_anchor(goal_mask=self._last_goal_mask)
         return self.read_snapshot()
 
     def step_raw_policy_chunk(
@@ -1190,7 +1193,8 @@ class LiberoAdapter:
                 )
             else:
                 raise ValueError(f"unsupported_policy_chunk_representation:{representation}:{row.shape}")
-        self._record_observer_anchor()
+        self._last_goal_mask = self._eval_bddl_goal_clauses()
+        self._record_observer_anchor(goal_mask=self._last_goal_mask)
         return snapshots
 
     def evaluate_episode(self) -> dict[str, Any]:
@@ -1512,7 +1516,10 @@ class LiberoAdapter:
                     "cameras": poses,
                 },
             )
-        self._record_observer_anchor(sample=sample)
+        cached_goal_mask = getattr(self, "_last_goal_mask", None)
+        if cached_goal_mask is None:
+            cached_goal_mask = list(getattr(self, "_initial_goal_mask", None) or [])
+        self._record_observer_anchor(sample=sample, goal_mask=cached_goal_mask)
         return observation
 
     # ---------------------------------------------- IK & preview / reach ---
@@ -2994,6 +3001,8 @@ class LiberoAdapter:
         )
         if receipt.get("stop_confirmation") is None:
             receipt.pop("stop_confirmation", None)
+        if delta_steps > 0:
+            self._last_goal_mask = self._eval_bddl_goal_clauses()
         receipt["terminal_observation"] = self.observe()
         return receipt
 
@@ -3496,21 +3505,30 @@ class LiberoAdapter:
 
     def _eval_bddl_goal_clauses(self) -> list[bool]:
         """Safely evaluate top-level atomic BDDL goal clauses, returning ``[]`` on any unexpected structure."""
+        qacc_ws = None
+        sim_data = None
         try:
             if self.env is None:
+                self._last_goal_mask = []
                 return []
             domain = getattr(self.env, "env", None)
             if domain is None or not hasattr(domain, "parsed_problem"):
                 domain = self.env
             sim = getattr(self, "sim", None) or getattr(domain, "sim", None)
             if sim is not None and callable(getattr(sim, "forward", None)):
+                sim_data = getattr(sim, "data", None)
+                raw_ws = getattr(sim_data, "qacc_warmstart", None)
+                if raw_ws is not None and hasattr(raw_ws, "copy"):
+                    qacc_ws = raw_ws.copy()
                 sim.forward()
             parsed_problem = getattr(domain, "parsed_problem", None)
             eval_fn = getattr(domain, "_eval_predicate", None)
             if not isinstance(parsed_problem, dict) or not callable(eval_fn):
+                self._last_goal_mask = []
                 return []
             raw_clauses = parsed_problem.get("goal_state", [])
             if not isinstance(raw_clauses, (list, tuple)) or len(raw_clauses) == 0:
+                self._last_goal_mask = []
                 return []
             clauses: list[Any] | tuple[Any, ...] = raw_clauses
             if isinstance(clauses[0], str) and clauses[0].lower() == "and":
@@ -3524,28 +3542,46 @@ class LiberoAdapter:
             ):
                 clauses = clauses[0][1:]
             if len(clauses) == 0:
+                self._last_goal_mask = []
                 return []
             mask: list[bool] = []
             for state in clauses:
                 if not isinstance(state, (list, tuple)) or len(state) < 2:
+                    self._last_goal_mask = []
                     return []
                 if any(isinstance(tok, (list, tuple, dict)) for tok in state):
+                    self._last_goal_mask = []
                     return []
                 val = eval_fn(state)
                 if val is None:
+                    self._last_goal_mask = []
                     return []
                 mask.append(bool(val))
+            self._last_goal_mask = list(mask)
             return mask
         except Exception:
+            self._last_goal_mask = []
             return []
+        finally:
+            if qacc_ws is not None and sim_data is not None:
+                try:
+                    sim_data.qacc_warmstart[:] = qacc_ws
+                except Exception:
+                    pass
 
     def _movable_object_positions_base(self) -> dict[str, np.ndarray]:
         """Return tracked movable object positions in ``franka_base`` (empty dict if unavailable)."""
+        qacc_ws = None
+        sim_data = None
         try:
             sim = getattr(self, "sim", None)
             if sim is None:
                 return {}
             if callable(getattr(sim, "forward", None)):
+                sim_data = getattr(sim, "data", None)
+                raw_ws = getattr(sim_data, "qacc_warmstart", None)
+                if raw_ws is not None and hasattr(raw_ws, "copy"):
+                    qacc_ws = raw_ws.copy()
                 sim.forward()
             m = getattr(sim, "model", None)
             data = getattr(sim, "data", None)
@@ -3583,6 +3619,12 @@ class LiberoAdapter:
             return positions
         except Exception:
             return {}
+        finally:
+            if qacc_ws is not None and sim_data is not None:
+                try:
+                    sim_data.qacc_warmstart[:] = qacc_ws
+                except Exception:
+                    pass
 
     def _check_workspace_bounds_ok(self) -> bool:
         """Check that tracked movable objects stay within arena bounds and have not fallen off the table."""

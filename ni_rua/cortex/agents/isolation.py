@@ -941,6 +941,7 @@ def resolve_ipc_layout(
     resolve_root: bool = False,
     ignore_relative_runtime_dir: bool = False,
     max_bytes: int | None = None,
+    runtime_dir: str | os.PathLike | None = None,
 ) -> IPCLayout:
     """Compute a short run-keyed IPC directory without touching the filesystem.
 
@@ -949,17 +950,17 @@ def resolve_ipc_layout(
     """
     limit = UNIX_SOCKET_PATH_MAX if max_bytes is None else int(max_bytes)
     run_root = Path(root).resolve() if resolve_root else Path(root)
-    raw_runtime = os.environ.get("XDG_RUNTIME_DIR")
-    runtime_dir: Path | None = None
+    raw_runtime = os.fspath(runtime_dir) if runtime_dir is not None else os.environ.get("XDG_RUNTIME_DIR")
+    resolved_runtime_dir: Path | None = None
     if raw_runtime:
         candidate = Path(raw_runtime)
         if candidate.is_absolute():
-            runtime_dir = candidate
+            resolved_runtime_dir = candidate
         elif not ignore_relative_runtime_dir:
             raise ValueError(f"{prefix}_runtime_directory_must_be_absolute")
     key = hashlib.sha256(os.fsencode(run_root)).hexdigest()[:24]
-    if runtime_dir is not None:
-        base = runtime_dir / "ni-rua"
+    if resolved_runtime_dir is not None:
+        base = resolved_runtime_dir / "ni-rua"
     else:
         base = Path(tempfile.gettempdir()) / f"ni-rua-ipc-{os.getuid()}"
         if len(os.fsencode(base / key / longest)) > limit and os.path.isdir("/tmp"):
@@ -968,7 +969,7 @@ def resolve_ipc_layout(
     ipc = base / key
     if len(os.fsencode(ipc / longest)) > limit:
         raise ValueError(f"{prefix}_ipc_path_too_long: set XDG_RUNTIME_DIR to a shorter private runtime directory")
-    return IPCLayout(runtime_dir=runtime_dir, base=base, ipc=ipc)
+    return IPCLayout(runtime_dir=resolved_runtime_dir, base=base, ipc=ipc)
 
 
 def ensure_ipc_dir(
@@ -1000,6 +1001,7 @@ def prepare_ipc_dir(
     ignore_relative_runtime_dir: bool = False,
     require_runtime_dir_private: bool = True,
     max_bytes: int | None = None,
+    runtime_dir: str | os.PathLike | None = None,
 ) -> Path:
     """Resolve and create the private 0700 run-owned IPC directory."""
     layout = resolve_ipc_layout(
@@ -1009,5 +1011,6 @@ def prepare_ipc_dir(
         resolve_root=resolve_root,
         ignore_relative_runtime_dir=ignore_relative_runtime_dir,
         max_bytes=max_bytes,
+        runtime_dir=runtime_dir,
     )
     return ensure_ipc_dir(layout, prefix=prefix, require_runtime_dir_private=require_runtime_dir_private)

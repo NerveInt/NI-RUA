@@ -256,6 +256,7 @@ class RoboDojoAdapter:
         self.evaluator_actions = 0
         self.evaluator_failure = None
         self._initial_process_score = self._snapshot_initial_process_score()
+        self._last_process_score = self._initial_process_score
         self._observer_anchor_timeline = []
         self._record_observer_anchor(is_reset=True, read_live_score=False)
 
@@ -280,6 +281,8 @@ class RoboDojoAdapter:
             if process_score_override is not None
             else (self._snapshot_initial_process_score() if read_live_score else None)
         )
+        if cur_score is not None and math.isfinite(float(cur_score)):
+            self._last_process_score = float(cur_score)
         if cur_score is None or not math.isfinite(float(cur_score)):
             ps_bucket = "0"
         else:
@@ -433,6 +436,7 @@ class RoboDojoAdapter:
         reward = float(self.env.reward_manager.get_reward(final_check=final_check and not terminal["ended"])[0])
         task_success = terminal["success"] if terminal["ended"] else reward > 1 - 1e-3
         process_score = float(self.env.reward_manager.get_score([reward])[0]) if hasattr(self.env, "get_score") else None
+        self._last_process_score = process_score
         # Native run_eval also excludes samples marked unstable after reset
         # (for example, when a support-arm demonstration finishes). Read the
         # live flags without rerunning stability checks or task predicates.
@@ -752,7 +756,13 @@ class RoboDojoAdapter:
                            if key != "native_usd_pose_diagnostic"}, "frame_id": item["frame_id"]} for item in cameras}})
         if not video_only:
             if not getattr(self, "_cache_next_observe", False):
-                self._record_observer_anchor(state_snapshot=raw_state)
+                self._record_observer_anchor(
+                    state_snapshot=raw_state,
+                    process_score_override=getattr(
+                        self, "_last_process_score", getattr(self, "_initial_process_score", None)
+                    ),
+                    read_live_score=False,
+                )
             if getattr(self, "scene_truth", None) is not None:
                 self.scene_truth.record(observation_id, self.control_step, observation["robot_state"], observation["sim_time_s"])
         if self.recording and (not self.recorded_frames or self.recorded_frames[-1]["sim_step"] != self.control_step):
@@ -2160,6 +2170,8 @@ class RoboDojoAdapter:
             start_native_count=start_native_count, native_count=int(self.env.take_action_cnt[0]),
             episode_terminal=self.episode_terminal(), dispatched_trace=self.dispatch_log)
         self.dispatch_log = None
+        if int(self.env.take_action_cnt[0]) > start_native_count or self.control_step > start_step:
+            self._last_process_score = self._snapshot_initial_process_score()
         terminal_sample_captured = False
         try:
             sample()
@@ -2171,7 +2183,12 @@ class RoboDojoAdapter:
                 receipt["trace_sampling"].update(actual_boundary_samples=False,
                     terminal_state_sample_error=str(error))
             try:
-                self._record_observer_anchor()
+                self._record_observer_anchor(
+                    process_score_override=getattr(
+                        self, "_last_process_score", getattr(self, "_initial_process_score", None)
+                    ),
+                    read_live_score=False,
+                )
             except Exception:
                 pass
         try:

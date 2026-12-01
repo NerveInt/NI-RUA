@@ -156,12 +156,12 @@ class AppServerTransport(AgentTransport):
 
     transport_kind = "app_server"
 
-    def __init__(self, root, *, longest: str = "codex.sock"):
+    def __init__(self, root, *, longest: str = "codex.sock", runtime_dir=None):
         from .isolation import resolve_ipc_layout
 
         self.root = root
         self.longest = longest
-        self.layout = resolve_ipc_layout(root, prefix="codex", longest=longest)
+        self.layout = resolve_ipc_layout(root, prefix="codex", longest=longest, runtime_dir=runtime_dir)
         self.socket_path = self.layout.ipc / "codex.sock"
         self.prepared = False
 

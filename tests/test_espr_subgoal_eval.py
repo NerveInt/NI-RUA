@@ -725,6 +725,10 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_before_intra)
                     self.assertEqual(len(adapter._observer_anchor_timeline), 2)
 
+                    # Settled actor `observe()` MUST ALSO invoke 0 `reward_manager.get_reward` calls while
+                    # reusing `_last_process_score` (60.0 -> monotonic `ps:5`), and once physical action
+                    # completion refreshes `_last_process_score = _snapshot_initial_process_score()` (80.0),
+                    # the subsequent `observe()` records `ps:8` with 0 `get_reward` calls inside `observe()`.
                     settled_state = {
                         "arms": {
                             "left": {
@@ -740,14 +744,29 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     }
                     state["score"] = 80.0
                     adapter._step_capture_cache = None
-                    adapter.state = lambda: settled_state
+                    adapter.state = lambda _st=settled_state: _st
                     adapter.control_step = 40
                     adapter.env.take_action_cnt = [40]
+                    # Pure actor observe() before action completion: 0 get_reward calls, reuses cached ps:5!
                     adapter.observe()
-                    self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_before_intra + 1)
+                    self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_before_intra)
                     self.assertEqual(len(adapter._observer_anchor_timeline), 3)
                     self.assertEqual(
                         adapter._observer_anchor_timeline[2]["anchor_key"],
+                        "ps:5|grip:closed_closed|sec:L3_1_2.R3_-2_2",
+                    )
+                    # Physical action completion refreshes `_last_process_score` once; next observe() still adds 0 get_reward calls!
+                    adapter._last_process_score = adapter._snapshot_initial_process_score()
+                    calls_after_action = int(adapter.env.reward_manager.get_reward.call_count)
+                    self.assertEqual(calls_after_action, calls_before_intra + 1)
+                    adapter._step_capture_cache = None
+                    adapter.control_step = 41
+                    adapter.env.take_action_cnt = [41]
+                    adapter.observe()
+                    self.assertEqual(int(adapter.env.reward_manager.get_reward.call_count), calls_after_action)
+                    self.assertEqual(len(adapter._observer_anchor_timeline), 4)
+                    self.assertEqual(
+                        adapter._observer_anchor_timeline[3]["anchor_key"],
                         "ps:8|grip:closed_closed|sec:L3_1_2.R3_-2_2",
                     )
                     # Actor state snapshot never contains observer_anchor_timeline
@@ -755,6 +774,100 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
 
             self.assertEqual(len(set(t0_anchors)), 1)
             self.assertEqual(t0_anchors[0], "ps:0|init")
+
+    def test_libero_qacc_warmstart_preserved_and_observe_reuses_cached_goal_mask(self) -> None:
+        clauses = [["in", "mug_1", "microwave_1_region"], ["close", "microwave_1"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, live_preds, _ = _make_mock_libero_adapter(
+                Path(tmp),
+                goal_clauses=clauses,
+                predicate_values={
+                    ("in", "mug_1", "microwave_1_region"): False,
+                    ("close", "microwave_1"): True,
+                },
+            )
+            warm_orig = np.array([1.25, -0.75, 0.5, 3.125, -2.5], dtype=np.float64)
+            adapter.sim.data.qacc_warmstart = warm_orig.copy()
+
+            forward_calls = [0]
+
+            def _mutating_forward() -> None:
+                forward_calls[0] += 1
+                # Emulate MuJoCo < 3.3.6 mj_forward() clobbering qacc_warmstart
+                adapter.sim.data.qacc_warmstart[:] = -999.0
+
+            adapter.sim.forward = _mutating_forward
+            mask = adapter._eval_bddl_goal_clauses()
+            self.assertEqual(mask, [False, True])
+            self.assertGreaterEqual(forward_calls[0], 1)
+            np.testing.assert_array_equal(adapter.sim.data.qacc_warmstart, warm_orig)
+
+            ev = adapter.evaluate(final_check=False, settle_steps=0)
+            self.assertEqual(ev["subgoal_summary"]["newly_satisfied_count"], 0)
+            np.testing.assert_array_equal(adapter.sim.data.qacc_warmstart, warm_orig)
+
+            # Verify observe() reuses _last_goal_mask without calling _eval_bddl_goal_clauses()
+            from ni_rua.robot.backends.libero.worker import load_image_settings
+
+            adapter.image_settings = load_image_settings(None)
+            adapter.want_depth = False
+            adapter.observation_profile = "rgb_proprio_v1"
+            adapter.recording = False
+            adapter.recorded_frames = []
+            adapter.jaw_goal = 1.0
+            adapter.sim.model.stat = SimpleNamespace(extent=1.0)
+            adapter.sim.model.vis.map = SimpleNamespace(znear=0.01, zfar=10.0)
+            adapter.sim.render = lambda **_kw: np.zeros((32, 32, 3), dtype=np.uint8)
+            adapter.camera_resolution = 32
+            adapter.control_step = 10
+            adapter.native_actions_dispatched = 10
+            eval_clause_calls = [0]
+            orig_eval = adapter._eval_bddl_goal_clauses
+
+            def _counted_eval() -> list[bool]:
+                eval_clause_calls[0] += 1
+                return orig_eval()
+
+            adapter._eval_bddl_goal_clauses = _counted_eval
+            live_preds[("in", "mug_1", "microwave_1_region")] = True
+            # Before step_control/evaluate refreshes _last_goal_mask, observe() reuses cached [False, True] with 0 eval calls
+            adapter.observe()
+            self.assertEqual(eval_clause_calls[0], 0)
+            self.assertTrue(adapter._observer_anchor_timeline[-1]["anchor_key"].startswith("sg:02|"))
+
+    def test_explicit_runtime_dir_in_resolve_ipc_layout_and_app_server_transport(self) -> None:
+        from ni_rua.cortex.agents.backend import AppServerTransport
+        from ni_rua.cortex.agents.isolation import resolve_ipc_layout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_rt = Path(tmp) / "env_xdg"
+            explicit_rt = Path(tmp) / "explicit_rt"
+            env_rt.mkdir(mode=0o700)
+            explicit_rt.mkdir(mode=0o700)
+            old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+            os.environ["XDG_RUNTIME_DIR"] = str(env_rt)
+            try:
+                layout = resolve_ipc_layout(
+                    Path(tmp) / "deep_session_root",
+                    prefix="codex",
+                    longest="codex.sock",
+                    runtime_dir=explicit_rt,
+                )
+                self.assertEqual(layout.runtime_dir, explicit_rt)
+                self.assertEqual(layout.base, explicit_rt / "ni-rua")
+                transport = AppServerTransport(
+                    Path(tmp) / "deep_session_root",
+                    longest="codex.sock",
+                    runtime_dir=explicit_rt,
+                )
+                self.assertEqual(transport.layout.runtime_dir, explicit_rt)
+                self.assertTrue(str(transport.socket_path).startswith(str(explicit_rt)))
+                self.assertEqual(os.environ.get("XDG_RUNTIME_DIR"), str(env_rt))
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_xdg
 
 
 if __name__ == "__main__":
