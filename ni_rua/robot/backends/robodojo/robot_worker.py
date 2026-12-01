@@ -24,6 +24,7 @@ from ni_rua.robot.backends.robodojo.worker_protocol import WIRE_PREFIX, serve_wo
 from ni_rua.core.storage.images import camera_path, encode_image, image_settings
 from ni_rua.core.contracts import MAX_HOLD_NATIVE_STEPS
 from ni_rua.core.observation_policy import ACTOR_PROFILE, ACTOR_PROFILES, allows_depth, has_calibration
+from ni_rua.core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
 
 from ni_rua.robot.model.embodiments import get_robodojo_robot
 from ni_rua.robot.backends.robodojo.environment import (
@@ -34,6 +35,104 @@ from ni_rua.robot.backends.robodojo.environment import (
 protocol_output = sys.stdout
 protocol_lock = threading.Lock()
 MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
+ANCHOR_COARSE_ZONE_M = 0.25
+ANCHOR_SURFACE_XY_MARGIN_M = 0.025
+ANCHOR_SURFACE_NEAR_MIN_DZ_M = -0.03
+ANCHOR_SURFACE_NEAR_MAX_DZ_M = 0.12
+ANCHOR_SURFACE_ABOVE_MAX_DZ_M = 0.35
+
+
+def _polygon_area_2d(polygon_uv):
+    if polygon_uv is None or len(polygon_uv) < 3:
+        return math.inf
+    area2 = 0.0
+    x0, y0 = polygon_uv[-1]
+    for x1, y1 in polygon_uv:
+        area2 += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
+    return 0.5 * abs(area2)
+
+
+def _coerce_support_surfaces(raw_surfaces):
+    if raw_surfaces is None:
+        return ()
+    if isinstance(raw_surfaces, SceneArenaManifest):
+        raw_surfaces = raw_surfaces.prior_support_surfaces
+    elif hasattr(raw_surfaces, "prior_support_surfaces") and not callable(raw_surfaces.prior_support_surfaces):
+        raw_surfaces = raw_surfaces.prior_support_surfaces
+    elif hasattr(raw_surfaces, "surfaces") and not callable(raw_surfaces.surfaces):
+        raw_surfaces = raw_surfaces.surfaces
+    if not isinstance(raw_surfaces, (list, tuple)):
+        return ()
+    out = []
+    for item in raw_surfaces:
+        if isinstance(item, SupportSurface3D):
+            out.append(item)
+        elif isinstance(item, dict):
+            try:
+                poly = item.get("polygon_uv_m")
+                out.append(
+                    SupportSurface3D(
+                        surface_id=str(item["surface_id"]),
+                        kind=item.get("kind", "horizontal"),
+                        origin_m=tuple(item["origin_m"]),
+                        normal_world=tuple(item.get("normal_world", (0.0, 0.0, 1.0))),
+                        axis_u_world=tuple(item.get("axis_u_world", (1.0, 0.0, 0.0))),
+                        axis_v_world=tuple(item.get("axis_v_world", (0.0, 1.0, 0.0))),
+                        polygon_uv_m=tuple(tuple(pt) for pt in poly) if poly is not None else None,
+                        fit_rms_m=float(item.get("fit_rms_m", 0.0)),
+                        parent_entity_id=item.get("parent_entity_id"),
+                    )
+                )
+            except Exception:
+                continue
+    return tuple(out)
+
+
+def _resolve_semantic_workspace_zone(pos_xyz, support_surfaces=()):
+    """Resolve coarse semantic workspace zone (`<surface_id>_{near,above}` or `z25:<ix>,<iy>,<iz>`)."""
+    if pos_xyz is None:
+        return "z25:0,0,0"
+    try:
+        vals = [float(pos_xyz[0]), float(pos_xyz[1]), float(pos_xyz[2])]
+    except Exception:
+        return "z25:0,0,0"
+    if not all(math.isfinite(v) for v in vals):
+        return "z25:0,0,0"
+    x, y, z = vals
+
+    surfaces = _coerce_support_surfaces(support_surfaces)
+    best_key = None
+    best_zone = None
+    for surf in surfaces:
+        try:
+            if not surf.contains_xy(x, y, max_xy_margin_m=ANCHOR_SURFACE_XY_MARGIN_M):
+                continue
+            surf_z = surf.plane_z_at_xy(x, y)
+        except Exception:
+            continue
+        if surf_z is None or not math.isfinite(surf_z):
+            continue
+        dz = z - float(surf_z)
+        if ANCHOR_SURFACE_NEAR_MIN_DZ_M <= dz <= ANCHOR_SURFACE_NEAR_MAX_DZ_M:
+            band = "near"
+        elif ANCHOR_SURFACE_NEAR_MAX_DZ_M < dz <= ANCHOR_SURFACE_ABOVE_MAX_DZ_M:
+            band = "above"
+        else:
+            continue
+        is_generic_table = 1 if surf.surface_id in ("table", "surf_main_table") else 0
+        cand_key = (is_generic_table, abs(dz), _polygon_area_2d(surf.polygon_uv_m), surf.surface_id)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_zone = f"{surf.surface_id}_{band}"
+
+    if best_zone is not None:
+        return best_zone
+
+    ix = math.floor(x / ANCHOR_COARSE_ZONE_M + 1e-9)
+    iy = math.floor(y / ANCHOR_COARSE_ZONE_M + 1e-9)
+    iz = math.floor(z / ANCHOR_COARSE_ZONE_M + 1e-9)
+    return f"z25:{ix},{iy},{iz}"
 # Keep extracted setup and robot bindings in the native adapter's provenance.
 ADAPTER_SOURCE_SHA256 = hashlib.sha256(b"\0".join(
     (Path(__file__).parent / name).read_bytes()
@@ -247,6 +346,51 @@ class RoboDojoAdapter:
         except Exception:
             return None
 
+    def _extract_robodojo_support_surfaces(self):
+        """Extract live RoboDojo tabletop support surface in ``env_origin`` frame when ``LayoutManager.table_info`` is present."""
+        try:
+            scene_mgr = getattr(getattr(self, "env", None), "scene_manager", None)
+            layout_mgr = getattr(scene_mgr, "layout_manager", None)
+            tinfo_list = getattr(layout_mgr, "table_info", None)
+            info = tinfo_list[0] if (isinstance(tinfo_list, (list, tuple)) and tinfo_list and isinstance(tinfo_list[0], dict)) else None
+            if not info:
+                return ()
+            raw_h = info.get("height")
+            if not isinstance(raw_h, (int, float)) or not math.isfinite(float(raw_h)):
+                return ()
+            top_z = float(raw_h)
+            tx, ty = 0.35, 0.0
+            raw_pos = info.get("pos")
+            if raw_pos is not None:
+                try:
+                    px, py = float(raw_pos[0]), float(raw_pos[1])
+                    if math.isfinite(px) and math.isfinite(py):
+                        tx, ty = px, py
+                except Exception:
+                    pass
+            hx, hy = 0.60, 0.80
+            raw_size = info.get("size")
+            if raw_size is not None:
+                try:
+                    sx, sy = float(raw_size[0]), float(raw_size[1])
+                    if math.isfinite(sx) and math.isfinite(sy) and sx > 0.05 and sy > 0.05:
+                        hx, hy = max(0.15, 0.5 * sx), max(0.15, 0.5 * sy)
+                except Exception:
+                    pass
+            return (
+                SupportSurface3D(
+                    surface_id="surf_main_table",
+                    kind="horizontal",
+                    origin_m=(tx, ty, top_z),
+                    normal_world=(0.0, 0.0, 1.0),
+                    axis_u_world=(1.0, 0.0, 0.0),
+                    axis_v_world=(0.0, 1.0, 0.0),
+                    polygon_uv_m=((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)),
+                ),
+            )
+        except Exception:
+            return ()
+
     def _initialize_evaluator(self):
         # EvalEnv.reset already reset and initialized RewardManager. Register the
         # task predicates exactly where native run_eval would register them.
@@ -255,6 +399,8 @@ class RoboDojoAdapter:
             self.env.get_score()
         self.evaluator_actions = 0
         self.evaluator_failure = None
+        if not getattr(self, "_prior_support_surfaces", None):
+            self._prior_support_surfaces = self._extract_robodojo_support_surfaces()
         self._initial_process_score = self._snapshot_initial_process_score()
         self._last_process_score = self._initial_process_score
         self._observer_anchor_timeline = []
@@ -303,28 +449,31 @@ class RoboDojoAdapter:
                 st = self.state()
             except Exception:
                 st = None
+        surfaces = getattr(self, "_prior_support_surfaces", None)
+        if not surfaces:
+            manifest_obj = getattr(self, "_scene_manifest", getattr(self, "scene_manifest", None))
+            if manifest_obj is not None and not callable(manifest_obj):
+                surfaces = manifest_obj
         arms = st.get("arms") if isinstance(st, dict) else None
         if isinstance(arms, dict) and arms:
             arm_names = sorted(arms.keys())
             g_parts = []
-            sec_parts = []
+            zone_parts = []
             for arm_name in arm_names:
                 arm_d = arms.get(arm_name) or {}
                 grip_d = arm_d.get("gripper") or {}
                 g_val = float(grip_d.get("command_normalized", grip_d.get("goal_normalized", 1.0)))
                 g_parts.append("open" if g_val >= 0.65 else ("closed" if g_val <= 0.15 else "part"))
-                pos = ((arm_d.get("ee_pose") or {}).get("position_m")) or (0.0, 0.0, 0.0)
-                sx = math.floor(float(pos[0]) / 0.10 + 1e-9)
-                sy = math.floor(float(pos[1]) / 0.10 + 1e-9)
-                sz = math.floor(float(pos[2]) / 0.10 + 1e-9)
-                prefix = f"{arm_name[0].upper()}" if len(arm_names) > 1 else ""
-                sec_parts.append(f"{prefix}{sx}_{sy}_{sz}")
+                pos = ((arm_d.get("ee_pose") or {}).get("position_m")) or None
+                z_tok = _resolve_semantic_workspace_zone(pos, surfaces)
+                prefix = f"{arm_name[0].upper()}:" if len(arm_names) > 1 else ""
+                zone_parts.append(f"{prefix}{z_tok}")
             grip_str = "_".join(g_parts)
-            sec_str = ".".join(sec_parts)
+            zone_str = ".".join(zone_parts)
         else:
             grip_str = "na"
-            sec_str = "0_0_0"
-        return f"ps:{ps_bucket}|grip:{grip_str}|sec:{sec_str}"
+            zone_str = "z25:0,0,0"
+        return f"ps:{ps_bucket}|grip:{grip_str}|zone:{zone_str}"
 
     def _record_observer_anchor(
         self,

@@ -119,6 +119,109 @@ LIBERO_SUITES: tuple[str, ...] = (
 PATH_OVERLAY_SAMPLES = 8
 DEPTH_CLIP_M: tuple[float, float] = (0.02, 5.0)
 MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
+ANCHOR_COARSE_ZONE_M = 0.25
+ANCHOR_SURFACE_XY_MARGIN_M = 0.025
+ANCHOR_SURFACE_NEAR_MIN_DZ_M = -0.03
+ANCHOR_SURFACE_NEAR_MAX_DZ_M = 0.12
+ANCHOR_SURFACE_ABOVE_MAX_DZ_M = 0.35
+
+
+def _polygon_area_2d(polygon_uv: tuple[tuple[float, float], ...] | None) -> float:
+    if polygon_uv is None or len(polygon_uv) < 3:
+        return math.inf
+    area2 = 0.0
+    x0, y0 = polygon_uv[-1]
+    for x1, y1 in polygon_uv:
+        area2 += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
+    return 0.5 * abs(area2)
+
+
+def _coerce_support_surfaces(raw_surfaces: Any) -> tuple[SupportSurface3D, ...]:
+    if raw_surfaces is None:
+        return ()
+    if isinstance(raw_surfaces, SceneArenaManifest):
+        raw_surfaces = raw_surfaces.prior_support_surfaces
+    elif hasattr(raw_surfaces, "prior_support_surfaces") and not callable(raw_surfaces.prior_support_surfaces):
+        raw_surfaces = raw_surfaces.prior_support_surfaces
+    elif hasattr(raw_surfaces, "surfaces") and not callable(raw_surfaces.surfaces):
+        raw_surfaces = raw_surfaces.surfaces
+    if not isinstance(raw_surfaces, (list, tuple)):
+        return ()
+    out: list[SupportSurface3D] = []
+    for item in raw_surfaces:
+        if isinstance(item, SupportSurface3D):
+            out.append(item)
+        elif isinstance(item, dict):
+            try:
+                poly = item.get("polygon_uv_m")
+                out.append(
+                    SupportSurface3D(
+                        surface_id=str(item["surface_id"]),
+                        kind=item.get("kind", "horizontal"),
+                        origin_m=tuple(item["origin_m"]),
+                        normal_world=tuple(item.get("normal_world", (0.0, 0.0, 1.0))),
+                        axis_u_world=tuple(item.get("axis_u_world", (1.0, 0.0, 0.0))),
+                        axis_v_world=tuple(item.get("axis_v_world", (0.0, 1.0, 0.0))),
+                        polygon_uv_m=tuple(tuple(pt) for pt in poly) if poly is not None else None,
+                        fit_rms_m=float(item.get("fit_rms_m", 0.0)),
+                        parent_entity_id=item.get("parent_entity_id"),
+                    )
+                )
+            except Exception:
+                continue
+    return tuple(out)
+
+
+def _resolve_semantic_workspace_zone(
+    pos_xyz: Any,
+    support_surfaces: Any = (),
+) -> str:
+    """Resolve coarse semantic workspace zone (`<surface_id>_{near,above}` or `z25:<ix>,<iy>,<iz>`)."""
+    if pos_xyz is None:
+        return "z25:0,0,0"
+    try:
+        arr = np.asarray(pos_xyz, dtype=np.float64).reshape(-1)
+    except Exception:
+        return "z25:0,0,0"
+    if arr.size < 3 or not np.isfinite(arr[:3]).all():
+        return "z25:0,0,0"
+    x, y, z = float(arr[0]), float(arr[1]), float(arr[2])
+
+    surfaces = _coerce_support_surfaces(support_surfaces)
+    best_key: tuple[int, float, float, str] | None = None
+    best_zone: str | None = None
+    for surf in surfaces:
+        try:
+            if not surf.contains_xy(x, y, max_xy_margin_m=ANCHOR_SURFACE_XY_MARGIN_M):
+                continue
+            surf_z = surf.plane_z_at_xy(x, y)
+        except Exception:
+            continue
+        if surf_z is None or not math.isfinite(surf_z):
+            continue
+        dz = z - float(surf_z)
+        if ANCHOR_SURFACE_NEAR_MIN_DZ_M <= dz <= ANCHOR_SURFACE_NEAR_MAX_DZ_M:
+            band = "near"
+        elif ANCHOR_SURFACE_NEAR_MAX_DZ_M < dz <= ANCHOR_SURFACE_ABOVE_MAX_DZ_M:
+            band = "above"
+        else:
+            continue
+        is_generic_table = 1 if surf.surface_id in ("table", "surf_main_table") else 0
+        cand_key = (is_generic_table, abs(dz), _polygon_area_2d(surf.polygon_uv_m), surf.surface_id)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_zone = f"{surf.surface_id}_{band}"
+
+    if best_zone is not None:
+        return best_zone
+
+    ix = math.floor(x / ANCHOR_COARSE_ZONE_M + 1e-9)
+    iy = math.floor(y / ANCHOR_COARSE_ZONE_M + 1e-9)
+    iz = math.floor(z / ANCHOR_COARSE_ZONE_M + 1e-9)
+    return f"z25:{ix},{iy},{iz}"
+
+
 REACH_EXCLUDED_TOLERANCES = frozenset({
     "checked_on",
     "max_upward_dz_m",
@@ -703,10 +806,25 @@ class LiberoAdapter:
         self._T_world_base = T_wb
         self._T_base_world = np.linalg.inv(T_wb)
 
+    def _forward_preserving_warmstart(self) -> None:
+        sim = getattr(self, "sim", None)
+        if sim is None or not callable(getattr(sim, "forward", None)):
+            return
+        sim_data = getattr(sim, "data", None)
+        raw_ws = getattr(sim_data, "qacc_warmstart", None)
+        qacc_ws = raw_ws.copy() if (raw_ws is not None and hasattr(raw_ws, "copy")) else None
+        try:
+            sim.forward()
+        finally:
+            if qacc_ws is not None and sim_data is not None:
+                try:
+                    sim_data.qacc_warmstart[:] = qacc_ws
+                except Exception:
+                    pass
+
     def _find_primary_table_surface(self) -> tuple[tuple[float, float, float], float, float, int | None] | None:
         """Locate the primary static MuJoCo tabletop/floor collision surface in ``franka_base``."""
-        if callable(getattr(self.sim, "forward", None)):
-            self.sim.forward()
+        self._forward_preserving_warmstart()
         m = self.sim.model
         R_bw = self._T_base_world[:3, :3]
         free_bodies: set[int] = set()
@@ -829,8 +947,7 @@ class LiberoAdapter:
 
     def _extract_mujoco_support_surfaces(self) -> tuple[SupportSurface3D, ...]:
         """Extract anonymized multi-plane horizontal & sloped (<= 60 deg) arena/fixture surfaces in ``franka_base``."""
-        if callable(getattr(self.sim, "forward", None)):
-            self.sim.forward()
+        self._forward_preserving_warmstart()
         m = self.sim.model
         R_bw = self._T_base_world[:3, :3]
 
@@ -3702,14 +3819,13 @@ class LiberoAdapter:
         if pos is None and "T_base_tcp" in s:
             T_bt = np.asarray(s["T_base_tcp"], dtype=np.float64)
             pos = [float(T_bt[0, 3]), float(T_bt[1, 3]), float(T_bt[2, 3])]
-        if pos is not None and len(pos) >= 3 and np.isfinite(np.asarray(pos[:3], dtype=np.float64)).all():
-            sx = math.floor(float(pos[0]) / 0.10 + 1e-9)
-            sy = math.floor(float(pos[1]) / 0.10 + 1e-9)
-            sz = math.floor(float(pos[2]) / 0.10 + 1e-9)
-            sec_str = f"{sx}_{sy}_{sz}"
-        else:
-            sec_str = "0_0_0"
-        return f"sg:{sg_hex}|grip:{grip_state}|sec:{sec_str}"
+        surfaces = getattr(self, "_prior_support_surfaces", None)
+        if not surfaces:
+            manifest_obj = getattr(self, "_scene_manifest", None)
+            if manifest_obj is not None:
+                surfaces = manifest_obj
+        zone_str = _resolve_semantic_workspace_zone(pos, surfaces)
+        return f"sg:{sg_hex}|grip:{grip_state}|zone:{zone_str}"
 
     def _record_observer_anchor(
         self,

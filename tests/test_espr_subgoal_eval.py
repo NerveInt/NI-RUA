@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from ni_rua.core.config import Config
+from ni_rua.core.specs.scene_spec import SupportSurface3D
 from ni_rua.core.storage.store import Store
 from ni_rua.cortex.agents.codex.session import (
     DEFAULT_CUSTOM_MODEL_CONTEXT_WINDOW,
@@ -585,7 +586,20 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                 init_t0_anchors.append(tl0[0]["anchor_key"])
 
                 if r_idx == 0:
-                    # Step transition: grasp mug at (0.32, 0.04, 0.21) -> holding in sector 3_0_2
+                    # Add a named fixture support surface (`surf_1`, e.g. microwave shelf at z=0.18) alongside `table` (z=-0.012)
+                    adapter._prior_support_surfaces = (
+                        *adapter._prior_support_surfaces,
+                        SupportSurface3D(
+                            surface_id="surf_1",
+                            kind="horizontal",
+                            origin_m=(0.45, 0.25, 0.18),
+                            normal_world=(0.0, 0.0, 1.0),
+                            axis_u_world=(1.0, 0.0, 0.0),
+                            axis_v_world=(0.0, 1.0, 0.0),
+                            polygon_uv_m=((-0.12, -0.12), (0.12, -0.12), (0.12, 0.12), (-0.12, 0.12)),
+                        ),
+                    )
+                    # Step transition: grasp & lift mug over tabletop (`z=0.21`, `dz=0.222m` -> `table_above`)
                     tcp_pos = [0.32, 0.04, 0.21]
                     jaw_val = [0.18]
                     adapter.jaw_goal = 0.0
@@ -606,35 +620,56 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     adapter.control_step = 12
                     adapter.native_actions_dispatched = 12
                     adapter._record_observer_anchor(now=100.5)
-                    # Consecutive identical state at step 16 MUST deduplicate while retaining earliest wall_time_s!
+                    # Consecutive hover with continuous 12cm XY jitter over the same tabletop height band MUST collide
+                    # and deduplicate while retaining the earliest `wall_time_s`!
+                    tcp_pos[:] = [0.20, -0.08, 0.24]
                     adapter.control_step = 16
                     adapter._record_observer_anchor(now=102.0)
                     self.assertEqual(len(adapter._observer_anchor_timeline), 2)
-                    self.assertEqual(adapter._observer_anchor_timeline[1]["anchor_key"], "sg:02|grip:holding|sec:3_0_2")
+                    self.assertEqual(
+                        adapter._observer_anchor_timeline[1]["anchor_key"],
+                        "sg:02|grip:holding|zone:table_above",
+                    )
                     self.assertAlmostEqual(adapter._observer_anchor_timeline[1]["wall_time_s"], 100.5, places=5)
 
-                    # Satisfy subgoal 0 and open gripper at sector 3_1_2
+                    # Satisfy subgoal 0 and open gripper near fixture `surf_1` (`z=0.22`, `dz_surf1=+0.04m` -> `surf_1_near`,
+                    # beating generic `table`!)
                     live_preds[("in", "mug_1", "microwave_1_region")] = True
                     adapter.jaw_goal = 1.0
                     jaw_val[0] = 0.95
-                    tcp_pos[:] = [0.34, 0.14, 0.22]
+                    tcp_pos[:] = [0.44, 0.24, 0.22]
                     adapter.control_step = 30
                     adapter.native_actions_dispatched = 30
                     adapter._record_observer_anchor(now=105.25)
 
+                    # Retract high into free workspace (`z=0.56 > table_z + 0.35`, outside `surf_1`) -> `z25:1,0,2` fallback!
+                    tcp_pos[:] = [0.30, 0.05, 0.56]
+                    adapter.control_step = 35
+                    adapter.native_actions_dispatched = 35
+                    adapter._record_observer_anchor(now=108.0)
+
                     ev_mid = adapter.evaluate(final_check=False, settle_steps=0)
                     self.assertEqual(
                         [e["anchor_key"] for e in ev_mid["observer_anchor_timeline"]],
-                        ["sg:02|init", "sg:02|grip:holding|sec:3_0_2", "sg:03|grip:open|sec:3_1_2"],
+                        [
+                            "sg:02|init",
+                            "sg:02|grip:holding|zone:table_above",
+                            "sg:03|grip:open|zone:surf_1_near",
+                            "sg:03|grip:open|zone:z25:1,0,2",
+                        ],
                     )
 
-                    # Verify hard cap <= 256 transitions while preserving t=0 init entry:
+                    # Verify hard cap <= 256 transitions across distinct `z25` coarse zones while preserving t=0 init entry:
                     for extra_i in range(300):
-                        tcp_pos[:] = [0.10 * (extra_i % 9), 0.10 * ((extra_i // 9) % 9), 0.10 * ((extra_i // 81) % 5)]
+                        tcp_pos[:] = [
+                            -1.5 + 0.25 * (extra_i % 9),
+                            -1.5 + 0.25 * ((extra_i // 9) % 9),
+                            0.60 + 0.25 * ((extra_i // 81) % 5),
+                        ]
                         adapter.control_step = 40 + extra_i
                         adapter._record_observer_anchor(now=200.0 + extra_i)
                     ev_capped = adapter.evaluate(final_check=False, settle_steps=0)
-                    self.assertLessEqual(len(ev_capped["observer_anchor_timeline"]), 256)
+                    self.assertEqual(len(ev_capped["observer_anchor_timeline"]), 256)
                     self.assertEqual(ev_capped["observer_anchor_timeline"][0]["anchor_key"], "sg:02|init")
 
             # All 8 sibling rollouts sharing (task, seed) produce the exact same canonical t=0 anchor!
@@ -678,11 +713,19 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     adapter.control_step = 30
                     adapter._record_observer_anchor(state_snapshot=mock_state, now=52.0)
                     self.assertEqual(len(adapter._observer_anchor_timeline), 2)
+                    # Without table_info configured on the minimal mock, falls back to coarse 25cm `z25:<ix>,<iy>,<iz>` zones:
                     self.assertEqual(
                         adapter._observer_anchor_timeline[1]["anchor_key"],
-                        "ps:5|grip:closed_open|sec:L2_1_3.R2_-2_3",
+                        "ps:5|grip:closed_open|zone:L:z25:0,0,1.R:z25:0,-1,1",
                     )
                     self.assertAlmostEqual(adapter._observer_anchor_timeline[1]["wall_time_s"], 50.0, places=5)
+                    # When `LayoutManager.table_info` / `_prior_support_surfaces` provides `surf_main_table` (e.g. top_z=0.15),
+                    # left arm near tabletop (`z=0.21, dz=+0.06`) and right arm high in free space (`z=0.60, dz=+0.45 > 0.35`)
+                    # resolve to `surf_main_table_near` and `z25:...` respectively!
+                    adapter.env.scene_manager.layout_manager.table_info = [
+                        {"height": 0.15, "pos": [0.35, 0.0, 0.15], "size": [1.2, 1.6, 0.05, 1.0]}
+                    ]
+                    adapter._prior_support_surfaces = adapter._extract_robodojo_support_surfaces()
                     # Intra-motion `_cache_next_observe=True` progress polling inside `dispatch()` MUST NOT
                     # invoke `reward_manager` or append transient mid-motion sectors, whereas actor-boundary
                     # `_cache_next_observe=False` `observe()` records the settled post-action anchor.
@@ -713,7 +756,7 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                         },
                         "sim_step": 35,
                     }
-                    adapter.state = lambda: transient_state
+                    adapter.state = lambda _st=transient_state: _st
                     adapter.control_step = 35
                     adapter.env.take_action_cnt = [35]
                     calls_before_intra = int(adapter.env.reward_manager.get_reward.call_count)
@@ -736,7 +779,7 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                                 "gripper": {"goal_normalized": 0.0, "command_normalized": 0.02},
                             },
                             "right": {
-                                "ee_pose": {"position_m": [0.34, -0.15, 0.21]},
+                                "ee_pose": {"position_m": [0.34, -0.15, 0.60]},
                                 "gripper": {"goal_normalized": 0.0, "command_normalized": 0.02},
                             },
                         },
@@ -753,7 +796,7 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     self.assertEqual(len(adapter._observer_anchor_timeline), 3)
                     self.assertEqual(
                         adapter._observer_anchor_timeline[2]["anchor_key"],
-                        "ps:5|grip:closed_closed|sec:L3_1_2.R3_-2_2",
+                        "ps:5|grip:closed_closed|zone:L:surf_main_table_near.R:z25:1,-1,2",
                     )
                     # Physical action completion refreshes `_last_process_score` once; next observe() still adds 0 get_reward calls!
                     adapter._last_process_score = adapter._snapshot_initial_process_score()
@@ -767,7 +810,7 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
                     self.assertEqual(len(adapter._observer_anchor_timeline), 4)
                     self.assertEqual(
                         adapter._observer_anchor_timeline[3]["anchor_key"],
-                        "ps:8|grip:closed_closed|sec:L3_1_2.R3_-2_2",
+                        "ps:8|grip:closed_closed|zone:L:surf_main_table_near.R:z25:1,-1,2",
                     )
                     # Actor state snapshot never contains observer_anchor_timeline
                     self.assertNotIn("observer_anchor_timeline", json.dumps(mock_state))
@@ -833,7 +876,14 @@ class ObserverAnchorTimelineIsolationAndDeterminismTests(unittest.TestCase):
             # Before step_control/evaluate refreshes _last_goal_mask, observe() reuses cached [False, True] with 0 eval calls
             adapter.observe()
             self.assertEqual(eval_clause_calls[0], 0)
-            self.assertTrue(adapter._observer_anchor_timeline[-1]["anchor_key"].startswith("sg:02|"))
+            self.assertEqual(
+                adapter._observer_anchor_timeline[-1]["anchor_key"],
+                "sg:02|grip:open|zone:table_above",
+            )
+            # Surface extraction also preserves qacc_warmstart
+            adapter.sim.data.qacc_warmstart = warm_orig.copy()
+            _ = adapter._extract_mujoco_support_surfaces()
+            np.testing.assert_array_equal(adapter.sim.data.qacc_warmstart, warm_orig)
 
     def test_explicit_runtime_dir_in_resolve_ipc_layout_and_app_server_transport(self) -> None:
         from ni_rua.cortex.agents.backend import AppServerTransport
