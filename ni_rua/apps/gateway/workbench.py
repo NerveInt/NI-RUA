@@ -720,6 +720,18 @@ class Workbench:
                     Path(self.config.policy.checkpoint),
                     gpu=self.gpu, log_path=self.root / "private/pi05.log", timeout=120,
                     server_url=self.config.policy.server_url)
+                if isinstance(self.harness, Harness) and self.harness.resolved_contract is not None:
+                    from ...core.specs.run_contract import compute_tools_sha256, resolve_run_contract
+                    rc = self.harness.resolved_contract
+                    post_policy_sha = compute_tools_sha256(self.actor_tools())
+                    if post_policy_sha != rc.tools_sha256:
+                        self.harness.resolved_contract = resolve_run_contract(
+                            embodiment=rc.embodiment,
+                            backend=rc.backend,
+                            scene=rc.scene,
+                            supervision=rc.supervision,
+                            tools_sha256=post_policy_sha,
+                        )
             native_task_context = None
             if benchmark:
                 instruction = self.harness.latest.get("task_instruction")

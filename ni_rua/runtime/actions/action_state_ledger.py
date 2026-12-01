@@ -379,6 +379,20 @@ def compute_empty_grasp_wiener_diagnosis(harness, action, receipt, *, object_tab
     obs = getattr(harness, "latest", None)
     if isinstance(obs, dict):
         pose_sample = obs.get("camera_pose_sample")
+        if not isinstance(pose_sample, dict) and isinstance(obs.get("cameras"), list):
+            store = getattr(harness, "store", None)
+            if store is not None and callable(getattr(store, "resolve_artifact", None)):
+                for cam_rec in obs["cameras"]:
+                    if isinstance(cam_rec, dict) and isinstance(cam_rec.get("pose_sample_ref"), str):
+                        try:
+                            import json as _json
+                            _, raw_ps = store.resolve_artifact(cam_rec["pose_sample_ref"], allowed_scopes=("actor",))
+                            parsed_ps = _json.loads(raw_ps)
+                            if isinstance(parsed_ps, dict):
+                                pose_sample = parsed_ps
+                                break
+                        except Exception:
+                            continue
         cams_map = pose_sample.get("cameras") if isinstance(pose_sample, dict) else None
         if isinstance(cams_map, dict):
             from .inspection import embodiment_of

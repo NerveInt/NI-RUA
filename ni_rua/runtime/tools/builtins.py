@@ -285,6 +285,7 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
     from ..actions.unified_actions import (
         _current_arm_tcp_pose_matrix,
         _is_verified_surface_id,
+        _resolve_obs_artifact_dict,
         ergonomic_plan_interaction_waypoints,
         ergonomic_solve_grasp_pose,
         ergonomic_solve_wrist_look_at,
@@ -303,6 +304,30 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
     arm = req.get('arm') or (profile.arms[0] if profile.arms else 'right')
     kind = req['kind']
 
+    seed_q = None
+    t_world_base = None
+    latest_doc = getattr(runtime, 'latest', None)
+    if isinstance(latest_doc, dict):
+        rs = _resolve_obs_artifact_dict(runtime, latest_doc, 'robot_state', 'robot_state_ref')
+        if isinstance(rs, dict) and isinstance(rs.get('arms'), dict):
+            arm_st = rs['arms'].get(arm)
+            if isinstance(arm_st, dict) and isinstance(arm_st.get('q_rad'), (list, tuple)) and arm_st['q_rad']:
+                seed_q = list(arm_st['q_rad'])
+        rm = _resolve_obs_artifact_dict(runtime, latest_doc, 'robot_model', 'robot_model_ref')
+        if isinstance(rm, dict):
+            tb_map = rm.get('T_world_bases')
+            if isinstance(tb_map, dict) and arm in tb_map:
+                t_world_base = tb_map[arm]
+            elif rm.get('T_world_base') is not None:
+                t_world_base = rm['T_world_base']
+    if seed_q is not None:
+        try:
+            chain_dof = len(emb_spec.chain(arm).arm_joint_names)
+            if len(seed_q) != chain_dof:
+                seed_q = None
+        except Exception:
+            seed_q = None
+
     try:
         if kind == 'solve_grasp_pose':
             value = ergonomic_solve_grasp_pose(
@@ -314,6 +339,8 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
                 arm=arm,
                 contact_region=req.get('contact_region', 'pad_center'),
                 contact_depth_m=req.get('contact_depth_m'),
+                seed_q_rad=seed_q,
+                T_world_base=t_world_base,
                 object_width_m=req.get('object_width_m'),
                 allow_symmetry=bool(req.get('allow_symmetry', True)),
                 allow_tilt=bool(req.get('allow_tilt', True)),
@@ -351,10 +378,12 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
                     max_candidates=int(req.get('max_candidates', 5)),
                 )
         elif kind == 'plan_interaction_waypoints':
+            ctrl_caps = contract.backend.controller if contract is not None else None
+            impl_fields = contract.backend.implemented_stage_fields if contract is not None else None
             var_stiff = (
-                bool(contract.backend.controller.supports_variable_stiffness)
-                if contract is not None
-                else True
+                bool(ctrl_caps.supports_variable_stiffness)
+                if ctrl_caps is not None
+                else None
             )
             value = ergonomic_plan_interaction_waypoints(
                 embodiment_spec=emb_spec,
@@ -367,7 +396,13 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
                 hinge_axis_world=req.get('hinge_axis_world'),
                 hinge_pivot_m=req.get('hinge_pivot_m'),
                 arc_angle_rad=req.get('arc_angle_rad'),
+                approach_axis_world=req.get('approach_axis_world'),
+                closing_axis_world=req.get('closing_axis_world'),
+                controller_capabilities=ctrl_caps,
+                implemented_stage_fields=impl_fields,
                 arm=arm,
+                seed_q_rad=seed_q,
+                T_world_base=t_world_base,
                 grasp_handle=bool(req.get('grasp_handle', False)),
                 max_guarded_substeps=int(req.get('max_guarded_substeps', 6)),
                 supports_variable_stiffness=var_stiff,
@@ -378,6 +413,8 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
                 embodiment_spec=emb_spec,
                 target_point_m=req['target_point_m'],
                 standoff_m=float(req.get('standoff_m', 0.18)),
+                seed_q_rad=seed_q,
+                T_world_base=t_world_base,
                 arm=arm,
                 current_tcp_pos_m=cur_pos,
             )

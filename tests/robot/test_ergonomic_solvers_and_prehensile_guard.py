@@ -1069,6 +1069,85 @@ class Step3ErgonomicSolversTests(unittest.TestCase):
         self.assertTrue(nudge_nan_noise["recommend_wrist_zoom"])
         self.assertEqual(nudge_nan_noise["offset_in_planning_frame_m"], [0.0, 0.0, 0.0])
 
+    def test_plan_interaction_waypoints_hinge_arc_and_aliases_schema_parity(self) -> None:
+        import jsonschema
+        from ni_rua.apps.evaluation.robot_matrix import build_registered_run_contracts
+        from ni_rua.runtime.actions.robot_action_schema import build as build_robot_action_schema
+
+        contracts = build_registered_run_contracts(allow_shell=False, include_compliance=True)
+        by_robot = {robot_id: (profile, contract) for (_env_id, robot_id), (profile, contract) in contracts.items()}
+
+        # Circular hinge_arc & articulated_arc on Panda (impedance), ARX-X5 (position), and SO-101 (position)
+        test_rows = [
+            ("libero-franka-panda", "arm0", [0.42, 0.0, 0.14], [0.42, -0.18, 0.14], True),
+            ("arx-x5", "left", [0.32, 0.12, 0.14], [0.32, -0.04, 0.14], False),
+            ("so101", "right", [0.22, 0.0, 0.06], [0.22, -0.10, 0.06], False),
+        ]
+        for robot_id, arm_id, p_start, p_pivot, expect_compliance in test_rows:
+            prof, contract = by_robot[robot_id]
+            ra_schema = build_robot_action_schema(prof, contract=contract).tool["inputSchema"]
+            for kind in ("hinge_arc", "articulated_arc"):
+                plan = plan_interaction_waypoints_stages(
+                    embodiment_spec=contract.embodiment,
+                    arm=arm_id,
+                    interaction_kind=kind,
+                    start_point_m=p_start,
+                    hinge_axis_world=[0.0, 0.0, 1.0],
+                    hinge_pivot_m=p_pivot,
+                    arc_angle_rad=math.radians(30.0),
+                    controller_capabilities=contract.backend.controller,
+                    implemented_stage_fields=contract.backend.implemented_stage_fields,
+                    grasp_handle=True,
+                )
+                self.assertTrue(plan["ok"], (robot_id, kind, plan))
+                self.assertEqual(plan["compliance_preset"], "slide_hinge")
+                self.assertEqual(plan["compliance"]["mode"], "articulated_arc")
+                self.assertGreaterEqual(len(plan["waypoints_m"]), 3)
+                # Every circular arc waypoint preserves constant distance to hinge_pivot_m
+                pivot_arr = np.asarray(p_pivot, dtype=np.float64)
+                r0 = float(np.linalg.norm(np.asarray(p_start, dtype=np.float64) - pivot_arr))
+                for wp in plan["waypoints_m"]:
+                    self.assertAlmostEqual(float(np.linalg.norm(np.asarray(wp) - pivot_arr)), r0, delta=2e-3)
+                arc_stages = [s for s in plan["stages"] if s["id"].startswith("interact_arc_")]
+                self.assertGreaterEqual(len(arc_stages), 2)
+                for st in arc_stages:
+                    if expect_compliance:
+                        self.assertIn("compliance", st)
+                        self.assertEqual(st["compliance"]["mode"], "articulated_arc")
+                        self.assertLessEqual(
+                            set(st["compliance"]),
+                            {
+                                "mode",
+                                "contact_direction_world",
+                                "max_overshoot_past_nominal_m",
+                                "max_early_shortfall_m",
+                                "lateral_tolerance_m",
+                                "impedance_overdrive_m",
+                                "retain_contact_preload_on_hold",
+                            },
+                        )
+                    else:
+                        self.assertNotIn("compliance", st)
+                jsonschema.validate({"mode": "execute_if_clean", "stages": plan["stages"]}, ra_schema)
+
+            # Aliases: linear_pull, planar_push, and hinge_arc with hinge_axis_world ONLY (no hinge_pivot_m)
+            for alias_kind, extra in (
+                ("linear_pull", {"direction_world": [-1.0, 0.0, 0.0], "stroke_m": 0.05}),
+                ("planar_push", {"direction_world": [0.0, 1.0, 0.0], "stroke_m": 0.05}),
+                ("hinge_arc", {"hinge_axis_world": [0.0, 0.0, 1.0], "direction_world": [-1.0, 0.0, 0.0], "stroke_m": 0.05}),
+            ):
+                plan_a = plan_interaction_waypoints_stages(
+                    embodiment_spec=contract.embodiment,
+                    arm=arm_id,
+                    interaction_kind=alias_kind,
+                    start_point_m=p_start,
+                    controller_capabilities=contract.backend.controller,
+                    implemented_stage_fields=contract.backend.implemented_stage_fields,
+                    **extra,
+                )
+                self.assertTrue(plan_a["ok"], (robot_id, alias_kind, plan_a))
+                jsonschema.validate({"mode": "execute_if_clean", "stages": plan_a["stages"]}, ra_schema)
+
 
 class HardGates0AAnd0BTests(unittest.TestCase):
     def test_gate_0a_zero_legacy_brand_matches_in_robot_and_tests(self) -> None:

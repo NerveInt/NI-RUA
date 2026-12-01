@@ -569,6 +569,446 @@ class CiErgonomicsGatesTests(unittest.TestCase):
                         f"(reduction {reduction_frac:.1%} < 20%)",
                     )
 
+    def test_ergonomic_geometry_query_dispatch_all_four_kinds_and_schema_validation(self) -> None:
+        """Exercise geometry_query dispatch for all 4 ergonomic kinds across embodiments & validate stages."""
+        import jsonschema
+        from ni_rua.core.tool_errors import ToolInputError
+        from ni_rua.perception.world_model import WorldObservation3D, record_world_observation
+
+        contracts_full = build_registered_run_contracts(allow_shell=False, include_compliance=True)
+        # Reachable points in each embodiment's planning frame
+        workspace_pts = {
+            "libero-franka-panda": (
+                [0.42, 0.0, 0.14],
+                [0.42, -0.18, 0.14],  # hinge_pivot_m (r=0.18m along +Y)
+                [0.42, 0.0, 0.04],    # wrist look-at target
+            ),
+            "arx-x5": (
+                [0.32, 0.12, 0.14],
+                [0.32, -0.04, 0.14],
+                [0.32, 0.12, 0.04],
+            ),
+            "so101": (
+                [0.22, 0.0, 0.06],
+                [0.22, -0.10, 0.06],
+                [0.22, 0.0, 0.02],
+            ),
+        }
+
+        for (env_id, robot_id), (profile, contract) in contracts_full.items():
+            with self.subTest(env=env_id, robot=robot_id):
+                arm = profile.arms[0]
+                p_start, p_pivot, p_look = workspace_pts[robot_id]
+                ra_schema = build_robot_action_schema(profile, contract=contract).tool["inputSchema"]
+                ot_payload = {
+                    "columns": ["id", "centre_m", "top_z", "bottom_z", "length", "width", "yaw_deg", "tilt_deg", "support", "quality"],
+                    "rows": [["o1", [p_start[0], p_start[1], p_start[2]], p_start[2] + 0.03, p_start[2] - 0.03, 0.06, 0.06, 0.0, 0.0, "table", "high"]],
+                    "table_z": p_start[2] - 0.03,
+                    "support_surfaces": [
+                        {
+                            "surface_id": "table",
+                            "origin_m": [p_start[0], p_start[1], p_start[2] - 0.03],
+                            "normal_world": [0.0, 0.0, 1.0],
+                            "inlier_count": 64,
+                            "span_xy_m": [0.30, 0.30],
+                        },
+                        {
+                            "surface_id": "surf_1",
+                            "origin_m": [p_start[0], p_start[1] + 0.06, p_start[2] + 0.04],
+                            "normal_world": [0.0, 0.0, 1.0],
+                            "inlier_count": 48,
+                            "span_xy_m": [0.20, 0.20],
+                        },
+                    ],
+                }
+                raw_obs = {
+                    "sim_step": 0,
+                    "step_domain": contract.scene.step_domain,
+                    "sim_time_s": 0.0,
+                    "data_origin": f"{env_id}_runtime",
+                    "observation_profile": "rgb_proprio_calibrated_v1",
+                    "cameras": [],
+                    "camera_calibration": {
+                        "frame_id": profile.frame_id,
+                        "cameras": {profile.overview_camera: {"width": 128, "height": 128, "K": [[100.0, 0.0, 64.0], [0.0, 100.0, 64.0], [0.0, 0.0, 1.0]]}},
+                    },
+                    "camera_pose_sample": {
+                        "frame_id": profile.frame_id,
+                        "cameras": {profile.overview_camera: {"T_world_camera": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]]}},
+                    },
+                    "robot_model": {"robot_model_id": robot_id, "frame_id": profile.frame_id},
+                    "robot_state": {
+                        "arms": {
+                            a: {
+                                "q_rad": list(contract.embodiment.chain(a).home_q_rad),
+                                "ee_pose": {
+                                    "position_m": [p_start[0], p_start[1], p_start[2] + 0.12],
+                                    "quaternion_xyzw": [1.0, 0.0, 0.0, 0.0],
+                                    "frame_id": profile.frame_id,
+                                    "tcp_config_id": profile.tcp_config_id,
+                                    "source_kind": "measurement",
+                                },
+                                "gripper": {"goal_normalized": 1.0, "goal_source_kind": "command"},
+                            }
+                            for a in profile.arms
+                        }
+                    },
+                }
+
+                class _ErgoStubRobot:
+                    def embodiment_profile(self_inner):
+                        return profile
+
+                    def resolved_run_contract(self_inner):
+                        return contract
+
+                    def start(self_inner):
+                        return {
+                            "robot_model_id": robot_id,
+                            "data_origin": f"{env_id}_runtime",
+                            "arms": list(profile.arms),
+                            "frame_id": profile.frame_id,
+                            "tcp_config_id": profile.tcp_config_id,
+                            "limits_profile": profile.limits_profiles[0],
+                            "calibration": {"cameras": {profile.overview_camera: {"available": True}}},
+                            "observation_profile": "rgb_proprio_calibrated_v1",
+                            "unified_action": {"available": True, "modes": list(contract.backend.supported_modes)},
+                        }
+
+                    def observe(self_inner):
+                        return dict(raw_obs)
+
+                with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/dev/shm")) as tmp:
+                    id_ep = {"run_id": f"r_gq_{robot_id}", "env_instance_id": "e_gq", "env_generation": 1, "episode_id": "ep_gq"}
+                    store = Store(Path(tmp) / "store", id_ep)
+                    try:
+                        cfg = Config.from_dict({
+                            "backend": {"environment": env_id, "robot_model_id": robot_id},
+                            "features": {"observation_profile": "rgb_proprio_calibrated_v1"},
+                        })
+                        harness = Harness(store, _ErgoStubRobot(), config=cfg)
+                        harness.start()
+                        obs_id = harness.latest["observation_id"]
+                        harness.latest["object_table"] = ot_payload
+                        record_world_observation(
+                            harness,
+                            WorldObservation3D.from_parts(obs_id, table=ot_payload, robot_state=raw_obs["robot_state"]),
+                        )
+
+                        # 1. solve_grasp_pose
+                        r_grasp = harness.invoke(
+                            "geometry_query",
+                            {"request": {"kind": "solve_grasp_pose", "arm": arm, "contact_point_m": p_start, "approach_axis_world": [0.0, 0.0, -1.0]}},
+                            {"tool_call_id": f"gq_grasp_{robot_id}"},
+                            role="actor",
+                        )
+                        self.assertTrue(r_grasp.success, r_grasp)
+                        self.assertTrue(r_grasp.data["value"]["ok"], r_grasp.data)
+
+                        # 2. placement_candidates (table, verified surf_1, object o1, and reject leaked MuJoCo surf_*)
+                        for tid in ("table", "surf_1", "o1"):
+                            r_place = harness.invoke(
+                                "geometry_query",
+                                {
+                                    "request": {
+                                        "kind": "placement_candidates",
+                                        "observation_id": obs_id,
+                                        "arm": arm,
+                                        "target_surface_or_object_id": tid,
+                                        "held_dims_m": [0.03, 0.03, 0.03],
+                                        "max_candidates": 3,
+                                    }
+                                },
+                                {"tool_call_id": f"gq_place_{robot_id}_{tid}"},
+                                role="actor",
+                            )
+                            self.assertTrue(r_place.success, r_place)
+                            self.assertEqual(r_place.data["value"]["status"], "ok", r_place.data)
+                            self.assertGreaterEqual(len(r_place.data["value"]["candidates"]), 1)
+
+                        with self.assertRaises(ToolInputError):
+                            harness.invoke(
+                                "geometry_query",
+                                {"request": {"kind": "placement_candidates", "target_surface_or_object_id": "surf_cabinet_top"}},
+                                {"tool_call_id": f"gq_place_bad_{robot_id}"},
+                                role="actor",
+                            )
+
+                        # 3. plan_interaction_waypoints across linear_pull, planar_push, hinge_arc (with pivot+axis+angle),
+                        #    and hinge_arc with hinge_axis_world ONLY (reproducing live cluster hvzff call!)
+                        interaction_cases = [
+                            {
+                                "interaction_kind": "linear_pull",
+                                "start_point_m": p_start,
+                                "direction_world": [-1.0, 0.0, 0.0],
+                                "stroke_m": 0.06,
+                                "grasp_handle": True,
+                            },
+                            {
+                                "interaction_kind": "planar_push",
+                                "start_point_m": p_start,
+                                "direction_world": [0.0, 1.0, 0.0],
+                                "stroke_m": 0.06,
+                            },
+                            {
+                                "interaction_kind": "hinge_arc",
+                                "start_point_m": p_start,
+                                "hinge_axis_world": [0.0, 0.0, 1.0],
+                                "hinge_pivot_m": p_pivot,
+                                "arc_angle_rad": math.radians(25.0),
+                                "grasp_handle": True,
+                            },
+                            {
+                                "interaction_kind": "hinge_arc",
+                                "start_point_m": p_start,
+                                "hinge_axis_world": [0.0, 0.0, 1.0],
+                                "direction_world": [-1.0, 0.0, 0.0],
+                                "stroke_m": 0.06,
+                            },
+                        ]
+                        for c_idx, icase in enumerate(interaction_cases):
+                            r_int = harness.invoke(
+                                "geometry_query",
+                                {"request": {"kind": "plan_interaction_waypoints", "arm": arm, **icase}},
+                                {"tool_call_id": f"gq_int_{robot_id}_{c_idx}"},
+                                role="actor",
+                            )
+                            self.assertTrue(r_int.success, r_int)
+                            val = r_int.data["value"]
+                            self.assertTrue(val["ok"], val)
+                            self.assertGreaterEqual(len(val["stages"]), 2)
+                            jsonschema.validate({"mode": "execute_if_clean", "stages": val["stages"]}, ra_schema)
+                            if icase["interaction_kind"] == "hinge_arc" and "hinge_pivot_m" in icase:
+                                self.assertEqual(val["compliance_preset"], "slide_hinge")
+                                self.assertGreaterEqual(len(val["waypoints_m"]), 3)
+                                pivot_arr = np.asarray(p_pivot, dtype=np.float64)
+                                r0 = float(np.linalg.norm(np.asarray(p_start) - pivot_arr))
+                                for wp in val["waypoints_m"]:
+                                    self.assertAlmostEqual(float(np.linalg.norm(np.asarray(wp) - pivot_arr)), r0, delta=2e-3)
+
+                        # 4. wrist_inspect_pose
+                        r_wrist = harness.invoke(
+                            "geometry_query",
+                            {"request": {"kind": "wrist_inspect_pose", "arm": arm, "target_point_m": p_look, "standoff_m": 0.16}},
+                            {"tool_call_id": f"gq_wrist_{robot_id}"},
+                            role="actor",
+                        )
+                        self.assertTrue(r_wrist.success, r_wrist)
+                        w_val = r_wrist.data["value"]
+                        self.assertIn("stages", w_val)
+                        jsonschema.validate({"mode": "execute_if_clean", "stages": w_val["stages"]}, ra_schema)
+                    finally:
+                        store.close()
+
+    def test_workbench_and_harness_post_start_tools_sha256_invariance(self) -> None:
+        """Post-start Workbench/Harness tools_sha256 matches actor_tools() and never mutates across Turn 0..N."""
+        import asyncio
+        from unittest import mock
+        from ni_rua.apps.gateway.workbench import Workbench
+        from ni_rua.core.specs.run_contract import compute_tools_sha256
+        from support.fake_agent import FakeAgentSession
+
+        panda_profile, panda_contract = build_registered_run_contracts(allow_shell=False, include_compliance=True)[
+            ("libero", "libero-franka-panda")
+        ]
+        arm = panda_profile.arms[0]
+        raw_obs = {
+            "sim_step": 0,
+            "step_domain": panda_contract.scene.step_domain,
+            "sim_time_s": 0.0,
+            "data_origin": "libero_runtime",
+            "observation_profile": "rgb_proprio_calibrated_v1",
+            "cameras": [],
+            "camera_calibration": {
+                "frame_id": panda_profile.frame_id,
+                "cameras": {"agentview": {"width": 128, "height": 128, "K": [[100.0, 0.0, 64.0], [0.0, 100.0, 64.0], [0.0, 0.0, 1.0]]}},
+            },
+            "camera_pose_sample": {
+                "frame_id": panda_profile.frame_id,
+                "cameras": {"agentview": {"T_world_camera": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1], [0, 0, 0, 1]]}},
+            },
+            "robot_model": {"robot_model_id": "libero-franka-panda", "frame_id": panda_profile.frame_id},
+            "robot_state": {
+                "arms": {
+                    arm: {
+                        "q_rad": list(panda_contract.embodiment.chain(arm).home_q_rad),
+                        "ee_pose": {
+                            "position_m": [0.42, 0.0, 0.20],
+                            "quaternion_xyzw": [1.0, 0.0, 0.0, 0.0],
+                            "frame_id": panda_profile.frame_id,
+                            "tcp_config_id": panda_profile.tcp_config_id,
+                            "source_kind": "measurement",
+                        },
+                        "gripper": {"goal_normalized": 1.0, "goal_source_kind": "command"},
+                    }
+                }
+            },
+        }
+
+        class _LiveCapRobot:
+            def embodiment_profile(self):
+                return panda_profile
+
+            def resolved_run_contract(self):
+                return panda_contract
+
+            def start(self):
+                return {
+                    "robot_model_id": "libero-franka-panda",
+                    "data_origin": "libero_runtime",
+                    "arms": list(panda_profile.arms),
+                    "frame_id": panda_profile.frame_id,
+                    "tcp_config_id": panda_profile.tcp_config_id,
+                    "limits_profile": panda_profile.limits_profiles[0],
+                    "path_kinds": ["backend_free", "hold"],
+                    "collision_scope": "native robot self-collision only",
+                    "calibration": {"cameras": {"agentview": {"available": True}}},
+                    "observation_profile": "rgb_proprio_calibrated_v1",
+                    "unified_action": {"available": True, "modes": list(panda_contract.backend.supported_modes)},
+                }
+
+            def observe(self):
+                return dict(raw_obs)
+
+            def preview_batch(self, action):
+                return {
+                    "status": "planned",
+                    "plan_id": "native_plan_1",
+                    "valid": True,
+                    "physics_advanced": False,
+                    "executed_native_steps": 0,
+                    "planned_native_steps": 5,
+                    "stage_costs": {"m1": {"planned_native_steps": 5}},
+                    "motion_safety_checks": [],
+                    "trajectory_data": {"planned_samples": [], "stages": []},
+                }
+
+            preview_motion = preview_batch
+
+            def compile_action(self, kind, args, identity, capabilities=None):
+                from ni_rua.robot.backends.libero import contract as libero_contract
+                return libero_contract.compile_action(kind, args, identity, capabilities)
+
+            def validate_action(self, action):
+                from ni_rua.robot.backends.libero import contract as libero_contract
+                return libero_contract.validate_action(action, profile=panda_profile)
+
+            def close(self):
+                return {"closed": True}
+
+        async def _run_lifecycle() -> None:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/dev/shm")) as tmp:
+                run_dir = Path(tmp) / "wb_sha_run"
+                cfg = Config.from_dict({
+                    "backend": {"environment": "libero", "robot_model_id": "libero-franka-panda"},
+                    "agent": {
+                        "backend": "opencode",
+                        "opencode": {
+                            "tool_search": True,
+                            "upstream": {
+                                "wire_api": "openai_responses",
+                                "base_url": "http://127.0.0.1:1/v1",
+                                "api_key_env": "PATH",
+                            },
+                        },
+                    },
+                    "features": {
+                        "observation_profile": "rgb_proprio_calibrated_v1",
+                        "reply_static_once": True,
+                        "tool_catalog_profile": "layered_v3",
+                        "terminal": False,
+                        "motion_review": False,
+                        "grasp_memory_dir": str(Path(tmp) / "gm"),
+                    },
+                })
+                fake_sess_holder: list[FakeAgentSession] = []
+
+                def _fake_create_session(c, r, s, h_tool, **kw):
+                    sess = FakeAgentSession(r, s, h_tool, backend_kind="opencode")
+                    fake_sess_holder.append(sess)
+                    return sess
+
+                with (
+                    mock.patch("ni_rua.apps.gateway.workbench.backend_requirements", return_value=None),
+                    mock.patch("ni_rua.apps.gateway.workbench.create_session", side_effect=_fake_create_session),
+                ):
+                    wb = Workbench(run_dir, robot=_LiveCapRobot(), config=cfg)
+                    try:
+                        await wb.start("Test tools_sha256 post-start invariance", benchmark=False)
+                        h = wb.harness
+                        sha_post_start = wb.resolved_contract.tools_sha256
+                        self.assertEqual(len(sha_post_start), 64)
+                        self.assertEqual(h.resolved_contract.tools_sha256, sha_post_start)
+                        self.assertEqual(compute_tools_sha256(wb.actor_tools()), sha_post_start)
+                        self.assertEqual(
+                            compute_tools_sha256(h.tool_registry.catalog(h, role="actor")),
+                            sha_post_start,
+                        )
+
+                        # Multi-turn sequence: observe, geometry_query, robot_action(preview), tool_search, task_plan, program_run
+                        calls = [
+                            ("robot_observe", {"image_delivery": "none"}),
+                            (
+                                "geometry_query",
+                                {
+                                    "request": {
+                                        "kind": "plan_interaction_waypoints",
+                                        "interaction_kind": "hinge_arc",
+                                        "start_point_m": [0.42, 0.0, 0.14],
+                                        "hinge_axis_world": [0.0, 0.0, 1.0],
+                                        "hinge_pivot_m": [0.42, -0.18, 0.14],
+                                        "arc_angle_rad": 0.4,
+                                    }
+                                },
+                            ),
+                            ("tool_search", {"query": "robot_information"}),
+                            ("task_plan", {"operation": "read"}),
+                            (
+                                "robot_action",
+                                {
+                                    "mode": "preview",
+                                    "observation_id": h.latest["observation_id"],
+                                    "stages": [
+                                        {
+                                            "id": "m1",
+                                            "kind": "move",
+                                            "arm": arm,
+                                            "position_m": [0.42, 0.0, 0.18],
+                                            "quaternion_xyzw": [1.0, 0.0, 0.0, 0.0],
+                                        }
+                                    ],
+                                },
+                            ),
+                            (
+                                "program_run",
+                                {
+                                    "source": "print('ok')",
+                                    "timeout_s": 5,
+                                },
+                            ),
+                        ]
+                        for turn_idx, (tname, targs) in enumerate(calls):
+                            eff_args = dict(targs)
+                            if tname == "robot_action":
+                                eff_args["observation_id"] = h.latest["observation_id"]
+                            corr = {
+                                "thread_id": wb.session.thread_id or "th_test",
+                                "turn_id": wb.session.turn_id or f"turn_{turn_idx}",
+                                "tool_call_id": f"turn_{turn_idx}_{tname}",
+                            }
+                            h.invoke(tname, eff_args, corr, role="actor")
+                            self.assertEqual(wb.resolved_contract.tools_sha256, sha_post_start, f"mutated after {tname}")
+                            self.assertEqual(h.resolved_contract.tools_sha256, sha_post_start, f"mutated after {tname}")
+                            self.assertEqual(compute_tools_sha256(wb.actor_tools()), sha_post_start, f"catalog mutated after {tname}")
+                        # Verify tool_search actually unlocked a deferred tool without changing tools_sha256!
+                        self.assertIn("robot_information", getattr(h, "unlocked_deferred_tools", set()))
+                    finally:
+                        if fake_sess_holder:
+                            fake_sess_holder[0].complete()
+                        await wb.close()
+
+        asyncio.run(_run_lifecycle())
+
 
 if __name__ == "__main__":
     unittest.main()

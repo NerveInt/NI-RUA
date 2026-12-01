@@ -324,7 +324,7 @@ def ergonomic_solve_grasp_pose(
     """Solve embodiment-general grasp pose from world triad via ToolFrameBasis bijection (§1.2.3)."""
     try:
         from ...robot.motion.ergonomic_solvers import solve_grasp_pose_triad
-        return solve_grasp_pose_triad(
+        solved = solve_grasp_pose_triad(
             embodiment_spec=embodiment_spec,
             contact_point_m=contact_point_m,
             approach_axis_world=approach_axis_world,
@@ -340,6 +340,10 @@ def ergonomic_solve_grasp_pose(
             allow_symmetry=allow_symmetry,
             allow_tilt=allow_tilt,
         )
+        if isinstance(solved, dict) and not solved.get("ok") and solved.get("reason") == "infeasible_approach_for_embodiment":
+            detail = solved.get("detail") or "approach_infeasible"
+            raise ValueError(f"infeasible_approach_for_embodiment:{detail}")
+        return solved
     except ImportError:
         pass
 
@@ -868,12 +872,16 @@ def ergonomic_plan_interaction_waypoints(
     hinge_axis_world=None,
     hinge_pivot_m=None,
     arc_angle_rad: float | None = None,
+    approach_axis_world=None,
+    closing_axis_world=None,
+    controller_capabilities=None,
+    implemented_stage_fields=None,
     arm: str | None = None,
     seed_q_rad=None,
     T_world_base=None,
     grasp_handle: bool = False,
     max_guarded_substeps: int = 6,
-    supports_variable_stiffness: bool = True,
+    supports_variable_stiffness: bool | None = None,
 ) -> dict:
     """Plan compliant planar-push or hinged-arc stage dicts across impedance vs position arms (§1.2.3)."""
     try:
@@ -889,6 +897,11 @@ def ergonomic_plan_interaction_waypoints(
             hinge_axis_world=hinge_axis_world,
             hinge_pivot_m=hinge_pivot_m,
             arc_angle_rad=arc_angle_rad,
+            approach_axis_world=approach_axis_world,
+            closing_axis_world=closing_axis_world,
+            controller_capabilities=controller_capabilities,
+            implemented_stage_fields=implemented_stage_fields,
+            supports_variable_stiffness=supports_variable_stiffness,
             arm=arm,
             seed_q_rad=seed_q_rad,
             T_world_base=T_world_base,
@@ -918,8 +931,10 @@ def ergonomic_plan_interaction_waypoints(
             "gripper_goal_normalized": 0.0,
         })
 
-    n_sub = 1 if supports_variable_stiffness else max(2, min(int(max_guarded_substeps), 6))
-    if interaction_kind == "hinge_arc" and hinge_pivot_m is not None and hinge_axis_world is not None:
+    var_stiff = True if supports_variable_stiffness is None else bool(supports_variable_stiffness)
+    n_sub = 1 if var_stiff else max(2, min(int(max_guarded_substeps), 6))
+    kind_norm = str(interaction_kind).strip().lower()
+    if kind_norm in ("hinge_arc", "articulated_arc", "revolute_arc") and hinge_pivot_m is not None and hinge_axis_world is not None:
         pivot = np.asarray(hinge_pivot_m, dtype=np.float64).reshape(3)
         h_axis = np.asarray(hinge_axis_world, dtype=np.float64).reshape(3)
         h_axis /= max(float(np.linalg.norm(h_axis)), 1e-12)
@@ -954,7 +969,7 @@ def ergonomic_plan_interaction_waypoints(
                 "arm": arm_id,
                 "position_m": pose_k["position_m"],
                 "quaternion_xyzw": pose_k["quaternion_xyzw"],
-                "compliance_preset": "push_planar",
+                "compliance_preset": "slide_hinge" if kind_norm in ("linear_pull", "prismatic_pull", "prismatic_push", "slide_hinge", "hinge_arc", "articulated_arc", "revolute_arc") else "push_planar",
             })
     return {"ok": True, "interaction_kind": interaction_kind, "stages": stages}
 
@@ -966,6 +981,108 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
     rows_out: list[dict] = []
     if harness is None:
         return entities, surfaces, rows_out
+
+    def _ingest_surface(surf_obj) -> None:
+        if isinstance(surf_obj, dict):
+            sid = surf_obj.get("surface_id") or surf_obj.get("id")
+            inliers = surf_obj.get("inlier_count")
+            min_inliers = surf_obj.get("min_inliers", 12)
+            if inliers is not None and int(inliers) < int(min_inliers):
+                return
+            if isinstance(sid, str) and _is_verified_surface_id(sid):
+                entry = dict(surf_obj)
+                entry.setdefault("id", sid)
+                entry.setdefault("surface_id", sid)
+                cen_val = entry.get("centroid_m") or entry.get("origin_m")
+                if cen_val is not None:
+                    entry.setdefault("centroid_m", list(cen_val))
+                    entry.setdefault("origin_m", list(cen_val))
+                    if "z_m" not in entry and len(cen_val) == 3:
+                        entry["z_m"] = float(cen_val[2])
+                surfaces[sid] = entry
+        else:
+            sid = getattr(surf_obj, "surface_id", getattr(surf_obj, "id", None))
+            inliers = getattr(surf_obj, "inlier_count", None)
+            if inliers is not None and int(inliers) < 12:
+                return
+            if isinstance(sid, str) and _is_verified_surface_id(sid):
+                z_val = float(getattr(surf_obj, "z_m", 0.0))
+                cen_val = list(getattr(surf_obj, "centroid_m", getattr(surf_obj, "origin_m", (0.0, 0.0, z_val))))
+                surfaces[sid] = {
+                    "id": sid,
+                    "surface_id": sid,
+                    "z_m": z_val,
+                    "centroid_m": cen_val,
+                    "origin_m": list(cen_val),
+                    "normal_world": list(getattr(surf_obj, "normal_world", (0.0, 0.0, 1.0))),
+                }
+
+    def _ingest_table_payload(ot: dict) -> None:
+        cols = list(ot.get("columns") or ())
+        for r in ot.get("objects") or ot.get("rows") or ():
+            if isinstance(r, (list, tuple)) and cols:
+                r_dict = dict(zip(cols, r))
+            elif isinstance(r, dict):
+                r_dict = dict(r)
+            else:
+                continue
+            rid = r_dict.get("id")
+            if not isinstance(rid, str) or not rid:
+                continue
+            if "length_m" not in r_dict and r_dict.get("length") is not None:
+                r_dict["length_m"] = r_dict["length"]
+            if "width_m" not in r_dict and r_dict.get("width") is not None:
+                r_dict["width_m"] = r_dict["width"]
+            if "held" not in r_dict:
+                sup = str(r_dict.get("support") or "")
+                r_dict["held"] = bool(sup.startswith("held_") or r_dict.get("quality") == "held_fk_depth")
+            existing = entities.get(rid)
+            if existing is None:
+                entities[rid] = r_dict
+                rows_out.append(r_dict)
+            else:
+                for k, v in r_dict.items():
+                    if existing.get(k) is None and v is not None:
+                        existing[k] = v
+
+        hints = ot.get("grasp_hints")
+        if isinstance(hints, dict):
+            for oid, hdict in hints.items():
+                if isinstance(hdict, dict) and oid in entities:
+                    for hk in ("rim_grasp_anchors", "cavity_aabb_m", "support_snapped_centre_m"):
+                        if hdict.get(hk) is not None and entities[oid].get(hk) is None:
+                            entities[oid][hk] = hdict[hk]
+        snapped_map = ot.get("support_snapped_centres_m")
+        if isinstance(snapped_map, dict):
+            for oid, sc in snapped_map.items():
+                if sc is not None and oid in entities and entities[oid].get("support_snapped_centre_m") is None:
+                    entities[oid]["support_snapped_centre_m"] = sc
+
+        for part in ot.get("suppressed_parts") or ():
+            if not isinstance(part, dict):
+                continue
+            pid = part.get("id") or part.get("part_id")
+            if isinstance(pid, str) and pid:
+                entities.setdefault(pid, dict(part))
+            parent_id = part.get("parent_entity_id")
+            if isinstance(parent_id, str) and parent_id in entities:
+                entities[parent_id].setdefault("suppressed_parts", []).append(dict(part))
+
+        for s in ot.get("support_surfaces") or ():
+            _ingest_surface(s)
+
+        tz_raw = ot.get("table_z_m", ot.get("table_z", ot.get("support_z_m")))
+        if "table" not in surfaces and isinstance(tz_raw, (int, float)):
+            tz = float(tz_raw)
+            surfaces["table"] = {
+                "id": "table",
+                "surface_id": "table",
+                "z_m": tz,
+                "centroid_m": [0.0, 0.0, tz],
+                "origin_m": [0.0, 0.0, tz],
+                "normal_world": [0.0, 0.0, 1.0],
+            }
+
     try:
         from ...perception.world_model import get_world_observation
         wobs = get_world_observation(harness, observation_id)
@@ -975,15 +1092,21 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
         for row in getattr(wobs, "rows", ()) or ():
             rid = getattr(row, "id", None)
             if isinstance(rid, str) and rid:
+                l_val = getattr(row, "length_m", None)
+                if l_val is None:
+                    l_val = getattr(row, "length", None)
+                w_val = getattr(row, "width_m", None)
+                if w_val is None:
+                    w_val = getattr(row, "width", None)
                 rdict = {
                     "id": rid,
                     "centre_m": list(row.centre_m) if getattr(row, "centre_m", None) is not None else None,
                     "top_z": getattr(row, "top_z", None),
                     "bottom_z": getattr(row, "bottom_z", None),
-                    "length_m": getattr(row, "length_m", None),
-                    "width_m": getattr(row, "width_m", None),
+                    "length_m": l_val,
+                    "width_m": w_val,
                     "yaw_deg": getattr(row, "yaw_deg", None),
-                    "held": bool(getattr(row, "held", False)),
+                    "held": bool(getattr(row, "is_held", getattr(row, "held", False))),
                 }
                 for extra_k in ("rim_grasp_anchors", "suppressed_parts", "cavity_aabb_m", "support_snapped_centre_m"):
                     val = getattr(row, extra_k, None)
@@ -992,51 +1115,27 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
                 entities[rid] = rdict
                 rows_out.append(rdict)
         if getattr(wobs, "table_z_m", None) is not None:
+            tz = float(wobs.table_z_m)
             surfaces["table"] = {
                 "id": "table",
-                "z_m": float(wobs.table_z_m),
-                "centroid_m": [0.0, 0.0, float(wobs.table_z_m)],
+                "surface_id": "table",
+                "z_m": tz,
+                "centroid_m": [0.0, 0.0, tz],
+                "origin_m": [0.0, 0.0, tz],
                 "normal_world": [0.0, 0.0, 1.0],
             }
         for surf in getattr(wobs, "support_surfaces", ()) or ():
-            sid = surf.get("id") if isinstance(surf, dict) else getattr(surf, "surface_id", getattr(surf, "id", None))
-            inliers = surf.get("inlier_count") if isinstance(surf, dict) else getattr(surf, "inlier_count", None)
-            min_inliers = surf.get("min_inliers", 12) if isinstance(surf, dict) else 12
-            if inliers is not None and int(inliers) < int(min_inliers):
-                continue
-            if isinstance(sid, str) and _is_verified_surface_id(sid):
-                if isinstance(surf, dict):
-                    surfaces[sid] = dict(surf)
-                else:
-                    surfaces[sid] = {
-                        "id": sid,
-                        "z_m": float(getattr(surf, "z_m", 0.0)),
-                        "centroid_m": list(getattr(surf, "centroid_m", (0.0, 0.0, float(getattr(surf, "z_m", 0.0))))),
-                        "normal_world": list(getattr(surf, "normal_world", (0.0, 0.0, 1.0))),
-                    }
+            _ingest_surface(surf)
+        tbl_fn = getattr(wobs, "table_dict", None)
+        wobs_tbl = tbl_fn() if callable(tbl_fn) else None
+        if isinstance(wobs_tbl, dict):
+            _ingest_table_payload(wobs_tbl)
 
     obs_doc = getattr(harness, "latest", None)
     if isinstance(obs_doc, dict):
         ot = obs_doc.get("object_table")
         if isinstance(ot, dict):
-            for r in ot.get("objects") or ot.get("rows") or ():
-                if isinstance(r, dict) and isinstance(r.get("id"), str):
-                    entities.setdefault(r["id"], dict(r))
-                    if r["id"] not in {x["id"] for x in rows_out}:
-                        rows_out.append(dict(r))
-            for part in ot.get("suppressed_parts") or ():
-                if isinstance(part, dict) and isinstance(part.get("id"), str):
-                    entities.setdefault(part["id"], dict(part))
-            for s in ot.get("support_surfaces") or ():
-                if isinstance(s, dict) and isinstance(s.get("id"), str):
-                    inliers = s.get("inlier_count")
-                    if inliers is not None and int(inliers) < int(s.get("min_inliers", 12)):
-                        continue
-                    if _is_verified_surface_id(s["id"]):
-                        surfaces[s["id"]] = dict(s)
-            if "table" not in surfaces and isinstance(ot.get("table_z_m"), (int, float)):
-                tz = float(ot["table_z_m"])
-                surfaces["table"] = {"id": "table", "z_m": tz, "centroid_m": [0.0, 0.0, tz], "normal_world": [0.0, 0.0, 1.0]}
+            _ingest_table_payload(ot)
 
     rc = getattr(harness, "resolved_contract", None)
     if rc is not None and "table" not in surfaces:
@@ -1044,22 +1143,68 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
             sid = getattr(ps, "surface_id", None)
             if sid == "table":
                 tz = float(ps.z_m)
-                surfaces["table"] = {"id": "table", "z_m": tz, "centroid_m": [0.0, 0.0, tz], "normal_world": [0.0, 0.0, 1.0]}
+                surfaces["table"] = {
+                    "id": "table",
+                    "surface_id": "table",
+                    "z_m": tz,
+                    "centroid_m": [0.0, 0.0, tz],
+                    "origin_m": [0.0, 0.0, tz],
+                    "normal_world": [0.0, 0.0, 1.0],
+                }
     return entities, surfaces, rows_out
+
+
+def _resolve_obs_artifact_dict(harness, obs_doc: dict | None, inline_key: str, ref_key: str) -> dict | None:
+    """Resolve an inline dict or actor-scoped artifact ref from an ObservationBundle."""
+    if not isinstance(obs_doc, dict):
+        return None
+    inline = obs_doc.get(inline_key)
+    if isinstance(inline, dict):
+        return inline
+    ref = obs_doc.get(ref_key)
+    if not isinstance(ref, str) or not ref:
+        return None
+    store = getattr(harness, "store", None)
+    if store is not None and callable(getattr(store, "resolve_artifact", None)):
+        try:
+            import json as _json
+            _, raw = store.resolve_artifact(ref, allowed_scopes=("actor",))
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    resolve_json = getattr(getattr(harness, "scene", None), "resolve_json", None)
+    if callable(resolve_json):
+        try:
+            parsed = resolve_json(ref)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
 
 
 def _current_arm_tcp_pose_matrix(harness, arm: str, profile):
     """Extract current measured 4x4 T_world_tcp for arm from harness observation/robot_state."""
     import numpy as np
     T = np.eye(4, dtype=np.float64)
-    for src in (getattr(harness, "latest", None), {"robot_state": getattr(harness, "robot_state", None)}):
+    latest = getattr(harness, "latest", None)
+    resolved_rs = _resolve_obs_artifact_dict(harness, latest, "robot_state", "robot_state_ref")
+    for src in (resolved_rs, latest, getattr(harness, "robot_state", None)):
         if not isinstance(src, dict):
             continue
         rs = src.get("robot_state") if isinstance(src.get("robot_state"), dict) else src
-        ee_poses = rs.get("ee_poses") if isinstance(rs, dict) else None
-        pose = ee_poses.get(arm) if isinstance(ee_poses, dict) else None
-        if not isinstance(pose, dict):
-            pose = rs.get(f"{arm}_ee_pose") if isinstance(rs, dict) else None
+        pose = None
+        if isinstance(rs, dict):
+            arms_map = rs.get("arms")
+            if isinstance(arms_map, dict) and isinstance(arms_map.get(arm), dict):
+                pose = arms_map[arm].get("ee_pose")
+            if not isinstance(pose, dict):
+                ee_poses = rs.get("ee_poses")
+                pose = ee_poses.get(arm) if isinstance(ee_poses, dict) else None
+            if not isinstance(pose, dict):
+                pose = rs.get(f"{arm}_ee_pose")
         if isinstance(pose, dict) and isinstance(pose.get("position_m"), (list, tuple)) and len(pose["position_m"]) == 3:
             T[:3, 3] = [float(v) for v in pose["position_m"]]
             q = pose.get("quaternion_xyzw")
@@ -1117,10 +1262,23 @@ def _pose_fields_from_solved(solved: dict, profile) -> dict:
             "grasp_position_m": list(solved["grasp_position_m"]),
             "angles_deg": list(solved["angles_deg"]),
         }
-    return {
-        "position_m": list(solved["position_m"]),
-        "quaternion_xyzw": list(solved["quaternion_xyzw"]),
-    }
+    if "position_m" in solved and "quaternion_xyzw" in solved:
+        return {
+            "position_m": list(solved["position_m"]),
+            "quaternion_xyzw": list(solved["quaternion_xyzw"]),
+        }
+    if (
+        "jaw_grasp_centre" in profile.pose_inputs
+        and "grasp_centre_m" in solved
+        and "object_width_m" in solved
+        and "fixed_jaw_yaw_deg" in solved
+    ):
+        return {
+            "grasp_centre_m": list(solved["grasp_centre_m"]),
+            "object_width_m": float(solved["object_width_m"]),
+            "fixed_jaw_yaw_deg": float(solved["fixed_jaw_yaw_deg"]),
+        }
+    raise ValueError(str(solved.get("reason") or "unsolved_target_pose"))
 
 
 def _resolve_target_ref_pose(

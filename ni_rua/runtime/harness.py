@@ -604,9 +604,6 @@ class Harness:
                 build_action_schema(self.embodiment, contract=base_contract)
                 .tool["inputSchema"]["properties"]["mode"]["enum"]
             )
-        self.resolved_contract = base_contract.with_tools_sha256(
-            compute_tools_sha256(self.tool_registry.catalog(self, role="actor"))
-        )
         from ..cortex.context.task_notes import handoff_policy
         if self.embodiment.handoff:
             # A cross-arm handoff policy describes nothing on an embodiment without one.
@@ -639,6 +636,10 @@ class Harness:
             raise ValueError("motion_review_backend_unavailable")
         self.capabilities["motion_review_enabled"] = self.motion_review
         self.capabilities["vision_compare_enabled"] = self.vision_compare
+        # Stamp resolved_contract.tools_sha256 once all live robot capabilities are finalized (pre-Turn-0).
+        self.resolved_contract = base_contract.with_tools_sha256(
+            compute_tools_sha256(self.tool_registry.catalog(self, role="actor"))
+        )
         if self.capabilities.get("observer_video"): self.robot.record(enabled=self.config.features.record_video)
         self.store.save("configuration", "robot_capabilities-"+digest(self.capabilities), self.capabilities)
         # Audit record of the resolved embodiment, once per started run (a resume adds its own when it differs).

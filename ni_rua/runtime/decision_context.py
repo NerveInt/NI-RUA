@@ -141,7 +141,16 @@ class DecisionContextBridge:
                     if isinstance(obs, dict):
                         if obs.get("observation_id"):
                             anchor["observation_id"] = obs["observation_id"]
-                        r_state = obs.get("robot_state") if isinstance(obs.get("robot_state"), dict) else {}
+                        r_state = obs.get("robot_state") if isinstance(obs.get("robot_state"), dict) else None
+                        if r_state is None and isinstance(obs.get("robot_state_ref"), str):
+                            try:
+                                _, raw_rs = h.store.resolve_artifact(obs["robot_state_ref"], allowed_scopes=("actor",))
+                                parsed_rs = json.loads(raw_rs)
+                                if isinstance(parsed_rs, dict):
+                                    r_state = parsed_rs
+                            except Exception:
+                                r_state = None
+                        r_state = r_state or {}
                         arms_out = {}
                         for arm_id, a_data in (r_state.get("arms") or {}).items():
                             if isinstance(a_data, dict):
@@ -162,7 +171,9 @@ class DecisionContextBridge:
                         tbl = attached_table(h, anchor.get("observation_id"))
                         if isinstance(tbl, dict) and isinstance(tbl.get("rows"), list):
                             anchor["tracked_object_ids"] = [
-                                str(r[0]) for r in tbl["rows"] if isinstance(r, (list, tuple)) and r
+                                str(r["id"] if isinstance(r, dict) else r[0])
+                                for r in tbl["rows"]
+                                if (isinstance(r, dict) and r.get("id")) or (isinstance(r, (list, tuple)) and r)
                             ]
                     except Exception:
                         pass

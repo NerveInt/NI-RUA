@@ -64,6 +64,17 @@ def _normalize(vec: np.ndarray, name: str, *, min_norm: float = 1e-6) -> np.ndar
     return vec / norm
 
 
+def _rodrigues_rotmat(axis_unit: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Right-handed SO(3) rotation matrix about unit axis ``axis_unit`` by ``angle_rad``."""
+    ang = float(angle_rad)
+    if abs(ang) <= 1e-12:
+        return np.eye(3, dtype=np.float64)
+    kx, ky, kz = float(axis_unit[0]), float(axis_unit[1]), float(axis_unit[2])
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    c, s = math.cos(ang), math.sin(ang)
+    return np.eye(3, dtype=np.float64) + s * K + (1.0 - c) * (K @ K)
+
+
 def _quat_wxyz_to_xyzw_list(q_wxyz: np.ndarray, digits: int = 6) -> list[float]:
     return [
         round(float(q_wxyz[1]), digits) + 0.0,
@@ -412,10 +423,14 @@ def solve_grasp_pose_triad(
         a_raw = _vec3(approach_axis_world, "approach_axis_world")
         a_hat = _normalize(a_raw, "approach_axis_world")
         if chain.dof <= 4 and abs(float(a_hat[2])) < math.cos(math.radians(30.0)):
-            raise ValueError(
-                "infeasible_approach_for_embodiment:4dof_chain_requires_vertical_approach;"
-                " feasible_alternatives=['top_down']"
-            )
+            return {
+                "ok": False,
+                "converged": False,
+                "arm": arm_id,
+                "reason": "infeasible_approach_for_embodiment",
+                "detail": "4dof_chain_requires_vertical_approach",
+                "feasible_approaches": ["top_down"],
+            }
         if closing_axis_world is None:
             ref = np.array([0.0, 1.0, 0.0], dtype=np.float64) if abs(float(a_hat[1])) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
             c_raw = ref
@@ -1204,10 +1219,14 @@ def plan_interaction_waypoints_stages(
     end_point_m: Sequence[float] | np.ndarray | None = None,
     stroke_m: float = 0.12,
     support_normal_world: Sequence[float] | np.ndarray = (0.0, 0.0, 1.0),
+    hinge_axis_world: Sequence[float] | np.ndarray | None = None,
+    hinge_pivot_m: Sequence[float] | np.ndarray | None = None,
+    arc_angle_rad: float | None = None,
     approach_axis_world: Sequence[float] | np.ndarray | None = None,
     closing_axis_world: Sequence[float] | np.ndarray | None = None,
     controller_capabilities: ControllerCapabilities | None = None,
     implemented_stage_fields: Sequence[str] | frozenset[str] | set[str] | None = None,
+    supports_variable_stiffness: bool | None = None,
     arm: str | None = None,
     seed_q_rad: Sequence[float] | np.ndarray | None = None,
     T_world_base: np.ndarray | None = None,
@@ -1221,24 +1240,15 @@ def plan_interaction_waypoints_stages(
     n_surf = _normalize(_vec3(support_normal_world, "support_normal_world"), "support_normal_world")
 
     kind = str(interaction_kind).strip().lower()
-    if end_point_m is not None:
-        p_end = _vec3(end_point_m, "end_point_m")
-        dp = p_end - p_start
-    else:
-        if direction_world is not None:
-            d_unit = _normalize(_vec3(direction_world, "direction_world"), "direction_world")
-        elif kind in ("touchdown", "insert_seat"):
-            d_unit = -n_surf
-        else:
-            d_unit = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        dp = float(stroke_m) * d_unit
-        p_end = p_start + dp
-
     preset_map = {
         "linear_push": "push_planar",
+        "planar_push": "push_planar",
         "push_planar": "push_planar",
+        "linear_pull": "slide_hinge",
         "prismatic_pull": "slide_hinge",
         "prismatic_push": "slide_hinge",
+        "hinge_arc": "slide_hinge",
+        "articulated_arc": "slide_hinge",
         "revolute_arc": "slide_hinge",
         "slide_hinge": "slide_hinge",
         "touchdown": "touchdown",
@@ -1247,6 +1257,88 @@ def plan_interaction_waypoints_stages(
     if kind not in preset_map:
         raise ValueError(f"unknown_interaction_kind:{interaction_kind}")
     preset_name = preset_map[kind]
+
+    h_axis: np.ndarray | None = (
+        _normalize(_vec3(hinge_axis_world, "hinge_axis_world"), "hinge_axis_world")
+        if hinge_axis_world is not None
+        else None
+    )
+    pivot: np.ndarray | None = _vec3(hinge_pivot_m, "hinge_pivot_m") if hinge_pivot_m is not None else None
+    if arc_angle_rad is not None and not math.isfinite(float(arc_angle_rad)):
+        raise ValueError("invalid_arc_angle_rad: expected finite angle")
+
+    is_arc_kind = kind in ("hinge_arc", "articulated_arc", "revolute_arc")
+    use_circular_arc = bool(
+        h_axis is not None
+        and pivot is not None
+        and (is_arc_kind or kind == "slide_hinge" or arc_angle_rad is not None)
+    )
+
+    total_angle_rad: float | None = None
+    r_vec: np.ndarray | None = None
+    arc_len = 0.0
+    if use_circular_arc:
+        assert h_axis is not None and pivot is not None
+        r_vec = p_start - pivot
+        r_perp_vec = r_vec - float(np.dot(r_vec, h_axis)) * h_axis
+        r_perp = float(np.linalg.norm(r_perp_vec))
+        if r_perp < 1e-4:
+            raise ValueError("degenerate_hinge_radius: start_point_m lies on hinge_axis_world")
+        if arc_angle_rad is not None:
+            total_angle_rad = float(arc_angle_rad)
+            if abs(total_angle_rad) < 1e-4:
+                raise ValueError("invalid_arc_angle_rad: expected nonzero finite angle")
+        elif end_point_m is not None:
+            p_end_in = _vec3(end_point_m, "end_point_m")
+            r_end = p_end_in - pivot
+            r_end_perp = r_end - float(np.dot(r_end, h_axis)) * h_axis
+            r_end_norm = float(np.linalg.norm(r_end_perp))
+            if r_end_norm >= 1e-4:
+                u0 = r_perp_vec / r_perp
+                u1 = r_end_perp / r_end_norm
+                total_angle_rad = math.atan2(
+                    float(np.dot(h_axis, np.cross(u0, u1))),
+                    float(np.clip(np.dot(u0, u1), -1.0, 1.0)),
+                )
+                if abs(total_angle_rad) < 1e-4:
+                    total_angle_rad = math.radians(35.0)
+            else:
+                total_angle_rad = math.radians(35.0)
+        else:
+            ang_sign = 1.0
+            if direction_world is not None:
+                d_hint = _normalize(_vec3(direction_world, "direction_world"), "direction_world")
+                t_pos = np.cross(h_axis, r_perp_vec)
+                if float(np.linalg.norm(t_pos)) > 1e-6 and float(np.dot(t_pos, d_hint)) < 0.0:
+                    ang_sign = -1.0
+            raw_ang = float(stroke_m) / r_perp if float(stroke_m) > 0.0 else math.radians(35.0)
+            total_angle_rad = ang_sign * min(math.radians(90.0), max(math.radians(5.0), raw_ang))
+
+        t_start_raw = np.cross(h_axis, r_perp_vec)
+        t_start_unit = _normalize(t_start_raw, "hinge_tangent") * (1.0 if total_angle_rad >= 0.0 else -1.0)
+        arc_len = r_perp * abs(total_angle_rad)
+        dp = t_start_unit * max(arc_len, 1e-3)
+        p_end = pivot + _rodrigues_rotmat(h_axis, total_angle_rad) @ r_vec
+    else:
+        if end_point_m is not None:
+            p_end = _vec3(end_point_m, "end_point_m")
+            dp = p_end - p_start
+        else:
+            if direction_world is not None:
+                d_unit = _normalize(_vec3(direction_world, "direction_world"), "direction_world")
+            elif kind in ("touchdown", "insert_seat"):
+                d_unit = -n_surf
+            elif h_axis is not None:
+                cand_d = np.cross(h_axis, n_surf)
+                if float(np.linalg.norm(cand_d)) < 1e-4:
+                    cand_d = np.cross(h_axis, np.array([1.0, 0.0, 0.0], dtype=np.float64))
+                if float(np.linalg.norm(cand_d)) < 1e-4:
+                    cand_d = np.cross(h_axis, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+                d_unit = _normalize(cand_d, "hinge_tangent")
+            else:
+                d_unit = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            dp = float(stroke_m) * d_unit
+            p_end = p_start + dp
 
     a_w = (
         _normalize(_vec3(approach_axis_world, "approach_axis_world"), "approach_axis_world")
@@ -1269,26 +1361,54 @@ def plan_interaction_waypoints_stages(
         max_position_tolerance_m=spec.max_position_tolerance_m,
     )
 
-    is_impedance = (
-        controller_capabilities.control_mode in ("cartesian_impedance", "hybrid_mobile_osc")
-        if controller_capabilities is not None
-        else (spec.robot_model_id == "libero-franka-panda")
-    )
+    if controller_capabilities is not None:
+        is_impedance = bool(
+            controller_capabilities.control_mode in ("cartesian_impedance", "hybrid_mobile_osc")
+            and (True if supports_variable_stiffness is None else supports_variable_stiffness)
+        )
+    else:
+        base_imp = spec.robot_model_id == "libero-franka-panda"
+        is_impedance = bool(base_imp and (True if supports_variable_stiffness is None else supports_variable_stiffness))
     emit_stage_compliance = (
         bool(is_impedance and ("compliance" in implemented_stage_fields))
         if implemented_stage_fields is not None
         else bool(is_impedance)
     )
-    has_contact_stop_preset = any(k == "contact_stop" for k, _ in spec.stall_guard_presets_m)
+    has_contact_stop_preset = bool(
+        any(k == "contact_stop" for k, _ in spec.stall_guard_presets_m)
+        and (implemented_stage_fields is None or "stall_guard_preset" in implemented_stage_fields)
+    )
     chain_ee = spec.chain(arm_id).end_effector
     has_non_empty_preset = bool(
         chain_ee is not None
         and chain_ee.empty_close_aperture_m is not None
         and any(k == "non_empty" for k, _ in chain_ee.grip_guard_margins_m)
+        and (implemented_stage_fields is None or "grip_guard_preset" in implemented_stage_fields)
     )
-    # Position-controlled arms (ARX-X5, SO-101) discretize into guarded micro-waypoint stages
-    dist = float(np.linalg.norm(dp))
-    n_segments = 1 if is_impedance else max(1, min(int(max_guarded_substeps), int(math.ceil(dist / 0.025))))
+    # Position-controlled arms (ARX-X5, SO-101) discretize into guarded micro-waypoint stages;
+    # circular hinge arcs discretize into co-moving tangent substeps so the end-effector tracks the arc.
+    max_sub = max(1, int(max_guarded_substeps))
+    if use_circular_arc:
+        assert total_angle_rad is not None
+        if is_impedance:
+            n_segments = max(
+                2 if max_sub >= 2 else 1,
+                min(max_sub, int(math.ceil(abs(total_angle_rad) / math.radians(20.0)))),
+            )
+        else:
+            n_segments = max(
+                2 if max_sub >= 2 else 1,
+                min(
+                    max_sub,
+                    max(
+                        int(math.ceil(abs(total_angle_rad) / math.radians(15.0))),
+                        int(math.ceil(arc_len / 0.025)),
+                    ),
+                ),
+            )
+    else:
+        dist = float(np.linalg.norm(dp))
+        n_segments = 1 if is_impedance else max(1, min(max_sub, int(math.ceil(dist / 0.025))))
 
     start_triad = solve_grasp_pose_triad(
         embodiment_spec=spec,
@@ -1355,19 +1475,44 @@ def plan_interaction_waypoints_stages(
     if comp_spec.contact_direction_world is not None:
         stage_comp_dict["contact_direction_world"] = [float(v) for v in comp_spec.contact_direction_world]
 
+    prev_wp = p_start
     for seg_i in range(1, n_segments + 1):
         frac = float(seg_i) / float(n_segments)
-        wp = p_start + frac * dp
+        if use_circular_arc:
+            assert h_axis is not None and pivot is not None and r_vec is not None and total_angle_rad is not None
+            ang_k = total_angle_rad * frac
+            R_k = _rodrigues_rotmat(h_axis, ang_k)
+            wp = pivot + R_k @ r_vec
+            a_seg = R_k @ a_w
+            c_seg = R_k @ c_w
+        else:
+            wp = p_start + frac * dp
+            a_seg = a_w
+            c_seg = c_w
+
         wp_triad = solve_grasp_pose_triad(
             embodiment_spec=spec,
             contact_point_m=wp,
-            approach_axis_world=a_w,
-            closing_axis_world=c_w,
+            approach_axis_world=a_seg,
+            closing_axis_world=c_seg,
             arm=arm_id,
             seed_q_rad=cur_seed,
             T_world_base=T_world_base,
             allow_symmetry=False,
         )
+        if not wp_triad["ok"] and use_circular_arc:
+            # Fallback to constant approach/closing orientation with tilt allowance if co-rotated wrist hits limits
+            wp_triad = solve_grasp_pose_triad(
+                embodiment_spec=spec,
+                contact_point_m=wp,
+                approach_axis_world=a_w,
+                closing_axis_world=c_w,
+                arm=arm_id,
+                seed_q_rad=cur_seed,
+                T_world_base=T_world_base,
+                allow_symmetry=False,
+                allow_tilt=True,
+            )
         if not wp_triad["ok"]:
             return {
                 "ok": False,
@@ -1379,18 +1524,25 @@ def plan_interaction_waypoints_stages(
             }
         cur_seed = wp_triad["q_rad"]
         waypoints_m.append([round(float(v), 5) for v in wp])
+        seg_comp = dict(stage_comp_dict)
+        if use_circular_arc:
+            seg_delta = wp - prev_wp
+            seg_norm = float(np.linalg.norm(seg_delta))
+            if seg_norm >= 1e-5:
+                seg_comp["contact_direction_world"] = [round(float(v), 6) for v in (seg_delta / seg_norm)]
+        prev_wp = wp
         stages.append(
             {
-                "id": f"interact_stroke_{seg_i}" if n_segments > 1 else "interact_stroke",
+                "id": f"interact_arc_{seg_i}" if use_circular_arc else (f"interact_stroke_{seg_i}" if n_segments > 1 else "interact_stroke"),
                 "kind": "move",
                 "arm": arm_id,
                 **({"stall_guard_preset": "contact_stop"} if has_contact_stop_preset else {}),
-                **({"compliance": dict(stage_comp_dict)} if emit_stage_compliance else {}),
+                **({"compliance": seg_comp} if emit_stage_compliance else {}),
                 **_stage_pose_fields(wp_triad["pose"]),
             }
         )
 
-    return {
+    out_plan: dict[str, Any] = {
         "ok": True,
         "arm": arm_id,
         "interaction_kind": kind,
@@ -1400,6 +1552,12 @@ def plan_interaction_waypoints_stages(
         "waypoints_m": waypoints_m,
         "stages": stages,
     }
+    if use_circular_arc:
+        assert h_axis is not None and pivot is not None and total_angle_rad is not None
+        out_plan["hinge_axis_world"] = [round(float(v), 6) for v in h_axis]
+        out_plan["hinge_pivot_m"] = [round(float(v), 5) for v in pivot]
+        out_plan["arc_angle_rad"] = round(float(total_angle_rad), 6)
+    return out_plan
 
 
 # Convenient cross-module aliases

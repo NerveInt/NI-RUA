@@ -1558,7 +1558,25 @@ def compute_placement_candidates(
                 obs_bundle = None
         if isinstance(obs_bundle, dict):
             robot_state = obs_bundle.get("robot_state")
+            if not isinstance(robot_state, dict) and isinstance(obs_bundle.get("robot_state_ref"), str) and hasattr(rt, "store"):
+                try:
+                    import json as _json
+                    _, raw_rs = rt.store.resolve_artifact(obs_bundle["robot_state_ref"], allowed_scopes=("actor",))
+                    parsed_rs = _json.loads(raw_rs)
+                    if isinstance(parsed_rs, dict):
+                        robot_state = parsed_rs
+                except Exception:
+                    pass
             rm = obs_bundle.get("robot_model")
+            if not isinstance(rm, dict) and isinstance(obs_bundle.get("robot_model_ref"), str) and hasattr(rt, "store"):
+                try:
+                    import json as _json
+                    _, raw_rm = rt.store.resolve_artifact(obs_bundle["robot_model_ref"], allowed_scopes=("actor",))
+                    parsed_rm = _json.loads(raw_rm)
+                    if isinstance(parsed_rm, dict):
+                        rm = parsed_rm
+                except Exception:
+                    pass
             if isinstance(rm, dict) and rm.get("T_world_base") is not None:
                 tb = np.asarray(rm["T_world_base"], dtype=np.float64).reshape(4, 4)
                 for a_id in getattr(eff_profile, "arms", ("right",)):
@@ -1571,9 +1589,11 @@ def compute_placement_candidates(
                 from ..world_model import get_world_observation
 
                 wobs = get_world_observation(rt, obs_id)
-                wobs_tbl = getattr(wobs, "raw_table_dict", None) or getattr(wobs, "table_dict", None) if wobs is not None else None
-                if isinstance(wobs_tbl, dict):
-                    ot_dict = dict(wobs_tbl)
+                if wobs is not None:
+                    tbl_attr = getattr(wobs, "table_dict", None)
+                    wobs_tbl = tbl_attr() if callable(tbl_attr) else (getattr(wobs, "raw_table_dict", None) or tbl_attr)
+                    if isinstance(wobs_tbl, dict):
+                        ot_dict = dict(wobs_tbl)
             except Exception:
                 wobs = None
 
@@ -1584,10 +1604,37 @@ def compute_placement_candidates(
                 if ot_dict is None and isinstance(memo_entry.get("object_table"), tuple) and memo_entry["object_table"]:
                     if isinstance(memo_entry["object_table"][0], dict):
                         ot_dict = dict(memo_entry["object_table"][0])
-                if ot_dict is not None and isinstance(ot_dict.get("support_surfaces"), list):
-                    raw_surfaces = list(ot_dict["support_surfaces"])
+                elif ot_dict is None and isinstance(memo_entry.get("object_table"), dict):
+                    ot_dict = dict(memo_entry["object_table"])
             except Exception:
                 pass
+            if ot_dict is None and isinstance(obs_bundle, dict) and isinstance(obs_bundle.get("object_table"), dict):
+                ot_dict = dict(obs_bundle["object_table"])
+            if ot_dict is not None:
+                if "rows" not in ot_dict and isinstance(ot_dict.get("objects"), list):
+                    ot_dict["rows"] = [
+                        dict(
+                            r,
+                            length=r.get("length", r.get("length_m")),
+                            width=r.get("width", r.get("width_m")),
+                        )
+                        if isinstance(r, dict)
+                        else r
+                        for r in ot_dict["objects"]
+                    ]
+                if isinstance(ot_dict.get("support_surfaces"), list):
+                    raw_surfaces = [
+                        (
+                            {
+                                **s,
+                                "surface_id": s.get("surface_id") or s.get("id") or "",
+                                "origin_m": s.get("origin_m") or s.get("centroid_m"),
+                            }
+                            if isinstance(s, dict)
+                            else s
+                        )
+                        for s in ot_dict["support_surfaces"]
+                    ]
 
             try:
                 rgbd_pair = _build_rgbd_cloud_from_runtime(rt, obs_id, eff_profile)
@@ -1661,9 +1708,14 @@ def compute_placement_candidates(
     spec = extract_embodiment_spec(eff_contract if eff_contract is not None else eff_profile)
 
     sanitized_surfaces, _ = sanitize_support_surfaces_payload(raw_surfaces, min_inliers=24)
+    ot_tz = (
+        ot_dict.get("table_z", ot_dict.get("table_z_m", ot_dict.get("support_z_m")))
+        if isinstance(ot_dict, dict)
+        else None
+    )
     table_z_est = (
-        float(ot_dict["table_z"])
-        if isinstance(ot_dict, dict) and isinstance(ot_dict.get("table_z"), (int, float))
+        float(ot_tz)
+        if isinstance(ot_tz, (int, float))
         else (float(cloud_obj.table) if cloud_obj is not None else None)
     )
     if table_z_est is None and sanitized_surfaces:
@@ -1959,7 +2011,7 @@ def compute_placement_candidates(
                     orientation_tolerance_rad=0.15 if chain.dof >= 6 else 0.55,
                     restarts=2,
                 )
-                if ik_res.get("converged") or float(ik_res.get("pos_err_m", 1.0)) <= 0.012:
+                if ik_res.get("converged") or float(ik_res.get("position_error_m", ik_res.get("pos_err_m", 1.0))) <= 0.012:
                     q_sol = np.asarray(ik_res["q_rad"], dtype=np.float64)
                     travel = float(np.linalg.norm(q_sol - q_seed)) if len(q_seed) == len(q_sol) else float(np.linalg.norm(q_sol))
                     t_sel = ik_res.get("T_target_world")
@@ -1996,10 +2048,24 @@ def compute_placement_candidates(
                         quaternion_xyzw=[round(float(v), 5) for v in q_xyzw],
                     )
         else:
-            pose_fields = dict(
-                grasp_position_m=[round(float(v), 4) for v in place_center],
-                angles_deg=[0.0, 0.0, 0.0],
-            )
+            if pose_mode == "grasp_angles":
+                pose_fields = dict(
+                    grasp_position_m=[round(float(v), 4) for v in place_center],
+                    angles_deg=[0.0, 0.0, 0.0],
+                )
+            elif pose_mode == "jaw_grasp_centre":
+                pose_fields = dict(
+                    grasp_centre_m=[round(float(v), 4) for v in place_center],
+                    fixed_jaw_yaw_deg=round(math.degrees(math.atan2(float(close_w[1]), float(close_w[0]))), 1),
+                )
+            elif pose_mode == "position_m_only":
+                pose_fields = dict(position_m=[round(float(v), 4) for v in place_center])
+            else:
+                q_xyzw = matrix_to_quat_xyzw(r_world_des)
+                pose_fields = dict(
+                    position_m=[round(float(v), 4) for v in place_center],
+                    quaternion_xyzw=[round(float(v), 5) for v in q_xyzw],
+                )
 
         dist_center = float(np.linalg.norm(xy - plane_origin[:2]))
         cand_entry = {
