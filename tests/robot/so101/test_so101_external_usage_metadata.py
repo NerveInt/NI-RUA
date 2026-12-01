@@ -38,7 +38,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
                     "params": {
                         "scope": "turn",
                         "model": "gpt-6.2-sol",
-                        "provider": "api.muzeai.top",
+                        "provider": "api.example.com",
                         "effort": "high",
                         "input_tokens": 100_000,
                         "cached_input_tokens": 0,
@@ -56,7 +56,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
                     "params": {
                         "scope": "turn",
                         "model": "gpt-6.2-sol",
-                        "provider": "api.muzeai.top",
+                        "provider": "api.example.com",
                         "effort": "high",
                         "input_tokens": 150_000,
                         "cached_input_tokens": 100_000,
@@ -104,7 +104,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
                         "ni_rua/usage": {
                             "scope": "cumulative",
                             "model": "gpt-6.2-sol",
-                            "provider": "api.muzeai.top",
+                            "provider": "api.example.com",
                             "input_tokens": 2_000_000,
                             "cached_input_tokens": 1_880_000,
                             "output_tokens": 9_000,
@@ -129,7 +129,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
         run_cached.mkdir()
         (run_cached / "driver.log").write_text(
             "\n".join([
-                "model: gpt-6.2-sol  provider: api.muzeai.top  effort: high",
+                "model: gpt-6.2-sol  provider: api.example.com  effort: high",
                 "",
                 "[0] model reply 2.0s  input_tokens=100000 cached_input_tokens=0 output_tokens=1000 reasoning_tokens=200",
                 "[1] model reply 3.0s  input_tokens=150000 cached_input_tokens=100000 output_tokens=4000 reasoning_tokens=1000",
@@ -150,7 +150,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
         run_nocache.mkdir()
         (run_nocache / "driver.log").write_text(
             "\n".join([
-                "model: gpt-6.2-sol  provider: api.muzeai.top  effort: high",
+                "model: gpt-6.2-sol  provider: api.example.com  effort: high",
                 "[0] model reply 2.0s  input_tokens=26894 output_tokens=14 reasoning_tokens=0",
                 "[1] model reply 1.8s  input_tokens=48342 output_tokens=15 reasoning_tokens=0",
             ]) + "\n",
@@ -189,7 +189,7 @@ class TestSo101ExternalUsageMetadata(unittest.TestCase):
             "params": {
                 "scope": "turn",
                 "model": "gpt-6.2-sol",
-                "provider": "api.muzeai.top",
+                "provider": "api.example.com",
                 "effort": "high",
                 "input_tokens": 50_000,
                 "cached_input_tokens": 45_000,
