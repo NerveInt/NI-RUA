@@ -3,6 +3,6 @@
     "resource_id": "geometry_model",
     "name": "RoboTwin 2.0 ALOHA-AgileX robot geometry and assembly",
     "format": "ZIP",
-    "description": "Verbatim RoboTwin 2.0 arx5_description_isaac.urdf dual-arm assembly (footprint, fl_base_link..fl_link8, fr_base_link..fr_link8, left_camera, right_camera) used by SAPIEN 3."
+    "description": "RoboTwin 2.0 ALOHA-AgileX dual-arm assembly (footprint, fl_base_link..fl_link8, fr_base_link..fr_link8, left_camera, right_camera) used by SAPIEN 3."
   }
 ]

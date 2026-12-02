@@ -4,7 +4,7 @@
     "robot_model_id": "robotwin-aloha-agilex",
     "simulation_only": true,
     "simulator": "RoboTwin 2.0 (SAPIEN 3 / PhysX)",
-    "physical_model": "Simulation-only dual-arm ARX-5 (aloha-agilex, arx5_description_isaac.urdf) mounted on a fixed footprint base at [0, -0.65, 0] facing +Y",
+    "physical_model": "Simulation-only dual-arm ARX-5 (aloha-agilex) mounted on a fixed footprint base at [0, -0.65, 0] facing +Y",
     "arms": 2,
     "public_arm_slots": [
       "left",
