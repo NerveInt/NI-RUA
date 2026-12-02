@@ -607,7 +607,7 @@ class StartTests(SessionCase):
             variant="high", body={"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
             thinking_display=None, declared_variants=["low", "medium", "high", "xhigh", "max"],
             wire_field="output_config.effort"))
-        limits = dict(context=200000, output=32000, source=dict(context="fallback", output="fallback"))
+        limits = dict(context=200000, output=256000, source=dict(context="fallback", output="fallback"))
         self.assertEqual(block["effective_limits"], limits)
         self.assertEqual(block["declared_models"], [dict(id=MODEL, limits=limits, input=["text", "image"])])
         self.assertEqual(block["prompt_channel"]["instructions_channel"], "config_instructions_file")
@@ -1449,7 +1449,7 @@ class ToolAndContextTests(SessionCase):
         session = self.started()
         entry = self.generated(session)["providers"]["relay"]["models"][MODEL]
         self.assertEqual(entry["variants"], opencode_config.effort_variants("anthropic_messages"))
-        self.assertEqual(entry["limit"], {"context": 200000, "output": 32000})
+        self.assertEqual(entry["limit"], {"context": 200000, "output": 256000})
 
     def test_registry_calls_carry_the_host_turn_and_stale_calls_are_refused(self):
         session = self.started()
@@ -1594,13 +1594,13 @@ class ModelSwitchTests(SessionCase):
         session = self.started()
         session._catalogue = ModelCatalogue("ok", models=(
             CatalogueModel(id="text-only-model", image_input=False, context_window=64000, max_output_tokens=8192),
-            CatalogueModel(id="huge-model", context_window=1000000, max_output_tokens=131072)))
+            CatalogueModel(id="huge-model", context_window=1000000, max_output_tokens=524288)))
         session.set_model("text-only-model")
         session.set_model("huge-model")
         models = self.generated(session)["providers"]["relay"]["models"]
         self.assertEqual((models["text-only-model"]["capabilities"]["input"], models["text-only-model"]["limit"]),
                          (["text"], {"context": 64000, "output": 8192}))
-        self.assertEqual(models["huge-model"]["limit"], {"context": 1000000, "output": 32000})
+        self.assertEqual(models["huge-model"]["limit"], {"context": 1000000, "output": 256000})
         effective = session.provenance()["effective_limits"]
         self.assertEqual(effective["source"], {"context": "catalogue", "output": "catalogue_capped"})
         self.assertEqual(session.model_options(), [dict(value="text-only-model", name=None, image_input=False),

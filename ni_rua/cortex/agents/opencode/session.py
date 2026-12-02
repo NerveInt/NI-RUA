@@ -70,6 +70,7 @@ whose ``state.metadata.sessionID`` names them) are followed: their rows carry ``
 
 Nothing written here is model-visible: transcript rows, events, raw logs, identity and close reports are observer data.
 """
+from copy import deepcopy
 import dataclasses
 import hashlib
 import os
@@ -95,6 +96,7 @@ from ..base import (AgentCapabilities, AgentRejected, AgentSession, AgentTranspo
                     read_agent_identity)
 from ..identity import write_identity
 from ..isolation import build_snapshot, prepare_ipc_dir, process_table, stop_agent_tree
+from ..mcp_server import _merge_union_property
 from ..mcp_session import GENERATION_COUNTING, STALE_TOOL_STATES, McpSessionMixin, McpToolBridge
 from ..transcript import TranscriptWriter
 from . import config as opencode_config
@@ -137,6 +139,87 @@ def compose_instructions(instructions):
     blank line. An empty ``instructions`` yields the note alone."""
     text = (instructions or "").rstrip()
     return (text + "\n\n" if text else "") + naming_note() + "\n"
+
+
+_GUIDED_TOOL_MARK = "Input field guide"
+_CONDITIONAL_ALLOF_KEYS = frozenset({"if", "then", "else", "not", "required", "anyOf", "oneOf"})
+
+
+def _compact_guided_tool_parameters(node):
+    """Deterministically compact redundant nested ``allOf``/``oneOf``/``anyOf`` schema copies on guided tools.
+
+    Guided NI-RUA tools already carry the complete branch/conditional ``Input field guide`` in ``description``, and
+    ``ToolRegistry`` enforces the full original schema at runtime. Removing duplicate conditional ``allOf`` branches
+    (when ``properties`` already lists every field) and flattening nested object ``oneOf``/``anyOf`` unions into merged
+    ``properties`` eliminates ~26 KB (~9-10K tokens) of redundant Turn-1 JSON Schema boilerplate while keeping every
+    property name, type, bound, and ``enum``/``const`` value intact.
+    """
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {pk: _compact_guided_tool_parameters(pv) for pk, pv in value.items()}
+        elif key == "items" and isinstance(value, dict):
+            out[key] = _compact_guided_tool_parameters(value)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            out[key] = [_compact_guided_tool_parameters(item) for item in value]
+        else:
+            out[key] = deepcopy(value)
+    if isinstance(out.get("properties"), dict) and out["properties"] and isinstance(out.get("allOf"), list):
+        if all(isinstance(branch, dict) and bool(_CONDITIONAL_ALLOF_KEYS & branch.keys()) for branch in out["allOf"]):
+            out.pop("allOf", None)
+    if not out.get("properties"):
+        for union_key in ("oneOf", "anyOf"):
+            branches = out.get(union_key)
+            if (
+                isinstance(branches, list)
+                and len(branches) >= 2
+                and all(
+                    isinstance(branch, dict)
+                    and branch.get("type") in (None, "object")
+                    and isinstance(branch.get("properties"), dict)
+                    for branch in branches
+                )
+                and any(branch["properties"] for branch in branches)
+            ):
+                prop_names = []
+                for branch in branches:
+                    for name in branch["properties"]:
+                        if name not in prop_names:
+                            prop_names.append(name)
+                merged_props = {
+                    name: _merge_union_property([b["properties"][name] for b in branches if name in b["properties"]])
+                    for name in prop_names
+                }
+                first_req = branches[0].get("required") or ()
+                other_reqs = [set(branch.get("required") or ()) for branch in branches[1:]]
+                common_req = [name for name in first_req if all(name in reqs for reqs in other_reqs)]
+                out.pop(union_key, None)
+                out.setdefault("type", "object")
+                out["properties"] = merged_props
+                if common_req:
+                    out["required"] = common_req
+                break
+    return out
+
+
+def _compact_guided_tool(tool):
+    """Compact redundant nested schema combinators on one guided ``ni_rua_*`` tool entry (pure)."""
+    if not isinstance(tool, dict):
+        return tool
+    name = tool.get("name")
+    desc = tool.get("description")
+    if not (isinstance(name, str) and name.startswith(TOOL_NAME_PREFIX)
+            and isinstance(desc, str) and _GUIDED_TOOL_MARK in desc):
+        return tool
+    for schema_key in ("parameters", "input_schema"):
+        schema = tool.get(schema_key)
+        if isinstance(schema, dict):
+            compacted = _compact_guided_tool_parameters(schema)
+            if compacted != schema:
+                return {**tool, schema_key: compacted}
+    return tool
 
 
 def _mapping(value):
@@ -630,16 +713,18 @@ class OpenCodeSession(McpSessionMixin, AgentSession):
 
     def _project_request(self, request):
         """Relay ``request_projection``: the wire's egress scrub (design §4.4) for this session's tools."""
-        strip_names = self._deferred_tool_names | getattr(self, "_denied_native_tools", frozenset())
-        if strip_names and isinstance(request, dict) and isinstance(request.get("tools"), list):
-            request = {
-                **request,
-                "tools": [
-                    tool
-                    for tool in request["tools"]
-                    if not (isinstance(tool, dict) and tool.get("name") in strip_names)
-                ],
-            }
+        if isinstance(request, dict) and isinstance(request.get("tools"), list):
+            strip_names = self._deferred_tool_names | getattr(self, "_denied_native_tools", frozenset())
+            original_tools = request["tools"]
+            projected_tools = [
+                _compact_guided_tool(tool)
+                for tool in original_tools
+                if not (strip_names and isinstance(tool, dict) and tool.get("name") in strip_names)
+            ]
+            if len(projected_tools) != len(original_tools) or any(
+                a is not b for a, b in zip(projected_tools, original_tools)
+            ):
+                request = {**request, "tools": projected_tools}
         return self.wire.project_request(request, self.presentation, registered_tools=self._tool_names,
                                          tool_name_prefix=TOOL_NAME_PREFIX, on_unknown_part=self._egress_unknown_part,
                                          cache=getattr(self, "_egress_cache", None))

@@ -102,7 +102,7 @@ class BuildTests(LaunchCase):
         model = provider["models"]["claude-sonnet-4-5"]
         self.assertEqual(model["name"], "claude-sonnet-4-5")
         self.assertEqual(model["capabilities"], {"tools": True, "input": ["text", "image"], "output": ["text"]})
-        self.assertEqual(model["limit"], {"context": 200000, "output": 32000})
+        self.assertEqual(model["limit"], {"context": 200000, "output": 256000})
         self.assertEqual(model["variants"], cfg.effort_variants("anthropic_messages"))
         self.assertEqual(c["mcp"], {"servers": {"ni_rua": {
             "type": "remote", "url": "http://127.0.0.1:8888/mcp", "headers": {"Authorization": "Bearer t"},
@@ -292,18 +292,21 @@ class VersionAndHealthTests(unittest.TestCase):
 class LimitsTests(unittest.TestCase):
     def test_resolve_limits_precedence(self):
         big = CatalogueModel(id="m", context_window=262144, max_output_tokens=131072)
+        huge = CatalogueModel(id="m", context_window=262144, max_output_tokens=524288)
         small = CatalogueModel(id="m", context_window=64000, max_output_tokens=16384)
-        exact = CatalogueModel(id="m", max_output_tokens=32000)
+        exact = CatalogueModel(id="m", max_output_tokens=256000)
         empty = CatalogueModel(id="m")
         cases = (
-            ({}, (200000, 32000, "fallback", "fallback")),
-            ({"catalogue_model": None}, (200000, 32000, "fallback", "fallback")),
-            ({"catalogue_model": empty}, (200000, 32000, "fallback", "fallback")),
-            ({"catalogue_model": big}, (262144, 32000, "catalogue", "catalogue_capped")),
+            ({}, (200000, 256000, "fallback", "fallback")),
+            ({"catalogue_model": None}, (200000, 256000, "fallback", "fallback")),
+            ({"catalogue_model": empty}, (200000, 256000, "fallback", "fallback")),
+            ({"catalogue_model": big}, (262144, 131072, "catalogue", "catalogue")),
+            ({"catalogue_model": huge}, (262144, 256000, "catalogue", "catalogue_capped")),
             ({"catalogue_model": small}, (64000, 16384, "catalogue", "catalogue")),
-            ({"catalogue_model": exact}, (200000, 32000, "fallback", "catalogue")),
+            ({"catalogue_model": exact}, (200000, 256000, "fallback", "catalogue")),
             # an explicit value is used exactly, above the ceiling and above or below the catalogue
             ({"output_limit_tokens": 100000, "catalogue_model": small}, (64000, 100000, "catalogue", "explicit")),
+            ({"output_limit_tokens": 256000, "catalogue_model": small}, (64000, 256000, "catalogue", "explicit")),
             ({"output_limit_tokens": 8, "catalogue_model": big}, (262144, 8, "catalogue", "explicit")),
             ({"context_limit_tokens": 1000000, "output_limit_tokens": 32768},
              (1000000, 32768, "explicit", "explicit")),
@@ -460,8 +463,8 @@ class ToolsAndProvenanceTests(LaunchCase):
                                         "output_config": {"effort": "high"}},
             "thinking_display": "summarized", "declared_variants": ["low", "medium", "high", "xhigh", "max"],
             "wire_field": "output_config.effort"})
-        self.assertEqual(block["effective_limits"], {"context": 262144, "output": 32000,
-                                                     "source": {"context": "catalogue", "output": "catalogue_capped"}})
+        self.assertEqual(block["effective_limits"], {"context": 262144, "output": 131072,
+                                                     "source": {"context": "catalogue", "output": "catalogue"}})
         self.assertEqual(block["declared_models"], [primary.record()])
         reasons = {item["name"]: item["reason"] for item in block["native_tools"]["disabled"]}
         self.assertEqual(reasons, {"webfetch": "online_access", "websearch": "online_access",
@@ -600,7 +603,9 @@ class RealBinaryTests(unittest.TestCase):
                     self.assertNotIn(denied, tools)
                 for kept in ("todowrite", "subagent", "shell", "read", "skill", "execute"):
                     self.assertIn(kept, tools)
-                self.assertEqual((first["max_tokens"], first["output_config"]), (32000, {"effort": "high"}))
+                self.assertGreater(first["max_tokens"], 32000)
+                self.assertLessEqual(first["max_tokens"], cfg.OUTPUT_LIMIT_CEILING_TOKENS)
+                self.assertEqual(first["output_config"], {"effort": "high"})
                 self.assertNotIn("display", first["thinking"])
                 updated = cfg.add_model(launch.config, spec("added-live", output_limit_tokens=7777),
                                         wire_api="anthropic_messages")

@@ -504,7 +504,6 @@ class OpenCodeRelayTest(RelayContinuityCase):
         ]
         responses_failures = [
             Step(failure=Failure("failed", error_type="server_error")),
-            Step(text="partial", failure=Failure("incomplete")),
             Step(failure=Failure("stream_error", message="mid stream failure")),
             Step(text="cut", failure=Failure("truncated")),
             Step(failure=Failure("http", 503, "provider unavailable")),

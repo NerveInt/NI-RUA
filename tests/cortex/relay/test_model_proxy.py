@@ -988,7 +988,8 @@ class ModelProxyTest(unittest.TestCase):
                     child = next(iter(proxy.active.values()))['process']
                 session = SimpleNamespace(model_proxy=proxy, turn_done=threading.Event())
                 harness = SimpleNamespace(started_at=time.monotonic(), episode_done=threading.Event())
-                with mock.patch('ni_rua.runtime.supervision.INACTIVITY_TIMEOUT_S', .05):
+                with mock.patch('ni_rua.runtime.supervision.INACTIVITY_TIMEOUT_S', .05), \
+                        mock.patch('ni_rua.runtime.supervision.MODEL_GENERATION_INACTIVITY_TIMEOUT_S', .05):
                     self.assertFalse(asyncio.run(wait_turn(session, asyncio.Event(), harness=harness)))
                 self.assertEqual(harness.wait_stop_reason, INACTIVITY_REASON)
                 self.assertTrue(proxy.pending_requests)

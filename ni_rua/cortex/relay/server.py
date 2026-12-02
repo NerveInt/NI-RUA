@@ -682,6 +682,8 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 "model_response_headers",
                 "model_response_first_byte",
                 "model_response_terminal_received",
+                "model_request_retry",
+                "model_transport_recovery_scheduled",
                 "model_request_finished",
                 "model_call_completed",
             }:
@@ -918,6 +920,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             "failed_response",
             "provider_explicit_error",
             "capability_failure",
+            "non_blocking_incomplete",
             "failure_evidence",
             "connect_failure",
             "stream_incomplete",
@@ -1080,6 +1083,8 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 error = evidence.get("response_error", dict(classification="incomplete"))
                 state["failure_evidence"] = dict(http_status=status, **error)
                 state["provider_explicit_error"] = outcome == "failed"
+                if outcome == "incomplete" and evidence.get("incomplete_reason") == "max_output_tokens":
+                    state["non_blocking_incomplete"] = True
                 raise self.policy.InfrastructureFailure(
                     "model response failed: " + error["classification"],
                     retryable=bool(error.get("retryable")),
@@ -1653,7 +1658,9 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                         delivered = True
                         state["delivered"] = True
                     if state.get("delivering_failed_response"):
-                        owner._block_after_failure(state, "ModelResponseFailed")
+                        non_blocking = bool(state.get("non_blocking_incomplete"))
+                        if not non_blocking:
+                            owner._block_after_failure(state, "ModelResponseFailed")
                         owner._record(
                             "model_call_failed",
                             **identity,
@@ -1661,7 +1668,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                             cancelled=False,
                             completed_call_charged=False,
                             outgoing_bytes=len(raw),
-                            manual_retry_required=True,
+                            manual_retry_required=not non_blocking,
                             error=state.get("failure_evidence"),
                         )
                     else:
@@ -1688,7 +1695,8 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 except (Exception, owner.policy.InfrastructureFailure) as error:
                     heartbeat_stop.set()
                     capability_refusal = bool(state.get("capability_failure"))
-                    if not capability_refusal:
+                    non_blocking_incomplete = bool(state.get("non_blocking_incomplete"))
+                    if not capability_refusal and not non_blocking_incomplete:
                         owner._block_after_failure(state, type(error).__name__)
                     owner._record(
                         "model_call_failed",
@@ -1698,6 +1706,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                         completed_call_charged=charged,
                         manual_retry_required=(
                             not capability_refusal
+                            and not non_blocking_incomplete
                             and (not state["cancel"].is_set() or state["cancel_reason"] == "client_disconnected")
                         ),
                         error=state.get("failure_evidence"),

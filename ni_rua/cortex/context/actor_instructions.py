@@ -139,10 +139,15 @@ def _tools_section(arm_count, source_root, external_agent=False, *, pose_form="g
               else _local_source_instructions(source_root, allow_shell=allow_shell,
                                               allow_external_read=allow_external_read))
     if pose_form == "grasp_angles" and supports_6r_ik:
+        ik_screening = (
+            "6R source-to-destination reachability screening (`s3.check_source_to_dest`, `s3.solve_reachable_pose`), "
+            if arm_count > 1
+            else "reachability screening (`s3.solve_reachable_pose`), "
+        )
         program_sentence = (
             "Use program_run (`import scene3d_helpers as s3`) on demand for fast 3D point-cloud queries, "
-            "6R source-to-destination reachability screening (`s3.check_source_to_dest`, `s3.solve_reachable_pose`), "
-            "multi-candidate `mode='preflight'` screening, repetitive multi-cycle manipulation loops, or coordinating "
+            + ik_screening
+            + "multi-candidate `mode='preflight'` screening, repetitive multi-cycle manipulation loops, or coordinating "
             "multi-step 3D geometry and actions; call top-level `robot_action` directly when you want immediate rendered "
             "trajectory overlays and post-action RGB views in the main turn. Physical actions must go through the supplied Harness tools.\n"
         )
