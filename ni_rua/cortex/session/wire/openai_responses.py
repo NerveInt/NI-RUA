@@ -372,6 +372,29 @@ class OpenAIResponsesWire(WireAdapter):
     def terminal_allows_reuse(self, terminal_type):
         return terminal_type == "response.completed"
 
+    @staticmethod
+    def _incomplete_has_cut_tool_call(response):
+        """True when an ``incomplete`` Responses object carries an unfinished or malformed tool call."""
+        for item in response.get("output") or ():
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type not in ("function_call", "custom_tool_call"):
+                continue
+            if item.get("status") in ("in_progress", "incomplete"):
+                return True
+            if item_type == "function_call":
+                raw_args = item.get("arguments")
+                if not isinstance(raw_args, str) or not raw_args.strip():
+                    return True
+                try:
+                    parsed = json.loads(raw_args)
+                except ValueError:
+                    return True
+                if not isinstance(parsed, dict):
+                    return True
+        return False
+
     def response_evidence(self, raw, route):
         """Return authoritative response/usage; never construct output from deltas.
 
@@ -379,17 +402,28 @@ class OpenAIResponsesWire(WireAdapter):
         """
         compaction = route.compaction
         terminal = None
+        opened_tool_indices = set()
+        closed_tool_indices = set()
         if self.is_event_stream(raw):
             for event in iter_sse_json_events(raw):
                 if not isinstance(event, dict):
                     raise ValueError("invalid response structure")
-                if event.get("type") == "error":
+                event_type = event.get("type")
+                if event_type == "error":
                     error = event.get("error", event)
                     response = dict(status="failed", output=[], error=error)
                     return True, dict(response_id=None, served_model=None, response_status="failed",
                                       usage=None, usage_known=False,
                                       response_error=self.operator_response_error(response)), response
-                if event.get("type") in ("response.completed", "response.failed", "response.incomplete"):
+                if event_type == "response.output_item.added":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        opened_tool_indices.add(event.get("output_index"))
+                elif event_type == "response.output_item.done":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        closed_tool_indices.add(event.get("output_index"))
+                if event_type in ("response.completed", "response.failed", "response.incomplete"):
                     terminal = event
                     break
             if terminal is None:
@@ -410,6 +444,13 @@ class OpenAIResponsesWire(WireAdapter):
                         usage=response.get("usage"), usage_known=isinstance(response.get("usage"), dict) and bool(response["usage"]))
         if response.get("status") == "failed":
             evidence["response_error"] = self.operator_response_error(response)
+        elif response.get("status") == "incomplete":
+            details = response.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if isinstance(reason, str) and reason:
+                evidence["incomplete_reason"] = reason
+            if bool(opened_tool_indices - closed_tool_indices) or self._incomplete_has_cut_tool_call(response):
+                evidence["cut_tool_call"] = True
         return complete, evidence, response
 
     def emitted_tool_calls(self, raw):
@@ -436,7 +477,7 @@ class OpenAIResponsesWire(WireAdapter):
             if event.get("type") == "response.output_item.done" and is_call(event.get("item")):
                 index = event.get("output_index")
                 done.append((index if type(index) is int else len(done), len(done), event["item"]))
-            elif event.get("type") == "response.completed":
+            elif event.get("type") in ("response.completed", "response.incomplete"):
                 response = event.get("response")
                 output = response.get("output") if isinstance(response, dict) else None
                 terminal = [item for item in output or [] if is_call(item)]
@@ -445,9 +486,15 @@ class OpenAIResponsesWire(WireAdapter):
 
     def completion_outcome(self, complete, evidence):
         status = evidence.get("response_status")
-        if status in ("failed", "incomplete"):
-            # Neither failed nor incomplete responses may release tool deltas.
-            return status
+        if status == "failed":
+            return "failed"
+        if status == "incomplete":
+            # HTTP 200 length-truncated turns (reason == "max_output_tokens") without any
+            # cut/malformed tool call are delivered cleanly to the client (parity with
+            # AnthropicMessagesWire stop_reason == "max_tokens") rather than poisoning transport.
+            if complete and evidence.get("incomplete_reason") == "max_output_tokens" and not evidence.get("cut_tool_call"):
+                return "usable"
+            return "incomplete"
         return "usable" if complete else "not_completed"
 
     def failed_response_error(self, body):

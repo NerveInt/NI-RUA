@@ -581,11 +581,17 @@ class BenchmarkTerminalPolicyCheck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.model_proxy.request_count, 169)
         self.assertFalse(session.turn_done.is_set())
 
-    async def test_pending_response_does_not_exempt_thirty_minutes_of_silence(self):
+    async def test_pending_response_uses_generation_inactivity_ceiling(self):
+        from ni_rua.runtime.supervision import MODEL_GENERATION_INACTIVITY_TIMEOUT_S
         h, s = self.workbench().harness, self.workbench().session
         h.started_at = h.last_native_progress_at = time.monotonic() - 1801
         s.model_proxy.pending_requests = True
-        s.model_proxy.model_wait_seconds = 100000.0
+        s.model_proxy.model_wait_seconds = 1801.0
+        # Active in-flight generation survives past the 30-minute idle threshold...
+        self.assertTrue(await wait_turn(s, asyncio.Event(), harness=h))
+        self.assertIsNone(h.wait_stop_reason)
+        # ...but still terminates cleanly once the generation liveness ceiling expires.
+        h.started_at = h.last_native_progress_at = time.monotonic() - (MODEL_GENERATION_INACTIVITY_TIMEOUT_S + 1)
         self.assertFalse(await wait_turn(s, asyncio.Event(), harness=h))
         self.assertEqual(h.wait_stop_reason, "runtime_inactivity_timeout")
 

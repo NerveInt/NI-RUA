@@ -226,6 +226,8 @@ class GuardMixin:
     def _block_after_failure(self, state, error_type):
         if state["cancel"].is_set() and state.get("cancel_reason") != "client_disconnected":
             return
+        if state.get("non_blocking_incomplete"):
+            return
         error = dict(
             logical_call_id=state["identity"]["logical_call_id"],
             error_type=error_type,

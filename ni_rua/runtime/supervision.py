@@ -4,6 +4,9 @@ import json
 import time
 
 INACTIVITY_TIMEOUT_S = 1800
+# Generous liveness ceiling while an upstream model generation call is actively in flight
+# (e.g. long uncapped single turns at low tok/s or buffered responses during weight sync).
+MODEL_GENERATION_INACTIVITY_TIMEOUT_S = 14400
 INACTIVITY_REASON = "runtime_inactivity_timeout"
 
 
@@ -88,7 +91,9 @@ async def wait_turn(session, shutdown, budget_s=None, harness=None):
                 stamp = getattr(owner, "last_activity_at", None)
                 if type(stamp) in (int, float):
                     activity.append(stamp)
-            if now - max(activity) >= INACTIVITY_TIMEOUT_S:
+            in_flight_model = getattr(proxy, "pending_requests", False) is True
+            timeout_s = MODEL_GENERATION_INACTIVITY_TIMEOUT_S if in_flight_model else INACTIVITY_TIMEOUT_S
+            if now - max(activity) >= timeout_s:
                 reason = INACTIVITY_REASON
         if reason:
             if harness is not None:

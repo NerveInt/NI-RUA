@@ -84,9 +84,9 @@ MEDIA_IMAGE = {"auto_resize": False, "max_width": 1000000, "max_height": 1000000
 TOOL_OUTPUT = {"max_lines": 100000, "max_bytes": 16000000}    # lines / bytes before OpenCode truncates a tool output
 _MCP_TIMEOUTS_MS = {"startup": 30000, "catalog": 30000}       # ms; ``execution`` is ``build_config(mcp_timeout_ms)``
 FALLBACK_CONTEXT_LIMIT_TOKENS = 200000          # limit.context without an explicit value or a catalogue entry
-# limit.output ceiling for a catalogue value and fallback without one: OpenCode sends limit.output as max_tokens, and
-# catalogues list values gateways refuse as a request value (some gateways list 131072-1048576, refuse > 32768).
-OUTPUT_LIMIT_CEILING_TOKENS = 32000
+# limit.output ceiling for a catalogue value and fallback without one: aligned with OpenCode 2.2.7's native
+# 256,000-token output ceiling so uncapped thinking turns are not artificially clamped at 32K.
+OUTPUT_LIMIT_CEILING_TOKENS = 256000
 THINKING_DISPLAY_CHOICES = ("summarized", "omitted")
 _MODEL_ID = re.compile(r"[^#\s]+\Z")              # "#" separates the variant in an OpenCode model ref
 
@@ -170,7 +170,7 @@ def resolve_limits(*, context_limit_tokens: int | None = None, output_limit_toke
         ``context_window`` / ``max_output_tokens`` or None) or None when the catalogue has no entry or was not read.
 
     context: explicit -> catalogue ``context_window`` -> ``FALLBACK_CONTEXT_LIMIT_TOKENS`` (200000).
-    output: explicit -> ``min(catalogue max_output_tokens, OUTPUT_LIMIT_CEILING_TOKENS)`` -> 32000.
+    output: explicit -> ``min(catalogue max_output_tokens, OUTPUT_LIMIT_CEILING_TOKENS)`` -> 256000.
     Returns ``{"context": int, "output": int, "source": {"context": "explicit" | "catalogue" | "fallback",
     "output": "explicit" | "catalogue" | "catalogue_capped" | "fallback"}}``. A non-positive or non-int explicit value
     raises ``OpenCodeConfigError("opencode_limit_invalid:<context|output>")``.
