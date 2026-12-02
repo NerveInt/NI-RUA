@@ -35,8 +35,15 @@ from typing import Any
 import uuid
 import zlib
 
-from .protocol import serve_worker
+from .protocol import WIRE_PREFIX, serve_worker
 from .socket_pool_server import serve_socket_pool
+
+_STDIO_LOCK = threading.Lock()
+
+
+def _emit_stdio(message: dict[str, Any]) -> None:
+    with _STDIO_LOCK:
+        print(WIRE_PREFIX + json.dumps(message, allow_nan=False), file=sys.stdout, flush=True)
 
 DriverFactory = Callable[[dict[str, Any]], Any]
 
@@ -740,7 +747,7 @@ class UnifiedSimAdapter:
         self._recorded_frames = []
         return _to_json_safe(out)
 
-    def close(self) -> None:
+    def close(self, _progress: Any = None) -> None:
         try:
             if hasattr(self.driver, "close") and callable(self.driver.close):
                 self.driver.close()
@@ -818,8 +825,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.stdio:
-        adapter = _create_adapter_from_args(args)
-        serve_worker(adapter)
+        serve_worker(
+            _create_adapter_from_args,
+            args,
+            _emit_stdio,
+            on_eof=lambda adapter: adapter.close(),
+        )
         return 0
 
     parser.error("either --socket <path> or --stdio must be specified")

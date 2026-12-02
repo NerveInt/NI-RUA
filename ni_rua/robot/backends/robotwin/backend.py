@@ -361,13 +361,43 @@ class RoboTwinBackend(WorkerProcess):
         environment = os.environ.copy()
         for key, value in DEFAULT_SUBPROCESS_THREAD_ENV.items():
             environment.setdefault(key, value)
+        environment.setdefault("TBB_NUM_THREADS", "1")
+        environment.setdefault("OIDN_NUM_THREADS", "1")
         if self.gpu_id is not None:
             environment["CUDA_VISIBLE_DEVICES"] = str(self.gpu_id)
+
+        py_prefix = Path(self.python).resolve().parent.parent if self.python else None
+        extra_pythonpaths: list[str] = [project]
+        if self.robotwin_root and (Path(self.robotwin_root) / "envs").is_dir():
+            extra_pythonpaths.append(str(Path(self.robotwin_root).resolve()))
+        if py_prefix is not None:
+            bundled_rw = py_prefix / "RoboTwin"
+            if (bundled_rw / "envs").is_dir():
+                bundled_str = str(bundled_rw)
+                if bundled_str not in extra_pythonpaths:
+                    extra_pythonpaths.append(bundled_str)
+            nvgfx_shim = py_prefix / "nvgfx_shim"
+            if nvgfx_shim.is_dir():
+                vk_icd = nvgfx_shim / "icd" / "nvidia_icd.json"
+                if vk_icd.is_file():
+                    environment.setdefault("VK_ICD_FILENAMES", str(vk_icd))
+                egl_vendor = nvgfx_shim / "egl" / "10_nvidia.json"
+                if egl_vendor.is_file():
+                    environment.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", str(egl_vendor))
+                shim_lib = nvgfx_shim / "lib"
+                if shim_lib.is_dir():
+                    cur_ld = environment.get("LD_LIBRARY_PATH", "")
+                    ld_parts = [p for p in cur_ld.split(os.pathsep) if p]
+                    shim_lib_str = str(shim_lib)
+                    if shim_lib_str not in ld_parts:
+                        environment["LD_LIBRARY_PATH"] = os.pathsep.join([shim_lib_str, *ld_parts])
+
+        existing_pp = environment.get("PYTHONPATH", "")
+        if existing_pp:
+            extra_pythonpaths.append(existing_pp)
         environment.update(
             PYTHONDONTWRITEBYTECODE="1",
-            PYTHONPATH=os.pathsep.join(
-                item for item in (project, environment.get("PYTHONPATH", "")) if item
-            ),
+            PYTHONPATH=os.pathsep.join(item for item in extra_pythonpaths if item),
         )
         command = [
             self.python,

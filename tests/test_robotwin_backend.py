@@ -783,6 +783,57 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                     SocketWorkerClient.shutdown(sock_path)
                     server_thread.join(timeout=3.0)
 
+    def test_stdio_start_injects_nvgfx_shim_tbb_oidn_and_bundled_robotwin(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_env_") as tmp_dir:
+            prefix = Path(tmp_dir) / "env_prefix"
+            fake_py = prefix / "bin" / "python"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            (prefix / "RoboTwin" / "envs").mkdir(parents=True)
+            (prefix / "nvgfx_shim" / "icd").mkdir(parents=True)
+            (prefix / "nvgfx_shim" / "egl").mkdir(parents=True)
+            (prefix / "nvgfx_shim" / "lib").mkdir(parents=True)
+            (prefix / "nvgfx_shim" / "icd" / "nvidia_icd.json").write_text("{}", encoding="utf-8")
+            (prefix / "nvgfx_shim" / "egl" / "10_nvidia.json").write_text("{}", encoding="utf-8")
+
+            cfg = Config.from_dict(
+                {
+                    "backend": {
+                        "environment": "robotwin",
+                        "robot_model_id": "robotwin-aloha-agilex",
+                        "python": str(fake_py),
+                    },
+                    "features": {"observation_profile": "rgbd_proprio_calibrated_v1"},
+                }
+            )
+            be = RoboTwinBackend(config=cfg, run_dir=Path(tmp_dir) / "run", gpu_id=0)
+            captured: dict[str, Any] = {}
+
+            def _fake_start_process(command, *, cwd, environment):
+                captured["command"] = list(command)
+                captured["cwd"] = cwd
+                captured["env"] = dict(environment)
+                return {"robot_model_id": "robotwin-aloha-agilex"}
+
+            with patch.dict("os.environ", {}, clear=True):
+                with patch.object(be, "start_process", side_effect=_fake_start_process):
+                    be.start()
+
+            env = captured["env"]
+            self.assertEqual(env["TBB_NUM_THREADS"], "1")
+            self.assertEqual(env["OIDN_NUM_THREADS"], "1")
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0")
+            self.assertEqual(env["VK_ICD_FILENAMES"], str(prefix / "nvgfx_shim" / "icd" / "nvidia_icd.json"))
+            self.assertEqual(
+                env["__EGL_VENDOR_LIBRARY_FILENAMES"],
+                str(prefix / "nvgfx_shim" / "egl" / "10_nvidia.json"),
+            )
+            self.assertIn(str(prefix / "nvgfx_shim" / "lib"), env["LD_LIBRARY_PATH"].split(":"))
+            self.assertIn(str(prefix / "RoboTwin"), env["PYTHONPATH"].split(":"))
+            self.assertIn("--stdio", captured["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,6 +128,11 @@ class _MockSimDriver:
         self.closed = True
 
 
+def make_mock_driver(_cfg: dict[str, Any]) -> _MockSimDriver:
+    """Module-level driver factory for ``--driver module:factory --stdio`` subprocess tests."""
+    return _MockSimDriver()
+
+
 class UnifiedSimWorkerTests(unittest.TestCase):
     def test_gate_0b_pure_stdlib_import_purity(self) -> None:
         script = (
@@ -291,6 +296,55 @@ class UnifiedSimWorkerTests(unittest.TestCase):
                 self.assertTrue(shut["ok"])
                 server_thread.join(timeout=3.0)
                 self.assertTrue(driver.closed)
+
+    def test_stdio_worker_subprocess_end_to_end(self) -> None:
+        from ni_rua.robot.ipc import WorkerProcess
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_uw_stdio_") as tmp_dir:
+            run_dir = Path(tmp_dir) / "ep_stdio"
+            wp = WorkerProcess(run_dir)
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONPATH"] = os.pathsep.join(
+                p for p in (str(REPO_ROOT), str(REPO_ROOT / "tests"), env.get("PYTHONPATH", "")) if p
+            )
+            cmd = [
+                sys.executable,
+                "-u",
+                "-m",
+                "ni_rua.robot.ipc.unified_worker",
+                "--driver",
+                "tests.test_unified_sim_worker:make_mock_driver",
+                "--stdio",
+                "--run-dir",
+                str(run_dir),
+                "--task",
+                "beat_block_hammer",
+                "--suite",
+                "demo_clean",
+                "--seed",
+                "3",
+                "--observation-profile",
+                "rgbd_proprio_calibrated_v1",
+            ]
+            try:
+                caps = wp.start_process(cmd, cwd=str(REPO_ROOT), environment=env)
+                self.assertEqual(caps["robot_model_id"], "robotwin-aloha-agilex")
+                self.assertEqual(caps["observation_profile"], "rgbd_proprio_calibrated_v1")
+                obs = wp._request("observe")
+                self.assertEqual(obs["sim_step"], 0)
+                self.assertEqual(len(obs["cameras"]), 3)
+                exec_res = wp._request(
+                    "execute",
+                    {"type": "BatchAction", "stages": [{"id": "s1", "kind": "move", "arm": "left"}]},
+                )
+                self.assertTrue(exec_res["ok"])
+                self.assertEqual(exec_res["sim_step"], 1)
+                ev = wp._request("evaluate", {"final_check": False, "settle_steps": 0})
+                self.assertTrue(ev["valid_episode"])
+            finally:
+                closed = wp.close()
+                self.assertTrue(closed["native_close_acknowledged"], closed)
 
 
 if __name__ == "__main__":
