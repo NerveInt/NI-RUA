@@ -230,12 +230,15 @@ def fk_manifest(
     except ImportError:
         pin = None
 
+    allow_partial = bool(model.get("allow_partial_branches"))
     if pin is None:
         poses: dict[str, np.ndarray] = {base_link: base_tf.copy()}
         for joint in model["joints"]:
             kind = str(joint["type"])
             parent = str(joint["parent"])
             child = str(joint["child"])
+            if allow_partial and parent not in poses:
+                continue
             origin = np.ascontiguousarray(rigid_transform(joint["T_parent_joint"]), dtype=np.float64)
             parent_pose = poses[parent]
             if kind == "fixed":
@@ -245,9 +248,13 @@ def fk_manifest(
                 raise ValueError("unsupported_joint_type")
             mimic = joint.get("mimic")
             if mimic:
+                if allow_partial and require_source_kind and mimic["joint"] not in positions:
+                    continue
                 base_val = positions[mimic["joint"]] if require_source_kind else positions.get(mimic["joint"], 0.0)
                 val = float(base_val) * float(mimic["multiplier"]) + float(mimic["offset"])
             else:
+                if allow_partial and require_source_kind and joint["name"] not in positions:
+                    continue
                 val = float(positions[joint["name"]] if require_source_kind else positions.get(joint["name"], 0.0))
             axis = _finite_array(joint["axis"], (3,))
             norm = float(np.linalg.norm(axis))
@@ -264,22 +271,30 @@ def fk_manifest(
 
     joint_specs: list[tuple[str, str, str, str, bytes, bytes | None]] = []
     q_values_by_joint: dict[str, float] = {}
+    reachable_links: set[str] = {base_link}
     for idx_j, joint in enumerate(model["joints"]):
         j_name = str(joint.get("name", f"joint_{idx_j}"))
         kind = str(joint["type"])
         parent = str(joint["parent"])
         child = str(joint["child"])
+        if allow_partial and parent not in reachable_links:
+            continue
         origin = np.ascontiguousarray(rigid_transform(joint["T_parent_joint"]), dtype=np.float64)
         if kind == "fixed":
             joint_specs.append((j_name, "fixed", parent, child, origin.tobytes(), None))
+            reachable_links.add(child)
             continue
         if kind not in ("revolute", "continuous", "prismatic"):
             raise ValueError("unsupported_joint_type")
         mimic = joint.get("mimic")
         if mimic:
+            if allow_partial and require_source_kind and mimic["joint"] not in positions:
+                continue
             base_val = positions[mimic["joint"]] if require_source_kind else positions.get(mimic["joint"], 0.0)
             val = float(base_val) * float(mimic["multiplier"]) + float(mimic["offset"])
         else:
+            if allow_partial and require_source_kind and joint["name"] not in positions:
+                continue
             val = float(positions[joint["name"]] if require_source_kind else positions.get(joint["name"], 0.0))
         axis = _finite_array(joint["axis"], (3,))
         norm = float(np.linalg.norm(axis))
@@ -289,6 +304,7 @@ def fk_manifest(
         unique_j_name = f"{idx_j}:{j_name}"
         joint_specs.append((unique_j_name, kind, parent, child, origin.tobytes(), unit_axis.tobytes()))
         q_values_by_joint[unique_j_name] = val
+        reachable_links.add(child)
 
     p_model, link_frame_ids, active_q_entries = _cached_manifest_pin_model(base_link, tuple(joint_specs))
     p_data = p_model.createData()

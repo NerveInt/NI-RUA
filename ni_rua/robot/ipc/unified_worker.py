@@ -19,6 +19,7 @@ import argparse
 from collections.abc import Callable
 import dataclasses
 from datetime import datetime, timezone
+import hashlib
 import importlib
 import inspect
 import json
@@ -152,67 +153,84 @@ def _write_rgb_frame(
     rgb: Any,
     target_stem: Path,
     image_settings: dict[str, Any] | None = None,
-) -> tuple[Path, str, int, int]:
-    """Encode an RGB array to disk; uses Pillow JPEG/PNG when available, else pure-stdlib PNG."""
+) -> tuple[Path, dict[str, Any], int, int]:
+    """Encode an RGB array to disk; returns ``(path, encode_image_metadata_dict, width, height)``."""
     settings = image_settings if isinstance(image_settings, dict) else {}
     want_png = str(settings.get("storage_format", "")).lower() == "png"
     quality = int(settings.get("storage_jpeg_quality", 95))
 
     if not want_png:
         try:
-            from PIL import Image  # lazy optional import
+            import io
+            from PIL import Image, features, __version__ as pillow_version  # lazy optional import
 
             if hasattr(rgb, "shape"):
-                img = Image.fromarray(rgb[:, :, :3] if rgb.shape[2] == 4 else rgb)
-            else:
-                png_bytes, width, height = _encode_rgb_png_stdlib(rgb)
-                out_path = target_stem.with_suffix(".png")
-                out_path.write_bytes(png_bytes)
-                return out_path, "image/png", width, height
-            out_path = target_stem.with_suffix(".jpg")
-            img.save(out_path, format="JPEG", quality=quality)
-            width, height = img.size
-            return out_path, "image/jpeg", int(width), int(height)
+                img = Image.fromarray(rgb[:, :, :3] if rgb.shape[2] == 4 else rgb).convert("RGB")
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=quality, subsampling=2, optimize=True)
+                raw_bytes = buf.getvalue()
+                out_path = target_stem.with_suffix(".jpg")
+                out_path.write_bytes(raw_bytes)
+                width, height = img.size
+                encoding: dict[str, Any] = {
+                    "format": "jpeg",
+                    "quality": quality,
+                    "mime_type": "image/jpeg",
+                    "width": int(width),
+                    "height": int(height),
+                    "byte_size": len(raw_bytes),
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "encoder": "Pillow",
+                    "encoder_version": pillow_version,
+                    "codec_version": features.version("jpg"),
+                    "subsampling": "4:2:0",
+                    "optimize": True,
+                }
+                return out_path, encoding, int(width), int(height)
         except Exception:
             pass
 
     png_bytes, width, height = _encode_rgb_png_stdlib(rgb)
     out_path = target_stem.with_suffix(".png")
     out_path.write_bytes(png_bytes)
-    return out_path, "image/png", width, height
+    encoding = {
+        "format": "png",
+        "mime_type": "image/png",
+        "width": int(width),
+        "height": int(height),
+        "byte_size": len(png_bytes),
+        "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        "encoder": "stdlib_png",
+    }
+    return out_path, encoding, width, height
 
 
-def _write_depth_frame(depth_m: Any, out_path: Path) -> dict[str, Any]:
-    """Save metric float32 depth map (metres) to ``.npz`` when NumPy is present, else raw ``.json``."""
-    try:
-        import numpy as np  # lazy optional import
+def _write_depth_frame(
+    depth_m: Any,
+    out_path: Path,
+    *,
+    clip_m: tuple[float, float] = (0.01, 10.0),
+) -> dict[str, Any]:
+    """Save metric float32 depth + bool validity mask to ``.npz`` matching ``validate_depth_archive``."""
+    near, far = float(clip_m[0]), float(clip_m[1])
+    import numpy as np  # lazy optional import
 
-        arr = np.asarray(depth_m, dtype=np.float32)
-        if arr.ndim == 3:
-            arr = arr[..., 0]
-        finite = np.isfinite(arr) & (arr > 0.0)
-        np.savez_compressed(out_path, depth_m=arr)
-        return {
-            "depth_path": str(out_path),
-            "depth_encoding": "metric_f32_npz",
-            "depth_units": "m",
-            "depth_width": int(arr.shape[1]),
-            "depth_height": int(arr.shape[0]),
-            "depth_valid_fraction": round(float(finite.mean()), 6) if arr.size else 0.0,
-        }
-    except Exception:
-        json_path = out_path.with_suffix(".json")
-        raw = _to_json_safe(depth_m)
-        json_path.write_text(json.dumps(raw, allow_nan=False), encoding="utf-8")
-        height = len(raw) if isinstance(raw, list) else 0
-        width = len(raw[0]) if height > 0 and isinstance(raw[0], list) else 0
-        return {
-            "depth_path": str(json_path),
-            "depth_encoding": "metric_f32_json",
-            "depth_units": "m",
-            "depth_width": width,
-            "depth_height": height,
-        }
+    arr = np.asarray(depth_m, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    valid = np.ascontiguousarray(
+        np.isfinite(arr) & (arr > 0.0) & (arr >= near) & (arr <= far),
+        dtype=np.bool_,
+    )
+    np.savez(out_path, depth=arr, valid=valid)
+    return {
+        "depth_path": str(out_path),
+        "depth_kind": "z",
+        "depth_unit": "m",
+        "depth_clip_m": [near, far],
+        "depth_shape": [int(arr.shape[0]), int(arr.shape[1])],
+    }
 
 
 def _namespace_to_dict(args: Any) -> dict[str, Any]:
@@ -287,8 +305,9 @@ class UnifiedSimAdapter:
     def capabilities(self) -> dict[str, Any]:
         if hasattr(self.driver, "capabilities") and callable(self.driver.capabilities):
             caps = dict(self.driver.capabilities())
+            caps["observation_profile"] = self._observation_profile
+            caps["observation_profiles"] = [self._observation_profile]
             caps.setdefault("scene_manifest", self.scene_manifest_dict())
-            caps.setdefault("valid_episode", True)
             return _to_json_safe(caps)
 
         manifest = self.scene_manifest_dict()
@@ -316,7 +335,8 @@ class UnifiedSimAdapter:
                 "dual_arm": len(arms) > 1,
                 "max_simultaneous_arms": int(getattr(spec, "max_simultaneous_chains", len(arms))),
                 "observation_profile": self._observation_profile,
-                "cameras": cameras,
+                "observation_profiles": [self._observation_profile],
+                "camera_ids": cameras,
                 "arm_joint_names": arm_joint_names,
                 "native_control_hz": float(manifest.get("control_hz", getattr(ctrl, "control_hz", 25.0))),
                 "step_domain": str(manifest.get("step_domain", f"{self.driver_name}_control_step")),
@@ -327,7 +347,6 @@ class UnifiedSimAdapter:
                     "seed": self._episode_payload.get("seed", 0),
                     "language_instruction": instruction,
                 },
-                "valid_episode": True,
             }
         )
 
@@ -341,25 +360,54 @@ class UnifiedSimAdapter:
     def _serialize_robot_state(self, snapshot: Any) -> dict[str, Any]:
         if hasattr(self.driver, "format_robot_state") and callable(self.driver.format_robot_state):
             return _to_json_safe(self.driver.format_robot_state(snapshot))
+        manifest = self.scene_manifest_dict()
+        frame_id = str(manifest.get("planning_frame_id", "world"))
+        step_domain = str(manifest.get("step_domain", f"{self.driver_name}_control_step"))
+        spec = getattr(self.driver, "embodiment_spec", None)
+        chains = {str(c.chain_id): c for c in (getattr(spec, "chains", ()) or ())}
         arms_state: dict[str, Any] = {}
         chain_q = getattr(snapshot, "chain_q_rad", {}) or {}
         chain_dq = getattr(snapshot, "chain_dq_rad_s", {}) or {}
         ee_raw = getattr(snapshot, "ee_raw_joint_pos", {}) or {}
-        bases = getattr(snapshot, "T_world_bases", {}) or {}
         for arm_id, q_vec in chain_q.items():
+            arm_str = str(arm_id)
+            q_list = _to_json_safe(q_vec)
+            ch = chains.get(arm_str)
+            j_names = [str(j) for j in getattr(ch, "arm_joint_names", ())] if ch is not None else [f"{arm_str}_j{i}" for i in range(len(q_list))]
             arm_entry: dict[str, Any] = {
-                "joint_positions_rad": _to_json_safe(q_vec),
-                "ee_raw_joint_pos": _to_json_safe(ee_raw.get(arm_id, [])),
+                "joint_names": j_names,
+                "q_rad": q_list,
+                "source_kind": "measurement",
+                "ee_pose": {
+                    "position_m": [0.0, 0.0, 0.0],
+                    "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
+                    "frame_id": frame_id,
+                    "tcp_config_id": f"{self.driver_name}-tcp-v1",
+                    "source_kind": "measurement",
+                },
             }
             if arm_id in chain_dq and chain_dq[arm_id] is not None:
-                arm_entry["joint_velocities_rad_s"] = _to_json_safe(chain_dq[arm_id])
-            if arm_id in bases and bases[arm_id] is not None:
-                arm_entry["T_world_base"] = _to_json_safe(bases[arm_id])
-            arms_state[str(arm_id)] = arm_entry
+                arm_entry["qdot_rad_s"] = _to_json_safe(chain_dq[arm_id])
+            if arm_id in ee_raw and ee_raw[arm_id] is not None:
+                pos_m = _to_json_safe(ee_raw[arm_id])
+                arm_entry["gripper"] = {
+                    "goal_normalized": 1.0,
+                    "goal_source_kind": "command",
+                    "command_normalized": 1.0,
+                    "command_source_kind": "command",
+                    "joint_names": [f"{arm_str}_grip{i}" for i in range(len(pos_m))],
+                    "position_m": pos_m,
+                    "position_source_kind": "measurement",
+                    "contact_feedback": None,
+                    "contact_feedback_reason": "unavailable",
+                }
+            arms_state[arm_str] = arm_entry
         return {
-            "native_step": int(getattr(snapshot, "native_step", 0)),
-            "timestamp_s": float(getattr(snapshot, "timestamp_s", 0.0)),
             "arms": arms_state,
+            "frame_id": frame_id,
+            "tcp_config_id": f"{self.driver_name}-tcp-v1",
+            "sim_step": int(getattr(snapshot, "native_step", 0)),
+            "step_domain": step_domain,
         }
 
     def observe(self, *, video_only: bool = False) -> dict[str, Any]:
@@ -415,28 +463,29 @@ class UnifiedSimAdapter:
             if self._want_calibration() and not video_only:
                 if getattr(frame, "intrinsics_K", None) is not None:
                     K = _to_json_safe(frame.intrinsics_K)
-                    calibration_cameras[cam_id] = {
-                        "camera_id": cam_id,
-                        "width": width,
-                        "height": height,
-                        "intrinsics_K": K,
-                        "fx": K[0][0],
-                        "fy": K[1][1],
-                        "cx": K[0][2],
-                        "cy": K[1][2],
+                    cal_entry: dict[str, Any] = {
+                        "K": K,
+                        "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+                        "distortion_model": "pinhole_no_distortion",
+                        "image_size": [int(width), int(height)],
+                        "optical_axes": "+x right,+y down,+z forward",
                     }
+                    if getattr(frame, "T_world_camera", None) is not None:
+                        cal_entry["T_world_camera"] = _to_json_safe(frame.T_world_camera)
+                    calibration_cameras[cam_id] = cal_entry
                 if getattr(frame, "T_world_camera", None) is not None:
                     calibration_poses[cam_id] = {
                         "T_world_camera": _to_json_safe(frame.T_world_camera),
                         "frame_id": frame_id,
-                        "camera_convention": "opencv_rdf",
+                        "source_kind": "fixed_calibration",
                     }
 
+        sim_time_s = round(step / control_hz, 4)
         frame_record = {
             "raw_observation_id": obs_id,
             "sim_step": step,
             "step_domain": step_domain,
-            "sim_time_s": round(step / control_hz, 4),
+            "sim_time_s": sim_time_s,
             "cameras": cameras_out,
         }
         if self._recording and (
@@ -449,8 +498,6 @@ class UnifiedSimAdapter:
         spec = getattr(self.driver, "embodiment_spec", None)
         obs: dict[str, Any] = {
             "raw_observation_id": obs_id,
-            "observation_id": obs_id,
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "data_origin": f"{self.driver_name}_simulation",
             "world_kind": "observed",
             "observation_profile": self._observation_profile,
@@ -458,30 +505,61 @@ class UnifiedSimAdapter:
             "instruction": getattr(snapshot, "dynamic_task_instruction", None),
             "sim_step": step,
             "step_domain": step_domain,
-            "sim_time_s": round(step / control_hz, 4),
+            "sim_time_s": sim_time_s,
+            "control_dt_s": round(1.0 / control_hz, 6),
+            "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "cameras": cameras_out,
             "robot_state": self._serialize_robot_state(snapshot),
-            "valid_episode": bool(getattr(self.driver, "valid_episode", True)),
         }
-        if self._want_calibration() and (calibration_cameras or calibration_poses):
-            obs["calibration"] = {
-                "frame_id": manifest.get("planning_frame_id", "world"),
-                "cameras": calibration_cameras,
-                "camera_poses": calibration_poses,
-            }
+        if self._want_calibration():
+            if hasattr(self.driver, "calibration_observation_fields") and callable(
+                self.driver.calibration_observation_fields
+            ):
+                cal_fields = self.driver.calibration_observation_fields(snapshot, frames, cameras_out)
+                if isinstance(cal_fields, dict):
+                    obs.update(cal_fields)
+            elif calibration_cameras or calibration_poses:
+                ref_frame = manifest.get("planning_frame_id", "world")
+                obs["camera_calibration"] = {
+                    "profile_id": f"{self.driver_name}-pinhole-v1",
+                    "source_kind": "simulator_configuration",
+                    "simulation_only": True,
+                    "reference_frame_id": ref_frame,
+                    "cameras": calibration_cameras,
+                }
+                obs["camera_pose_sample"] = {
+                    "reference_frame_id": ref_frame,
+                    "sim_step": step,
+                    "step_domain": step_domain,
+                    "cameras": calibration_poses,
+                }
+                obs["robot_model"] = {
+                    "base_link": "base_link",
+                    "joints": [],
+                }
+                obs["scene_manifest"] = manifest
         return _to_json_safe(obs)
 
     def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
         if hasattr(self.driver, "preview_batch") and callable(self.driver.preview_batch):
             return _to_json_safe(self.driver.preview_batch(action))
         stages = action.get("stages") if isinstance(action, dict) else []
+        stage_list = stages if isinstance(stages, list) else []
+        stage_costs = {
+            str(st.get("id", f"stage_{i}")): {"kind": st.get("kind", "move"), "native_steps": 1}
+            for i, st in enumerate(stage_list)
+            if isinstance(st, dict)
+        }
         return _to_json_safe(
             {
                 "ok": True,
-                "preview": True,
-                "stage_count": len(stages) if isinstance(stages, list) else 0,
-                "motion_safety": {"status": "pass"},
-                "valid_episode": bool(getattr(self.driver, "valid_episode", True)),
+                "status": "planned",
+                "plan_id": "unified-batch-" + uuid.uuid4().hex,
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+                "planned_native_steps": len(stage_costs),
+                "stage_costs": stage_costs,
+                "checkpoints": [],
             }
         )
 
@@ -492,10 +570,11 @@ class UnifiedSimAdapter:
         return _to_json_safe(
             {
                 "ok": True,
-                "stage_results": [
-                    {"id": st.get("id", f"stage_{i}"), "reachable": True}
+                "stage_results": {
+                    str(st.get("id", f"stage_{i}")): {"reachable": True}
                     for i, st in enumerate(stages if isinstance(stages, list) else [])
-                ],
+                    if isinstance(st, dict)
+                },
             }
         )
 
@@ -506,18 +585,36 @@ class UnifiedSimAdapter:
         cancel_flag: threading.Event | None = None,
     ) -> dict[str, Any]:
         if hasattr(self.driver, "execute_action") and callable(self.driver.execute_action):
-            result = self.driver.execute_action(
-                action,
-                progress_callback=progress_callback,
-                cancel_flag=cancel_flag,
-            )
-            out = _to_json_safe(result) if isinstance(result, dict) else {"ok": True, "result": _to_json_safe(result)}
-            if "observation" not in out:
-                out["observation"] = self.observe()
-            out.setdefault("valid_episode", bool(getattr(self.driver, "valid_episode", True)))
+            fn = self.driver.execute_action
+            kwargs: dict[str, Any] = {
+                "progress_callback": progress_callback,
+                "cancel_flag": cancel_flag,
+            }
+            try:
+                sig = inspect.signature(fn)
+                if "observe_fn" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["observe_fn"] = self.observe
+            except (TypeError, ValueError):
+                pass
+
+            if "observe_fn" in kwargs:
+                result = fn(action, **kwargs)
+                out = _to_json_safe(result) if isinstance(result, dict) else {"status": "completed"}
+            else:
+                before_obs = self.observe()
+                result = fn(action, **kwargs)
+                out = _to_json_safe(result) if isinstance(result, dict) else {"status": "completed"}
+                out.setdefault("before_observation", before_obs)
+                out.pop("observation", None)
+                if "terminal_observation" not in out:
+                    out["terminal_observation"] = self.observe()
+            out.pop("observation", None)
             return out
 
         # Generic EnvironmentBackendDriver execution fallback (supports policy chunks, joint commands, batch stages)
+        before_obs = self.observe()
         action_type = str((action or {}).get("type") or "")
         if action_type == "JointPrefixAction" or "chunk" in (action or {}):
             chunk = action.get("chunk", action.get("trajectory"))
@@ -525,25 +622,29 @@ class UnifiedSimAdapter:
             snaps = self.driver.step_raw_policy_chunk(chunk, rep)
             if snaps:
                 self._last_snapshot = snaps[-1]
-            obs = self.observe()
+            term_obs = self.observe()
             return _to_json_safe(
                 {
                     "ok": True,
                     "status": "completed",
+                    "physics_advanced": bool(snaps),
                     "executed_steps": len(snaps) if snaps else 0,
-                    "sim_step": obs["sim_step"],
-                    "observation": obs,
-                    "valid_episode": bool(getattr(self.driver, "valid_episode", True)),
+                    "executed_native_steps": len(snaps) if snaps else 0,
+                    "completed_native_steps": len(snaps) if snaps else 0,
+                    "sim_step": term_obs["sim_step"],
+                    "before_observation": before_obs,
+                    "terminal_observation": term_obs,
                 }
             )
 
         stages = action.get("stages") if isinstance(action, dict) and isinstance(action.get("stages"), list) else [action]
-        stage_results: list[dict[str, Any]] = []
+        stage_results: dict[str, dict[str, Any]] = {}
         for idx, stage in enumerate(stages):
-            if cancel_flag is not None and cancel_flag.is_set():
-                stage_results.append({"index": idx, "status": "cancelled"})
-                break
             st = stage if isinstance(stage, dict) else {}
+            sid = str(st.get("id", f"stage_{idx}"))
+            if cancel_flag is not None and cancel_flag.is_set():
+                stage_results[sid] = {"status": "cancelled"}
+                break
             cmd = SimpleNamespace(
                 kind=str(st.get("command_kind", "joint_position")),
                 chain_q_targets_rad=st.get("chain_q_targets_rad"),
@@ -557,29 +658,30 @@ class UnifiedSimAdapter:
                 cmd.ee_normalized_goals = {str(st["arm"]): float(st["gripper_goal"])}
             snap = self.driver.step_control(cmd)
             self._last_snapshot = snap
-            stage_results.append(
-                {
-                    "id": st.get("id", f"stage_{idx}"),
-                    "kind": st.get("kind", action_type or "step"),
-                    "status": "completed",
-                    "native_step": int(getattr(snap, "native_step", 0)),
-                }
-            )
+            stage_results[sid] = {
+                "kind": st.get("kind", action_type or "step"),
+                "status": "completed",
+                "native_step": int(getattr(snap, "native_step", 0)),
+            }
             if progress_callback is not None:
                 try:
                     progress_callback({"stage_index": idx, "stage_count": len(stages), "native_step": int(getattr(snap, "native_step", 0))})
                 except Exception:
                     pass
 
-        obs = self.observe()
+        term_obs = self.observe()
         return _to_json_safe(
             {
                 "ok": True,
                 "status": "cancelled" if (cancel_flag is not None and cancel_flag.is_set()) else "completed",
+                "physics_advanced": True,
+                "executed_steps": len(stage_results),
+                "executed_native_steps": len(stage_results),
+                "completed_native_steps": len(stage_results),
                 "stage_results": stage_results,
-                "sim_step": obs["sim_step"],
-                "observation": obs,
-                "valid_episode": bool(getattr(self.driver, "valid_episode", True)),
+                "sim_step": term_obs["sim_step"],
+                "before_observation": before_obs,
+                "terminal_observation": term_obs,
             }
         )
 

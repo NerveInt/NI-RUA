@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 from pathlib import Path
 import tempfile
 import threading
@@ -89,6 +90,7 @@ class RoboTwinEmbodimentTests(unittest.TestCase):
             T_target = rw_emb.fk(q_true, arm=arm)
             sol = rw_emb.ik(T_target, [0.0] * 6, arm=arm)
             self.assertTrue(sol["converged"], f"IK failed for {arm}: {sol}")
+            self.assertTrue(sol["ok"], f"IK missing ok alias for {arm}: {sol}")
             T_rec = rw_emb.fk(sol["q_rad"], arm=arm)
             pos_err = float(np.linalg.norm(T_target[:3, 3] - T_rec[:3, 3]))
             self.assertLess(pos_err, 1e-4)
@@ -384,6 +386,278 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
             finally:
                 SocketWorkerClient.shutdown(sock_path)
                 server_thread.join(timeout=3.0)
+
+    @unittest.skipIf(
+        importlib.util.find_spec("coal") is None,
+        "Full parent Harness e2e requires parent NI-RUA dependencies (coal)",
+    )
+    def test_harness_e2e_rgb_and_rgbd_calibrated_tools_and_actions(self) -> None:
+        """Full NI-RUA Harness e2e across start, robot_observe, geometry_query, robot_action, robot_wait."""
+        import json
+        from ni_rua.core.observation_policy import reject_privileged
+        from ni_rua.core.storage.store import Store
+        from ni_rua.runtime.harness import Harness
+
+        class _StubRoboTwinDriver(RoboTwinDriver):
+            def open_or_reset_episode(self, episode_payload: dict[str, Any]):
+                self._task_name = str(episode_payload.get("task", "beat_block_hammer"))
+                self._suite = str(episode_payload.get("suite", "demo_clean"))
+                self._seed = int(episode_payload.get("seed", 0))
+                self._observation_profile = str(
+                    episode_payload.get("observation_profile") or self._observation_profile
+                )
+                self._instruction = _deterministic_instruction(
+                    self._task_name, self._suite, self._seed, ["Beat the block with the hammer."]
+                )
+                self._valid_episode = True
+                self._control_step = 0
+                self._last_grip_cmd = {"left": 1.0, "right": 1.0}
+                self._sim_q = {
+                    "left": np.zeros(6, dtype=np.float64),
+                    "right": np.zeros(6, dtype=np.float64),
+                }
+                self._sim_ee = {
+                    "left": np.array([0.04765, 0.04765], dtype=np.float64),
+                    "right": np.array([0.04765, 0.04765], dtype=np.float64),
+                }
+                self._plans.clear()
+                self._cached_wrist_T_link_cam.clear()
+                self._cached_head_T_world_cam = None
+                self._cached_camera_K.clear()
+                self._manifest = self._build_manifest()
+                self._progress = RoboTwinProgressTracker(self._task_name, table_z_m=self._table_z_m)
+                self._progress.on_reset(None)
+                return self._manifest, self.read_snapshot()
+
+        for obs_profile in ("rgb_proprio_calibrated_v1", "rgbd_proprio_calibrated_v1"):
+            with tempfile.TemporaryDirectory(dir="/dev/shm", prefix=f"ni_rua_rw_h_{obs_profile[:4]}_") as tmp_dir:
+                sock_path = Path(tmp_dir) / "rw.sock"
+                run_dir = Path(tmp_dir) / "run"
+                store_dir = Path(tmp_dir) / "store"
+                driver = _StubRoboTwinDriver(render_profile="rt", planner="cpu_mplib")
+                server_thread = threading.Thread(
+                    target=serve_socket_pool,
+                    args=(
+                        sock_path,
+                        lambda ns: UnifiedSimAdapter(driver, driver_name="robotwin", initial_payload=vars(ns)),
+                        SimpleNamespace(
+                            driver="robotwin",
+                            max_episodes=10,
+                            run_dir=str(run_dir),
+                            observation_profile=obs_profile,
+                        ),
+                    ),
+                    kwargs={"backend_name": "unified_robotwin", "exit_process_on_shutdown": False},
+                    daemon=True,
+                )
+                server_thread.start()
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                store = Store(
+                    store_dir,
+                    {"run_id": f"r_{obs_profile}", "episode_id": "ep1", "env_instance_id": "inst1", "env_generation": 1},
+                )
+                try:
+                    cfg = Config.from_dict(
+                        {
+                            "backend": {"environment": "robotwin", "robot_model_id": "robotwin-aloha-agilex"},
+                            "features": {"observation_profile": obs_profile},
+                        }
+                    )
+                    backend = RoboTwinBackend(
+                        config=cfg,
+                        socket_path=sock_path,
+                        run_dir=run_dir,
+                        suite="demo_clean",
+                        task="beat_block_hammer",
+                        seed=1,
+                    )
+                    instr = backend.actor_motion_instructions()
+                    self.assertIn("ALOHA-AgileX", instr)
+                    self.assertNotIn("0.088", instr)
+                    self.assertNotIn("env_origin", instr)
+                    self.assertEqual(len(backend.joint_limits_rad()), 12)
+
+                    harness = Harness(
+                        robot=backend,
+                        store=store,
+                        config=cfg,
+                        task_plan_required=True,
+                    )
+                    seq = 0
+
+                    def call(name: str, args: dict[str, Any]):
+                        nonlocal seq
+                        seq += 1
+                        return harness.invoke(name, args, {"tool_call_id": f"{name}_{seq}"}, role="actor")
+
+                    try:
+                        start_obs = harness.start()
+                        self.assertEqual(start_obs["observation_profile"], obs_profile)
+                        self.assertEqual(len(start_obs["cameras"]), 3)
+                        if obs_profile == "rgbd_proprio_calibrated_v1":
+                            for cam in start_obs["cameras"]:
+                                self.assertIn("depth_ref", cam)
+                                self.assertEqual(cam["depth_kind"], "z")
+                                self.assertEqual(cam["depth_unit"], "m")
+
+                        # 1. robot_observe
+                        obs_resp = call("robot_observe", {})
+                        self.assertTrue(obs_resp.success, obs_resp.data)
+                        reject_privileged(obs_resp.data, obs_profile)
+                        obs_id = harness.latest["observation_id"]
+                        rs = json.loads(store.resolve_artifact(harness.latest["robot_state_ref"])[1])
+                        l_ee = rs["arms"]["left"]["ee_pose"]
+                        r_ee = rs["arms"]["right"]["ee_pose"]
+
+                        # 2. task_plan submit
+                        tp_resp = call(
+                            "task_plan",
+                            {
+                                "operation": "submit",
+                                "observation_id": obs_id,
+                                "plan": "Move left arm slightly, close gripper, wait, then move right arm.",
+                                "ledger": [],
+                            },
+                        )
+                        self.assertTrue(tp_resp.success, tp_resp.data)
+
+                        # 3. geometry_query (camera_pose, fk on both wrist cameras, project_points)
+                        gq_head = call(
+                            "geometry_query",
+                            {"request": {"kind": "camera_pose", "observation_id": obs_id, "camera_id": "head_camera"}},
+                        )
+                        self.assertTrue(gq_head.success, gq_head.data)
+                        for wrist_cam in ("left_camera", "right_camera"):
+                            gq_fk = call(
+                                "geometry_query",
+                                {"request": {"kind": "fk", "observation_id": obs_id, "camera_id": wrist_cam}},
+                            )
+                            self.assertTrue(gq_fk.success, f"{wrist_cam} fk failed: {gq_fk.data}")
+                            self.assertLess(gq_fk.data["value"]["translation_residual_m"], 1e-4)
+                            self.assertLess(gq_fk.data["value"]["rotation_residual_rad"], 1e-3)
+                        gq_proj = call(
+                            "geometry_query",
+                            {
+                                "request": {
+                                    "kind": "project_points",
+                                    "observation_id": obs_id,
+                                    "camera_id": "head_camera",
+                                    "points_m": [l_ee["position_m"], r_ee["position_m"]],
+                                }
+                            },
+                        )
+                        self.assertTrue(gq_proj.success, gq_proj.data)
+
+                        # Compute reachable left/right target poses from FK
+                        T_left_target = rw_emb.fk([0.10, -0.15, 0.20, -0.05, 0.10, 0.0], arm="left")
+                        T_right_target = rw_emb.fk([-0.10, 0.15, -0.20, 0.05, -0.10, 0.0], arm="right")
+                        from ni_rua.robot.backends.robotwin.driver import _matrix_to_quaternion_xyzw
+
+                        l_pos = T_left_target[:3, 3].tolist()
+                        l_quat = _matrix_to_quaternion_xyzw(T_left_target[:3, :3])
+                        r_pos = T_right_target[:3, 3].tolist()
+                        r_quat = _matrix_to_quaternion_xyzw(T_right_target[:3, :3])
+
+                        # 4. robot_action: preview -> execute (using cached plan_id)
+                        prev_resp = call(
+                            "robot_action",
+                            {
+                                "mode": "preview",
+                                "observation_id": obs_id,
+                                "stages": [
+                                    {"id": "s_move_l", "kind": "move", "arm": "left", "position_m": l_pos, "quaternion_xyzw": l_quat},
+                                    {"id": "s_grip_l", "kind": "gripper", "arm": "left", "goal_normalized": 0.2},
+                                ],
+                            },
+                        )
+                        self.assertTrue(prev_resp.success, prev_resp.data)
+                        self.assertEqual(prev_resp.data["status"], "planned")
+                        plan_id = prev_resp.data["plan_id"]
+                        exec_resp = call(
+                            "robot_action",
+                            {"mode": "execute", "plan_id": plan_id, "expected_cursor": 0, "expected_revision": 0},
+                        )
+                        self.assertTrue(exec_resp.success, exec_resp.data)
+                        self.assertEqual(exec_resp.data["receipt"]["status"], "completed")
+                        self.assertIsNotNone(exec_resp.data["receipt"]["result_observation_id"])
+                        self.assertIsNotNone(harness.latest)
+
+                        # 5. robot_action: execute_if_clean (with grasp_position_m + angles_deg + gripper)
+                        obs_id2 = harness.latest["observation_id"]
+                        grasp_pos_r = (T_right_target[:3, 3] + 0.12 * T_right_target[:3, 0]).tolist()
+                        from ni_rua.robot.embodiments.robotwin_aloha_agilex import pose_convention as rw_pose
+
+                        r_angles_deg = list(rw_pose.quat_to_angles([r_quat[3], r_quat[0], r_quat[1], r_quat[2]]))
+                        eic_resp = call(
+                            "robot_action",
+                            {
+                                "mode": "execute_if_clean",
+                                "observation_id": obs_id2,
+                                "stages": [
+                                    {
+                                        "id": "s_move_r",
+                                        "kind": "move",
+                                        "arm": "right",
+                                        "grasp_position_m": grasp_pos_r,
+                                        "angles_deg": r_angles_deg,
+                                    },
+                                    {"id": "s_grip_r", "kind": "gripper", "arm": "right", "goal_normalized": 0.4},
+                                ],
+                            },
+                        )
+                        self.assertTrue(eic_resp.success, eic_resp.data)
+                        self.assertEqual(eic_resp.data["receipt"]["status"], "completed")
+                        self.assertIsNotNone(harness.latest)
+
+                        # 6. robot_action: direct (with observe checkpoint + resume)
+                        obs_id3 = harness.latest["observation_id"]
+                        direct_resp = call(
+                            "robot_action",
+                            {
+                                "mode": "direct",
+                                "observation_id": obs_id3,
+                                "stages": [
+                                    {"id": "s_open_l", "kind": "gripper", "arm": "left", "goal_normalized": 1.0},
+                                    {"id": "s_chk", "kind": "observe", "reason": "verify open jaw before retract"},
+                                    {"id": "s_open_r", "kind": "gripper", "arm": "right", "goal_normalized": 1.0},
+                                ],
+                            },
+                        )
+                        self.assertTrue(direct_resp.success, direct_resp.data)
+                        self.assertEqual(direct_resp.data["receipt"]["status"], "paused")
+                        self.assertEqual(direct_resp.data["receipt"]["batch_status"], "awaiting_observation")
+                        resume_resp = call(
+                            "robot_action",
+                            {
+                                "mode": "execute",
+                                "plan_id": direct_resp.data["plan_id"],
+                                "expected_cursor": direct_resp.data["receipt"]["batch_cursor"],
+                                "expected_revision": direct_resp.data["receipt"]["batch_revision"],
+                            },
+                        )
+                        self.assertTrue(resume_resp.success, resume_resp.data)
+                        self.assertEqual(resume_resp.data["receipt"]["status"], "completed")
+
+                        # 7. robot_wait
+                        obs_id4 = harness.latest["observation_id"]
+                        wait_resp = call("robot_wait", {"observation_id": obs_id4, "native_steps": 3})
+                        self.assertTrue(wait_resp.success, wait_resp.data)
+                        self.assertEqual(wait_resp.data["receipt"]["status"], "completed")
+
+                        self.assertEqual(
+                            len(harness.internal_runtime_errors),
+                            0,
+                            f"internal_runtime_errors for {obs_profile}: {harness.internal_runtime_errors}",
+                        )
+                    finally:
+                        backend.close()
+                finally:
+                    store.close()
+                    SocketWorkerClient.shutdown(sock_path)
+                    server_thread.join(timeout=3.0)
 
 
 if __name__ == "__main__":

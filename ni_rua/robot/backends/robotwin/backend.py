@@ -18,16 +18,20 @@ from typing import Any
 from ....core.observation_policy import ACTOR_PROFILES
 from ....core.specs.controller_spec import ControllerCapabilities
 from ....core.specs.embodiment_spec import EmbodimentSpec
-from ....core.specs.run_contract import BackendExecutionSpec, IkCapabilitySpec
+from ....core.specs.run_contract import BackendExecutionSpec
 from ....core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
 from ...embodiments.robotwin_aloha_agilex.profile import (
     ROBOTWIN_ALOHA_AGILEX,
+    joint_limits_rad as robotwin_joint_limits_rad,
     robotwin_aloha_agilex_profile,
     robotwin_aloha_agilex_spec,
 )
 from ...ipc import SocketWorkerClient, WorkerProcess
 from ...ipc.process import _remote_error_from_wire
+from ...motion.batch_contract import validate_batch_action
 from ...motion.batch_scheduler import ArmLayout
+from . import contract
+from .contract import robotwin_controller_capabilities, robotwin_execution_spec
 from .driver import (
     DEFAULT_CAMERA_HEIGHT,
     DEFAULT_CAMERA_WIDTH,
@@ -39,7 +43,6 @@ from .driver import (
     STEP_DOMAIN,
     SUPPORTED_PLANNERS,
     SUPPORTED_RENDER_PROFILES,
-    robotwin_controller_capabilities,
 )
 
 DEFAULT_MAX_EPISODE_STEPS = 400
@@ -61,41 +64,11 @@ def _parse_socket_path(socket_path: str | Path | None, transport_uri: str | None
     return None
 
 
-def robotwin_execution_spec() -> BackendExecutionSpec:
-    return BackendExecutionSpec(
-        environment_id=ENVIRONMENT,
-        display_name="RoboTwin 2.0",
-        controller=robotwin_controller_capabilities(),
-        ik_capabilities=IkCapabilitySpec(
-            solver_kind="pinocchio_pink_dls",
-            supports_jaw_symmetry=True,
-            supports_approach_tilt=False,
-            reach_pose_forms=frozenset({"cartesian_quat", "grasp_angles"}),
-        ),
-        supported_modes=("preview", "execute", "execute_if_clean", "direct"),
-        implemented_batch_fields=frozenset({"stages", "speed_scale", "timeout_s"}),
-        implemented_stage_fields=frozenset(
-            {
-                "id",
-                "kind",
-                "arm",
-                "position_m",
-                "quaternion_xyzw",
-                "angles_deg",
-                "joint_positions_rad",
-                "gripper_goal",
-                "goal",
-                "speed_scale",
-            }
-        ),
-        emitted_receipt_fields=frozenset({"ok", "status", "stage_results", "sim_step", "observation", "valid_episode"}),
-    )
-
-
 class RoboTwinBackend(WorkerProcess):
     """Parent-process RoboTwin 2.0 backend implementing NI-RUA's ``RobotBackend`` interface."""
 
     robot_description = ROBOTWIN_ALOHA_AGILEX
+    compile_action = staticmethod(contract.compile_action)
 
     def __init__(
         self,
@@ -288,6 +261,18 @@ class RoboTwinBackend(WorkerProcess):
     def arm_layout(self) -> ArmLayout:
         return ArmLayout.from_profile(self.embodiment_profile())
 
+    def validate_action(self, action: dict[str, Any]):
+        return contract.validate_action(action, self.embodiment_profile())
+
+    def actor_motion_instructions(self) -> str:
+        table_z = None
+        if isinstance(self.capabilities, dict):
+            table_z = (self.capabilities.get("scene_calibration") or {}).get("table_z_m")
+        return contract.actor_motion_instructions(self.embodiment_profile(), table_z_m=table_z)
+
+    def joint_limits_rad(self) -> dict[str, list[float]]:
+        return {name: list(bounds) for name, bounds in robotwin_joint_limits_rad().items()}
+
     @property
     def language_instruction(self) -> str | None:
         if isinstance(self.capabilities, dict):
@@ -434,10 +419,16 @@ class RoboTwinBackend(WorkerProcess):
             return self._rpc("observe")
 
     def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(action, dict) and action.get("type") == "BatchAction":
+            validate_batch_action(action, self.capabilities, profile=self.embodiment_profile())
+            self.validate_action(action)
         with self.operation_lock:
             return self._rpc("preview_batch", action, timeout=float(action.get("timeout_s", 120.0)) + 60.0)
 
     def reach_batch(self, action: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(action, dict) and action.get("type") == "BatchAction":
+            validate_batch_action(action, self.capabilities, profile=self.embodiment_profile())
+            self.validate_action(action)
         with self.operation_lock:
             return self._rpc("reach_batch", action, timeout=float(action.get("timeout_s", 60.0)) + 30.0)
 
@@ -447,6 +438,10 @@ class RoboTwinBackend(WorkerProcess):
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_flag: Any = None,
     ) -> dict[str, Any]:
+        if isinstance(action, dict):
+            if action.get("type") == "BatchAction":
+                validate_batch_action(action, self.capabilities, profile=self.embodiment_profile())
+            self.validate_action(action)
         with self.operation_lock:
             return self._rpc(
                 "execute",

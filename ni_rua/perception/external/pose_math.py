@@ -238,7 +238,7 @@ ROTATIONAL_SYMMETRY_ORDER: int = int(_PRIMARY_CHAIN.get("rotational_symmetry_ord
 _PRIMARY_REF_ROT_MAT = _top_down_rot_from_axes(APPROACH_AXIS_LOCAL, CLOSING_AXIS_LOCAL)
 _PRIMARY_REF_ROT = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT)
 _PRIMARY_REF_INV = Rotation.from_matrix(_PRIMARY_REF_ROT_MAT.T)
-_CONTRACT_REFERENCE_QUAT = _canonicalize_quat_wxyz(_PRIMARY_REF_ROT.as_quat(scalar_first=True))
+_CONTRACT_REFERENCE_QUAT = _canonicalize_quat_wxyz(_PRIMARY_REF_ROT.as_quat()[[3, 0, 1, 2]])
 _CONTRACT_TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (
     float(_CONTRACT_REFERENCE_QUAT[0]),
     float(_CONTRACT_REFERENCE_QUAT[1]),
@@ -298,7 +298,7 @@ def _contract_angles_deg_to_quat_wxyz(pitch_deg: float, roll_deg: float, yaw_deg
             _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"]))  # type: ignore[arg-type]
         )
     euler_rot = Rotation.from_euler("xyz", [float(pitch_deg), float(roll_deg), float(yaw_deg)], degrees=True)
-    return _canonicalize_quat_wxyz((euler_rot * ref_rot).as_quat(scalar_first=True))
+    return _canonicalize_quat_wxyz((euler_rot * ref_rot).as_quat()[[3, 0, 1, 2]])
 
 
 def _contract_angles_deg_to_quat_xyzw(pitch_deg: float, roll_deg: float, yaw_deg: float, *, arm: str | None = None) -> list[float]:
@@ -316,7 +316,7 @@ def _contract_quat_wxyz_to_angles_deg(quat_wxyz: Any, *, arm: str | None = None)
         ref_inv = Rotation.from_matrix(
             _top_down_rot_from_axes(tuple(ch["approach_axis_local"]), tuple(ch["closing_axis_local"])).T  # type: ignore[arg-type]
         )
-    mat = (Rotation.from_quat(q, scalar_first=True) * ref_inv).as_matrix()
+    mat = (Rotation.from_quat(q[[1, 2, 3, 0]]) * ref_inv).as_matrix()
     cos_roll = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
     roll = math.atan2(float(-mat[2, 0]), cos_roll)
     if cos_roll > _GIMBAL_EPS:

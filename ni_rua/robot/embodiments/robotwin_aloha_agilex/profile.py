@@ -541,7 +541,68 @@ def ik(
         restarts=int(restarts),
         damping="adaptive_lm",
     )
-    return solve_ik(chain, IKTarget(T_base_tip=T_base_tip, posture_rad=seed), seed, options).as_dict()
+    result = solve_ik(chain, IKTarget(T_base_tip=T_base_tip, posture_rad=seed), seed, options).as_dict()
+    result["ok"] = bool(result["converged"])
+    return result
+
+
+_ACTIVE_DUAL_ARM_URDF_JOINTS = frozenset({
+    "fl_base_joint",
+    "fr_base_joint",
+    *LEFT_ARM_JOINTS,
+    *RIGHT_ARM_JOINTS,
+    *LEFT_GRIPPER_JOINTS,
+    *RIGHT_GRIPPER_JOINTS,
+    "left_camera_joint",
+    "right_camera_joint",
+})
+
+
+@functools.lru_cache(maxsize=1)
+def _packaged_model() -> dict:
+    import tempfile
+    import zipfile
+    from ...model.robot_model import urdf_manifest
+
+    archive_path = _DATA_ROOT / "robotwin_aloha_agilex" / "geometry_model.zip"
+    with zipfile.ZipFile(archive_path) as zf:
+        raw_urdf = zf.read("arx5_description_isaac.urdf")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        urdf_path = Path(tmp_dir) / "arx5_description_isaac.urdf"
+        urdf_path.write_bytes(raw_urdf)
+        manifest = urdf_manifest(urdf_path)
+    filtered_joints = [j for j in manifest["joints"] if j["name"] in _ACTIVE_DUAL_ARM_URDF_JOINTS]
+    manifest["joints"] = filtered_joints
+    manifest["allow_partial_branches"] = True
+    return manifest
+
+
+def load_model(urdf_path: str | Path | None = None) -> dict:
+    """Return ``urdf_manifest()`` of RoboTwin ALOHA-AgileX (filtered to active dual-arm chains)."""
+    from copy import deepcopy
+    from ...model.robot_model import urdf_manifest
+
+    if urdf_path is not None:
+        manifest = urdf_manifest(urdf_path)
+        manifest["joints"] = [j for j in manifest["joints"] if j["name"] in _ACTIVE_DUAL_ARM_URDF_JOINTS]
+        manifest["allow_partial_branches"] = True
+        return manifest
+    return deepcopy(_packaged_model())
+
+
+def joint_limits_rad(arm: str | None = None) -> dict[str, tuple[float, float]]:
+    """Return ``{joint_name: (lower_rad, upper_rad)}`` for both arms (or a specific arm)."""
+    joints = {j["name"]: j for j in robotwin_aloha_facts()["kinematics"]["joints"]}
+    if arm is not None:
+        if arm not in ARMS:
+            raise ValueError(f"unknown_robotwin_arm:{arm!r}")
+        names = ARM_JOINTS_BY_ARM[arm]
+    else:
+        names = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+    return {
+        name: (float(joints[name]["declared_limits"]["lower"]), float(joints[name]["declared_limits"]["upper"]))
+        for name in names
+    }
 
 
 register_v1_record_upward_dz_defaults(

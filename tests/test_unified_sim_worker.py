@@ -229,18 +229,28 @@ class UnifiedSimWorkerTests(unittest.TestCase):
                     self.assertEqual(len(obs["cameras"]), 3)
                     for cam in obs["cameras"]:
                         self.assertTrue(Path(cam["rgb_path"]).is_file())
+                        self.assertIsInstance(cam["image_encoding"], dict)
+                        self.assertIn(cam["image_encoding"].get("format"), ("jpeg", "png"))
                         self.assertTrue(Path(cam["depth_path"]).is_file())
-                    self.assertIn("calibration", obs)
-                    self.assertIn("head_camera", obs["calibration"]["cameras"])
+                        self.assertEqual(cam["depth_kind"], "z")
+                        self.assertEqual(cam["depth_unit"], "m")
+                    self.assertIn("camera_calibration", obs)
+                    self.assertIn("camera_pose_sample", obs)
+                    self.assertIn("robot_model", obs)
+                    self.assertIn("head_camera", obs["camera_calibration"]["cameras"])
 
                     prev = client.request("preview_batch", {"type": "BatchAction", "stages": [{"kind": "move"}]})
-                    self.assertTrue(prev["ok"])
+                    self.assertEqual(prev["status"], "planned")
 
                     exec_res = client.request(
                         "execute",
                         {"type": "BatchAction", "stages": [{"id": "s1", "kind": "move", "arm": "left"}]},
                     )
                     self.assertTrue(exec_res["ok"])
+                    self.assertIsInstance(exec_res["stage_results"], dict)
+                    self.assertIn("s1", exec_res["stage_results"])
+                    self.assertIn("terminal_observation", exec_res)
+                    self.assertNotIn("observation", exec_res)
                     self.assertEqual(exec_res["sim_step"], 1)
 
                     chunk_res = client.request(

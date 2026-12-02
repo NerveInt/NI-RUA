@@ -1246,7 +1246,7 @@ def _compute_rim_grasp_anchors(
                     "angles_deg": [round(wrap180(p_d), 1), round(float(np.clip(r_d, -90.0, 90.0)), 1), round(wrap180(y_d), 1)],
                 }
             else:
-                q_xyzw = Rotation.from_matrix(quat_wxyz_to_rotmat(q_sel)).as_quat(scalar_first=False)
+                q_xyzw = Rotation.from_matrix(quat_wxyz_to_rotmat(q_sel)).as_quat()
                 pose_fields = {
                     "position_m": [_r(v, 4) for v in T_sel[:3, 3]],
                     "quaternion_xyzw": [round(float(v), 5) for v in q_xyzw],

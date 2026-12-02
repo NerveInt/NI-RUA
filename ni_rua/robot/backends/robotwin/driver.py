@@ -21,37 +21,52 @@ Production fixes integrated:
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 import gc
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import random
 import sys
 import threading
+import time
+import uuid
 import weakref
 from typing import Any
 
 import numpy as np
 
+from ....core.contracts import digest
 from ....core.specs.controller_spec import ControllerCapabilities
 from ....core.specs.embodiment_spec import EmbodimentSpec
 from ....core.specs.scene_spec import SceneArenaManifest, SupportSurface3D
+from ...embodiments.robotwin_aloha_agilex import grasp_contact, pose_convention
 from ...embodiments.robotwin_aloha_agilex.profile import (
+    ARM_JOINTS_BY_ARM,
     ARMS,
+    BASE_LINKS_BY_ARM,
+    GRIPPER_JOINTS_BY_ARM,
     LEFT_BASE_LINK,
     LEFT_TCP_LINK,
     RIGHT_BASE_LINK,
     RIGHT_TCP_LINK,
     ROBOTWIN_ALOHA_AGILEX,
+    TCP_LINKS_BY_ARM,
     fk as robotwin_fk,
     ik as robotwin_ik,
+    joint_limits_rad as robotwin_joint_limits_rad,
+    load_model as robotwin_load_model,
     robotwin_aloha_agilex_default_mounts,
     robotwin_aloha_agilex_profile,
     robotwin_aloha_agilex_spec,
 )
+from ...motion.batch_scheduler import order_stages, summarize_batch
 from ..driver_protocol import CameraFrame, LowLevelCommand, RawRobotSnapshot
+from . import contract
+from .contract import robotwin_controller_capabilities
 from .control_sync import (
     ACTION_REMAP,
     GRIPPER_MAX_APERTURE_M,
@@ -494,17 +509,101 @@ def _sapien_clear_cache() -> None:
         pass
 
 
-def robotwin_controller_capabilities() -> ControllerCapabilities:
-    return ControllerCapabilities(
-        control_mode="joint_position",
-        execution_semantics="cached_trajectory_replay",
-        supports_variable_stiffness=False,
-        nominal_translational_kp_n_per_m=None,
-        max_step_pos_delta_m=0.05,
-        max_step_ori_delta_rad=0.35,
-        has_gravity_sag=False,
-        native_action_hz=DEFAULT_CONTROL_HZ,
+def _matrix_to_quaternion_xyzw(R: np.ndarray) -> list[float]:
+    """Pure-NumPy SciPy-version-independent rotation matrix -> canonical unit quaternion ``[x, y, z, w]``."""
+    M = np.asarray(R, dtype=np.float64).reshape(3, 3)
+    tr = float(M[0, 0] + M[1, 1] + M[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (M[2, 1] - M[1, 2]) / s
+        y = (M[0, 2] - M[2, 0]) / s
+        z = (M[1, 0] - M[0, 1]) / s
+    elif M[0, 0] > M[1, 1] and M[0, 0] > M[2, 2]:
+        s = math.sqrt(1.0 + M[0, 0] - M[1, 1] - M[2, 2]) * 2.0
+        w = (M[2, 1] - M[1, 2]) / s
+        x = 0.25 * s
+        y = (M[0, 1] + M[1, 0]) / s
+        z = (M[0, 2] + M[2, 0]) / s
+    elif M[1, 1] > M[2, 2]:
+        s = math.sqrt(1.0 + M[1, 1] - M[0, 0] - M[2, 2]) * 2.0
+        w = (M[0, 2] - M[2, 0]) / s
+        x = (M[0, 1] + M[1, 0]) / s
+        y = 0.25 * s
+        z = (M[1, 2] + M[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + M[2, 2] - M[0, 0] - M[1, 1]) * 2.0
+        w = (M[1, 0] - M[0, 1]) / s
+        x = (M[0, 2] + M[2, 0]) / s
+        y = (M[1, 2] + M[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([x, y, z, w], dtype=np.float64)
+    n = float(np.linalg.norm(q))
+    if n > 1e-12:
+        q /= n
+    if q[3] < 0.0:
+        q = -q
+    return [float(v) for v in q]
+
+
+def _pose_to_matrix(pose: dict[str, Any]) -> np.ndarray:
+    from ...model.kinematics import quat_xyzw_to_matrix
+
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = quat_xyzw_to_matrix(pose["quaternion_xyzw"])
+    T[:3, 3] = [float(v) for v in pose["position_m"][:3]]
+    return T
+
+
+def _default_camera_intrinsics(width: int = DEFAULT_CAMERA_WIDTH, height: int = DEFAULT_CAMERA_HEIGHT) -> np.ndarray:
+    fx = float(width) * 0.9375
+    return np.array(
+        [
+            [fx, 0.0, float(width) * 0.5],
+            [0.0, fx, float(height) * 0.5],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
     )
+
+
+def _default_head_camera_pose() -> np.ndarray:
+    """Nominal OpenCV RDF pose for fixed ``head_camera`` looking down at tabletop ``(0, 0, 0.74)``."""
+    eye = np.array([0.0, -0.32, 1.38], dtype=np.float64)
+    target = np.array([0.0, 0.0, DEFAULT_TABLE_Z_M], dtype=np.float64)
+    z_axis = target - eye
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.cross(z_axis, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    x_axis /= np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    T = np.eye(4, dtype=np.float64)
+    T[:3, 0] = x_axis
+    T[:3, 1] = y_axis
+    T[:3, 2] = z_axis
+    T[:3, 3] = eye
+    return T
+
+
+def _default_wrist_T_link_camera(robot_model: dict[str, Any], arm: str) -> np.ndarray:
+    """Nominal OpenCV RDF ``T_link6_camera`` derived from URDF camera mount joint."""
+    joint_name = "left_camera_joint" if arm == "left" else "right_camera_joint"
+    T_link_cam_urdf = np.eye(4, dtype=np.float64)
+    for j in robot_model.get("joints", ()):
+        if j.get("name") == joint_name:
+            T_link_cam_urdf = np.asarray(j["T_parent_joint"], dtype=np.float64).reshape(4, 4)
+            break
+    # Convert URDF +X forward / +Y left / +Z up link frame to OpenCV +X right / +Y down / +Z forward
+    R_urdf_to_cv = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    T = T_link_cam_urdf.copy()
+    T[:3, :3] = T_link_cam_urdf[:3, :3] @ R_urdf_to_cv
+    return T
 
 
 class RoboTwinDriver:
@@ -534,12 +633,22 @@ class RoboTwinDriver:
 
         self.embodiment_spec: EmbodimentSpec = robotwin_aloha_agilex_spec()
         self.controller_capabilities: ControllerCapabilities = robotwin_controller_capabilities()
+        self._robot_model: dict[str, Any] = robotwin_load_model()
+        self._footprint_from_arm_base: dict[str, np.ndarray] = {}
+        for arm_id, jname in (("left", "fl_base_joint"), ("right", "fr_base_joint")):
+            T_fp_base = np.eye(4, dtype=np.float64)
+            for j in self._robot_model.get("joints", ()):
+                if j.get("name") == jname:
+                    T_fp_base = np.asarray(j["T_parent_joint"], dtype=np.float64).reshape(4, 4)
+                    break
+            self._footprint_from_arm_base[arm_id] = np.linalg.inv(T_fp_base)
 
         self._env: Any = None
         self._task_name: str = ""
         self._suite: str = "demo_clean"
         self._seed: int = 0
         self._layout_id: int = 0
+        self._observation_profile: str = "rgbd_proprio_calibrated_v1"
         self._max_episode_steps: int = 400
         self._stop_on_success: bool = False
         self._instruction: str = ""
@@ -552,6 +661,18 @@ class RoboTwinDriver:
         self._manifest: SceneArenaManifest | None = None
         self._progress: RoboTwinProgressTracker = RoboTwinProgressTracker("")
         self._last_grip_cmd: dict[str, float] = {"left": 1.0, "right": 1.0}
+        self._sim_q: dict[str, np.ndarray] = {
+            "left": np.zeros(6, dtype=np.float64),
+            "right": np.zeros(6, dtype=np.float64),
+        }
+        self._sim_ee: dict[str, np.ndarray] = {
+            "left": np.array([0.04765, 0.04765], dtype=np.float64),
+            "right": np.array([0.04765, 0.04765], dtype=np.float64),
+        }
+        self._plans: dict[str, dict[str, Any]] = {}
+        self._cached_wrist_T_link_cam: dict[str, np.ndarray] = {}
+        self._cached_head_T_world_cam: np.ndarray | None = None
+        self._cached_camera_K: dict[str, np.ndarray] = {}
         self._orig_cwd: str | None = None
 
     @property
@@ -616,6 +737,8 @@ class RoboTwinDriver:
 
     def capabilities(self) -> dict[str, Any]:
         prof = robotwin_aloha_agilex_profile()
+        scale_dict = lambda s: {"min": s.min, "max": s.max, "default": s.default}  # noqa: E731
+        calibrated = "calibrated" in str(self._observation_profile)
         return {
             "backend": "robotwin_sapien",
             "data_origin": "robotwin_sapien_simulation",
@@ -629,21 +752,96 @@ class RoboTwinDriver:
             "dual_arm": True,
             "max_simultaneous_arms": 2,
             "standalone_gripper": True,
-            "cameras": list(DEFAULT_CAMERA_IDS),
+            "observation_profile": self._observation_profile,
+            "observation_profiles": [self._observation_profile],
+            "camera_ids": list(DEFAULT_CAMERA_IDS),
             "camera_resolution": [DEFAULT_CAMERA_WIDTH, DEFAULT_CAMERA_HEIGHT],
+            "modes": ["absolute"],
+            "path_kinds": ["backend_free", "hold"],
+            "max_waypoints": contract.MAX_WAYPOINTS,
+            "max_timeout_s": prof.max_timeout_s,
+            "default_timeout_s": prof.default_action_timeout_s,
+            "limits_profile": prof.limits_profiles[0],
+            "motion_execution_mode": "resampled",
+            "gripper_after_motion": True,
+            "gripper_phases": ["after_motion", "during_motion"],
+            "orientation_modes": ["backend_free"],
             "render_profile": self.render_profile,
             "planner": self.planner,
             "arm_joint_names": {arm: list(names) for arm, names in prof.arm_joint_names.items()},
+            "arm_joint_limits_rad": {
+                arm: {k: list(v) for k, v in robotwin_joint_limits_rad(arm).items()}
+                for arm in ARMS
+            },
+            "motion_tolerance_defaults": {
+                "position_tolerance_m": prof.default_tolerance.position_m,
+                "orientation_tolerance_rad": prof.default_tolerance.orientation_rad,
+            },
             "native_control_hz": DEFAULT_CONTROL_HZ,
             "physics_dt_s": DEFAULT_PHYSICS_DT_S,
             "native_physics_steps_per_action": DEFAULT_SUBSTEPS_PER_CONTROL,
-            "scene_calibration": {"table_z_m": float(self._table_z_m)},
+            "bounded_wait": {
+                "max_native_steps": contract.MAX_WAIT_STEPS,
+                "native_control_hz": DEFAULT_CONTROL_HZ,
+                "default_timeout_s": prof.default_wait_timeout_s,
+                "semantics": "simulated hold of both ALOHA-AgileX arms and grippers; each step consumes 1 native control step (40 ms sim time)",
+            },
+            "action_speed": {
+                "available": True,
+                "speed_scale": scale_dict(prof.speed_scale),
+                "gripper_speed_scale": scale_dict(prof.gripper_speed_scale),
+                "waypoint_speed_scales": {"available": False},
+                "semantics": "scales dual-arm synchronized trajectory duration in SAPIEN 3",
+            },
+            "tool_geometry": {
+                "simulation_only": True,
+                "source": "simulated RoboTwin 2.0 ALOHA-AgileX URDF (fl_link6 / fr_link6)",
+                "tcp_link": LEFT_TCP_LINK,
+                "tcp_links_by_arm": {"left": LEFT_TCP_LINK, "right": RIGHT_TCP_LINK},
+                "flange_to_pad_center_local_m": [pose_convention.GRASP_POINT_OFFSET_M, 0.0, 0.0],
+                "grasp_center_reference": "pad_center_at_0.12m_along_flange_+x",
+                "contact_selection": grasp_contact.contact_capabilities(),
+                "approach_axis_local": [1, 0, 0],
+                "jaw_opening_axis_local": [0, 1, 0],
+            },
+            "gripper_semantics": {
+                "goal_normalized": "0=closed (0.000 m), 1=open (0.0953 m total symmetric finger travel)",
+                "contact_feedback": "unavailable",
+                "during_motion": "linear ramp of continuous jaw target over start_fraction..end_fraction of the move stage",
+            },
+            "grip_guard": contract.grip_guard_capability(prof),
+            **(
+                {
+                    "scene_calibration": {"table_z_m": float(self._table_z_m)},
+                }
+                if calibrated
+                else {}
+            ),
             "task_metadata": {
                 "task": self._task_name,
                 "suite": self._suite,
                 "seed": self._seed,
                 "layout_id": self._layout_id,
                 "language_instruction": self._instruction,
+            },
+            "clock_policy": "physics advances only during worker action execution; paused completely during agent reasoning",
+            "cancellation": "checked before every control step; stop holds current measured pose",
+            "motion_preview": {"available": False},
+            "unified_action": {
+                "available": True,
+                "requires_camera_calibration": False,
+                "modes": ["preview", "preflight", "execute", "execute_if_clean", "direct"],
+                "max_stages": prof.max_stages,
+                "max_stages_per_arm": prof.stages_per_arm,
+                "planning": "6-DoF URDF IK & synchronized dual-arm trajectory check per move stage without advancing SAPIEN physics",
+                "execution": "25 Hz synchronized dual-arm joint-position control via SAPIEN 3 / PhysX",
+            },
+            "reset": True,
+            "native_evaluator": "privileged IPC only; never actor observation",
+            "observer_video": True,
+            "action_budget": {
+                "native_step_limit": self._max_episode_steps,
+                "source": "robotwin_episode_horizon",
             },
             "valid_episode": bool(self._valid_episode),
             "unstable_reason": self._unstable_reason,
@@ -788,6 +986,7 @@ class RoboTwinDriver:
 
         self._seed = int(payload.get("seed") if payload.get("seed") is not None else payload.get("eval_seed", 0))
         self._layout_id = int(payload.get("layout_id", 0) or 0)
+        self._observation_profile = str(payload.get("observation_profile") or self._observation_profile)
         self._stop_on_success = bool(payload.get("stop_on_success", False))
         self._control_step = 0
         self._valid_episode = True
@@ -795,6 +994,15 @@ class RoboTwinDriver:
         self._episode_succeeded = False
         self._table_z_m = DEFAULT_TABLE_Z_M
         self._last_grip_cmd = {"left": 1.0, "right": 1.0}
+        self._sim_q = {"left": np.zeros(6, dtype=np.float64), "right": np.zeros(6, dtype=np.float64)}
+        self._sim_ee = {
+            "left": np.array([0.04765, 0.04765], dtype=np.float64),
+            "right": np.array([0.04765, 0.04765], dtype=np.float64),
+        }
+        self._plans.clear()
+        self._cached_wrist_T_link_cam.clear()
+        self._cached_head_T_world_cam = None
+        self._cached_camera_K.clear()
 
         if payload.get("robotwin_root"):
             self.robotwin_root = _resolve_robotwin_root(payload["robotwin_root"])
@@ -905,14 +1113,21 @@ class RoboTwinDriver:
         bases = self._live_base_transforms()
         if self._env is None or getattr(self._env, "robot", None) is None:
             zeros6 = np.zeros(6, dtype=np.float64)
-            zeros2 = np.zeros(2, dtype=np.float64)
+            l_q = self._sim_q["left"].copy()
+            r_q = self._sim_q["right"].copy()
+            l_ee = self._sim_ee["left"].copy()
+            r_ee = self._sim_ee["right"].copy()
             return RawRobotSnapshot(
                 native_step=self._control_step,
                 timestamp_s=round(self._control_step / DEFAULT_CONTROL_HZ, 6),
                 T_world_bases=bases,
-                chain_q_rad={"left": zeros6.copy(), "right": zeros6.copy()},
+                chain_q_rad={"left": l_q, "right": r_q},
                 chain_dq_rad_s={"left": zeros6.copy(), "right": zeros6.copy()},
-                ee_raw_joint_pos={"left": zeros2.copy(), "right": zeros2.copy()},
+                ee_raw_joint_pos={"left": l_ee, "right": r_ee},
+                ee_contact_or_vacuum={
+                    "left": {"measured_aperture_m": aperture_m_from_finger_joints(l_ee)},
+                    "right": {"measured_aperture_m": aperture_m_from_finger_joints(r_ee)},
+                },
                 dynamic_task_instruction=self._instruction,
             )
 
@@ -941,22 +1156,161 @@ class RoboTwinDriver:
             ee = np.asarray(snapshot.ee_raw_joint_pos[arm], dtype=np.float64)
             T_base = snapshot.base_transform(arm)
             T_tcp = robotwin_fk(q, arm=arm, base_transform=T_base)
-            aperture_m = aperture_m_from_finger_joints(ee)
             arms[arm] = {
-                "joint_positions_rad": q.tolist(),
-                "joint_velocities_rad_s": dq.tolist(),
-                "ee_raw_joint_pos_m": ee.tolist(),
-                "measured_aperture_m": round(aperture_m, 6),
-                "gripper_normalized": round(aperture_m / GRIPPER_MAX_APERTURE_M, 6),
-                "tcp_position_m": T_tcp[:3, 3].tolist(),
-                "tcp_transform": T_tcp.tolist(),
-                "T_world_base": T_base.tolist(),
+                "joint_names": list(ARM_JOINTS_BY_ARM[arm]),
+                "q_rad": [float(v) for v in q],
+                "qdot_rad_s": [float(v) for v in dq],
+                "source_kind": "measurement",
+                "ee_pose": {
+                    "position_m": [float(v) for v in T_tcp[:3, 3]],
+                    "quaternion_xyzw": _matrix_to_quaternion_xyzw(T_tcp[:3, :3]),
+                    "frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
+                    "tcp_config_id": ROBOTWIN_ALOHA_AGILEX.tcp_config_id,
+                    "source_kind": "measurement",
+                },
+                "gripper": {
+                    "goal_normalized": round(float(self._last_grip_cmd[arm]), 6),
+                    "goal_source_kind": "command",
+                    "command_normalized": round(float(self._last_grip_cmd[arm]), 6),
+                    "command_source_kind": "command",
+                    "joint_names": list(GRIPPER_JOINTS_BY_ARM[arm]),
+                    "position_m": [float(v) for v in ee],
+                    "position_source_kind": "measurement",
+                    "contact_feedback": None,
+                    "contact_feedback_reason": "unavailable",
+                },
             }
         return {
-            "native_step": int(snapshot.native_step),
-            "timestamp_s": float(snapshot.timestamp_s),
-            "frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
             "arms": arms,
+            "frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
+            "tcp_config_id": ROBOTWIN_ALOHA_AGILEX.tcp_config_id,
+            "sim_step": int(snapshot.native_step),
+            "step_domain": STEP_DOMAIN,
+        }
+
+    def _footprint_base_transform(self, snapshot: RawRobotSnapshot, arm: str) -> np.ndarray:
+        return snapshot.base_transform(arm) @ self._footprint_from_arm_base[arm]
+
+    def calibration_observation_fields(
+        self,
+        snapshot: RawRobotSnapshot,
+        frames: dict[str, CameraFrame],
+        cameras_out: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build top-level ``robot_model``, ``camera_calibration``, ``camera_pose_sample``, ``scene_manifest``."""
+        step = int(snapshot.native_step)
+        wrist_map = {"left_camera": "left", "right_camera": "right"}
+        cam_cal_map: dict[str, dict[str, Any]] = {}
+        cam_pose_map: dict[str, dict[str, Any]] = {}
+
+        cam_meta = {entry["camera_id"]: entry for entry in cameras_out}
+        for cam_id, entry in cam_meta.items():
+            frame = frames.get(cam_id)
+            width = int(entry["width"])
+            height = int(entry["height"])
+            frame_id = str(entry["frame_id"])
+
+            K_raw = getattr(frame, "intrinsics_K", None) if frame is not None else None
+            if K_raw is not None:
+                K = np.asarray(K_raw, dtype=np.float64).reshape(3, 3)
+                self._cached_camera_K[cam_id] = K
+            else:
+                K = self._cached_camera_K.get(cam_id, _default_camera_intrinsics(width, height))
+
+            cal_entry: dict[str, Any] = {
+                "K": K.tolist(),
+                "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "distortion_model": "pinhole_no_distortion",
+                "image_size": [width, height],
+                "optical_axes": "+x right,+y down,+z forward",
+                "calibration_source": "RoboTwin 2.0 SAPIEN 3 simulator camera parameters (simulation-only)",
+            }
+
+            if cam_id in wrist_map:
+                arm = wrist_map[cam_id]
+                link_name = TCP_LINKS_BY_ARM[arm]
+                T_arm_base = snapshot.base_transform(arm)
+                T_world_fp = self._footprint_base_transform(snapshot, arm)
+                T_world_link = robotwin_fk(snapshot.chain_q_rad[arm], arm=arm, base_transform=T_arm_base)
+                T_wc_raw = getattr(frame, "T_world_camera", None) if frame is not None else None
+                if cam_id not in self._cached_wrist_T_link_cam:
+                    if T_wc_raw is not None:
+                        T_wc_mat = np.asarray(T_wc_raw, dtype=np.float64).reshape(4, 4)
+                        self._cached_wrist_T_link_cam[cam_id] = np.linalg.inv(T_world_link) @ T_wc_mat
+                    else:
+                        self._cached_wrist_T_link_cam[cam_id] = _default_wrist_T_link_camera(self._robot_model, arm)
+                T_link_cam = self._cached_wrist_T_link_cam[cam_id]
+                T_world_cam = (
+                    np.asarray(T_wc_raw, dtype=np.float64).reshape(4, 4)
+                    if T_wc_raw is not None
+                    else (T_world_link @ T_link_cam)
+                )
+                cal_entry.update(
+                    arm=arm,
+                    link_name=link_name,
+                    T_world_base=T_world_fp.tolist(),
+                    T_link_camera=T_link_cam.tolist(),
+                )
+                cam_pose_map[cam_id] = {
+                    "T_world_camera": T_world_cam.tolist(),
+                    "T_world_link": T_world_link.tolist(),
+                    "T_world_base": T_world_fp.tolist(),
+                    "arm": arm,
+                    "link_name": link_name,
+                    "frame_id": frame_id,
+                    "source_kind": "robot_kinematics",
+                }
+            else:
+                T_wc_raw = getattr(frame, "T_world_camera", None) if frame is not None else None
+                if T_wc_raw is not None:
+                    T_world_cam = np.asarray(T_wc_raw, dtype=np.float64).reshape(4, 4)
+                    if self._cached_head_T_world_cam is None:
+                        self._cached_head_T_world_cam = T_world_cam.copy()
+                else:
+                    if self._cached_head_T_world_cam is None:
+                        self._cached_head_T_world_cam = _default_head_camera_pose()
+                    T_world_cam = self._cached_head_T_world_cam
+                cal_entry["T_world_camera"] = T_world_cam.tolist()
+                cam_pose_map[cam_id] = {
+                    "T_world_camera": T_world_cam.tolist(),
+                    "frame_id": frame_id,
+                    "source_kind": "fixed_calibration",
+                }
+            cam_cal_map[cam_id] = cal_entry
+
+        manifest = self.scene_manifest()
+        return {
+            "robot_model": deepcopy(self._robot_model),
+            "camera_calibration": {
+                "profile_id": "robotwin-aloha-agilex-pinhole-v1",
+                "source_kind": "simulator_configuration",
+                "simulation_only": True,
+                "reference_frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
+                "joint_calibration": {
+                    "table_z_m": float(self._table_z_m),
+                    "source": "RoboTwin 2.0 tabletop elevation (0.74 + table_z_bias)",
+                },
+                "cameras": cam_cal_map,
+            },
+            "camera_pose_sample": {
+                "reference_frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
+                "sim_step": step,
+                "step_domain": STEP_DOMAIN,
+                "cameras": cam_pose_map,
+            },
+            "scene_manifest": {
+                "environment_id": manifest.environment_id,
+                "display_name": manifest.display_name,
+                "planning_frame_id": manifest.planning_frame_id,
+                "workspace_min_m": list(manifest.workspace_min_m),
+                "workspace_max_m": list(manifest.workspace_max_m),
+                "cameras": dict(manifest.cameras),
+                "clock": manifest.clock,
+                "control_hz": manifest.control_hz,
+                "step_domain": manifest.step_domain,
+                "per_request_step_limit": manifest.per_request_step_limit,
+                "episode_horizon_steps": manifest.episode_horizon_steps,
+            },
         }
 
     def _get_sapien_camera(self, cam_id: str) -> Any:
@@ -985,13 +1339,29 @@ class RoboTwinDriver:
         out: dict[str, CameraFrame] = {}
 
         if self._env is None or not self._valid_episode:
-            blank_rgb = np.zeros((DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, 3), dtype=np.uint8)
-            blank_depth = np.zeros((DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH), dtype=np.float32) if include_depth else None
+            snap = self.read_snapshot()
+            blank_rgb = np.full((DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, 3), 120, dtype=np.uint8)
+            blank_depth = np.full((DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH), 0.85, dtype=np.float32) if include_depth else None
+            K_nom = _default_camera_intrinsics(DEFAULT_CAMERA_WIDTH, DEFAULT_CAMERA_HEIGHT)
+            wrist_map = {"left_camera": "left", "right_camera": "right"}
             for cam_id in req_ids:
+                if cam_id in wrist_map:
+                    arm = wrist_map[cam_id]
+                    T_link = robotwin_fk(snap.chain_q_rad[arm], arm=arm, base_transform=snap.base_transform(arm))
+                    T_lc = self._cached_wrist_T_link_cam.setdefault(
+                        cam_id, _default_wrist_T_link_camera(self._robot_model, arm)
+                    )
+                    T_wc = T_link @ T_lc
+                else:
+                    if self._cached_head_T_world_cam is None:
+                        self._cached_head_T_world_cam = _default_head_camera_pose()
+                    T_wc = self._cached_head_T_world_cam.copy()
                 out[cam_id] = CameraFrame(
                     camera_id=cam_id,
                     rgb=blank_rgb.copy(),
                     depth_m=blank_depth.copy() if blank_depth is not None else None,
+                    intrinsics_K=K_nom.copy(),
+                    T_world_camera=T_wc,
                     frame_id=f"step{self._control_step}-{cam_id}",
                     sim_step=self._control_step,
                 )
@@ -1064,11 +1434,6 @@ class RoboTwinDriver:
         return lambda path: mpl.TOPP(path, step=DEFAULT_PHYSICS_DT_S)
 
     def step_control(self, cmd: LowLevelCommand) -> RawRobotSnapshot:
-        if self._env is None or not self._valid_episode:
-            if cmd.count_actor_step:
-                self._control_step += 1
-            return self.read_snapshot()
-
         snap = self.read_snapshot()
         l_q0 = snap.chain_q_rad["left"]
         r_q0 = snap.chain_q_rad["right"]
@@ -1086,13 +1451,41 @@ class RoboTwinDriver:
         elif cmd.chain_T_targets_world:
             if "left" in cmd.chain_T_targets_world and cmd.chain_T_targets_world["left"] is not None:
                 sol = robotwin_ik(cmd.chain_T_targets_world["left"], l_q0, arm="left", base_transform=snap.base_transform("left"))
+                if not sol.get("converged", sol.get("ok", False)):
+                    raise ValueError(f"ik_failed:left:pos_err={sol.get('position_error_m')}")
                 l_q1 = np.asarray(sol["q_rad"], dtype=np.float64).reshape(6)
             if "right" in cmd.chain_T_targets_world and cmd.chain_T_targets_world["right"] is not None:
                 sol = robotwin_ik(cmd.chain_T_targets_world["right"], r_q0, arm="right", base_transform=snap.base_transform("right"))
+                if not sol.get("converged", sol.get("ok", False)):
+                    raise ValueError(f"ik_failed:right:pos_err={sol.get('position_error_m')}")
                 r_q1 = np.asarray(sol["q_rad"], dtype=np.float64).reshape(6)
 
-        l_g1 = float(cmd.ee_normalized_goals.get("left", l_g0))
-        r_g1 = float(cmd.ee_normalized_goals.get("right", r_g0))
+        l_g1 = max(0.0, min(1.0, float(cmd.ee_normalized_goals.get("left", l_g0))))
+        r_g1 = max(0.0, min(1.0, float(cmd.ee_normalized_goals.get("right", r_g0))))
+
+        if self._env is None or not self._valid_episode:
+            self._sim_q["left"] = l_q1.copy()
+            self._sim_q["right"] = r_q1.copy()
+            l_jm = normalized_gripper_to_joint_m(l_g1)
+            r_jm = normalized_gripper_to_joint_m(r_g1)
+            self._sim_ee["left"] = np.array([l_jm, l_jm], dtype=np.float64)
+            self._sim_ee["right"] = np.array([r_jm, r_jm], dtype=np.float64)
+            self._last_grip_cmd["left"] = l_g1
+            self._last_grip_cmd["right"] = r_g1
+            if cmd.count_actor_step:
+                self._control_step += 1
+            new_snap = self.read_snapshot()
+            if cmd.count_actor_step:
+                l_tcp = robotwin_fk(new_snap.chain_q_rad["left"], arm="left", base_transform=new_snap.base_transform("left"))[:3, 3]
+                r_tcp = robotwin_fk(new_snap.chain_q_rad["right"], arm="right", base_transform=new_snap.base_transform("right"))[:3, 3]
+                self._progress.record_anchor(
+                    step=self._control_step,
+                    left_tcp_xyz=l_tcp,
+                    right_tcp_xyz=r_tcp,
+                    left_grip=self._last_grip_cmd["left"],
+                    right_grip=self._last_grip_cmd["right"],
+                )
+            return new_snap
 
         traj = build_synchronized_dual_arm_trajectory(
             left_q_start=l_q0,
@@ -1127,8 +1520,8 @@ class RoboTwinDriver:
                 except Exception:
                     pass
 
-        self._last_grip_cmd["left"] = max(0.0, min(1.0, l_g1))
-        self._last_grip_cmd["right"] = max(0.0, min(1.0, r_g1))
+        self._last_grip_cmd["left"] = l_g1
+        self._last_grip_cmd["right"] = r_g1
         if cmd.count_actor_step:
             self._control_step += 1
 
@@ -1174,25 +1567,591 @@ class RoboTwinDriver:
                 break
         return snaps
 
-    def _stage_to_target_transform(self, stage: dict[str, Any]) -> np.ndarray | None:
-        from ...model.kinematics import quat_xyzw_to_matrix
+    # ---------------------------------------- IK, preview_batch & execute ---
+    def _episode_terminal(self) -> dict[str, Any]:
+        ended = bool(
+            self._control_step >= self._max_episode_steps
+            or (self._stop_on_success and self._episode_succeeded)
+        )
+        reason = None
+        if self._stop_on_success and self._episode_succeeded:
+            reason = "native_success"
+        elif self._control_step >= self._max_episode_steps:
+            reason = "native_step_limit"
+        return {
+            "ended": ended,
+            "native_action_count": int(self._control_step),
+            "native_step_limit": int(self._max_episode_steps),
+            "reason": reason,
+        }
 
-        pos = stage.get("position_m") or stage.get("grasp_position_m")
-        if pos is None:
-            return None
-        T = np.eye(4, dtype=np.float64)
-        T[:3, 3] = [float(v) for v in pos[:3]]
-        quat = stage.get("quaternion_xyzw")
-        if quat is not None:
-            T[:3, :3] = quat_xyzw_to_matrix(quat)
-        elif stage.get("angles_deg") is not None:
-            from ....core.pose_math import angles_deg_to_quat_wxyz
-            from ...model.kinematics import quat_wxyz_to_matrix
+    def _effective_tolerances(self, path: dict[str, Any]) -> dict[str, Any]:
+        prof = robotwin_aloha_agilex_profile()
+        preset = path.get("tolerance_preset")
+        base_tol = prof.tolerance_presets.get(preset, prof.default_tolerance) if preset else prof.default_tolerance
+        pos_tol = float(path.get("position_tolerance_m", base_tol.position_m))
+        ori_tol = float(path.get("orientation_tolerance_rad", base_tol.orientation_rad))
+        stall_preset = path.get("stall_guard_preset") or "off"
+        upward = path.get("max_upward_dz_m")
+        if upward is None:
+            upward = max(pos_tol, 0.040) if stall_preset == "contact_stop" else float(base_tol.max_upward_dz_m or 0.0)
+        downward = float(path.get("max_downward_dz_m") or 0.0)
+        div = path.get("max_tracking_divergence_m")
+        if div is None:
+            div = prof.stall_guard_presets_m.get(stall_preset)
+        return {
+            "tolerance_preset": preset or prof.default_tolerance_preset,
+            "position_tolerance_m": round(pos_tol, 6),
+            "orientation_tolerance_rad": round(ori_tol, 6),
+            "max_upward_dz_m": round(float(upward), 6),
+            "max_downward_dz_m": round(float(downward), 6),
+            "stall_guard_preset": stall_preset,
+            "max_tracking_divergence_m": None if div is None else round(float(div), 6),
+            "checked_on": "measured SAPIEN fl_link6/fr_link6 pose in world",
+        }
 
-            ang = stage["angles_deg"]
-            qwxyz = angles_deg_to_quat_wxyz(float(ang[0]), float(ang[1]), float(ang[2]))
-            T[:3, :3] = quat_wxyz_to_matrix(qwxyz)
-        return T
+    def _solve_arm_ik(
+        self,
+        arm: str,
+        pose: dict[str, Any],
+        seed_q: list[float] | np.ndarray,
+        tols: dict[str, Any],
+        base_transform: np.ndarray,
+    ) -> tuple[list[float], dict[str, Any]]:
+        T_target = _pose_to_matrix(pose)
+        pos_tol = float(tols.get("position_tolerance_m", 0.015))
+        ori_tol = float(tols.get("orientation_tolerance_rad", 0.15))
+        sol = robotwin_ik(
+            T_target,
+            seed_q,
+            arm=arm,
+            base_transform=base_transform,
+            position_tolerance_m=min(pos_tol, 1e-3),
+            orientation_tolerance_rad=min(ori_tol, 5e-3),
+        )
+        pos_err = float(sol.get("position_error_m", 0.0))
+        ori_err = float(sol.get("orientation_error_rad", 0.0))
+        ok = bool(sol.get("converged", sol.get("ok", False))) or (pos_err <= pos_tol and ori_err <= ori_tol)
+        q_out = [float(v) for v in sol["q_rad"]]
+        rec = {
+            "ok": ok,
+            "converged": bool(sol.get("converged", ok)),
+            "solver": "robotwin_aloha_6dof_dls",
+            "position_error_m": round(pos_err, 6),
+            "orientation_error_rad": round(ori_err, 6),
+            "iterations": int(sol.get("iterations", 0)),
+        }
+        return q_out, rec
+
+    def _batch_digest(self, action: dict[str, Any]) -> str:
+        stages = [
+            {k: v for k, v in st.items() if k != "action"}
+            | ({"action_path": st["action"].get("path"), "gripper_events": st["action"].get("gripper_events")} if isinstance(st.get("action"), dict) else {})
+            for st in action.get("stages", [])
+            if isinstance(st, dict)
+        ]
+        return digest(
+            {
+                "stages": stages,
+                "frame_id": action.get("frame_id"),
+                "tcp_config_id": action.get("tcp_config_id"),
+                "limits_profile": action.get("limits_profile"),
+            }
+        )
+
+    def _sample_entry(
+        self,
+        *,
+        stage_id: str,
+        native_step: int,
+        q_by_arm: dict[str, list[float]],
+        jaw_by_arm: dict[str, float],
+        phase_by_arm: dict[str, str],
+        bases: dict[str, np.ndarray],
+    ) -> dict[str, Any]:
+        arms_entry: dict[str, Any] = {}
+        for arm in ARMS:
+            tcp_link = TCP_LINKS_BY_ARM[arm]
+            T_tcp = robotwin_fk(q_by_arm[arm], arm=arm, base_transform=bases[arm])
+            arms_entry[arm] = {
+                "q_rad": [float(v) for v in q_by_arm[arm]],
+                "jaw_goal_normalized": round(float(jaw_by_arm[arm]), 4),
+                "phase": phase_by_arm[arm],
+                "link_positions_m": {
+                    BASE_LINKS_BY_ARM[arm]: bases[arm][:3, 3].tolist(),
+                    tcp_link: T_tcp[:3, 3].tolist(),
+                },
+                f"{tcp_link}_pose": {
+                    "position_m": T_tcp[:3, 3].tolist(),
+                    "rotation_matrix": T_tcp[:3, :3].tolist(),
+                },
+            }
+        return {
+            "stage_id": stage_id,
+            "native_step": int(native_step),
+            "execution_state": "not_executed",
+            "arms": arms_entry,
+        }
+
+    def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
+        zero = {"physics_advanced": False, "executed_native_steps": 0}
+        prof = robotwin_aloha_agilex_profile()
+        try:
+            contract.validate_action(action, prof)
+            stages = order_stages(action["stages"])
+            snap = self.read_snapshot()
+        except ValueError as error:
+            return {"status": "failed", "reason": str(error), **zero}
+
+        bases = {arm: snap.base_transform(arm) for arm in ARMS}
+        q_cur = {arm: [float(v) for v in snap.chain_q_rad[arm]] for arm in ARMS}
+        jaw_cur = {arm: float(self._last_grip_cmd[arm]) for arm in ARMS}
+        start_q = {arm: list(q_cur[arm]) for arm in ARMS}
+        cursor = 0
+        records: dict[str, dict[str, Any]] = {}
+        costs: dict[str, dict[str, Any]] = {}
+        checkpoints: list[dict[str, Any]] = []
+        samples: list[dict[str, Any]] = [
+            self._sample_entry(
+                stage_id=stages[0]["id"],
+                native_step=0,
+                q_by_arm=q_cur,
+                jaw_by_arm=jaw_cur,
+                phase_by_arm={arm: "initial_measured_state" for arm in ARMS},
+                bases=bases,
+            )
+        ]
+
+        for stage in stages:
+            sid = str(stage["id"])
+            kind = str(stage["kind"])
+            begin_step = cursor
+            if kind == "observe":
+                checkpoints.append({"stage_id": sid, "cursor": cursor, "reason": stage["reason"]})
+                records[sid] = {"kind": kind, "arm": stage.get("arm")}
+            elif kind == "move":
+                arm = str(stage["arm"])
+                leaf = stage["action"]
+                raw_pose = leaf["path"]["waypoints"][0][arm]
+                eff_path = contract.effective_stage_path(stage, action)
+                tols = self._effective_tolerances(eff_path)
+                q_target, ik_rec = self._solve_arm_ik(arm, raw_pose, q_cur[arm], tols, bases[arm])
+                if not ik_rec["ok"]:
+                    return {
+                        "status": "failed",
+                        "reason": "planning_failed",
+                        "failed_stage_id": sid,
+                        "failed_arm": arm,
+                        "failure_feedback": {"ik": ik_rec, "effective_tolerances": tols},
+                        **zero,
+                    }
+                speed_scale = float(leaf.get("speed_scale", action.get("speed_scale", 1.0)) or 1.0)
+                max_dq = float(np.max(np.abs(np.subtract(q_target, q_cur[arm]))))
+                steps = max(1, int(math.ceil(max_dq / max(0.05, 0.25 * speed_scale))))
+                event = next(iter(leaf.get("gripper_events") or []), None)
+                if event is not None:
+                    jaw_cur[arm] = float(event["goal_normalized"])
+                rec: dict[str, Any] = {
+                    "kind": kind,
+                    "arm": arm,
+                    "q_rad": q_target,
+                    "pose": raw_pose,
+                    "effective_path": eff_path,
+                    "ik": ik_rec,
+                    "start_q": list(q_cur[arm]),
+                    "tolerances": tols,
+                    "joint_travel_rad": [round(abs(float(b) - float(a)), 4) for a, b in zip(q_cur[arm], q_target)],
+                }
+                if event is not None:
+                    rec["goal_normalized"] = jaw_cur[arm]
+                    rec["gripper_motion"] = {
+                        "start_fraction": float(event["start_fraction"]),
+                        "end_fraction": float(event["end_fraction"]),
+                        "goal_normalized": jaw_cur[arm],
+                    }
+                records[sid] = rec
+                cursor += steps
+                q_cur[arm] = q_target
+                samples.append(
+                    self._sample_entry(
+                        stage_id=sid,
+                        native_step=cursor,
+                        q_by_arm=q_cur,
+                        jaw_by_arm=jaw_cur,
+                        phase_by_arm={a: ("move" if a == arm else "hold") for a in ARMS},
+                        bases=bases,
+                    )
+                )
+            elif kind == "gripper":
+                arm = str(stage["arm"])
+                leaf = stage["action"]
+                goal = float(leaf["gripper_events"][0]["goal_normalized"])
+                g_scale = float(leaf.get("gripper_speed_scale", 1.0) or 1.0)
+                jaw_steps = max(1, int(math.ceil(abs(goal - jaw_cur[arm]) / max(0.1, 0.35 * g_scale))))
+                cursor += jaw_steps
+                jaw_cur[arm] = goal
+                records[sid] = {"kind": kind, "arm": arm, "goal_normalized": goal}
+                samples.append(
+                    self._sample_entry(
+                        stage_id=sid,
+                        native_step=cursor,
+                        q_by_arm=q_cur,
+                        jaw_by_arm=jaw_cur,
+                        phase_by_arm={a: ("gripper" if a == arm else "hold") for a in ARMS},
+                        bases=bases,
+                    )
+                )
+
+            costs[sid] = {
+                "arm": stage.get("arm"),
+                "kind": kind,
+                "start_native_step": begin_step,
+                "end_native_step": cursor,
+                "native_steps": cursor - begin_step,
+                **(
+                    {"planned_ik_residual_m": records[sid]["ik"]["position_error_m"]}
+                    if kind == "move"
+                    else {}
+                ),
+            }
+
+        plan_id = "robotwin-batch-" + uuid.uuid4().hex
+        while len(self._plans) >= 64:
+            self._plans.pop(next(iter(self._plans)))
+        self._plans[plan_id] = {
+            "digest": self._batch_digest(action),
+            "created_at": time.monotonic(),
+            "status": "planned",
+            "order": [str(stage["id"]) for stage in stages],
+            "records": records,
+            "index": 0,
+            "cursor": 0,
+            "revision": 0,
+            "start_q": start_q,
+            "completed": [],
+            "nominal_steps": cursor,
+        }
+        return {
+            "status": "planned",
+            "plan_id": plan_id,
+            **zero,
+            "planned_native_steps": cursor,
+            "nominal_sim_time_s": round(cursor / DEFAULT_CONTROL_HZ, 4),
+            "stage_costs": costs,
+            "stage_plans": {
+                key: {
+                    k: v
+                    for k, v in val.items()
+                    if k in ("q_rad", "ik", "tolerances", "joint_travel_rad", "goal_normalized", "gripper_motion")
+                }
+                for key, val in records.items()
+                if val["kind"] != "observe"
+            },
+            "checkpoints": checkpoints,
+            "trajectory_data": {
+                "source_kind": "candidate_command_trajectory_not_measurement",
+                "samples": samples,
+                "frame_id": ROBOTWIN_ALOHA_AGILEX.frame_id,
+                "tcp_config_id": ROBOTWIN_ALOHA_AGILEX.tcp_config_id,
+                "joint_names": {arm: list(ARM_JOINTS_BY_ARM[arm]) for arm in ARMS},
+                "robot_model": deepcopy(self._robot_model),
+                "T_world_bases": {
+                    arm: self._footprint_base_transform(snap, arm).tolist() for arm in ARMS
+                },
+                "camera_start_q_rad": start_q,
+                "execution_binding": "25 Hz synchronized dual-arm joint-position control in SAPIEN 3",
+            },
+            "execution_semantics": "25 Hz synchronized dual-arm joint-position control per stage",
+        }
+
+    def _grip_facts(self, arm: str, before_snap: RawRobotSnapshot, after_snap: RawRobotSnapshot) -> dict[str, Any]:
+        ap_before = aperture_m_from_finger_joints(before_snap.ee_raw_joint_pos[arm])
+        ap_after = aperture_m_from_finger_joints(after_snap.ee_raw_joint_pos[arm])
+        jaw_before = max(0.0, min(1.0, ap_before / GRIPPER_MAX_APERTURE_M))
+        jaw_after = max(0.0, min(1.0, ap_after / GRIPPER_MAX_APERTURE_M))
+        return {
+            "arm": arm,
+            "measured_jaw_before": round(jaw_before, 4),
+            "measured_jaw_after": round(jaw_after, 4),
+            "jaw_delta": round(jaw_after - jaw_before, 4),
+            "measured_aperture_m": round(ap_after, 6),
+            "aperture_delta_m": round(ap_after - ap_before, 6),
+        }
+
+    def _close_receipt(
+        self,
+        receipt: dict[str, Any],
+        *,
+        t0: float,
+        start_step: int,
+        before_state: dict[str, Any],
+        boundary_trace: list[dict[str, Any]],
+        observe_fn: Callable[[], dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        delta_steps = max(0, int(self._control_step - start_step))
+        receipt.update(
+            physics_advanced=delta_steps > 0,
+            executed_steps=delta_steps,
+            executed_native_steps=delta_steps,
+            completed_native_steps=delta_steps,
+            executed_control_steps=delta_steps * DEFAULT_SUBSTEPS_PER_CONTROL,
+            wall_clock_duration_s=round(time.monotonic() - t0, 4),
+            execution_interval={
+                "start_sim_step": int(start_step),
+                "end_sim_step": int(self._control_step),
+                "step_domain": STEP_DOMAIN,
+            },
+            before_state=before_state,
+            planned_trace={
+                "joint_names": {arm: list(ARM_JOINTS_BY_ARM[arm]) for arm in ARMS},
+                "completed_native_steps": delta_steps,
+                "semantics": "25 Hz synchronized dual-arm joint-position trajectory in world",
+            },
+            dispatched_trace={
+                "scope": "25 Hz dual-arm joint commands",
+                "steps": delta_steps,
+            },
+            actual_trace=boundary_trace,
+            episode_terminal=self._episode_terminal(),
+        )
+        if observe_fn is not None:
+            receipt["terminal_observation"] = observe_fn()
+        return receipt
+
+    def _execute_batch(
+        self,
+        action: dict[str, Any],
+        *,
+        progress_callback: Callable[[dict[str, Any]], None] | None,
+        cancel_flag: threading.Event | None,
+        observe_fn: Callable[[], dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        plan_id = action.get("batch_plan_id") or action.get("plan_id")
+        if not plan_id:
+            preview = self.preview_batch(action)
+            if preview.get("status") != "planned":
+                return {
+                    "status": "failed",
+                    "reason": str(preview.get("reason") or "planning_failed"),
+                    "failed_stage_id": preview.get("failed_stage_id"),
+                    "failed_arm": preview.get("failed_arm"),
+                    "failure_feedback": preview.get("failure_feedback"),
+                    "physics_advanced": False,
+                    "executed_steps": 0,
+                    "executed_native_steps": 0,
+                    "completed_native_steps": 0,
+                }
+            plan_id = preview["plan_id"]
+
+        plan = self._plans.get(plan_id)
+        if plan is None:
+            return {
+                "status": "rejected",
+                "reason": "unknown_batch_plan_id",
+                "physics_advanced": False,
+                "executed_steps": 0,
+                "executed_native_steps": 0,
+                "completed_native_steps": 0,
+            }
+        expected_cursor = action.get("batch_expected_cursor")
+        if expected_cursor is not None and int(expected_cursor) != int(plan.get("cursor", 0)):
+            return {
+                "status": "rejected",
+                "reason": "batch_cursor_mismatch",
+                "physics_advanced": False,
+                "executed_steps": 0,
+                "executed_native_steps": 0,
+                "completed_native_steps": 0,
+            }
+        expected_rev = action.get("batch_expected_revision")
+        if expected_rev is not None and int(expected_rev) != int(plan.get("revision", 0)):
+            return {
+                "status": "rejected",
+                "reason": "batch_revision_mismatch",
+                "physics_advanced": False,
+                "executed_steps": 0,
+                "executed_native_steps": 0,
+                "completed_native_steps": 0,
+            }
+
+        start_step = self._control_step
+        start_snap = self.read_snapshot()
+        before_state = self.format_robot_state(start_snap)
+        boundary_trace: list[dict[str, Any]] = []
+        plan["status"] = "executing"
+        plan["revision"] = int(plan.get("revision", 0)) + 1
+
+        receipt: dict[str, Any] = {
+            "status": "failed",
+            "reason": None,
+            "stage_results": {},
+        }
+        if observe_fn is not None:
+            receipt["before_observation"] = observe_fn()
+        if progress_callback is not None:
+            try:
+                progress_callback({"phase": "started", "sim_step": self._control_step})
+            except Exception:
+                pass
+
+        by_stage_id = {str(st["id"]): st for st in action["stages"]}
+        order = list(plan["order"])
+        records = plan["records"]
+        grip_facts_by_arm: dict[str, dict[str, Any]] = {}
+
+        while plan["index"] < len(order):
+            sid = order[plan["index"]]
+            st = by_stage_id[sid]
+            rec = records[sid]
+            if cancel_flag is not None and cancel_flag.is_set():
+                receipt["status"] = "stopped"
+                receipt["reason"] = "cancelled"
+                receipt["failed_stage_id"] = sid
+                break
+
+            kind = rec["kind"]
+            if kind == "observe":
+                plan["completed"].append(sid)
+                plan["index"] += 1
+                plan["status"] = "awaiting_observation"
+                plan["cursor"] = int(plan.get("cursor", 0)) + max(0, self._control_step - start_step)
+                receipt["stage_results"][sid] = {
+                    "kind": "observe",
+                    "status": "completed",
+                    "reason": st.get("reason"),
+                }
+                receipt.update(
+                    status="paused",
+                    reason="observe_checkpoint",
+                    checkpoint_reason=st.get("reason"),
+                    checkpoint_reason_code="observe_stage",
+                    stop_confirmed=True,
+                )
+                break
+
+            arm = str(rec["arm"])
+            leaf = st["action"]
+            beg_snap = self.read_snapshot()
+            try:
+                if kind == "move":
+                    speed_scale = float(leaf.get("speed_scale", action.get("speed_scale", 1.0)) or 1.0)
+                    ee_goals: dict[str, float] = {}
+                    if "goal_normalized" in rec:
+                        ee_goals[arm] = float(rec["goal_normalized"])
+                    end_snap = self.step_control(
+                        LowLevelCommand(
+                            kind="joint_position",
+                            chain_q_targets_rad={arm: np.asarray(rec["q_rad"], dtype=np.float64)},
+                            ee_normalized_goals=ee_goals,
+                            speed_scale=speed_scale,
+                            count_actor_step=True,
+                        )
+                    )
+                    end_state = self.format_robot_state(end_snap)
+                    boundary_trace.append({"sim_step": int(end_snap.native_step), "state": end_state})
+                    T_actual = robotwin_fk(end_snap.chain_q_rad[arm], arm=arm, base_transform=end_snap.base_transform(arm))
+                    T_target = _pose_to_matrix(rec["pose"])
+                    pos_err = float(np.linalg.norm(T_actual[:3, 3] - T_target[:3, 3]))
+                    stage_res: dict[str, Any] = {
+                        "kind": "move",
+                        "arm": arm,
+                        "status": "completed",
+                        "ik": rec["ik"],
+                        "effective_tolerances": rec["tolerances"],
+                        "position_error_m": round(pos_err, 6),
+                        "sim_step": int(end_snap.native_step),
+                    }
+                    if ee_goals:
+                        gf = self._grip_facts(arm, beg_snap, end_snap)
+                        stage_res["grip_facts"] = gf
+                        grip_facts_by_arm[arm] = gf
+                    cfb = grasp_contact.contact_target_feedback(leaf, end_state)
+                    if cfb:
+                        stage_res["grasp_contact_feedback"] = cfb
+                    receipt["stage_results"][sid] = stage_res
+                elif kind == "gripper":
+                    goal_val = float(rec["goal_normalized"])
+                    g_scale = float(leaf.get("gripper_speed_scale", 1.0) or 1.0)
+                    end_snap = self.step_control(
+                        LowLevelCommand(
+                            kind="joint_position",
+                            ee_normalized_goals={arm: goal_val},
+                            speed_scale=g_scale,
+                            count_actor_step=True,
+                        )
+                    )
+                    end_state = self.format_robot_state(end_snap)
+                    boundary_trace.append({"sim_step": int(end_snap.native_step), "state": end_state})
+                    gf = self._grip_facts(arm, beg_snap, end_snap)
+                    grip_facts_by_arm[arm] = gf
+                    receipt["stage_results"][sid] = {
+                        "kind": "gripper",
+                        "arm": arm,
+                        "status": "completed",
+                        "goal_normalized": goal_val,
+                        "grip_facts": gf,
+                        "sim_step": int(end_snap.native_step),
+                    }
+            except Exception as exc:
+                receipt.update(
+                    status="failed",
+                    reason=str(exc),
+                    failed_stage_id=sid,
+                    failed_arm=arm,
+                )
+                receipt["stage_results"][sid] = {
+                    "kind": kind,
+                    "arm": arm,
+                    "status": "failed",
+                    "reason": str(exc),
+                }
+                plan["status"] = "failed"
+                break
+
+            plan["completed"].append(sid)
+            plan["index"] += 1
+            if progress_callback is not None:
+                try:
+                    progress_callback(
+                        {
+                            "phase": "executing",
+                            "sim_step": self._control_step,
+                            "executed_steps": max(0, self._control_step - start_step),
+                            "arm_context": {arm: {"stage_id": sid}},
+                        }
+                    )
+                except Exception:
+                    pass
+            if self._stop_on_success and self._episode_succeeded:
+                receipt.update(status="stopped", reason="native_success")
+                plan["status"] = "completed"
+                break
+
+        if plan["index"] >= len(order) and plan.get("status") == "executing":
+            plan["status"] = "completed"
+            plan["cursor"] = int(plan.get("cursor", 0)) + max(0, self._control_step - start_step)
+            receipt.update(status="completed", reason=None)
+
+        summarize_batch(
+            plan_id,
+            plan,
+            order,
+            receipt["stage_results"],
+            receipt,
+            complete_batch_native_steps=int(plan.get("nominal_steps", 0)),
+        )
+        if grip_facts_by_arm:
+            receipt["grip_facts"] = grip_facts_by_arm
+
+        return self._close_receipt(
+            receipt,
+            t0=t0,
+            start_step=start_step,
+            before_state=before_state,
+            boundary_trace=boundary_trace,
+            observe_fn=observe_fn,
+        )
 
     def execute_action(
         self,
@@ -1200,107 +2159,213 @@ class RoboTwinDriver:
         *,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_flag: threading.Event | None = None,
+        observe_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         action = dict(action or {})
         action_type = str(action.get("type") or "")
 
         if action_type == "JointPrefixAction" or "chunk" in action:
+            t0 = time.monotonic()
+            start_step = self._control_step
+            before_state = self.format_robot_state(self.read_snapshot())
+            before_obs = observe_fn() if observe_fn is not None else None
             chunk = action.get("chunk", action.get("trajectory"))
             rep = str(action.get("representation", "joint_position"))
             snaps = self.step_raw_policy_chunk(chunk, rep)
-            return {
-                "ok": True,
-                "status": "completed",
-                "executed_steps": len(snaps),
-                "sim_step": self._control_step,
-                "valid_episode": self._valid_episode,
-            }
+            boundary_trace = [{"sim_step": int(s.native_step), "state": self.format_robot_state(s)} for s in snaps]
+            rec: dict[str, Any] = {"status": "completed", "reason": None}
+            if before_obs is not None:
+                rec["before_observation"] = before_obs
+            return self._close_receipt(
+                rec,
+                t0=t0,
+                start_step=start_step,
+                before_state=before_state,
+                boundary_trace=boundary_trace,
+                observe_fn=observe_fn,
+            )
 
         if action_type == "WaitAction":
+            t0 = time.monotonic()
+            start_step = self._control_step
+            before_state = self.format_robot_state(self.read_snapshot())
+            before_obs = observe_fn() if observe_fn is not None else None
             wait_steps = max(1, int(action.get("steps", 1)))
+            boundary_trace = []
             for _ in range(wait_steps):
                 if cancel_flag is not None and cancel_flag.is_set():
                     break
-                self.step_control(LowLevelCommand(kind="joint_position", count_actor_step=True))
-            return {
+                s = self.step_control(LowLevelCommand(kind="joint_position", count_actor_step=True))
+                boundary_trace.append({"sim_step": int(s.native_step), "state": self.format_robot_state(s)})
+            rec = {
                 "ok": True,
                 "status": "cancelled" if (cancel_flag is not None and cancel_flag.is_set()) else "completed",
                 "sim_step": self._control_step,
-                "valid_episode": self._valid_episode,
+                "wait": {"requested_steps": wait_steps, "executed_steps": len(boundary_trace)},
             }
+            if before_obs is not None:
+                rec["before_observation"] = before_obs
+            return self._close_receipt(
+                rec,
+                t0=t0,
+                start_step=start_step,
+                before_state=before_state,
+                boundary_trace=boundary_trace,
+                observe_fn=observe_fn,
+            )
 
-        stages = action.get("stages") if isinstance(action.get("stages"), list) else [action]
-        stage_results: list[dict[str, Any]] = []
-        for idx, raw_stage in enumerate(stages):
-            if cancel_flag is not None and cancel_flag.is_set():
-                stage_results.append({"id": f"stage_{idx}", "status": "cancelled"})
-                break
-            st = dict(raw_stage) if isinstance(raw_stage, dict) else {}
-            kind = str(st.get("kind") or action_type or "move")
-            arm = str(st.get("arm") or "left")
-            speed_scale = float(st.get("speed_scale", action.get("speed_scale", 1.0)) or 1.0)
-            q_targets: dict[str, np.ndarray] | None = None
-            T_targets: dict[str, np.ndarray] | None = None
-            ee_goals: dict[str, float] = {}
+        if action_type == "BatchAction":
+            return self._execute_batch(
+                action,
+                progress_callback=progress_callback,
+                cancel_flag=cancel_flag,
+                observe_fn=observe_fn,
+            )
 
-            if kind in ("move", "MoveAction"):
-                if st.get("joint_positions_rad") is not None:
-                    q_targets = {arm: np.asarray(st["joint_positions_rad"], dtype=np.float64).reshape(6)}
-                else:
-                    T_tgt = self._stage_to_target_transform(st)
-                    if T_tgt is not None:
-                        T_targets = {arm: T_tgt}
-                if st.get("gripper_goal") is not None:
-                    ee_goals[arm] = float(st["gripper_goal"])
-            elif kind in ("gripper", "GripperAction"):
-                goal_val = st.get("goal", st.get("gripper_goal", 1.0))
-                ee_goals[arm] = float(goal_val)
-            elif kind in ("dual_move", "dual_arm"):
-                if st.get("left_joint_positions_rad") is not None or st.get("right_joint_positions_rad") is not None:
-                    q_targets = {}
-                    if st.get("left_joint_positions_rad") is not None:
-                        q_targets["left"] = np.asarray(st["left_joint_positions_rad"], dtype=np.float64).reshape(6)
-                    if st.get("right_joint_positions_rad") is not None:
-                        q_targets["right"] = np.asarray(st["right_joint_positions_rad"], dtype=np.float64).reshape(6)
-                if st.get("left_gripper_goal") is not None:
-                    ee_goals["left"] = float(st["left_gripper_goal"])
-                if st.get("right_gripper_goal") is not None:
-                    ee_goals["right"] = float(st["right_gripper_goal"])
+        # Single-leaf EEAction (robot_wait via hold_native_steps, move/grasp via path.waypoints, gripper via gripper_events)
+        t0 = time.monotonic()
+        start_step = self._control_step
+        start_snap = self.read_snapshot()
+        before_state = self.format_robot_state(start_snap)
+        boundary_trace = []
+        receipt: dict[str, Any] = {"status": "failed", "reason": None, "waypoint_results": []}
+        if observe_fn is not None:
+            receipt["before_observation"] = observe_fn()
+        if progress_callback is not None:
+            try:
+                progress_callback({"phase": "started", "sim_step": self._control_step})
+            except Exception:
+                pass
 
-            snap = self.step_control(
-                LowLevelCommand(
-                    kind="joint_position",
-                    chain_q_targets_rad=q_targets,
-                    chain_T_targets_world=T_targets,
-                    ee_normalized_goals=ee_goals,
-                    speed_scale=speed_scale,
-                    count_actor_step=True,
+        path = action.get("path") or {}
+        if "hold_native_steps" in action:
+            req_steps = int(action["hold_native_steps"])
+            executed = 0
+            for idx in range(req_steps):
+                if cancel_flag is not None and cancel_flag.is_set():
+                    receipt.update(status="stopped", reason="cancelled")
+                    break
+                s = self.step_control(LowLevelCommand(kind="joint_position", count_actor_step=True))
+                executed += 1
+                boundary_trace.append({"sim_step": int(s.native_step), "state": self.format_robot_state(s)})
+                if executed % 10 == 0 and executed < req_steps and progress_callback is not None:
+                    prog_payload: dict[str, Any] = {
+                        "phase": "executing",
+                        "sim_step": self._control_step,
+                        "executed_steps": executed,
+                    }
+                    if observe_fn is not None:
+                        prog_payload["observation"] = observe_fn()
+                    try:
+                        progress_callback(prog_payload)
+                    except Exception:
+                        pass
+            else:
+                receipt.update(status="completed", reason=None)
+            receipt["wait"] = {
+                "requested_steps": req_steps,
+                "executed_steps": executed,
+                "semantics": "25 Hz simulated hold of both ALOHA-AgileX arms and grippers",
+            }
+            return self._close_receipt(
+                receipt,
+                t0=t0,
+                start_step=start_step,
+                before_state=before_state,
+                boundary_trace=boundary_trace,
+                observe_fn=observe_fn,
+            )
+
+        ok = True
+        waypoints = path.get("waypoints") or []
+        if path.get("kind") == "backend_free" and waypoints:
+            tols = self._effective_tolerances(path)
+            receipt["effective_tolerances"] = tols
+            speed_scale = float(action.get("speed_scale", 1.0) or 1.0)
+            ramp_events = [ev for ev in action.get("gripper_events", []) if ev.get("phase") == "during_motion"]
+            for wp_idx, wp in enumerate(waypoints):
+                if cancel_flag is not None and cancel_flag.is_set():
+                    receipt.update(status="stopped", reason="cancelled", failed_waypoint_index=wp_idx)
+                    ok = False
+                    break
+                cur_snap = self.read_snapshot()
+                q_targets: dict[str, np.ndarray] = {}
+                ik_recs: dict[str, dict[str, Any]] = {}
+                for arm, pose in wp.items():
+                    q_sol, ik_rec = self._solve_arm_ik(
+                        arm, pose, cur_snap.chain_q_rad[arm], tols, cur_snap.base_transform(arm)
+                    )
+                    if not ik_rec["ok"]:
+                        return {
+                            "status": "failed",
+                            "reason": "planning_failed",
+                            "failed_waypoint_index": wp_idx,
+                            "ik_result": ik_rec,
+                            "effective_tolerances": tols,
+                            "physics_advanced": False,
+                            "executed_steps": 0,
+                            "executed_native_steps": 0,
+                            "completed_native_steps": 0,
+                        }
+                    q_targets[arm] = np.asarray(q_sol, dtype=np.float64)
+                    ik_recs[arm] = ik_rec
+                ee_goals = {
+                    str(ev["arm"]): float(ev["goal_normalized"])
+                    for ev in ramp_events
+                } if wp_idx == len(waypoints) - 1 else {}
+                end_snap = self.step_control(
+                    LowLevelCommand(
+                        kind="joint_position",
+                        chain_q_targets_rad=q_targets,
+                        ee_normalized_goals=ee_goals,
+                        speed_scale=speed_scale,
+                        count_actor_step=True,
+                    )
                 )
-            )
-            stage_results.append(
-                {
-                    "id": str(st.get("id", f"stage_{idx}")),
-                    "kind": kind,
-                    "arm": arm,
-                    "status": "completed",
-                    "native_step": int(snap.native_step),
-                }
-            )
-            if progress_callback is not None:
-                try:
-                    progress_callback({"stage_index": idx, "stage_count": len(stages), "native_step": int(snap.native_step)})
-                except Exception:
-                    pass
-            if self._stop_on_success and self._episode_succeeded:
-                break
+                boundary_trace.append({"sim_step": int(end_snap.native_step), "state": self.format_robot_state(end_snap)})
+                pos_errs = []
+                for arm, pose in wp.items():
+                    T_act = robotwin_fk(end_snap.chain_q_rad[arm], arm=arm, base_transform=end_snap.base_transform(arm))
+                    T_tgt = _pose_to_matrix(pose)
+                    pos_errs.append(float(np.linalg.norm(T_act[:3, 3] - T_tgt[:3, 3])))
+                max_err = max(pos_errs) if pos_errs else 0.0
+                receipt["waypoint_results"].append(
+                    {"waypoint_index": wp_idx, "position_error_m": round(max_err, 6), "ik": ik_recs}
+                )
+                receipt["position_error_m"] = round(max_err, 6)
 
-        return {
-            "ok": True,
-            "status": "cancelled" if (cancel_flag is not None and cancel_flag.is_set()) else "completed",
-            "stage_results": stage_results,
-            "sim_step": self._control_step,
-            "valid_episode": self._valid_episode,
-        }
+        if ok:
+            after_events = [ev for ev in action.get("gripper_events", []) if ev.get("phase") == "after_motion"]
+            if after_events:
+                beg_g = self.read_snapshot()
+                ee_goals = {str(ev["arm"]): float(ev["goal_normalized"]) for ev in after_events}
+                g_scale = float(action.get("gripper_speed_scale", 1.0) or 1.0)
+                end_g = self.step_control(
+                    LowLevelCommand(
+                        kind="joint_position",
+                        ee_normalized_goals=ee_goals,
+                        speed_scale=g_scale,
+                        count_actor_step=True,
+                    )
+                )
+                boundary_trace.append({"sim_step": int(end_g.native_step), "state": self.format_robot_state(end_g)})
+                receipt["grip_facts"] = {
+                    arm: self._grip_facts(arm, beg_g, end_g) for arm in ee_goals
+                }
+            receipt.update(status="completed", reason=None)
+
+        contact_fb = grasp_contact.contact_target_feedback(action, self.format_robot_state(self.read_snapshot()))
+        if contact_fb:
+            receipt["grasp_contact_feedback"] = contact_fb
+
+        return self._close_receipt(
+            receipt,
+            t0=t0,
+            start_step=start_step,
+            before_state=before_state,
+            boundary_trace=boundary_trace,
+            observe_fn=observe_fn,
+        )
 
     def evaluate_episode(self, *, final_check: bool = True, settle_steps: int = 10) -> dict[str, Any]:
         if final_check and self._env is not None and self._valid_episode and not self._episode_succeeded and int(settle_steps) > 0:

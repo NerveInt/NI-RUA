@@ -268,7 +268,8 @@ def read_robotic_view(harness, arguments, correlation):
     pixels, depths, _ = project({**camera, 'T': desired_camera}, [arguments['target_position_m']])
     if not np.isfinite(pixels).all() or not np.isfinite(depths).all() or depths[0] <= 0:
         raise ValueError('robotic_view_invalid_target_projection')
-    quaternion = Rotation.from_matrix(desired_link[:3, :3]).as_quat(canonical=True).tolist()
+    _q = Rotation.from_matrix(desired_link[:3, :3]).as_quat()
+    quaternion = (-_q if float(_q[3]) < 0.0 else _q).tolist()
     stage = dict(id='view', kind='move', arm=arm, position_m=desired_link[:3, 3].tolist(), quaternion_xyzw=quaternion)
     result = dict(status='calculated', observation_id=identifier, camera_id=camera_id,
         frame_id=frame_id, tcp_config_id=pose['tcp_config_id'],

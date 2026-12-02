@@ -147,11 +147,16 @@ def _bases(model, before, frame_id, tcp_config_id, profile=None):
     tcp=profile.tcp_link
     bases={}
     for arm in before.get('arms') or {}:  # every recorded arm; ARX-X5 records left and right
+        arm_tcp = (
+            profile.arm_profiles[arm].kinematics.tip_link
+            if getattr(profile, 'arm_profiles', None) and arm in profile.arm_profiles
+            else tcp
+        )
         state=before['arms'][arm];pose=state.get('ee_pose') or {};jaw=state.get('gripper',{})
         if (state.get('source_kind')!='measurement' or pose.get('source_kind')!='measurement'
                 or pose.get('frame_id')!=frame_id or pose.get('tcp_config_id')!=tcp_config_id
                 or tcp_config_id!=profile.tcp_config_id):
-            raise ValueError(f'common_calibrated_measured_{tcp}_frame_required')
+            raise ValueError(f'common_calibrated_measured_{arm_tcp}_frame_required')
         if arm not in profile.arm_joint_names:
             raise ValueError('measured_arm_not_in_embodiment:'+str(arm))
         if 'joint_names' not in state or 'q_rad' not in state:
@@ -170,7 +175,7 @@ def _bases(model, before, frame_id, tcp_config_id, profile=None):
         if fingers:
             if jaw.get('position_source_kind')!='measurement':raise ValueError('measured_jaws_required')
             names+=fingers;values+=array(jaw['position_m'],(len(fingers),)).tolist()
-        local=fk({**model,'T_world_base':np.eye(4)},dict(joint_names=names,q_rad=values,source_kind='measurement'))[tcp]
+        local=fk({**model,'T_world_base':np.eye(4)},dict(joint_names=names,q_rad=values,source_kind='measurement'))[arm_tcp]
         q=array(pose['quaternion_xyzw'],(4,))
         if abs(np.linalg.norm(q)-1)>1e-4:raise ValueError('normalized_measured_pose_required')
         world=np.eye(4);world[:3,:3]=quat_to_matrix(q[[3,0,1,2]]);world[:3,3]=array(pose['position_m'],(3,))
