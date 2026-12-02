@@ -662,5 +662,306 @@ class OpenCodeOutputLimitAndPromptBloatTests(unittest.TestCase):
             self.assertEqual(oc_cfg.resolve_limits(context_limit_tokens=229376)["output"], 65536)
 
 
+class ModelRequestLimitAndKeepaliveTests(unittest.TestCase):
+    """Tests for configurable/unlimited model_request_limit and upstream TCP keepalive in ModelRequestProxy."""
+
+    def test_model_request_limit_config_cli_queue_and_env_resolution(self):
+        import os
+        from pathlib import Path
+        from ni_rua.apps.evaluation import queue as eval_queue
+        from ni_rua.apps.gateway import cli as gateway_cli
+        from ni_rua.core.config import ConfigError, cli_overrides
+        from ni_rua.runtime.supervision import DEFAULT_MODEL_REQUEST_LIMIT, resolve_model_request_limit
+
+        cfg_default = Config()
+        cfg_loaded = Config.load(environ={}, ignore_local=True)
+        self.assertEqual(cfg_loaded.to_dict(), Config.from_dict({}).to_dict())
+        self.assertEqual(cfg_default.features.model_request_limit, DEFAULT_MODEL_REQUEST_LIMIT)
+        self.assertEqual(resolve_model_request_limit(config=cfg_default), 180)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        for rel in ("configs/ni-rua.json", "configs/ni-rua.example.json"):
+            doc = json.loads((repo_root / rel).read_text(encoding="utf-8"))
+            self.assertEqual(doc["features"].get("model_request_limit"), 180, f"{rel} missing/mismatch model_request_limit")
+
+        for val, expected in ((360, 360), (0, None), (None, None)):
+            cfg = Config.from_dict({"features": {"model_request_limit": val}})
+            self.assertEqual(cfg.features.model_request_limit, val)
+            self.assertEqual(Config.from_dict(cfg.to_dict()), cfg)
+            self.assertEqual(resolve_model_request_limit(config=cfg), expected)
+
+        for bad in (-1, True, "360"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                Config.from_dict({"features": {"model_request_limit": bad}})
+
+        parser = gateway_cli.build_parser()
+        parsed_360 = vars(parser.parse_args(["--model-request-limit", "360"]))
+        parsed_0 = vars(parser.parse_args(["--model-request-limit", "0"]))
+        self.assertEqual(cli_overrides(parsed_360), {"features": {"model_request_limit": 360}})
+        self.assertEqual(cli_overrides(parsed_0), {"features": {"model_request_limit": 0}})
+
+        # Legacy checkout projection omits default 180, retains custom 360/0/None.
+        v2_schema = eval_queue.runtime_config_schema(repo_root)
+        legacy_schema = {k: set(v) for k, v in v2_schema.items()}
+        legacy_schema["FeaturesConfig"].discard("model_request_limit")
+        omissions = []
+        projected_default = eval_queue.project_config_for_runtimes(cfg_default.to_dict(), [legacy_schema], omissions)
+        self.assertNotIn("model_request_limit", projected_default["features"])
+        self.assertTrue(any(item["key"] == "features.model_request_limit" for item in omissions))
+        with self.assertRaisesRegex(ValueError, "unified_config_incompatible:features.model_request_limit"):
+            eval_queue.project_config_for_runtimes(
+                Config.from_dict({"features": {"model_request_limit": 360}}).to_dict(),
+                [legacy_schema],
+            )
+
+        # Env override applies when config omits/keeps default; explicit non-default config wins over env.
+        for env_val, expected in (("360", 360), ("0", None), ("none", None), ("null", None), ("unlimited", None)):
+            with mock.patch.dict(os.environ, {"NI_RUA_MODEL_REQUEST_LIMIT": env_val}, clear=False):
+                self.assertEqual(resolve_model_request_limit(config=cfg_default), expected)
+                self.assertEqual(resolve_model_request_limit(config=SimpleNamespace(features=SimpleNamespace())), expected)
+                self.assertEqual(resolve_model_request_limit(config=Config.from_dict({"features": {"model_request_limit": 240}})), 240)
+                self.assertIsNone(resolve_model_request_limit(config=Config.from_dict({"features": {"model_request_limit": 0}})))
+
+        # Missing attribute on mock features object preserves default 180 (never treats absent as unlimited).
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NI_RUA_MODEL_REQUEST_LIMIT", None)
+            self.assertEqual(resolve_model_request_limit(config=SimpleNamespace(features=SimpleNamespace())), 180)
+            self.assertEqual(resolve_model_request_limit(config=cfg_default, live_limit=12), 12)
+            self.assertIsNone(resolve_model_request_limit(config=cfg_default, live_limit=0))
+
+        with mock.patch.dict(os.environ, {"NI_RUA_MODEL_REQUEST_LIMIT": "not-an-int"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "invalid_model_request_limit"):
+                resolve_model_request_limit(config=cfg_default)
+
+    def test_relay_proxy_and_mcp_session_respect_configured_and_unlimited_limits(self):
+        from pathlib import Path
+        import tempfile
+        from ni_rua.core.storage.store import Store
+        from ni_rua.cortex.agents import mcp_session
+        from ni_rua.cortex.agents.mcp_session import GENERATION_COUNTING, McpSessionMixin
+
+        with self.assertRaisesRegex(ValueError, "model_proxy_invalid_request_budget"):
+            ModelRequestProxy("http://127.0.0.1:9", wire=OpenAIResponsesWire(client="opencode"), max_requests=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            class _DummyMcpSession(McpSessionMixin):
+                counting = GENERATION_COUNTING
+                wire = OpenAIResponsesWire(client="opencode")
+
+                def __init__(self, store, cfg, priv):
+                    self.store = store
+                    self.config = cfg
+                    self.private = priv
+                    self.model = "mock-model"
+                    self.provider = "mock-provider"
+                    self.price_card = None
+                    self.thread_id = "thread-1"
+                    self.transcript = None
+                    self.model_proxy = None
+                    self.model_limit_reached = threading.Event()
+                    self.transport_recovery_gate = None
+                    self.last_activity_at = time.monotonic()
+
+            # 1. Custom small limit (=2): allows 2 usable completions, denies 3rd, enforces resume budget.
+            ok_sse = _sse(
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": "m", "output": []}},
+            )
+            upstream = _ScriptedUpstream([(200, "text/event-stream", ok_sse) for _ in range(8)])
+            try:
+                store_dir = root / "limited"
+                priv_dir = store_dir / "private"
+                priv_dir.mkdir(parents=True)
+                store = Store(store_dir, {})
+                cfg_2 = Config.from_dict({"features": {"model_request_limit": 2}})
+                sess = _DummyMcpSession(store, cfg_2, priv_dir)
+                image_settings = {"reuse_exact_images": False, "trim_oversized_requests": False, "trim_max_inline_images": 0}
+                proxy = sess._start_relay(
+                    upstream.base_url,
+                    upstream_auth_headers={},
+                    request_projection=lambda req: req,
+                    default_thread_id="thread-1",
+                    image_settings=image_settings,
+                )
+                try:
+                    self.assertEqual(proxy.max_requests, 2)
+                    s1, _, _ = _post(proxy, "/responses", {"model": "m", "input": []})
+                    s2, _, _ = _post(proxy, "/responses", {"model": "m", "input": []})
+                    s3, _, _ = _post(proxy, "/responses", {"model": "m", "input": []}, bookkeeping="model_budget_exhausted")
+                    proxy.settle(timeout_s=5.0)
+                    self.assertEqual((s1, s2, s3), (200, 200, 400))
+                    self.assertTrue(sess.model_limit_reached.wait(timeout=2.0))
+                    self.assertEqual(store.read_state("runtime", "model_requests")["limit"], 2)
+                    self.assertEqual(store.read_state("runtime", "model_requests")["completed_calls"], 2)
+                    with self.assertRaisesRegex(ValueError, "^episode_model_request_limit_exhausted$"):
+                        sess._relay_budget()
+                finally:
+                    proxy.close()
+                    store.close()
+
+                # 2. Unlimited (=0 -> max_requests=None): never exhausts even at high prior count & across multiple calls.
+                unlim_dir = root / "unlimited"
+                unlim_priv = unlim_dir / "private"
+                unlim_priv.mkdir(parents=True)
+                store_unlim = Store(unlim_dir, {})
+                store_unlim.set_state(
+                    "runtime",
+                    "model_requests",
+                    {"counting": GENERATION_COUNTING, "completed_calls": 500, "http_attempt_count": 500, "transport_recovery": {"policy": None}},
+                )
+                cfg_0 = Config.from_dict({"features": {"model_request_limit": 0}})
+                sess0 = _DummyMcpSession(store_unlim, cfg_0, unlim_priv)
+                self.assertEqual(sess0._relay_budget(), (500, 500, None))
+                proxy0 = sess0._start_relay(
+                    upstream.base_url,
+                    upstream_auth_headers={},
+                    request_projection=lambda req: req,
+                    default_thread_id="thread-1",
+                    image_settings=image_settings,
+                )
+                try:
+                    self.assertIsNone(proxy0.max_requests)
+                    for _ in range(4):
+                        st, _, _ = _post(proxy0, "/responses", {"model": "m", "input": []})
+                        self.assertEqual(st, 200)
+                    proxy0.settle(timeout_s=5.0)
+                    self.assertEqual(proxy0.request_count, 4)
+                    self.assertFalse(sess0.model_limit_reached.is_set())
+                    self.assertIsNone(store_unlim.read_state("runtime", "model_requests")["limit"])
+                    self.assertEqual(store_unlim.read_state("runtime", "model_requests")["completed_calls"], 504)
+                finally:
+                    proxy0.close()
+                    store_unlim.close()
+
+                # 3. Monkeypatching mcp_session.MODEL_REQUEST_LIMIT still overrides default Config().
+                with mock.patch.object(mcp_session, "MODEL_REQUEST_LIMIT", 7):
+                    probe_dir = root / "patched"
+                    probe_dir.mkdir(parents=True)
+                    probe_store = Store(probe_dir, {})
+                    try:
+                        probe_sess = _DummyMcpSession(probe_store, Config(), probe_dir)
+                        self.assertEqual(probe_sess._model_request_limit(), 7)
+                    finally:
+                        probe_store.close()
+            finally:
+                upstream.close()
+
+    def test_relay_upstream_sockets_enable_tcp_keepalive(self):
+        import socket
+        from ni_rua.cortex.relay.server import _enable_tcp_keepalive
+
+        # Direct socket option verification on real AF_INET TCP socket pair.
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        cli_sock = socket.create_connection(("127.0.0.1", srv_sock.getsockname()[1]), timeout=2.0)
+        acc_sock, _ = srv_sock.accept()
+        try:
+            _enable_tcp_keepalive(cli_sock)
+            self.assertNotEqual(cli_sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                self.assertEqual(cli_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE), 60)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                self.assertEqual(cli_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL), 15)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                self.assertEqual(cli_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 4)
+        finally:
+            cli_sock.close()
+            acc_sock.close()
+            srv_sock.close()
+
+        # Verify ModelRequestProxy actually applies SO_KEEPALIVE to its live upstream HTTP connection socket.
+        ok_sse = _sse(
+            {"type": "response.output_text.delta", "delta": "hi"},
+            {"type": "response.completed", "response": {"id": "resp_k", "status": "completed", "model": "m", "output": []}},
+        )
+        upstream = _ScriptedUpstream([(200, "text/event-stream", ok_sse)])
+        seen_keepalive = []
+        orig_acquire = ModelRequestProxy._acquire_upstream_conn
+
+        def wrapped_acquire(proxy_self, url):
+            conn, reused = orig_acquire(proxy_self, url)
+            orig_connect = conn.connect
+
+            def track_connect():
+                res = orig_connect()
+                if getattr(conn, "sock", None) is not None:
+                    seen_keepalive.append(("connected", conn))
+                return res
+
+            conn.connect = track_connect
+            orig_getresp = conn.getresponse
+
+            def track_getresp():
+                if getattr(conn, "sock", None) is not None:
+                    seen_keepalive.append(("keepalive", conn.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)))
+                return orig_getresp()
+
+            conn.getresponse = track_getresp
+            return conn, reused
+
+        try:
+            with mock.patch.object(ModelRequestProxy, "_acquire_upstream_conn", wrapped_acquire):
+                with ModelRequestProxy(upstream.base_url, wire=OpenAIResponsesWire(client="opencode")) as proxy:
+                    st, _, _ = _post(proxy, "/responses", {"model": "m", "input": []})
+                    self.assertEqual(st, 200)
+            self.assertTrue(any(k == "keepalive" and v != 0 for k, v in seen_keepalive), seen_keepalive)
+        finally:
+            upstream.close()
+
+    def test_codex_session_and_workbench_source_honor_resolved_model_request_limit(self):
+        import importlib
+        from pathlib import Path
+        import sys
+        from types import ModuleType
+
+        from ni_rua.core.config import resolve_model_request_limit
+
+        repo_root = Path(__file__).resolve().parents[1]
+        workbench_src = (repo_root / "ni_rua/apps/gateway/workbench.py").read_text(encoding="utf-8")
+        codex_src = (repo_root / "ni_rua/cortex/agents/codex/session.py").read_text(encoding="utf-8")
+        self.assertIn("model_request_limit=resolve_model_request_limit(config=self.config)", workbench_src)
+        self.assertIn("limit = resolve_model_request_limit(config=self.config)", codex_src)
+        self.assertIn("max_requests=None if limit is None else limit - used", codex_src)
+        self.assertNotIn("used >= 180", codex_src)
+        self.assertNotIn("max_requests=180 - used", codex_src)
+
+        # Exercise CodexSession._prepare budget/limit resolution even when optional codex_cli_bin is absent.
+        stubs = {}
+        if "codex_cli_bin" not in sys.modules:
+            try:
+                importlib.import_module("codex_cli_bin")
+            except ModuleNotFoundError:
+                fake_bin = ModuleType("codex_cli_bin")
+                fake_bin.bundled_codex_path = lambda: Path("/nonexistent/codex")
+                fake_oai = ModuleType("openai_codex")
+                fake_oai_cli = ModuleType("openai_codex.client")
+                fake_oai_cli.CodexClient = object
+                fake_oai_cli.CodexConfig = object
+                fake_oai_err = ModuleType("openai_codex.errors")
+                fake_oai_err.JsonRpcError = Exception
+                stubs = {
+                    "codex_cli_bin": fake_bin,
+                    "openai_codex": fake_oai,
+                    "openai_codex.client": fake_oai_cli,
+                    "openai_codex.errors": fake_oai_err,
+                }
+        with mock.patch.dict(sys.modules, stubs, clear=False):
+            with mock.patch("importlib.metadata.version", return_value="0.0-stub"):
+                prior_mods = set(sys.modules)
+                try:
+                    codex_mod = importlib.import_module("ni_rua.cortex.agents.codex.session")
+                    self.assertIs(codex_mod.resolve_model_request_limit, resolve_model_request_limit)
+                finally:
+                    if stubs:
+                        for name in set(sys.modules) - prior_mods:
+                            sys.modules.pop(name, None)
+
+        self.assertIsNone(resolve_model_request_limit(config=Config.from_dict({"features": {"model_request_limit": 0}})))
+        self.assertEqual(resolve_model_request_limit(config=Config.from_dict({"features": {"model_request_limit": 360}})), 360)
+
+
 if __name__ == "__main__":
     unittest.main()

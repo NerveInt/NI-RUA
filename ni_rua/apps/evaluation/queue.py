@@ -928,6 +928,7 @@ def project_config_for_runtimes(config_document, schemas, omissions=None):
                     "features.runtime_inactivity_timeout_s",
                     "features.model_generation_inactivity_timeout_s",
                     "features.opencode_output_limit_ceiling_tokens",
+                    "features.model_request_limit",
                     *(f"features.{name}" for name in CATALOGUE_DELIVERY_ABSENT),
                     "model.verbosity",
                     "images.action_feedback_policy",

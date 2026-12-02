@@ -35,7 +35,7 @@ from ...cortex.context.task_notes import resolve_task_notes, embodiment_handoff_
 from ...runtime.actions.home_check import HOME_CHECK_POLICY
 from ...cortex.supervision.actor_stall import ACTOR_STALL_POLICY, ACTOR_PROGRESS_POLICY, ACTOR_EVIDENCE_POLICY
 from ..library.scoring import SCORING_POLICY
-from ...runtime.supervision import resolve_inactivity_timeouts
+from ...runtime.supervision import resolve_inactivity_timeouts, resolve_model_request_limit
 from ..evaluation.episode import BENCHMARK_CONTINUATION, record_evaluation, record_video
 
 from ...core.config import FEATURE_ABSENT_VALUES, Config, cli_overrides, namespace_values
@@ -1064,7 +1064,8 @@ class Workbench:
                             max_actions=self.harness.max_actions if isinstance(self.harness, Harness) else None,
                             actor_wait_budget_s=wall_budget_s,
                             # The backend's native action protocol: its limits profile (RoboDojo robodojo-native-v1).
-                            runtime_protocol=embodiment.limits_profiles[0], model_request_limit=180,
+                            runtime_protocol=embodiment.limits_profiles[0],
+                            model_request_limit=resolve_model_request_limit(config=self.config),
                             model_request_count_basis="delivered usable completed actor, visual-helper and compaction responses; failed/incomplete attempts excluded",
                             model_attempt_max_retries=DEFAULT_MAX_RETRIES,
                             model_request_timeout_s=None, model_auto_retries=DEFAULT_MAX_RETRIES, model_retry_policy=RETRY_POLICY,

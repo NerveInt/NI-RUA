@@ -91,6 +91,7 @@
     "runtime_inactivity_timeout_s": 1800.0,
     "model_generation_inactivity_timeout_s": 14400.0,
     "opencode_output_limit_ceiling_tokens": 256000,
+    "model_request_limit": 180,
     "grasp_memory_dir": "~/.local/share/ni-rua/grasp-memory",
     "record_video": true,
     "export_video": true,

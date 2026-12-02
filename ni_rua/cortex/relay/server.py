@@ -178,6 +178,20 @@ class _InProcessAttempt:
         return "", ""
 
 
+def _enable_tcp_keepalive(sock, *, idle_s=60, interval_s=15, count=4):
+    """Enable OS TCP keepalive probes on connected upstream sockets to fail fast on dead peers."""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt_name, val in (("TCP_KEEPIDLE", idle_s), ("TCP_KEEPINTVL", interval_s), ("TCP_KEEPCNT", count)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, int(val))
+    except (OSError, AttributeError):
+        pass
+
+
 def _http_worker():
     """One HTTP attempt in an independently killable process; stdout emits JSON event lines."""
     payload = json.load(sys.stdin)
@@ -200,6 +214,7 @@ def _http_worker():
     try:
         event("model_attempt_phase", phase=phase)
         connection.connect()
+        _enable_tcp_keepalive(getattr(connection, "sock", None))
         event("model_upstream_connected")
         phase = "sending_upstream_body"
         event("model_attempt_phase", phase=phase)
@@ -314,7 +329,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         self._upstream_auth_headers = upstream_auth_headers_copy(upstream_auth_headers, self.wire.auth_header_names)
         self._client_auth_headers = frozenset(CLIENT_AUTH_HEADERS) | frozenset(self.wire.auth_header_names)
         self._check_upstream_url(upstream_url)
-        if type(max_requests) is not int or max_requests < 1:
+        if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
             raise ValueError("model_proxy_invalid_request_budget")
         if request_timeout_s is not None:
             raise ValueError("model_proxy_request_deadlines_disabled")
@@ -579,6 +594,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             attempt.set_connection(connection)
             if not was_reused:
                 connection.connect()
+                _enable_tcp_keepalive(getattr(connection, "sock", None))
             emit("model_upstream_connected")
             phase = "sending_upstream_body"
             emit("model_attempt_phase", phase=phase)
@@ -604,6 +620,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 connection = connection_type(url.hostname, url.port, timeout=None)
                 attempt.set_connection(connection)
                 connection.connect()
+                _enable_tcp_keepalive(getattr(connection, "sock", None))
                 phase = "sending_upstream_body"
                 connection.request("POST", _request_target(url), body=body, headers=req_headers)
                 if not forwarded_emitted:
@@ -1427,8 +1444,11 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                     elif owner.blocked_error is not None:
                         refusal = "transport_blocked"
                     else:
-                        exhausted = owner.request_count >= owner.max_requests
-                        denied = owner.closed or owner.request_count + owner.reserved_calls >= owner.max_requests
+                        exhausted = owner.max_requests is not None and owner.request_count >= owner.max_requests
+                        denied = owner.closed or (
+                            owner.max_requests is not None
+                            and owner.request_count + owner.reserved_calls >= owner.max_requests
+                        )
                         if not denied:
                             owner.reserved_calls += 1
                             owner.logical_call_count += 1

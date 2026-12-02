@@ -23,6 +23,7 @@ from jsonschema import validate as validate_json
 from openai_codex.client import CodexClient, CodexConfig
 from openai_codex.errors import JsonRpcError
 
+from ....core.config import resolve_model_request_limit
 from ....core.contracts import canonical, digest, new_id, utc_now
 from ....core.presentation.image_reuse import IMAGE_REUSE_POLICY
 from ....core.storage.images import store_image_settings
@@ -1065,9 +1066,10 @@ class CodexSession(CodexModelListingMixin, AgentSession):
         previous = self.store.read_state("runtime", "model_requests", {})
         if previous and previous.get("counting") != MODEL_COMPLETION_COUNTING:
             raise ValueError("resume_model_budget_semantics_changed: choose a fresh run")
+        limit = resolve_model_request_limit(config=self.config)
         used = previous.get("completed_calls", 0)
         previous_attempts = previous.get("http_attempt_count", 0)
-        if used >= 180:
+        if limit is not None and used >= limit:
             raise ValueError("episode_model_request_limit_exhausted")
         self.model_limit_reached.clear()
         recovery = (
@@ -1116,7 +1118,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
                 completed_calls=used + self.model_proxy.request_count,
                 http_attempt_count=previous_attempts + self.model_proxy.attempt_count,
                 counting=MODEL_COMPLETION_COUNTING,
-                limit=180,
+                limit=limit,
                 timeout_s=None,
                 max_retries=DEFAULT_MAX_RETRIES,
                 retry_policy=RETRY_POLICY,
@@ -1134,7 +1136,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
             self.model_proxy = ModelRequestProxy(
                 upstream_url,
                 upstream_auth_headers=upstream_auth,
-                max_requests=180 - used,
+                max_requests=None if limit is None else limit - used,
                 request_timeout_s=None,
                 max_retries=DEFAULT_MAX_RETRIES,
                 on_event=request_event,

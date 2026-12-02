@@ -463,6 +463,10 @@ class FeaturesConfig(Section):
         256000, minimum=1, cli=True, queue_case=True,
         cli_help='Default maximum output token ceiling applied to OpenCode catalogue/fallback models',
     )
+    model_request_limit: int | None = option(
+        180, minimum=0, cli=True, queue_case=True,
+        cli_help='Per-episode usable model completion budget across generation routes (0 or null disables the limit)',
+    )
     task_plan_required: bool = option(False, cli=True, queue_case=True)
     grasp_memory_dir: str = option(
         '~/.local/share/ni-rua/grasp-memory', path=True, cli=True, queue_case=True,
@@ -1142,3 +1146,50 @@ def _handoff_compat(value):
         if updated != features:
             value = {**value, 'features': updated}
     return value
+
+
+DEFAULT_MODEL_REQUEST_LIMIT = 180
+_LIMIT_UNSET = object()
+
+
+def _normalize_model_request_limit(value: object) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError('invalid_model_request_limit')
+    return None if value == 0 else int(value)
+
+
+def resolve_model_request_limit(
+    config: object = None,
+    *,
+    live_limit: object = _LIMIT_UNSET,
+    default: int = DEFAULT_MODEL_REQUEST_LIMIT,
+) -> int | None:
+    """Resolve usable model-request limit: monkeypatched global > non-default config > env > config/default.
+
+    ``0``, ``None``, or ``NI_RUA_MODEL_REQUEST_LIMIT`` set to ``0``/``none``/``null``/``unlimited`` disables
+    the per-episode request ceiling (returns ``None``).
+    """
+    if live_limit is not _LIMIT_UNSET and live_limit != default:
+        return _normalize_model_request_limit(live_limit)
+    features = getattr(config, 'features', None)
+    if features is not None:
+        cfg_val = getattr(features, 'model_request_limit', _LIMIT_UNSET)
+        if cfg_val is not _LIMIT_UNSET:
+            normalized = _normalize_model_request_limit(cfg_val)
+            if normalized != default:
+                return normalized
+    raw_env = os.environ.get('NI_RUA_MODEL_REQUEST_LIMIT')
+    if raw_env is not None and raw_env.strip():
+        cleaned = raw_env.strip().lower()
+        if cleaned in ('0', 'none', 'null', 'unlimited'):
+            return None
+        try:
+            env_val = int(raw_env.strip())
+        except ValueError as exc:
+            raise ValueError('invalid_model_request_limit') from exc
+        if env_val < 0:
+            raise ValueError('invalid_model_request_limit')
+        return None if env_val == 0 else env_val
+    return _normalize_model_request_limit(default)

@@ -20,6 +20,7 @@ Nothing written here is model-visible: transcript rows, events, identity and clo
 import threading
 import time
 
+from ...core.config import DEFAULT_MODEL_REQUEST_LIMIT, resolve_model_request_limit
 from ...core.contracts import new_id
 from ...core.presentation.image_reuse import IMAGE_REUSE_POLICY
 from ..relay.guard import DEFAULT_MAX_RETRIES, RETRY_POLICY
@@ -539,16 +540,24 @@ class McpSessionMixin(ModelListingMixin):
         gate = self.transport_recovery_gate
         return "recovery_gate_unavailable" if gate is None else gate()
 
+    def _model_request_limit(self):
+        return resolve_model_request_limit(
+            config=getattr(self, "config", None),
+            live_limit=MODEL_REQUEST_LIMIT,
+            default=DEFAULT_MODEL_REQUEST_LIMIT,
+        )
+
     def _relay_budget(self):
         """Budget resume rules (copied from ``CodexSession._prepare``): returns ``(used, previous_attempts,
         transport_recovery_policy)``. Raises ``resume_model_budget_semantics_changed`` when the archived
-        ``runtime/model_requests.counting`` differs and ``episode_model_request_limit_exhausted`` at 180 used calls.
+        ``runtime/model_requests.counting`` differs and ``episode_model_request_limit_exhausted`` at the configured limit.
         A resumed run keeps the recovery policy it started with."""
+        limit = self._model_request_limit()
         previous = self.store.read_state("runtime", "model_requests", {}) or {}
         if previous and previous.get("counting") != self.counting:
             raise ValueError("resume_model_budget_semantics_changed: choose a fresh run")
         used = previous.get("completed_calls", 0)
-        if used >= MODEL_REQUEST_LIMIT:
+        if limit is not None and used >= limit:
             raise ValueError("episode_model_request_limit_exhausted")
         recovery = ((previous.get("transport_recovery") or {}).get("policy") if previous
                     else self.config.model.transport_recovery.to_dict())
@@ -591,6 +600,8 @@ class McpSessionMixin(ModelListingMixin):
         hook run once per actor generation call before the egress projection (``ModelRequestProxy``; default None).
         Budget = ``180 - used``; events -> ``_model_event``; budget exhaustion sets ``model_limit_reached``. Sets and
         returns ``self.model_proxy``."""
+        limit = self._model_request_limit()
+        self._relay_limit = limit
         used, attempts, recovery = self._relay_budget()
         self._relay_used, self._relay_attempts = used, attempts
         self._attempt_usage = {}
@@ -603,7 +614,8 @@ class McpSessionMixin(ModelListingMixin):
             max_inline_images=image_settings["trim_max_inline_images"]))
         proxy = ModelRequestProxy(
             upstream_url, upstream_auth_headers=upstream_auth_headers, wire=self.wire,
-            default_thread_id=default_thread_id, max_requests=MODEL_REQUEST_LIMIT - used, request_timeout_s=None,
+            default_thread_id=default_thread_id, max_requests=None if limit is None else limit - used,
+            request_timeout_s=None,
             max_retries=DEFAULT_MAX_RETRIES, on_event=self._model_event,
             on_limit=lambda _event: self.model_limit_reached.set(),
             on_context_discontinuity=self._relay_discontinuity,
@@ -637,7 +649,8 @@ class McpSessionMixin(ModelListingMixin):
         self.store.set_state("runtime", "model_requests", dict(
             completed_calls=self._relay_used + proxy.request_count,
             http_attempt_count=self._relay_attempts + proxy.attempt_count, counting=self.counting,
-            limit=MODEL_REQUEST_LIMIT, timeout_s=None, max_retries=DEFAULT_MAX_RETRIES, retry_policy=RETRY_POLICY,
+            limit=getattr(self, "_relay_limit", self._model_request_limit()),
+            timeout_s=None, max_retries=DEFAULT_MAX_RETRIES, retry_policy=RETRY_POLICY,
             transport_blocked=proxy.transport_blocked, transport_error=proxy.blocked_error,
             transport_recovery=proxy.transport_recovery_summary, served_models=dict(self._served_models),
             last_event=event))

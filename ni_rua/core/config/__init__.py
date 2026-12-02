@@ -44,6 +44,7 @@ from .sections import (
     CATALOGUE_DELIVERY_ABSENT,
     ClaudeCodeConfig,
     ConfigError,
+    DEFAULT_MODEL_REQUEST_LIMIT,
     ENV_NAME_PATTERN,
     EVIDENCE_UPSTREAM_WIRES,
     EXTERNAL_PERCEPTION_FIELDS,
@@ -86,6 +87,7 @@ from .sections import (
     _tuple_item_type,
     _type_ok,
     option,
+    resolve_model_request_limit,
 )
 from .thresholds import (
     MOTION_THRESHOLD_BOUNDS,
@@ -99,7 +101,7 @@ _DEFAULT_FEATURES = FeaturesConfig()
 
 __all__ = [
     'ANTHROPIC_BASE_URL', 'AgentConfig', 'AnalysisConfig', 'BUNDLED_CONFIG_PRESETS', 'BackendConfig', 'CLI_FIELDS', 'CLI_OPTIONS',
-    'CATALOGUE_DELIVERY_ABSENT', 'CLI_OPTIONS_BY_DEST', 'ClaudeCodeConfig', 'CliOptionSpec', 'Config', 'ConfigError', 'DEFAULT_PROFILES_DIR',
+    'CATALOGUE_DELIVERY_ABSENT', 'CLI_OPTIONS_BY_DEST', 'ClaudeCodeConfig', 'CliOptionSpec', 'Config', 'ConfigError', 'DEFAULT_MODEL_REQUEST_LIMIT', 'DEFAULT_PROFILES_DIR',
     'DEFAULT_SUBPROCESS_THREAD_ENV', 'ENV_NAME_PATTERN', 'EVIDENCE_UPSTREAM_WIRES', 'EXTERNAL_PERCEPTION_FIELDS',
     'EmbodimentConfig', 'EvidenceConfig', 'ExternalConfig', 'FEATURE_ABSENT_VALUES', 'FEATURE_FIELDS', 'FeaturesConfig', 'ImagesConfig',
     'LOCAL_CONFIG_PATH', 'LibraryConfig', 'MOTION_THRESHOLD_BOUNDS', 'MOTION_THRESHOLD_FIELDS', 'ModelConfig',
@@ -108,5 +110,5 @@ __all__ = [
     'SUPPORT_Z_FROM_PROFILE', 'SUPPORT_Z_RANGE_M', 'SceneConfig', 'Section', 'ThresholdMap',
     'TransportRecoveryConfig', 'USER_SO101_DEPLOYMENT_PATH', 'UpstreamConfig', 'bundled_config_path', 'cli_overrides',
     'expand_profiles', 'migrate_v1_to_v2', 'motion_thresholds', 'namespace_values', 'option',
-    'register_profile_expander', 'register_task_notes_validator', 'resolve_config_source', 'validate_task_notes',
+    'register_profile_expander', 'register_task_notes_validator', 'resolve_config_source', 'resolve_model_request_limit', 'validate_task_notes',
 ]
