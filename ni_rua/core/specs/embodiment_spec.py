@@ -86,7 +86,7 @@ def quat_multiply_wxyz(left_wxyz: Any, right_wxyz: Any) -> np.ndarray:
 def quat_wxyz_to_rotmat(quat_wxyz: Any) -> np.ndarray:
     """Convert a ``(w, x, y, z)`` quaternion to a right-handed ``(3, 3)`` rotation matrix."""
     q = _canonicalize_quat_wxyz(quat_wxyz)
-    return Rotation.from_quat(q, scalar_first=True).as_matrix()
+    return Rotation.from_quat(q[[1, 2, 3, 0]]).as_matrix()
 
 
 def rotmat_to_quat_wxyz(rot: Any) -> np.ndarray:
@@ -96,8 +96,8 @@ def rotmat_to_quat_wxyz(rot: Any) -> np.ndarray:
         raise ValueError("invalid_rotation_matrix_shape")
     if not np.allclose(m.T @ m, np.eye(3), atol=1e-4) or float(np.linalg.det(m)) <= 0.0:
         raise ValueError("invalid_rotation_matrix")
-    raw = Rotation.from_matrix(m).as_quat(scalar_first=True)
-    return _canonicalize_quat_wxyz(raw)
+    xyzw = np.asarray(Rotation.from_matrix(m).as_quat(), dtype=np.float64)
+    return _canonicalize_quat_wxyz(xyzw[[3, 0, 1, 2]])
 
 
 def so3_exp_quat_wxyz(omega_rad: Any) -> np.ndarray:
@@ -233,13 +233,14 @@ class ToolFrameBasis:
             [float(pitch_deg), float(roll_deg), float(yaw_deg)],
             degrees=True,
         )
-        return _canonicalize_quat_wxyz((euler_rot * ref_rot).as_quat(scalar_first=True))
+        xyzw = np.asarray((euler_rot * ref_rot).as_quat(), dtype=np.float64)
+        return _canonicalize_quat_wxyz(xyzw[[3, 0, 1, 2]])
 
     def quat_wxyz_to_angles_deg(self, quat_wxyz: np.ndarray | Sequence[float]) -> tuple[float, float, float]:
         """Recover extrinsic ``(pitch_deg, roll_deg, yaw_deg)`` relative to ``top_down_rot_world_tcp``."""
         q = _canonicalize_quat_wxyz(quat_wxyz)
         ref_inv = Rotation.from_matrix(self.top_down_rot_world_tcp().T)
-        mat = (Rotation.from_quat(q, scalar_first=True) * ref_inv).as_matrix()
+        mat = (Rotation.from_quat(q[[1, 2, 3, 0]]) * ref_inv).as_matrix()
         cos_roll = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
         roll = math.atan2(float(-mat[2, 0]), cos_roll)
         if cos_roll > _GIMBAL_EPS:

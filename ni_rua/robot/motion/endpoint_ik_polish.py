@@ -31,7 +31,7 @@ def _quat_xyzw_to_rot(quat_xyzw: Any) -> np.ndarray:
     q = np.asarray(quat_xyzw, dtype=np.float64)
     if q.shape != (4,) or not np.isfinite(q).all() or float(np.linalg.norm(q)) <= 1e-12:
         raise ValueError("invalid_target_quaternion")
-    return np.asarray(Rotation.from_quat(q, scalar_first=False).as_matrix(), dtype=np.float64)
+    return np.asarray(Rotation.from_quat(q).as_matrix(), dtype=np.float64)
 
 
 def polish_trajectory_endpoint(
