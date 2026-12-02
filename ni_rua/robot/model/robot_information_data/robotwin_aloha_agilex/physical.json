@@ -1,0 +1,793 @@
+{
+  "identity": {
+    "name": "RoboTwin 2.0 ALOHA-AgileX (simulation-only)",
+    "robot_model_id": "robotwin-aloha-agilex",
+    "simulation_only": true,
+    "simulator": "RoboTwin 2.0 (SAPIEN 3 / PhysX)",
+    "physical_model": "Simulation-only dual-arm ARX-5 (aloha-agilex, arx5_description_isaac.urdf) mounted on a fixed footprint base at [0, -0.65, 0] facing +Y",
+    "arms": 2,
+    "public_arm_slots": [
+      "left",
+      "right"
+    ],
+    "fixed_bases": true,
+    "revolute_joints_per_arm": 6,
+    "prismatic_finger_joints_per_arm": 2,
+    "gripper_commands_per_arm": 1,
+    "native_action_dimensions": 14
+  },
+  "kinematics": {
+    "frame_convention": "Frame world is the SAPIEN scene world frame: metres and radians, right-handed, +X right across table, +Y forward away from robot base [0, -0.65, 0], +Z up. Default table surface sits at z = 0.74 m + table_z_bias.",
+    "base_link": "footprint",
+    "arm_joint_order": {
+      "left": [
+        "fl_joint1",
+        "fl_joint2",
+        "fl_joint3",
+        "fl_joint4",
+        "fl_joint5",
+        "fl_joint6"
+      ],
+      "right": [
+        "fr_joint1",
+        "fr_joint2",
+        "fr_joint3",
+        "fr_joint4",
+        "fr_joint5",
+        "fr_joint6"
+      ]
+    },
+    "gripper_joint_order": {
+      "left": [
+        "fl_joint7",
+        "fl_joint8"
+      ],
+      "right": [
+        "fr_joint7",
+        "fr_joint8"
+      ]
+    },
+    "end_effector_links": {
+      "left": "fl_link6",
+      "right": "fr_link6"
+    },
+    "default_mounts": [
+      {
+        "arm": "left",
+        "base_link": "fl_base_link",
+        "position_environment_m": [
+          -0.297,
+          -0.4195,
+          0.782
+        ],
+        "quaternion_wxyz": [
+          0.70000048,
+          0.0,
+          0.0,
+          0.71414237
+        ]
+      },
+      {
+        "arm": "right",
+        "base_link": "fr_base_link",
+        "position_environment_m": [
+          0.3063,
+          -0.4185,
+          0.781
+        ],
+        "quaternion_wxyz": [
+          0.70356236,
+          0.0,
+          0.0,
+          0.71063352
+        ]
+      }
+    ],
+    "root_pose_world": {
+      "position_m": [
+        0.0,
+        -0.65,
+        0.0
+      ],
+      "quaternion_wxyz": [
+        0.70710678,
+        0.0,
+        0.0,
+        0.70710678
+      ]
+    },
+    "joints": [
+      {
+        "name": "fl_base_joint",
+        "type": "fixed",
+        "parent": "footprint",
+        "child": "fl_base_link",
+        "origin": {
+          "xyz_m": [
+            0.2305,
+            0.297,
+            0.782
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.02
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      },
+      {
+        "name": "fl_joint1",
+        "type": "revolute",
+        "parent": "fl_base_link",
+        "child": "fl_link1",
+        "origin": {
+          "xyz_m": [
+            0.0,
+            0.0,
+            0.058
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint2",
+        "type": "revolute",
+        "parent": "fl_link1",
+        "child": "fl_link2",
+        "origin": {
+          "xyz_m": [
+            0.025013,
+            0.00060169,
+            0.042
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint3",
+        "type": "revolute",
+        "parent": "fl_link2",
+        "child": "fl_link3",
+        "origin": {
+          "xyz_m": [
+            -0.26396,
+            0.0044548,
+            0.0
+          ],
+          "rpy_rad": [
+            -3.1416,
+            0.0,
+            -0.015928
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint4",
+        "type": "revolute",
+        "parent": "fl_link3",
+        "child": "fl_link4",
+        "origin": {
+          "xyz_m": [
+            0.246,
+            -0.00025,
+            -0.06
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint5",
+        "type": "revolute",
+        "parent": "fl_link4",
+        "child": "fl_link5",
+        "origin": {
+          "xyz_m": [
+            0.06775,
+            0.0015,
+            -0.0855
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            -0.015928
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint6",
+        "type": "revolute",
+        "parent": "fl_link5",
+        "child": "fl_link6",
+        "origin": {
+          "xyz_m": [
+            0.03095,
+            0.0,
+            0.0855
+          ],
+          "rpy_rad": [
+            -3.1416,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "left_camera_joint",
+        "type": "fixed",
+        "parent": "fl_link6",
+        "child": "left_camera",
+        "origin": {
+          "xyz_m": [
+            0.07,
+            0.032,
+            0.065
+          ],
+          "rpy_rad": [
+            0.0,
+            0.4,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "fl_joint7",
+        "type": "prismatic",
+        "parent": "fl_link6",
+        "child": "fl_link7",
+        "origin": {
+          "xyz_m": [
+            0.08457,
+            0.024493,
+            -0.00010349
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": 0.0,
+          "upper": 0.04765,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "m",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fl_joint8",
+        "type": "prismatic",
+        "parent": "fl_link6",
+        "child": "fl_link8",
+        "origin": {
+          "xyz_m": [
+            0.08457,
+            -0.024496,
+            -0.00010354
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": 0.0,
+          "upper": 0.04765,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "m",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_base_joint",
+        "type": "fixed",
+        "parent": "footprint",
+        "child": "fr_base_link",
+        "origin": {
+          "xyz_m": [
+            0.2315,
+            -0.3063,
+            0.781
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.01
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      },
+      {
+        "name": "fr_joint1",
+        "type": "revolute",
+        "parent": "fr_base_link",
+        "child": "fr_link1",
+        "origin": {
+          "xyz_m": [
+            0.0,
+            0.0,
+            0.058
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint2",
+        "type": "revolute",
+        "parent": "fr_link1",
+        "child": "fr_link2",
+        "origin": {
+          "xyz_m": [
+            0.025013,
+            0.00060169,
+            0.042
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint3",
+        "type": "revolute",
+        "parent": "fr_link2",
+        "child": "fr_link3",
+        "origin": {
+          "xyz_m": [
+            -0.26396,
+            0.0044548,
+            0.0
+          ],
+          "rpy_rad": [
+            -3.1416,
+            0.0,
+            -0.015928
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint4",
+        "type": "revolute",
+        "parent": "fr_link3",
+        "child": "fr_link4",
+        "origin": {
+          "xyz_m": [
+            0.246,
+            -0.00025,
+            -0.06
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint5",
+        "type": "revolute",
+        "parent": "fr_link4",
+        "child": "fr_link5",
+        "origin": {
+          "xyz_m": [
+            0.06775,
+            0.0015,
+            -0.0855
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            -0.015928
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint6",
+        "type": "revolute",
+        "parent": "fr_link5",
+        "child": "fr_link6",
+        "origin": {
+          "xyz_m": [
+            0.03095,
+            0.0,
+            0.0855
+          ],
+          "rpy_rad": [
+            -3.1416,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": -10.0,
+          "upper": 10.0,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "rad",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "right_camera_joint",
+        "type": "fixed",
+        "parent": "fr_link6",
+        "child": "right_camera",
+        "origin": {
+          "xyz_m": [
+            0.07,
+            0.032,
+            0.065
+          ],
+          "rpy_rad": [
+            0.0,
+            0.4,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "fr_joint7",
+        "type": "prismatic",
+        "parent": "fr_link6",
+        "child": "fr_link7",
+        "origin": {
+          "xyz_m": [
+            0.08457,
+            0.024493,
+            -0.00010349
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": 0.0,
+          "upper": 0.04765,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "m",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      },
+      {
+        "name": "fr_joint8",
+        "type": "prismatic",
+        "parent": "fr_link6",
+        "child": "fr_link8",
+        "origin": {
+          "xyz_m": [
+            0.08457,
+            -0.024496,
+            -0.00010354
+          ],
+          "rpy_rad": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "axis": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "declared_limits": {
+          "lower": 0.0,
+          "upper": 0.04765,
+          "effort": 100.0,
+          "velocity": 1000.0
+        },
+        "limit_units": {
+          "position": "m",
+          "velocity": "rad/s",
+          "effort": "N m"
+        }
+      }
+    ],
+    "pose_interface": {
+      "pose_units": "position_m in metres; quaternion_xyzw dimensionless unit quaternion",
+      "tool_axis_link6": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "grasp_contact_offsets_m": {
+        "pad_center": 0.12,
+        "finger_middle": 0.095,
+        "fingertip": 0.1275
+      },
+      "tcp_link": "fl_link6 / fr_link6"
+    }
+  },
+  "geometry": {
+    "native_model": {
+      "resource_id": "geometry_model",
+      "assembly_member": "arx5_description_isaac.urdf",
+      "format": "urdf_zip"
+    }
+  },
+  "dynamics": {
+    "configured_actuators_and_physics": {
+      "arm_joint_stiffness": 1000.0,
+      "arm_joint_damping": 200.0,
+      "gripper_stiffness": 1000.0,
+      "gripper_damping": 200.0,
+      "gravity_compensation": "active passive-force cancellation via entity.compute_passive_force"
+    }
+  },
+  "control": {
+    "default_harness": {
+      "physics_dt_s": 0.004,
+      "native_control_hz": 25.0,
+      "default_max_command_delta_per_joint_rad": 0.05,
+      "speed_scale_range": [
+        0.25,
+        2.0
+      ],
+      "gripper_normalized_step_limit": 0.25,
+      "eef_gripper_dwell_step": 0.18,
+      "clock": "simulated_steps",
+      "command_semantics": "250 Hz PhysX stepping with synchronized dual-arm TOPP/joint position drives",
+      "motion_limits": "10 s per-request native duration cap",
+      "stop": "holds current measured joint targets",
+      "reset": "in-process warm reset via shared SAPIEN engine/renderer"
+    },
+    "gripper": {
+      "normalized_command_range": [
+        0.0,
+        1.0
+      ],
+      "native_joint_target_m": "qcmd = -0.010 + 0.055 * g (URDF prismatic travel 0.0..0.04765 m per finger; max opening ~0.0953 m)"
+    }
+  }
+}

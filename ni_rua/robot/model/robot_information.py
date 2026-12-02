@@ -27,6 +27,7 @@ ROBOT_INFORMATION_REGISTRY = MappingProxyType({
     "arx-x5": "arx_x5",
     "so101": "so101",
     "libero-franka-panda": "libero_franka_panda",
+    "robotwin-aloha-agilex": "robotwin_aloha_agilex",
 })
 
 

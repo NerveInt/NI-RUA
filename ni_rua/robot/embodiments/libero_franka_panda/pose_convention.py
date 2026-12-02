@@ -27,7 +27,7 @@ TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (
     1.0,
     0.0,
 )
-_REFERENCE_ROT = Rotation.from_quat(np.asarray(TOP_DOWN_QUAT_WXYZ, dtype=np.float64), scalar_first=True)
+_REFERENCE_ROT = Rotation.from_quat(np.asarray(TOP_DOWN_QUAT_WXYZ, dtype=np.float64)[[1, 2, 3, 0]])
 
 #: ``gripper0_grip_site`` lies directly at ``pad_center`` between the fingers (0.0 m offset).
 GRASP_POINT_OFFSET_M: float = 0.0
@@ -45,7 +45,11 @@ _GIMBAL_EPS = 1e-7
 def angles_to_quat(pitch_deg: float, roll_deg: float, yaw_deg: float) -> np.ndarray:
     """Convert extrinsic world ``[pitch_deg, roll_deg, yaw_deg]`` (deg) relative to ``TOP_DOWN_QUAT_WXYZ`` into ``(w, x, y, z)``."""
     rot = Rotation.from_euler("xyz", [float(pitch_deg), float(roll_deg), float(yaw_deg)], degrees=True) * _REFERENCE_ROT
-    return rot.as_quat(canonical=True, scalar_first=True)
+    xyzw = np.asarray(rot.as_quat(), dtype=np.float64)
+    wxyz = xyzw[[3, 0, 1, 2]]
+    if wxyz[0] < 0.0:
+        wxyz = -wxyz
+    return wxyz
 
 
 def quat_to_angles(quaternion_wxyz: np.ndarray) -> tuple[float, float, float]:
@@ -53,7 +57,7 @@ def quat_to_angles(quaternion_wxyz: np.ndarray) -> tuple[float, float, float]:
     arr = np.asarray(quaternion_wxyz, dtype=np.float64).reshape(-1)
     if arr.size != 4 or not np.isfinite(arr).all() or float(np.linalg.norm(arr)) <= 1e-8:
         raise ValueError("a quaternion needs four finite non-zero numbers")
-    mat = (Rotation.from_quat(quat_normalize(arr), scalar_first=True) * _REFERENCE_ROT.inv()).as_matrix()
+    mat = (Rotation.from_quat(quat_normalize(arr)[[1, 2, 3, 0]]) * _REFERENCE_ROT.inv()).as_matrix()
     roll = math.asin(float(np.clip(-mat[2, 0], -1.0, 1.0)))
     if abs(math.cos(roll)) > _GIMBAL_EPS:
         pitch = math.atan2(float(mat[2, 1]), float(mat[2, 2]))

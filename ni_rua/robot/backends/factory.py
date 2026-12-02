@@ -17,10 +17,16 @@ def _libero(**kwargs):
     return RobotBackend(**kwargs)
 
 
+def _robotwin(**kwargs):
+    from .robotwin.backend import RobotBackend
+    return RobotBackend(**kwargs)
+
+
 ENVIRONMENT_BACKENDS = MappingProxyType({
     "robodojo": _robodojo,
     "so101_real": _so101_real,
     "libero": _libero,
+    "robotwin": _robotwin,
 })
 
 

@@ -12,11 +12,21 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+def _rot_from_wxyz(quat_wxyz: Any) -> Rotation:
+    arr = np.asarray(quat_wxyz, dtype=np.float64)
+    return Rotation.from_quat(arr[..., [1, 2, 3, 0]])
+
+
+def _rot_to_wxyz(rot: Rotation) -> np.ndarray:
+    xyzw = np.asarray(rot.as_quat(), dtype=np.float64)
+    return xyzw[..., [3, 0, 1, 2]]
+
+
 # Default ARX-X5 top-down reference quaternion (w, x, y, z) kept strictly for legacy callers
 # omitting `tool_basis` and `top_down_quat_wxyz`. New callers pass `tool_basis` explicitly.
 TOP_DOWN_QUAT_WXYZ: tuple[float, float, float, float] = (0.5, -0.5, 0.5, 0.5)
 _REFERENCE_QUAT = np.asarray(TOP_DOWN_QUAT_WXYZ, dtype=np.float64)
-_REFERENCE_ROT = Rotation.from_quat(_REFERENCE_QUAT, scalar_first=True)
+_REFERENCE_ROT = _rot_from_wxyz(_REFERENCE_QUAT)
 _DEFAULT_APPROACH_AXIS = np.array([1.0, 0.0, 0.0], dtype=np.float64)
 _DEFAULT_CLOSING_AXIS = np.array([0.0, 1.0, 0.0], dtype=np.float64)
 _GIMBAL_EPS = 1e-7
@@ -52,10 +62,10 @@ def _resolve_reference_rot(
             return Rotation.from_matrix(np.asarray(tool_basis.top_down_rot_world_tcp(), dtype=np.float64))
         if hasattr(tool_basis, "top_down_quat_wxyz"):
             q_ref = tool_basis.top_down_quat_wxyz() if callable(tool_basis.top_down_quat_wxyz) else tool_basis.top_down_quat_wxyz
-            return Rotation.from_quat(_canonicalize_wxyz(q_ref), scalar_first=True)
+            return _rot_from_wxyz(_canonicalize_wxyz(q_ref))
         raise TypeError("unsupported_tool_basis")
     if top_down_quat_wxyz is not None:
-        return Rotation.from_quat(_canonicalize_wxyz(top_down_quat_wxyz), scalar_first=True)
+        return _rot_from_wxyz(_canonicalize_wxyz(top_down_quat_wxyz))
     return _REFERENCE_ROT
 
 
@@ -148,14 +158,14 @@ nearest = nearest_yaw_deg
 
 def _axis_quat(axis: int, radians: float) -> np.ndarray:
     """Unit ``(w, x, y, z)`` quaternion for an elementary rotation of ``radians`` (rad) about coordinate axis ``axis``."""
-    return Rotation.from_euler("xyz"[int(axis)], float(radians)).as_quat(scalar_first=True)
+    return _rot_to_wxyz(Rotation.from_euler("xyz"[int(axis)], float(radians)))
 
 
 def quat_multiply(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     """Multiply two ``(w, x, y, z)`` quaternions."""
-    r_left = Rotation.from_quat(np.asarray(left, dtype=np.float64).reshape(4), scalar_first=True)
-    r_right = Rotation.from_quat(np.asarray(right, dtype=np.float64).reshape(4), scalar_first=True)
-    return (r_left * r_right).as_quat(scalar_first=True)
+    r_left = _rot_from_wxyz(np.asarray(left, dtype=np.float64).reshape(4))
+    r_right = _rot_from_wxyz(np.asarray(right, dtype=np.float64).reshape(4))
+    return _rot_to_wxyz(r_left * r_right)
 
 
 def quat_multiply_batch(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -164,9 +174,7 @@ def quat_multiply_batch(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     if l_arr.shape[0] == 0:
         return np.empty((0, 4), dtype=np.float64)
     r_arr = np.asarray(right, dtype=np.float64).reshape(l_arr.shape[0], 4)
-    return (Rotation.from_quat(l_arr, scalar_first=True) * Rotation.from_quat(r_arr, scalar_first=True)).as_quat(
-        scalar_first=True
-    )
+    return _rot_to_wxyz(_rot_from_wxyz(l_arr) * _rot_from_wxyz(r_arr))
 
 
 def quat_conjugate(quat_wxyz: np.ndarray) -> np.ndarray:
@@ -184,19 +192,19 @@ def quat_normalize(quat_wxyz: np.ndarray) -> np.ndarray:
 
 def quat_wxyz_to_matrix(quat_wxyz: np.ndarray) -> np.ndarray:
     """Convert a ``(w, x, y, z)`` quaternion to a 3x3 rotation matrix."""
-    return Rotation.from_quat(quat_normalize(quat_wxyz), scalar_first=True).as_matrix()
+    return _rot_from_wxyz(quat_normalize(quat_wxyz)).as_matrix()
 
 
 def quat_xyzw_to_matrix(quat_xyzw: Any) -> np.ndarray:
     """Convert an ``(x, y, z, w)`` quaternion to a 3x3 rotation matrix."""
     arr = np.asarray(quat_xyzw, dtype=np.float64).reshape(4)
-    return Rotation.from_quat(arr / max(float(np.linalg.norm(arr)), 1e-12), scalar_first=False).as_matrix()
+    return Rotation.from_quat(arr / max(float(np.linalg.norm(arr)), 1e-12)).as_matrix()
 
 
 def matrix_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
     """Convert a ``(3, 3)`` orthogonal rotation matrix to canonical ``[w, x, y, z]`` (``w >= 0``)."""
     m = np.asarray(rot, dtype=np.float64).reshape(3, 3)
-    return _canonicalize_wxyz(Rotation.from_matrix(m).as_quat(scalar_first=True))
+    return _canonicalize_wxyz(_rot_to_wxyz(Rotation.from_matrix(m)))
 
 
 def matrix_to_quat_xyzw(rotation: np.ndarray) -> list[float]:
@@ -225,8 +233,8 @@ def quat_slerp_wxyz(q0_wxyz: Any, q1_wxyz: Any, t: float) -> np.ndarray:
     tau = float(np.clip(tau, 0.0, 1.0))
     qa = quat_normalize(np.asarray(q0_wxyz, dtype=np.float64).reshape(4))
     qb = quat_normalize(np.asarray(q1_wxyz, dtype=np.float64).reshape(4))
-    key_rots = Rotation.from_quat(np.stack([qa, qb], axis=0), scalar_first=True)
-    return _canonicalize_wxyz(Slerp([0.0, 1.0], key_rots)(tau).as_quat(scalar_first=True))
+    key_rots = _rot_from_wxyz(np.stack([qa, qb], axis=0))
+    return _canonicalize_wxyz(_rot_to_wxyz(Slerp([0.0, 1.0], key_rots)(tau)))
 
 
 def so3_exp_quat_wxyz(omega_rad: Any) -> np.ndarray:
@@ -271,8 +279,8 @@ def angles_deg_to_quat_wxyz(
     ref_rot = _resolve_reference_rot(tool_basis=tool_basis, top_down_quat_wxyz=top_down_quat_wxyz)
     rot = Rotation.from_euler("xyz", [float(pitch_deg), float(roll_deg), float(yaw_deg)], degrees=True) * ref_rot
     if tool_basis is not None or top_down_quat_wxyz is not None:
-        return _canonicalize_wxyz(rot.as_quat(scalar_first=True))
-    return rot.as_quat(scalar_first=True)
+        return _canonicalize_wxyz(_rot_to_wxyz(rot))
+    return _rot_to_wxyz(rot)
 
 
 def angles_deg_to_quat_xyzw(
@@ -286,7 +294,7 @@ def angles_deg_to_quat_xyzw(
     """Convert extrinsic ``[pitch_deg, roll_deg, yaw_deg]`` (deg) into canonical ``[x, y, z, w]``."""
     ref_rot = _resolve_reference_rot(tool_basis=tool_basis, top_down_quat_wxyz=top_down_quat_wxyz)
     rot = Rotation.from_euler("xyz", [float(pitch_deg), float(roll_deg), float(yaw_deg)], degrees=True) * ref_rot
-    q_wxyz = _canonicalize_wxyz(rot.as_quat(scalar_first=True))
+    q_wxyz = _canonicalize_wxyz(_rot_to_wxyz(rot))
     return [float(q_wxyz[1]), float(q_wxyz[2]), float(q_wxyz[3]), float(q_wxyz[0])]
 
 
@@ -298,7 +306,7 @@ def quat_wxyz_to_angles_deg(
 ) -> tuple[float, float, float]:
     """Recover ``(pitch_deg, roll_deg, yaw_deg)`` (deg) relative to ``tool_basis`` / ``top_down_quat_wxyz`` from ``(w, x, y, z)``."""
     ref_rot = _resolve_reference_rot(tool_basis=tool_basis, top_down_quat_wxyz=top_down_quat_wxyz)
-    mat = (Rotation.from_quat(quat_normalize(quat_wxyz), scalar_first=True) * ref_rot.inv()).as_matrix()
+    mat = (_rot_from_wxyz(quat_normalize(quat_wxyz)) * ref_rot.inv()).as_matrix()
     cos_roll = math.hypot(float(mat[0, 0]), float(mat[1, 0]))
     roll = math.atan2(float(-mat[2, 0]), cos_roll)
     if cos_roll > _GIMBAL_EPS:

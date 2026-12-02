@@ -69,7 +69,7 @@ def quat_xyzw_to_matrix(quat_xyzw: Sequence[float] | np.ndarray) -> np.ndarray:
     q = _finite_array(quat_xyzw, (4,), error_code="invalid_target_quaternion")
     if float(np.linalg.norm(q)) <= 1e-12:
         raise ValueError("invalid_target_quaternion")
-    return np.asarray(Rotation.from_quat(q, scalar_first=False).as_matrix(), dtype=np.float64)
+    return np.asarray(Rotation.from_quat(q).as_matrix(), dtype=np.float64)
 
 
 def quat_wxyz_to_matrix(quat_wxyz: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -79,7 +79,7 @@ def quat_wxyz_to_matrix(quat_wxyz: Sequence[float] | np.ndarray) -> np.ndarray:
     q = _finite_array(quat_wxyz, (4,), error_code="invalid_target_quaternion")
     if float(np.linalg.norm(q)) <= 1e-12:
         raise ValueError("invalid_target_quaternion")
-    return np.asarray(Rotation.from_quat(q, scalar_first=True).as_matrix(), dtype=np.float64)
+    return np.asarray(Rotation.from_quat(q[[1, 2, 3, 0]]).as_matrix(), dtype=np.float64)
 
 
 def rodrigues(axis: Sequence[float] | np.ndarray, angle_rad: float) -> np.ndarray:

@@ -50,11 +50,11 @@ LIMIT_SLACK_RAD = 1e-6
 # ---------------------------------------------------------------- geometry ---
 
 def quaternion_to_matrix(q):
-    return Rotation.from_quat(np.asarray(q, dtype=float), scalar_first=False).as_matrix()
+    return Rotation.from_quat(np.asarray(q, dtype=float)).as_matrix()
 
 
 def matrix_to_quaternion(R):
-    q = Rotation.from_matrix(np.asarray(R, dtype=float)).as_quat(canonical=True, scalar_first=False)
+    q = Rotation.from_matrix(np.asarray(R, dtype=float)).as_quat()
     return (q if q[3] >= 0 else -q).tolist()
 
 

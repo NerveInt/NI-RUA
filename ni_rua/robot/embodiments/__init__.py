@@ -1,7 +1,7 @@
 """Per-robot embodiment packages (1 self-contained package per robot arm model)."""
 from __future__ import annotations
 
-from . import arx_x5, libero_franka_panda, so101
+from . import arx_x5, libero_franka_panda, robotwin_aloha_agilex, so101
 from .arx_x5 import (
     ARX_X5,
     RoboDojoRobotBinding,
@@ -17,6 +17,14 @@ from .libero_franka_panda import (
     libero_franka_panda_profile,
     libero_franka_panda_spec,
     panda_chain,
+)
+from .robotwin_aloha_agilex import (
+    ROBOTWIN_ALOHA_AGILEX,
+    robotwin_aloha_agilex_chain,
+    robotwin_aloha_agilex_chains,
+    robotwin_aloha_agilex_default_mounts,
+    robotwin_aloha_agilex_profile,
+    robotwin_aloha_agilex_spec,
 )
 from .so101 import SO101, so101_profile, so101_spec
 
@@ -37,6 +45,10 @@ def __getattr__(name: str):
         return libero_franka_panda.LIBERO_FRANKA_PANDA_PROFILE
     if name == "LIBERO_FRANKA_PANDA_SPEC":
         return libero_franka_panda.LIBERO_FRANKA_PANDA_SPEC
+    if name == "ROBOTWIN_ALOHA_AGILEX_PROFILE":
+        return robotwin_aloha_agilex.ROBOTWIN_ALOHA_AGILEX_PROFILE
+    if name == "ROBOTWIN_ALOHA_AGILEX_SPEC":
+        return robotwin_aloha_agilex.ROBOTWIN_ALOHA_AGILEX_SPEC
     if name == "SO101_PROFILE":
         return so101.SO101_PROFILE
     if name == "SO101_SPEC":
@@ -47,6 +59,7 @@ def __getattr__(name: str):
 __all__ = [
     "ARX_X5",
     "LIBERO_FRANKA_PANDA",
+    "ROBOTWIN_ALOHA_AGILEX",
     "RoboDojoRobotBinding",
     "SO101",
     "arx_x5",
@@ -61,6 +74,12 @@ __all__ = [
     "panda_chain",
     "physical_facts",
     "resolve_embodiment_spec",
+    "robotwin_aloha_agilex",
+    "robotwin_aloha_agilex_chain",
+    "robotwin_aloha_agilex_chains",
+    "robotwin_aloha_agilex_default_mounts",
+    "robotwin_aloha_agilex_profile",
+    "robotwin_aloha_agilex_spec",
     "so101",
     "so101_profile",
     "so101_spec",

@@ -92,6 +92,12 @@ from ..embodiments.libero_franka_panda.profile import (
     libero_franka_panda_profile,
     libero_franka_panda_spec,
 )
+from ..embodiments.robotwin_aloha_agilex.profile import (
+    ROBOTWIN_ALOHA_AGILEX,
+    _default_robotwin_profile,
+    robotwin_aloha_agilex_profile,
+    robotwin_aloha_agilex_spec,
+)
 from ..embodiments.so101.profile import SO101, _default_so101_profile, so101_spec
 
 
@@ -104,6 +110,10 @@ def __getattr__(name: str):
         return _default_panda_profile()
     if name == "LIBERO_FRANKA_PANDA_SPEC":
         return libero_franka_panda_spec()
+    if name == "ROBOTWIN_ALOHA_AGILEX_PROFILE":
+        return _default_robotwin_profile()
+    if name == "ROBOTWIN_ALOHA_AGILEX_SPEC":
+        return robotwin_aloha_agilex_spec()
     if name == "SO101_PROFILE":
         return _default_so101_profile()
     if name == "SO101_SPEC":
