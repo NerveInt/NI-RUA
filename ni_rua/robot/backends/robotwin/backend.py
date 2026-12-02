@@ -96,6 +96,9 @@ class RoboTwinBackend(WorkerProcess):
         max_episode_steps: int | None = None,
         stop_on_success: bool | None = None,
         observation_profile: str | None = None,
+        tracking_guard: bool | None = None,
+        joint_replan: bool | None = None,
+        motion_safety_guard: bool | None = None,
         run_dir: str | Path = "runs/robot",
         **_ignored: Any,
     ) -> None:
@@ -172,6 +175,30 @@ class RoboTwinBackend(WorkerProcess):
 
         self.image_settings = image_settings(config.images.to_dict())
         self.motion_thresholds = config.embodiment.thresholds.overrides
+        eff_tracking_guard = (
+            bool(getattr(config.features, "tracking_guard", False))
+            if tracking_guard is None
+            else tracking_guard
+        )
+        eff_joint_replan = (
+            bool(getattr(config.features, "joint_replan", False))
+            if joint_replan is None
+            else joint_replan
+        )
+        eff_motion_safety_guard = (
+            bool(getattr(config.features, "motion_safety_guard", True))
+            if motion_safety_guard is None
+            else motion_safety_guard
+        )
+        if type(eff_tracking_guard) is not bool:
+            raise ValueError("invalid_tracking_guard")
+        if type(eff_joint_replan) is not bool:
+            raise ValueError("invalid_joint_replan")
+        if type(eff_motion_safety_guard) is not bool:
+            raise ValueError("invalid_motion_safety_guard")
+        self.tracking_guard = eff_tracking_guard
+        self.joint_replan = eff_joint_replan
+        self.motion_safety_guard = eff_motion_safety_guard
         self._socket_client: SocketWorkerClient | None = None
         super().__init__(run_dir)
 
@@ -295,6 +322,9 @@ class RoboTwinBackend(WorkerProcess):
             "stop_on_success": self.stop_on_success,
             "image_settings": self.image_settings,
             "motion_thresholds": self.motion_thresholds,
+            "tracking_guard": self.tracking_guard,
+            "joint_replan": self.joint_replan,
+            "motion_safety_guard": self.motion_safety_guard,
         }
         if self.asset_root is not None:
             payload["asset_root"] = self.asset_root
@@ -437,6 +467,9 @@ class RoboTwinBackend(WorkerProcess):
                 ("seed_cache_path", self.seed_cache_path),
                 ("seed_cache_root", self.seed_cache_root),
                 ("language_override", self.language_override),
+                ("tracking_guard", self.tracking_guard),
+                ("joint_replan", self.joint_replan),
+                ("motion_safety_guard", self.motion_safety_guard),
             )
             if v is not None
         }
@@ -447,6 +480,12 @@ class RoboTwinBackend(WorkerProcess):
     def observe(self) -> dict[str, Any]:
         with self.operation_lock:
             return self._rpc("observe")
+
+    def preview_motion(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Plan a single-arm segment without advancing physics; the cached plan can be executed once."""
+        contract.validate_preview_action(action, self.embodiment_profile())
+        with self.operation_lock:
+            return self._rpc("preview_motion", action, timeout=float(action.get("timeout_s", 60.0)) + 60.0)
 
     def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
         if isinstance(action, dict) and action.get("type") == "BatchAction":
@@ -461,6 +500,15 @@ class RoboTwinBackend(WorkerProcess):
             self.validate_action(action)
         with self.operation_lock:
             return self._rpc("reach_batch", action, timeout=float(action.get("timeout_s", 60.0)) + 30.0)
+
+    def execute_joint_prefix(
+        self,
+        action: dict[str, Any],
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        cancel_flag: Any = None,
+    ) -> dict[str, Any]:
+        contract.validate_joint_prefix(action, self.embodiment_profile())
+        return self.execute(action, progress_callback=progress_callback, cancel_flag=cancel_flag)
 
     def execute(
         self,

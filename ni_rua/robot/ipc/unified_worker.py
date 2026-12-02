@@ -547,6 +547,23 @@ class UnifiedSimAdapter:
                 obs["scene_manifest"] = manifest
         return _to_json_safe(obs)
 
+    def preview_motion(self, action: dict[str, Any]) -> dict[str, Any]:
+        if hasattr(self.driver, "preview_motion") and callable(self.driver.preview_motion):
+            return _to_json_safe(self.driver.preview_motion(action))
+        if isinstance(action, dict) and action.get("type") == "BatchAction":
+            return self.preview_batch(action)
+        return _to_json_safe(
+            {
+                "ok": True,
+                "status": "planned",
+                "reason": None,
+                "plan_id": "unified-motion-" + uuid.uuid4().hex,
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+                "planned_native_steps": 1,
+            }
+        )
+
     def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
         if hasattr(self.driver, "preview_batch") and callable(self.driver.preview_batch):
             return _to_json_safe(self.driver.preview_batch(action))
@@ -624,7 +641,7 @@ class UnifiedSimAdapter:
         before_obs = self.observe()
         action_type = str((action or {}).get("type") or "")
         if action_type == "JointPrefixAction" or "chunk" in (action or {}):
-            chunk = action.get("chunk", action.get("trajectory"))
+            chunk = action.get("chunk", action.get("trajectory", action.get("actions")))
             rep = str(action.get("representation", "joint_position"))
             snaps = self.driver.step_raw_policy_chunk(chunk, rep)
             if snaps:

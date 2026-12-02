@@ -709,6 +709,10 @@ class RoboTwinDriver:
             "right": np.array([0.04765, 0.04765], dtype=np.float64),
         }
         self._plans: dict[str, dict[str, Any]] = {}
+        self._motion_previews: dict[str, dict[str, Any]] = {}
+        self._tracking_guard: bool = False
+        self._joint_replan: bool = False
+        self._motion_safety_guard: bool = True
         self._cached_wrist_T_link_cam: dict[str, np.ndarray] = {}
         self._cached_head_T_world_cam: np.ndarray | None = None
         self._cached_camera_K: dict[str, np.ndarray] = {}
@@ -865,7 +869,23 @@ class RoboTwinDriver:
             },
             "clock_policy": "physics advances only during worker action execution; paused completely during agent reasoning",
             "cancellation": "checked before every control step; stop holds current measured pose",
-            "motion_preview": {"available": False},
+            "collision_scope": "URDF joint limits and kinematic IK feasibility; no task-object or other-arm collision proof",
+            "motion_safety_guard": {
+                "enabled": bool(self._motion_safety_guard),
+                "policy": "joint-travel-admission-v1",
+                "scope": "planned segments before dispatch",
+            },
+            "joint_prefix": {
+                "max_actions": 50,
+                "dimension": 14,
+                "timing": "one official native control step per row",
+            },
+            "motion_preview": {
+                "available": calibrated,
+                "max_waypoints": 1,
+                "execution_reference": "preview_plan_id",
+                "semantics": "read-only IK planning without advancing SAPIEN physics; cached single-use plan rejected after state changes",
+            },
             "unified_action": {
                 "available": True,
                 "requires_camera_calibration": False,
@@ -1113,6 +1133,9 @@ class RoboTwinDriver:
         self._layout_id = int(payload.get("layout_id", 0) or 0)
         self._observation_profile = str(payload.get("observation_profile") or self._observation_profile)
         self._stop_on_success = bool(payload.get("stop_on_success", False))
+        self._tracking_guard = bool(payload.get("tracking_guard", False))
+        self._joint_replan = bool(payload.get("joint_replan", False))
+        self._motion_safety_guard = bool(payload.get("motion_safety_guard", True))
         self._control_step = 0
         self._valid_episode = True
         self._unstable_reason = None
@@ -1125,6 +1148,7 @@ class RoboTwinDriver:
             "right": np.array([0.04765, 0.04765], dtype=np.float64),
         }
         self._plans.clear()
+        self._motion_previews.clear()
         self._cached_wrist_T_link_cam.clear()
         self._cached_head_T_world_cam = None
         self._cached_camera_K.clear()
@@ -1855,6 +1879,154 @@ class RoboTwinDriver:
             "arms": arms_entry,
         }
 
+    def _preview_state_binding(self, snap: RawRobotSnapshot | None = None) -> dict[str, Any]:
+        cur = self.read_snapshot() if snap is None else snap
+        return {
+            "sim_step": int(self._control_step),
+            "step_domain": STEP_DOMAIN,
+            "q_rad": {arm: [round(float(v), 5) for v in cur.chain_q_rad[arm]] for arm in ARMS},
+            "jaw_cmd": {arm: round(float(self._last_grip_cmd[arm]), 4) for arm in ARMS},
+        }
+
+    def _preview_action_digest(self, action: dict[str, Any]) -> str:
+        return digest(
+            {
+                "type": action.get("type", "EEAction"),
+                "mode": action.get("mode"),
+                "frame_id": action.get("frame_id"),
+                "tcp_config_id": action.get("tcp_config_id"),
+                "limits_profile": action.get("limits_profile"),
+                "path": action.get("path"),
+                "gripper_events": action.get("gripper_events", []),
+                "speed_scale": float(action.get("speed_scale", 1.0) or 1.0),
+                "gripper_speed_scale": float(action.get("gripper_speed_scale", 1.0) or 1.0),
+            }
+        )
+
+    def preview_motion(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Plan a single-arm segment without advancing SAPIEN physics; cache for single-use execution."""
+        if "calibrated" not in str(self._observation_profile):
+            raise ValueError("motion_preview_requires_calibrated_profile")
+        prof = robotwin_aloha_agilex_profile()
+        arm, target_pose = contract.validate_preview_action(action, prof)
+        if self._episode_terminal().get("ended"):
+            raise ValueError("motion_preview_episode_ended")
+
+        started = time.monotonic()
+        snap = self.read_snapshot()
+        before = self.format_robot_state(snap)
+        binding = self._preview_state_binding(snap)
+        path = action.get("path") or {}
+        tols = self._effective_tolerances(path)
+        speed_scale = float(action.get("speed_scale", 1.0) or 1.0)
+        gripper_speed_scale = float(action.get("gripper_speed_scale", 1.0) or 1.0)
+        q_start = [float(v) for v in snap.chain_q_rad[arm]]
+        q_target, ik_rec = self._solve_arm_ik(arm, target_pose, q_start, tols, snap.base_transform(arm))
+
+        result: dict[str, Any] = {
+            "status": "failed",
+            "reason": "path_infeasible",
+            "plan_id": None,
+            "state_binding": binding,
+            "before_state": before,
+            "speed_scale": speed_scale,
+            "waypoint_speed_scales": [speed_scale],
+            "gripper_speed_scale": gripper_speed_scale,
+            "collision_scope": "URDF joint limits and kinematic IK feasibility; no task-object or other-arm collision proof",
+            "physics_advanced": False,
+            "executed_native_steps": 0,
+            "planning_elapsed_s": round(time.monotonic() - started, 6),
+        }
+        if not ik_rec["ok"]:
+            result["failure_feedback"] = {"ik": ik_rec, "effective_tolerances": tols}
+            result["planner_failure_stage"] = "ik"
+            result["failed_waypoint_index"] = 0
+            return result
+
+        max_dq = float(np.max(np.abs(np.subtract(q_target, q_start))))
+        motion_steps = max(1, int(math.ceil(max_dq / max(0.05, 0.25 * speed_scale))))
+        after_events = [ev for ev in action.get("gripper_events", []) if ev.get("phase") == "after_motion"]
+        gripper_steps = 0
+        for ev in after_events:
+            ev_arm = str(ev["arm"])
+            goal = float(ev["goal_normalized"])
+            gripper_steps = max(
+                gripper_steps,
+                max(1, int(math.ceil(abs(goal - self._last_grip_cmd[ev_arm]) / max(0.1, 0.35 * gripper_speed_scale)))),
+            )
+        q_arr = np.linspace(
+            np.asarray(q_start, dtype=np.float64),
+            np.asarray(q_target, dtype=np.float64),
+            motion_steps + 1,
+        )
+        joint_travel = [round(abs(float(b) - float(a)), 4) for a, b in zip(q_start, q_target)]
+        max_travel_limit = path.get("max_joint_travel_rad")
+        if self._motion_safety_guard and max_travel_limit is not None and max_dq > float(max_travel_limit):
+            result["reason"] = "motion_safety_guard_joint_travel_exceeded"
+            result["failure_feedback"] = {
+                "max_joint_travel_rad": round(max_dq, 4),
+                "limit_rad": float(max_travel_limit),
+                "joint_travel_rad": joint_travel,
+            }
+            return result
+
+        plan_id = "plan-" + uuid.uuid4().hex
+        while len(self._motion_previews) >= 16:
+            self._motion_previews.pop(next(iter(self._motion_previews)))
+        self._motion_previews[plan_id] = {
+            "state_binding": binding,
+            "action_digest": self._preview_action_digest(action),
+            "arm": arm,
+            "q_start": q_start,
+            "q_target": q_target,
+            "pose": dict(target_pose),
+            "ik": dict(ik_rec),
+            "tols": dict(tols),
+            "speed_scale": speed_scale,
+            "gripper_speed_scale": gripper_speed_scale,
+        }
+        bases = {a: self._footprint_base_transform(snap, a).tolist() for a in ARMS}
+        result.update(
+            status="planned",
+            reason=None,
+            plan_id=plan_id,
+            robot_model=deepcopy(self._robot_model),
+            preview_geometry={
+                "available": True,
+                "source_kind": "derived_from_public_proprioception_and_robot_model",
+            },
+            T_world_bases=bases,
+            T_world_bases_source_kind="derived_from_public_proprioception_and_robot_model",
+            planned_trace={
+                "arm": arm,
+                "waypoint_index": 0,
+                "joint_names": list(ARM_JOINTS_BY_ARM[arm]),
+                "q_rad": q_arr.tolist(),
+                "dt_s": 1.0 / DEFAULT_CONTROL_HZ,
+                "speed_scale": speed_scale,
+                "gripper_speed_scale": gripper_speed_scale,
+                "joint_travel_rad": joint_travel,
+                "planned_motion_steps": motion_steps,
+                "planned_gripper_steps": gripper_steps,
+            },
+            planned_native_steps=motion_steps + gripper_steps,
+            planning_elapsed_s=round(time.monotonic() - started, 6),
+        )
+        return result
+
+    def _consume_motion_preview(self, action: dict[str, Any]) -> dict[str, Any]:
+        plan_id = action.get("preview_plan_id")
+        if not isinstance(plan_id, str) or not plan_id:
+            raise ValueError("invalid_preview_plan_id")
+        cached = self._motion_previews.pop(plan_id, None)
+        if cached is None:
+            raise ValueError("preview_plan_unknown_expired_or_consumed")
+        if cached["action_digest"] != self._preview_action_digest(action):
+            raise ValueError("preview_plan_action_mismatch")
+        if cached["state_binding"] != self._preview_state_binding():
+            raise ValueError("preview_plan_stale_state")
+        return cached
+
     def preview_batch(self, action: dict[str, Any]) -> dict[str, Any]:
         zero = {"physics_advanced": False, "executed_native_steps": 0}
         prof = robotwin_aloha_agilex_profile()
@@ -2331,7 +2503,7 @@ class RoboTwinDriver:
             start_step = self._control_step
             before_state = self.format_robot_state(self.read_snapshot())
             before_obs = observe_fn() if observe_fn is not None else None
-            chunk = action.get("chunk", action.get("trajectory"))
+            chunk = action.get("chunk", action.get("trajectory", action.get("actions")))
             rep = str(action.get("representation", "joint_position"))
             snaps = self.step_raw_policy_chunk(chunk, rep)
             boundary_trace = [{"sim_step": int(s.native_step), "state": self.format_robot_state(s)} for s in snaps]
@@ -2385,12 +2557,40 @@ class RoboTwinDriver:
             )
 
         # Single-leaf EEAction (robot_wait via hold_native_steps, move/grasp via path.waypoints, gripper via gripper_events)
+        cached_preview: dict[str, Any] | None = None
+        if "preview_plan_id" in action:
+            try:
+                cached_preview = self._consume_motion_preview(action)
+            except ValueError as error:
+                return {
+                    "status": "rejected",
+                    "reason": str(error),
+                    "preview_plan_id": action.get("preview_plan_id"),
+                    "physics_advanced": False,
+                    "executed_steps": 0,
+                    "executed_native_steps": 0,
+                    "completed_native_steps": 0,
+                    "executed_control_steps": 0,
+                    "planned_trace": [],
+                    "dispatched_trace": [],
+                    "actual_trace": [],
+                    "terminal_observation": None,
+                    "observation_unavailable_reason": "preview_rejected_before_dispatch",
+                    "execution_interval": {
+                        "start_sim_step": int(self._control_step),
+                        "end_sim_step": int(self._control_step),
+                        "step_domain": STEP_DOMAIN,
+                    },
+                }
+
         t0 = time.monotonic()
         start_step = self._control_step
         start_snap = self.read_snapshot()
         before_state = self.format_robot_state(start_snap)
         boundary_trace = []
         receipt: dict[str, Any] = {"status": "failed", "reason": None, "waypoint_results": []}
+        if cached_preview is not None:
+            receipt["preview_plan_id"] = action["preview_plan_id"]
         if observe_fn is not None:
             receipt["before_observation"] = observe_fn()
         if progress_callback is not None:
@@ -2454,9 +2654,13 @@ class RoboTwinDriver:
                 q_targets: dict[str, np.ndarray] = {}
                 ik_recs: dict[str, dict[str, Any]] = {}
                 for arm, pose in wp.items():
-                    q_sol, ik_rec = self._solve_arm_ik(
-                        arm, pose, cur_snap.chain_q_rad[arm], tols, cur_snap.base_transform(arm)
-                    )
+                    if cached_preview is not None and wp_idx == 0 and arm == cached_preview["arm"]:
+                        q_sol = list(cached_preview["q_target"])
+                        ik_rec = dict(cached_preview["ik"])
+                    else:
+                        q_sol, ik_rec = self._solve_arm_ik(
+                            arm, pose, cur_snap.chain_q_rad[arm], tols, cur_snap.base_transform(arm)
+                        )
                     if not ik_rec["ok"]:
                         return {
                             "status": "failed",

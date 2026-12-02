@@ -331,6 +331,8 @@ def serve_socket_pool(
                     result = adapter.observe()
                 elif op == "scene_manifest" and hasattr(adapter, "scene_manifest_dict"):
                     result = adapter.scene_manifest_dict()
+                elif op == "preview_motion" and hasattr(adapter, "preview_motion"):
+                    result = adapter.preview_motion(payload or {})
                 elif op == "preview_batch":
                     result = adapter.preview_batch(payload or {})
                 elif op == "reach_batch":

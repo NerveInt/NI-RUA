@@ -682,15 +682,81 @@ def validate_leaf(action: dict[str, Any], profile: EmbodimentProfile | None = No
     return "both" if len(points[0]) > 1 else str(next(iter(points[0])))
 
 
+def validate_joint_prefix(
+    action: dict[str, Any],
+    profile: EmbodimentProfile | None = None,
+    *,
+    max_rows: int = 50,
+) -> list[list[float]]:
+    """Validate a 14-DoF RoboTwin ``JointPrefixAction`` (accepts ``actions``, ``chunk``, or ``trajectory``)."""
+    prof = _profile(profile)
+    if not isinstance(action, dict) or action.get("type") != "JointPrefixAction":
+        raise ValueError("invalid_joint_prefix_type")
+    raw_rows = action.get("chunk", action.get("trajectory", action.get("actions")))
+    if raw_rows is None:
+        raise ValueError("invalid_joint_prefix_action: actions, chunk, or trajectory required")
+    if hasattr(raw_rows, "tolist"):
+        raw_rows = raw_rows.tolist()
+    if not isinstance(raw_rows, (list, tuple)) or not raw_rows:
+        raise ValueError("invalid_joint_prefix_action: non-empty sequence required")
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_rows):
+        raw_rows = [list(raw_rows)]
+    if not 1 <= len(raw_rows) <= max_rows:
+        raise ValueError(f"invalid_joint_prefix_action: expected 1..{max_rows} rows")
+    expected_dim = sum(len(names) + 1 for names in prof.arm_joint_names.values())
+    rows: list[list[float]] = []
+    for row in raw_rows:
+        if hasattr(row, "tolist"):
+            row = row.tolist()
+        if (
+            not isinstance(row, (list, tuple))
+            or len(row) != expected_dim
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in row)
+        ):
+            raise ValueError(f"invalid_joint_prefix_action: each row must contain {expected_dim} finite numbers")
+        rows.append([float(v) for v in row])
+    if "timeout_s" in action and action["timeout_s"] is not None:
+        _number(action["timeout_s"], 0.0, prof.max_timeout_s, "timeout_s")
+    return rows
+
+
+def validate_preview_action(
+    action: dict[str, Any],
+    profile: EmbodimentProfile | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Validate a single-arm single-waypoint ``preview_motion`` request."""
+    prof = _profile(profile)
+    if not isinstance(action, dict):
+        raise ValueError("invalid_action: action must be an object")
+    if "preview_plan_id" in action:
+        raise ValueError("motion_preview_cannot_reference_existing_plan")
+    if action.get("type") in {"BatchAction", "ArmQueueAction"}:
+        raise ValueError("dual_arm_motion_preview_unsupported")
+    arm, _ = validate_action(action, prof)
+    if arm == "both":
+        raise ValueError("dual_arm_motion_preview_unsupported")
+    path = action.get("path") if isinstance(action.get("path"), dict) else {}
+    points = path.get("waypoints") if isinstance(path.get("waypoints"), list) else []
+    if (
+        action.get("type", "EEAction") != "EEAction"
+        or action.get("hold_native_steps") is not None
+        or path.get("kind") != "backend_free"
+        or len(points) != 1
+        or arm not in prof.arms
+    ):
+        raise ValueError("motion_preview_requires_one_backend_free_waypoint")
+    if any(path.get(key) for key in ("constraints", "path_constraints", "constraint_pose")):
+        raise ValueError("motion_preview_unsupported_path_constraints")
+    return str(arm), dict(points[0][arm])
+
+
 def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = None) -> tuple[str | None, None]:
     """Backend numeric and capability gate for ``EEAction``, ``BatchAction``, and ``JointPrefixAction``."""
     prof = _profile(profile)
     arms = prof.arms
     kind = action.get("type", "EEAction")
     if kind == "JointPrefixAction":
-        chunk = action.get("chunk", action.get("trajectory"))
-        if chunk is None:
-            raise ValueError("invalid_joint_prefix_action: chunk or trajectory required")
+        validate_joint_prefix(action, prof)
         return "both", None
     if kind == "WaitAction":
         steps = action.get("steps", 1)
@@ -829,5 +895,7 @@ __all__ = [
     "robotwin_execution_spec",
     "validate_action",
     "validate_grip_guard",
+    "validate_joint_prefix",
     "validate_leaf",
+    "validate_preview_action",
 ]

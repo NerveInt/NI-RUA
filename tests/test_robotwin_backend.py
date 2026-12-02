@@ -834,6 +834,319 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
             self.assertIn(str(prefix / "RoboTwin"), env["PYTHONPATH"].split(":"))
             self.assertIn("--stdio", captured["command"])
 
+    def test_preview_motion_and_execute_joint_prefix_over_socket_pool(self) -> None:
+        from types import SimpleNamespace
+        from scipy.spatial.transform import Rotation
+
+        class _StubRoboTwinDriver(RoboTwinDriver):
+            def open_or_reset_episode(self, episode_payload: dict[str, Any]):
+                payload = dict(episode_payload or {})
+                self._suite = str(payload.get("suite") or "demo_clean")
+                self._task_name = str(payload.get("task_name") or payload.get("task") or "beat_block_hammer")
+                self._seed = int(payload.get("seed", 0) or 0)
+                self._layout_id = int(payload.get("layout_id", 0) or 0)
+                self._observation_profile = str(payload.get("observation_profile") or self._observation_profile)
+                self._tracking_guard = bool(payload.get("tracking_guard", False))
+                self._joint_replan = bool(payload.get("joint_replan", False))
+                self._motion_safety_guard = bool(payload.get("motion_safety_guard", True))
+                self._control_step = 0
+                self._valid_episode = True
+                self._episode_succeeded = False
+                self._last_grip_cmd = {"left": 1.0, "right": 1.0}
+                self._sim_q = {"left": np.zeros(6, dtype=np.float64), "right": np.zeros(6, dtype=np.float64)}
+                self._sim_ee = {
+                    "left": np.array([0.04765, 0.04765], dtype=np.float64),
+                    "right": np.array([0.04765, 0.04765], dtype=np.float64),
+                }
+                self._plans.clear()
+                self._motion_previews.clear()
+                self._manifest = self._build_manifest()
+                return self._manifest, self.read_snapshot()
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_pm_") as tmp_dir:
+            root = Path(tmp_dir)
+            sock_path = root / "robotwin_pm.sock"
+            driver = _StubRoboTwinDriver(render_profile="rt", planner="cpu_mplib")
+            server_thread = threading.Thread(
+                target=serve_socket_pool,
+                args=(
+                    sock_path,
+                    lambda ns: UnifiedSimAdapter(driver, driver_name="robotwin", initial_payload=vars(ns)),
+                    SimpleNamespace(
+                        driver="robotwin",
+                        max_episodes=10,
+                        run_dir=str(root / "robot"),
+                        observation_profile="rgbd_proprio_calibrated_v1",
+                    ),
+                ),
+                kwargs={"backend_name": "unified_robotwin", "exit_process_on_shutdown": False},
+                daemon=True,
+            )
+            server_thread.start()
+            deadline = time.monotonic() + 5.0
+            while not sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            try:
+                cfg = Config.from_dict(
+                    {
+                        "backend": {"environment": "robotwin", "robot_model_id": "robotwin-aloha-agilex"},
+                        "features": {
+                            "observation_profile": "rgbd_proprio_calibrated_v1",
+                            "motion_review": True,
+                            "joint_replan": True,
+                            "motion_safety_guard": True,
+                        },
+                    }
+                )
+                backend = RoboTwinBackend(
+                    config=cfg,
+                    socket_path=sock_path,
+                    suite="demo_clean",
+                    task="beat_block_hammer",
+                    seed=7,
+                    run_dir=root / "robot",
+                )
+                self.assertTrue(backend.joint_replan)
+                self.assertTrue(backend.motion_safety_guard)
+                self.assertFalse(backend.tracking_guard)
+
+                caps = backend.start()
+                self.assertTrue(caps["motion_preview"]["available"])
+                self.assertTrue(caps["motion_safety_guard"]["enabled"])
+
+                # Build a reachable single-arm EEAction using FK
+                from ni_rua.robot.backends.robotwin.driver import _matrix_to_quaternion_xyzw
+
+                T_left_target = rw_emb.fk([0.12, -0.15, 0.25, -0.1, 0.15, 0.05], arm="left")
+                l_pos = T_left_target[:3, 3].tolist()
+                l_quat = _matrix_to_quaternion_xyzw(T_left_target[:3, :3])
+                prof = backend.embodiment_profile()
+                leaf_action = {
+                    "type": "EEAction",
+                    "mode": "absolute",
+                    "frame_id": prof.frame_id,
+                    "tcp_config_id": prof.tcp_config_id,
+                    "limits_profile": prof.limits_profiles[0],
+                    "timeout_s": 20.0,
+                    "path": {
+                        "kind": "backend_free",
+                        "waypoints": [{"left": {"position_m": l_pos, "quaternion_xyzw": l_quat}}],
+                    },
+                    "gripper_events": [
+                        {"arm": "left", "phase": "after_motion", "goal_normalized": 0.3},
+                    ],
+                }
+
+                # 1. preview_motion succeeds without advancing physics
+                prev = backend.preview_motion(leaf_action)
+                self.assertEqual(prev["status"], "planned", prev)
+                self.assertFalse(prev["physics_advanced"])
+                self.assertEqual(prev["executed_native_steps"], 0)
+                self.assertGreater(prev["planned_native_steps"], 0)
+                plan_id = prev["plan_id"]
+                self.assertTrue(isinstance(plan_id, str) and plan_id.startswith("plan-"))
+                self.assertIn("T_world_bases", prev)
+                self.assertEqual(prev["planned_trace"]["arm"], "left")
+
+                # 2. preview_motion rejects existing preview_plan_id & dual-arm / BatchAction
+                with self.assertRaisesRegex(ValueError, "motion_preview_cannot_reference_existing_plan"):
+                    backend.preview_motion({**leaf_action, "preview_plan_id": plan_id})
+                with self.assertRaisesRegex(ValueError, "dual_arm_motion_preview_unsupported"):
+                    backend.preview_motion({"type": "BatchAction", "stages": []})
+
+                # 3. execute with cached preview_plan_id succeeds & marks preview_plan_id
+                rec = backend.execute({**leaf_action, "preview_plan_id": plan_id})
+                self.assertEqual(rec["status"], "completed", rec)
+                self.assertEqual(rec["preview_plan_id"], plan_id)
+                self.assertTrue(rec["physics_advanced"])
+
+                # 4. Re-executing consumed preview_plan_id is rejected cleanly without advancing physics
+                rec2 = backend.execute({**leaf_action, "preview_plan_id": plan_id})
+                self.assertEqual(rec2["status"], "rejected", rec2)
+                self.assertEqual(rec2["reason"], "preview_plan_unknown_expired_or_consumed")
+                self.assertFalse(rec2["physics_advanced"])
+
+                # 5. execute_joint_prefix with Harness-style `actions` (Nx14) advances physics
+                jp_action = {
+                    "type": "JointPrefixAction",
+                    "actions": [
+                        [0.05, 0.1, 0.1, 0.0, 0.0, 0.0, 0.5, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.8],
+                        [0.06, 0.12, 0.11, 0.0, 0.0, 0.0, 0.4, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.8],
+                    ],
+                    "timeout_s": 20.0,
+                }
+                jp_rec = backend.execute_joint_prefix(jp_action)
+                self.assertEqual(jp_rec["status"], "completed", jp_rec)
+                self.assertTrue(jp_rec["physics_advanced"])
+                self.assertEqual(jp_rec["executed_native_steps"], 2)
+                backend.close()
+            finally:
+                SocketWorkerClient.shutdown(sock_path)
+                server_thread.join(timeout=3.0)
+
+    @unittest.skipIf(
+        importlib.util.find_spec("coal") is None,
+        "full parent Workbench/Harness e2e requires parent runtime geometry dependency (coal)",
+    )
+    def test_workbench_and_harness_e2e_with_robotwin_workbench_features(self) -> None:
+        from types import SimpleNamespace
+        from scipy.spatial.transform import Rotation
+
+        from ni_rua.apps.gateway.workbench import Workbench
+
+        class _StubRoboTwinDriver(RoboTwinDriver):
+            def open_or_reset_episode(self, episode_payload: dict[str, Any]):
+                payload = dict(episode_payload or {})
+                self._suite = str(payload.get("suite") or "demo_clean")
+                self._task_name = str(payload.get("task_name") or payload.get("task") or "beat_block_hammer")
+                self._seed = int(payload.get("seed", 0) or 0)
+                self._layout_id = int(payload.get("layout_id", 0) or 0)
+                self._observation_profile = str(payload.get("observation_profile") or self._observation_profile)
+                self._tracking_guard = bool(payload.get("tracking_guard", False))
+                self._joint_replan = bool(payload.get("joint_replan", False))
+                self._motion_safety_guard = bool(payload.get("motion_safety_guard", True))
+                self._control_step = 0
+                self._valid_episode = True
+                self._episode_succeeded = False
+                self._last_grip_cmd = {"left": 1.0, "right": 1.0}
+                self._sim_q = {"left": np.zeros(6, dtype=np.float64), "right": np.zeros(6, dtype=np.float64)}
+                self._sim_ee = {
+                    "left": np.array([0.04765, 0.04765], dtype=np.float64),
+                    "right": np.array([0.04765, 0.04765], dtype=np.float64),
+                }
+                self._plans.clear()
+                self._motion_previews.clear()
+                self._manifest = self._build_manifest()
+                return self._manifest, self.read_snapshot()
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_wb_") as tmp_dir:
+            root = Path(tmp_dir)
+            sock_path = root / "robotwin_wb.sock"
+            driver = _StubRoboTwinDriver(render_profile="rt", planner="cpu_mplib")
+            server_thread = threading.Thread(
+                target=serve_socket_pool,
+                args=(
+                    sock_path,
+                    lambda ns: UnifiedSimAdapter(driver, driver_name="robotwin", initial_payload=vars(ns)),
+                    SimpleNamespace(
+                        driver="robotwin",
+                        max_episodes=10,
+                        run_dir=str(root / "run" / "private" / "robot"),
+                        observation_profile="rgbd_proprio_calibrated_v1",
+                    ),
+                ),
+                kwargs={"backend_name": "unified_robotwin", "exit_process_on_shutdown": False},
+                daemon=True,
+            )
+            server_thread.start()
+            deadline = time.monotonic() + 5.0
+            while not sock_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            wb = None
+            try:
+                cfg = Config.from_dict(
+                    {
+                        "run": {
+                            "task": "demo_clean/beat_block_hammer",
+                            "seed": 3,
+                            "layout_id": 0,
+                        },
+                        "backend": {
+                            "environment": "robotwin",
+                            "robot_model_id": "robotwin-aloha-agilex",
+                        },
+                        "agent": {
+                            "backend": "external",
+                        },
+                        "features": {
+                            "observation_profile": "rgbd_proprio_calibrated_v1",
+                            "sandbox_enabled": False,
+                            "record_video": False,
+                            "motion_review": True,
+                            "tracking_guard": False,
+                            "joint_replan": True,
+                            "motion_safety_guard": True,
+                            "completion_guidance": "none",
+                            "bounded_continuation": False,
+                            "recovery_evidence": False,
+                            "persistent_object_tracking": True,
+                            "obs3d_action_overlay": True,
+                            "held_perception": True,
+                            "grasp_memory_dir": str(root / "grasp_mem"),
+                        },
+                    }
+                )
+                backend = RoboTwinBackend(
+                    config=cfg,
+                    socket_path=sock_path,
+                    suite="demo_clean",
+                    task="beat_block_hammer",
+                    seed=3,
+                    run_dir=root / "run" / "private" / "robot",
+                )
+                wb = Workbench(root / "run", robot=backend, config=cfg, task_plan_required=False)
+                self.assertTrue(wb.motion_review)
+                self.assertTrue(wb.joint_replan)
+                self.assertTrue(wb.harness.motion_review)
+
+                first_obs = wb.harness.start()
+                self.assertEqual(first_obs["observation_profile"], "rgbd_proprio_calibrated_v1")
+                self.assertTrue(wb.harness.capabilities["motion_review_enabled"])
+                self.assertTrue(wb.harness.capabilities["motion_preview"]["available"])
+                self.assertTrue(wb.harness.capabilities["motion_safety_guard"]["enabled"])
+
+                seq = 0
+
+                def call(name: str, args: dict[str, Any]):
+                    nonlocal seq
+                    seq += 1
+                    return wb.harness.invoke(name, args, {"tool_call_id": f"{name}_{seq}"}, role="actor")
+
+                obs_resp = call("robot_observe", {})
+                self.assertTrue(obs_resp.success, obs_resp.data)
+                obs_id = wb.harness.latest["observation_id"]
+
+                geo_resp = call(
+                    "geometry_query",
+                    {"request": {"kind": "camera_pose", "observation_id": obs_id, "camera_id": "head_camera"}},
+                )
+                self.assertTrue(geo_resp.success, geo_resp.data)
+
+                from ni_rua.robot.backends.robotwin.driver import _matrix_to_quaternion_xyzw
+
+                T_left_target = rw_emb.fk([0.10, -0.15, 0.20, -0.05, 0.10, 0.0], arm="left")
+                l_pos = T_left_target[:3, 3].tolist()
+                l_quat = _matrix_to_quaternion_xyzw(T_left_target[:3, :3])
+                act_resp = call(
+                    "robot_action",
+                    {
+                        "mode": "execute_if_clean",
+                        "observation_id": obs_id,
+                        "stages": [
+                            {"id": "s_move", "kind": "move", "arm": "left", "position_m": l_pos, "quaternion_xyzw": l_quat},
+                            {"id": "s_grip", "kind": "gripper", "arm": "left", "goal_normalized": 0.25},
+                        ],
+                    },
+                )
+                self.assertTrue(act_resp.success, act_resp.data)
+                self.assertEqual(act_resp.data["receipt"]["status"], "completed")
+
+                wait_resp = call("robot_wait", {"observation_id": wb.harness.latest["observation_id"], "native_steps": 2})
+                self.assertTrue(wait_resp.success, wait_resp.data)
+                self.assertEqual(wait_resp.data["receipt"]["status"], "completed")
+                self.assertEqual(len(wb.harness.internal_runtime_errors), 0, wb.harness.internal_runtime_errors)
+            finally:
+                if wb is not None:
+                    try:
+                        wb.robot.close()
+                    finally:
+                        wb.store.close()
+                        if wb.grasp_memory_store is not None:
+                            wb.grasp_memory_store.close()
+                        wb.run_lock.close()
+                SocketWorkerClient.shutdown(sock_path)
+                server_thread.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
