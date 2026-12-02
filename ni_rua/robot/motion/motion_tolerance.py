@@ -261,10 +261,10 @@ def resolve_arrival_correction(stage, batch_defaults=None, *, profile=None):
     return out
 
 
-def resolve_stall_guard(stage, batch_defaults=None, *, profile=None):
+def resolve_stall_guard(stage, batch_defaults=None, *, profile=None, default_preset=None):
     """解析单个 move 阶段的受阻早停配置。
 
-    优先级：stage max_tracking_divergence_m > stage stall_guard_preset > batch max_tracking_divergence_m > batch stall_guard_preset > 默认 off (None)。
+    优先级：stage max_tracking_divergence_m > stage stall_guard_preset > batch max_tracking_divergence_m > batch stall_guard_preset > feature default_preset > 默认 off (None)。
     Presets are ``profile.stall_guard_presets_m`` (m or None = off; None profile = the default robot).
     """
     profile = embodiment_or_default(profile)
@@ -274,7 +274,11 @@ def resolve_stall_guard(stage, batch_defaults=None, *, profile=None):
     validate_stall_guard_fields(current, profile=profile)
 
     presets = profile.stall_guard_presets_m
-    batch_preset = defaults.get('stall_guard_preset') or DEFAULT_STALL_GUARD_PRESET
+    if default_preset is not None:
+        if isinstance(default_preset, bool) or not isinstance(default_preset, str) or default_preset not in presets:
+            raise ValueError(f'invalid_default_stall_guard_preset: must be one of {tuple(presets)}')
+    fallback_preset = default_preset if default_preset is not None else DEFAULT_STALL_GUARD_PRESET
+    batch_preset = defaults.get('stall_guard_preset') or fallback_preset
     resolved_div = presets.get(batch_preset)
     resolved_preset = batch_preset
 

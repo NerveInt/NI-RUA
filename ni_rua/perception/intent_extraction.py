@@ -417,10 +417,8 @@ def evaluate_contained_submask(
     delta_e = compute_cie76_lab_delta_e(img_rgb, mask_a, mask_b, collar_px=5) if img_rgb is not None else 0.0
     allow_flush_control = bool(parent_is_fixture_or_panel or query_intent in (QueryIntent.ARTICULATED_PART, QueryIntent.FULL_SCENE))
     if allow_flush_control and 0.002 <= area_ratio <= 0.30 and delta_e >= 10.0:
-        suppress = (
-            query_intent == QueryIntent.MANIPULAND
-            and not has_explicit_labels
-        )
+        # Expose contrasting fixture/cabinet handles and control elements directly rather than hiding them.
+        suppress = False
         return SubMaskDecision(
             keep=True,
             reason="control_element_lab_contrast",
@@ -450,7 +448,7 @@ def should_retain_fixture_candidate(
     query_intent: QueryIntent,
     explicit_label: bool = False,
     legacy_max_area_frac: float = 0.08,
-    legacy_above_frac: float = 0.60,
+    legacy_above_frac: float = 0.30,
 ) -> tuple[bool, str | None, str]:
     """Determine whether a candidate mask passes size/border/support screening under ``QueryIntent``.
 

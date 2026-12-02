@@ -338,6 +338,13 @@ class FeaturesConfig(Section):
         1.0, minimum=.25, maximum=2.0, cli=True, queue_case=True,
         cli_help='Arm command spacing when a motion request omits speed selection (0.25..2; default 1)',
     )
+    default_stall_guard_preset: str | None = option(
+        None,
+        choices=('off', 'strict', 'compliant', 'contact_stop'),
+        cli=True,
+        queue_case=True,
+        cli_help='Optional default stall_guard_preset fallback applied when robot_action omits stall_guard_preset',
+    )
     arm_queue: bool = option(True, cli=True, queue_case=True, cli_help='Expose bounded per-arm stage queues')
     motion_cost_preview: bool = option(
         True, cli=True, queue_case=True, cli_help='Expose bounded planning-only candidate cost comparison',
@@ -413,7 +420,7 @@ class FeaturesConfig(Section):
     persistent_object_tracking: bool = option(True, cli=True, queue_case=True)
     multiview_scene3d: bool = option(False, cli=True, queue_case=True)
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
-    obs3d_max_objects: int = option(10, minimum=1, maximum=40, cli=True, queue_case=True)
+    obs3d_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
     obs3d_action_overlay: bool = option(True, cli=True, queue_case=True)
     pose_skill: bool = option(False, cli=True, queue_case=True)
     held_perception: bool = option(True, cli=True, queue_case=True)
@@ -512,6 +519,8 @@ class FeaturesConfig(Section):
             value.pop('programs_dir', None)
         if not value.get('task_plan_required'):
             value.pop('task_plan_required', None)
+        if value.get('default_stall_guard_preset') is None:
+            value.pop('default_stall_guard_preset', None)
         return value
 
     def resolve_for_contract(self, contract, embodiment_cfg: EmbodimentConfig | None = None):

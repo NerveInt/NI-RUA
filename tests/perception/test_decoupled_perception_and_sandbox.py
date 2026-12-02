@@ -421,7 +421,7 @@ class TestQueryIntentErosionAndCollarStep(unittest.TestCase):
         self.assertFalse(dec_knob.suppressed_until_queried)
         self.assertEqual(dec_knob.reason, "quadratic_collar_step")
 
-        # Flush colored push-button on stove panel -> suppressed when labels=None, active on ARTICULATED_PART
+        # Flush colored push-button / drawer handle on fixture/panel -> visible immediately (not suppressed_until_queried)
         btn_mask = np.zeros((H2, W2), dtype=bool)
         btn_mask[140:148, 100:108] = True
         rgb_btn = np.full((H2, W2, 3), 180, dtype=np.uint8)
@@ -437,7 +437,7 @@ class TestQueryIntentErosionAndCollarStep(unittest.TestCase):
             has_explicit_labels=False,
         )
         self.assertTrue(dec_btn_default.keep)
-        self.assertTrue(dec_btn_default.suppressed_until_queried)
+        self.assertFalse(dec_btn_default.suppressed_until_queried)
 
         dec_btn_art = evaluate_contained_submask(
             mask_a=btn_mask,

@@ -1382,6 +1382,24 @@ def _resolve_target_ref_pose(
     }
 
 
+def _merge_allow_contact_ids(*sources) -> list[str]:
+    """Validate and merge deduplicated entity IDs exempted for intended contact."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for src in sources:
+        if src is None:
+            continue
+        if isinstance(src, str) or not isinstance(src, (list, tuple, set)):
+            raise ValueError("invalid_allow_contact_ids")
+        for item in src:
+            if not isinstance(item, str) or not item:
+                raise ValueError("invalid_allow_contact_ids")
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return merged
+
+
 def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract) -> dict:
     """Expand grasp_at / place_at / look_at / target_ref / align_held_center_to_m to primitive stages (§1.2.1–1.2.4)."""
     import numpy as np
@@ -1463,10 +1481,20 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
         off = float(tb.grasp_point_offset_m) if tb is not None else 0.0
         return (off * a_loc).tolist(), None
 
+    def _collect_parent_exempt_ids(eid: str) -> set[str]:
+        found = {eid}
+        ent = entities.get(eid)
+        if isinstance(ent, dict):
+            for pk in ("parent_entity_id", "support"):
+                pv = ent.get(pk)
+                if isinstance(pv, str) and pv in entities:
+                    found.add(pv)
+        return found
+
     _MOTION_PASS_KEYS = (
         "speed_scale", "speed_preset", "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
         "approach_tolerance_rad", "roll_tolerance_rad", "joint_travel_preset", "max_joint_travel_rad",
-        "max_backtracking_rad", "compliance", "compliance_preset", "reason",
+        "max_backtracking_rad", "compliance", "compliance_preset", "reason", "allow_contact_ids",
     )
     _GRIP_PASS_KEYS = (
         "gripper_speed_scale", "gripper_speed_preset", "checkpoint_after_gripper", "grip_guard_preset",
@@ -1558,7 +1586,7 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 descend_pose = _pose_fields_from_solved(solved, profile)
                 contact_pt = np.asarray(meta["target_point_m"], dtype=np.float64)
                 obj_center_pre = np.asarray(meta.get("object_centre_m") or meta["target_point_m"], dtype=np.float64)
-                exempt_ids.add(meta["entity_id"])
+                exempt_ids.update(_collect_parent_exempt_ids(meta["entity_id"]))
                 mutated_entities.add(meta["entity_id"])
             elif "grasp_position_m" in st:
                 gp = [float(v) for v in st["grasp_position_m"]]
@@ -1614,6 +1642,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 if mk in st:
                     hover_st[mk] = deepcopy(st[mk])
 
+            merged_allow_contact = _merge_allow_contact_ids(exempt_ids, st.get("allow_contact_ids"))
+
             descend_st = {
                 "id": f"{sid}/descend",
                 "kind": "move",
@@ -1624,6 +1654,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
             for mk in (*_MOTION_PASS_KEYS, "allow_jaw_symmetry", "allow_approach_tilt"):
                 if mk in st:
                     descend_st[mk] = deepcopy(st[mk])
+            if merged_allow_contact:
+                descend_st["allow_contact_ids"] = list(merged_allow_contact)
 
             close_st = {
                 "id": f"{sid}/close",
@@ -1651,6 +1683,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 for mk in ("speed_scale", "speed_preset", "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad"):
                     if mk in st:
                         lift_st[mk] = deepcopy(st[mk])
+                if merged_allow_contact:
+                    lift_st["allow_contact_ids"] = list(merged_allow_contact)
                 expanded_stages.append(lift_st)
                 last_sub = f"{sid}/lift"
 
@@ -1702,7 +1736,7 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                     )
                     target_pt = meta["target_point_m"]
                     surf_normal = meta.get("surface_normal_world") or [0.0, 0.0, 1.0]
-                    exempt_ids.add(meta["entity_id"])
+                    exempt_ids.update(_collect_parent_exempt_ids(meta["entity_id"]))
                     mutated_entities.add(meta["entity_id"])
                 else:
                     target_pt = [float(v) for v in st["align_held_center_to_m"]]
@@ -1764,6 +1798,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 if mk in st:
                     transit_st[mk] = deepcopy(st[mk])
 
+            merged_allow_contact = _merge_allow_contact_ids(exempt_ids, st.get("allow_contact_ids"))
+
             lower_st = {
                 "id": f"{sid}/lower",
                 "kind": "move",
@@ -1774,6 +1810,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
             for mk in _MOTION_PASS_KEYS:
                 if mk in st:
                     lower_st[mk] = deepcopy(st[mk])
+            if merged_allow_contact:
+                lower_st["allow_contact_ids"] = list(merged_allow_contact)
             if "tolerance_preset" not in lower_st and "relaxed" in profile.tolerance_presets:
                 lower_st["tolerance_preset"] = "relaxed"
 
@@ -1803,6 +1841,8 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 for mk in ("speed_scale", "speed_preset", "tolerance_preset"):
                     if mk in st:
                         retract_st[mk] = deepcopy(st[mk])
+                if merged_allow_contact:
+                    retract_st["allow_contact_ids"] = list(merged_allow_contact)
                 expanded_stages.append(retract_st)
                 last_sub = f"{sid}/retract"
 
@@ -1934,30 +1974,42 @@ def compile_request(harness, args, *, obstacle_report=None):
         for a_id in profile.arms:
             chain_sym_by_arm[a_id] = sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)
     move_has_jaw_sym_prop = 'allow_jaw_symmetry' in contract.stage_schemas['move']['properties']
+    raw_default_stall = getattr(getattr(getattr(harness, 'config', None), 'features', None), 'default_stall_guard_preset', None)
+    default_stall_preset = raw_default_stall if isinstance(raw_default_stall, str) else None
     arm_closed_in_batch: set[str] = set()
+    cur_tcp_pos_by_arm: dict[str, list[float]] = {}
+    end_pos_by_stage: dict[str, tuple[str, list[float]]] = {}
     output = []
     for stage in stages:
         common = {key: deepcopy(stage[key]) for key in ('id', 'arm', 'kind', 'depends_on') if key in stage}
         fields = {key: value for key,value in stage.items() if key not in common}
         kind, arm = common.get('kind'), common.get('arm')
+        stage_for_validation = (
+            {k: v for k, v in stage.items() if k != 'allow_contact_ids'}
+            if (kind == 'move' and isinstance(stage, dict) and 'allow_contact_ids' in stage)
+            else stage
+        )
         if kind == 'observe':
             if set(fields) != {'reason'}:
                 raise ValueError('observe_requires_only_reason')
             if not isinstance(fields['reason'], str) or not fields['reason'].strip():
                 raise ValueError('batch_observe_requires_reason')
-            _validate_stage(stage, profile, contract=resolved_contract)
+            _validate_stage(stage_for_validation, profile, contract=resolved_contract)
             output.append(dict(common, reason=fields['reason']))
             continue
         if arm not in capability_arms(getattr(harness, 'capabilities', None), profile):
             raise ValueError('robot_action_stage_requires_arm')
         if kind not in ('move', 'gripper'):
             raise ValueError('unsupported_robot_action_stage_fields')
+        stage_allow_contact = fields.pop('allow_contact_ids', None) if kind == 'move' else None
+        normalized_allow_contact = _merge_allow_contact_ids(stage_allow_contact) if stage_allow_contact is not None else []
+        allow_contact_field = {'allow_contact_ids': normalized_allow_contact} if normalized_allow_contact else {}
         allowed = set(contract.stage_schemas[kind]['properties']) - set(contract.stage_common) - {'kind'}
         if set(fields)-allowed:
             raise ValueError('unsupported_robot_action_stage_fields')
         stage_reason = fields.pop('reason', None)
         if stage_reason is not None and not isinstance(stage_reason, str):
-            _validate_stage(stage, profile, contract=resolved_contract)
+            _validate_stage(stage_for_validation, profile, contract=resolved_contract)
             raise ValueError('invalid_stage_reason')
         if 'allow_jaw_symmetry' in args and not isinstance(args['allow_jaw_symmetry'], bool):
             raise ValueError('invalid_allow_jaw_symmetry')
@@ -1969,19 +2021,19 @@ def compile_request(harness, args, *, obstacle_report=None):
             if not isinstance(checkpoint_after_gripper, bool):
                 raise ValueError('invalid_checkpoint_after_gripper')
             if kind == 'move' and not jaw_after and 'gripper_goal_normalized' not in fields:
-                _validate_stage(stage, profile, contract=resolved_contract)
+                _validate_stage(stage_for_validation, profile, contract=resolved_contract)
                 raise ValueError('checkpoint_after_gripper_requires_gripper_event')
         allow_jaw_symmetry = fields.pop('allow_jaw_symmetry', None)
         if allow_jaw_symmetry is not None:
             if kind != 'move' or not isinstance(allow_jaw_symmetry, bool):
-                _validate_stage(stage, profile, contract=resolved_contract)
+                _validate_stage(stage_for_validation, profile, contract=resolved_contract)
                 raise ValueError('invalid_allow_jaw_symmetry')
         elif kind == 'move' and 'allow_jaw_symmetry' in args:
             allow_jaw_symmetry = args['allow_jaw_symmetry']
         allow_approach_tilt = fields.pop('allow_approach_tilt', None)
         if allow_approach_tilt is not None:
             if kind != 'move' or not isinstance(allow_approach_tilt, bool):
-                _validate_stage(stage, profile, contract=resolved_contract)
+                _validate_stage(stage_for_validation, profile, contract=resolved_contract)
                 raise ValueError('invalid_allow_approach_tilt')
         elif kind == 'move' and 'allow_approach_tilt' in args:
             allow_approach_tilt = args['allow_approach_tilt']
@@ -2050,40 +2102,23 @@ def compile_request(harness, args, *, obstacle_report=None):
         stage_correction_fields = {key: fields.pop(key) for key in ARRIVAL_CORRECTION_FIELDS if key in fields}
         stage_clearance_fields = {key: fields.pop(key) for key in STAGE_CLEARANCE_FIELDS if key in fields}
         resolved_compliance = None
+        pending_comp_preset = None
         if kind == 'move':
             resolved_tol = resolve_stage_tolerance(stage_tol_fields, args, profile=profile)
-            resolved_guard = resolve_stall_guard(stage_guard_fields, args, profile=profile)
+            resolved_guard = resolve_stall_guard(
+                stage_guard_fields, args, profile=profile, default_preset=default_stall_preset,
+            )
             eff_comp_preset = stage_compliance_preset if stage_compliance_preset is not None else args.get('compliance_preset')
             eff_comp_raw = stage_compliance_raw if stage_compliance_raw is not None else args.get('compliance')
             if eff_comp_preset is not None and eff_comp_raw is None:
                 if not isinstance(eff_comp_preset, str) or eff_comp_preset not in SCHEMA_COMPLIANCE_PRESETS:
-                    _validate_stage(stage, profile, contract=resolved_contract)
+                    _validate_stage(stage_for_validation, profile, contract=resolved_contract)
                     raise ValueError('invalid_compliance_preset')
                 if eff_comp_preset != 'none':
-                    from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
-                    cur_pos = _current_arm_tcp_pose_matrix(harness, arm, profile)[:3, 3]
-                    tgt_pos = fields.get('grasp_position_m') or fields.get('grasp_centre_m') or fields.get('position_m')
-                    dp_m = (
-                        [float(tgt_pos[i]) - float(cur_pos[i]) for i in range(3)]
-                        if isinstance(tgt_pos, (list, tuple)) and len(tgt_pos) == 3
-                        else None
-                    )
-                    var_stiff = (
-                        bool(resolved_contract.backend.controller.supports_variable_stiffness)
-                        if resolved_contract is not None
-                        else True
-                    )
-                    resolved_compliance = ergonomic_resolve_compliance_preset(
-                        eff_comp_preset,
-                        delta_pos_m=dp_m,
-                        support_normal_world=(0.0, 0.0, 1.0),
-                        ee_approach_world=(0.0, 0.0, -1.0),
-                        supports_variable_stiffness=var_stiff,
-                        max_position_tolerance_m=float(profile.max_position_tolerance_m),
-                    )
+                    pending_comp_preset = eff_comp_preset
             if eff_comp_raw is not None:
                 if not isinstance(eff_comp_raw, dict):
-                    _validate_stage(stage, profile, contract=resolved_contract)
+                    _validate_stage(stage_for_validation, profile, contract=resolved_contract)
                     raise ValueError('invalid_compliance_spec')
                 from ...core.specs import TaskComplianceSpec
                 from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
@@ -2126,10 +2161,53 @@ def compile_request(harness, args, *, obstacle_report=None):
         except KeyError:
             # Missing public pose/goal fields must be input errors, while valid
             # stages still retain unrelated caller/runtime KeyError behavior.
-            _validate_stage(stage, profile, contract=resolved_contract)
+            _validate_stage(stage_for_validation, profile, contract=resolved_contract)
             raise
         own = resolve_action_speed(own, harness.config.features.default_motion_speed_scale, profile=profile)
         if kind == 'move':
+            # Chain move endpoints per arm so compliance_preset computes dp_m against the prior stage target, not pre-batch TCP.
+            prior_pos = None
+            for dep_id in common.get('depends_on') or ():
+                dep_entry = end_pos_by_stage.get(dep_id)
+                if dep_entry is not None and dep_entry[0] == arm:
+                    prior_pos = dep_entry[1]
+            if prior_pos is None:
+                prior_pos = cur_tcp_pos_by_arm.get(arm)
+            end_pos = None
+            wps = ((own.get('path') or {}).get('waypoints')) if isinstance(own.get('path'), dict) else None
+            if isinstance(wps, list) and wps and isinstance(wps[-1], dict):
+                wp = wps[-1].get(arm)
+                if isinstance(wp, dict) and isinstance(wp.get('position_m'), (list, tuple)) and len(wp['position_m']) == 3:
+                    end_pos = [float(wp['position_m'][i]) for i in range(3)]
+            if end_pos is None:
+                tgt_raw = fields.get('grasp_position_m') or fields.get('grasp_centre_m') or fields.get('position_m')
+                if isinstance(tgt_raw, (list, tuple)) and len(tgt_raw) == 3:
+                    end_pos = [float(tgt_raw[i]) for i in range(3)]
+            if pending_comp_preset is not None:
+                from ...core.specs.run_contract import _to_jsonable as _spec_to_dict
+                if prior_pos is None:
+                    prior_pos = [float(v) for v in _current_arm_tcp_pose_matrix(harness, arm, profile)[:3, 3]]
+                dp_m = (
+                    [float(end_pos[i]) - float(prior_pos[i]) for i in range(3)]
+                    if end_pos is not None
+                    else None
+                )
+                var_stiff = (
+                    bool(resolved_contract.backend.controller.supports_variable_stiffness)
+                    if resolved_contract is not None
+                    else True
+                )
+                resolved_compliance = ergonomic_resolve_compliance_preset(
+                    pending_comp_preset,
+                    delta_pos_m=dp_m,
+                    support_normal_world=(0.0, 0.0, 1.0),
+                    ee_approach_world=(0.0, 0.0, -1.0),
+                    supports_variable_stiffness=var_stiff,
+                    max_position_tolerance_m=float(profile.max_position_tolerance_m),
+                )
+            if end_pos is not None:
+                cur_tcp_pos_by_arm[arm] = end_pos
+                end_pos_by_stage[common['id']] = (arm, end_pos)
             own['path'].update(resolved_tol, stall_guard_preset=resolved_guard['stall_guard_preset'])
             if resolved_compliance is not None:
                 own['path']['compliance'] = _spec_to_dict(resolved_compliance)
@@ -2148,8 +2226,8 @@ def compile_request(harness, args, *, obstacle_report=None):
                 observation_id=args['observation_id'], timeout_s=timeout_s), harness.identity, harness.capabilities)
             jaw_action = resolve_action_speed(jaw_action, harness.config.features.default_motion_speed_scale,
                                               profile=profile)
-            _validate_stage(stage, profile, contract=resolved_contract)
-            output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields))
+            _validate_stage(stage_for_validation, profile, contract=resolved_contract)
+            output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields, **allow_contact_field))
             output.append(dict(id=common['id'], arm=arm, kind='gripper', depends_on=[internal],
                 action=jaw_action, **chk_field, **grip_guard_fields))
             jg_val = jaw_goal(jaw_action)
@@ -2159,8 +2237,8 @@ def compile_request(harness, args, *, obstacle_report=None):
                 else:
                     arm_closed_in_batch.discard(arm)
         else:
-            _validate_stage(stage, profile, contract=resolved_contract)
-            output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields))
+            _validate_stage(stage_for_validation, profile, contract=resolved_contract)
+            output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields, **allow_contact_field))
             jg_val = jaw_goal(own)
             if jg_val is not None:
                 if jg_val < 0.5:
@@ -2265,8 +2343,10 @@ def _summarize_effective_tolerances(harness, action, raw=None):
             {k: path[k] for k in STALL_GUARD_FIELDS if k in path}
             | {k: stage[k] for k in STALL_GUARD_FIELDS if k in stage}
         )
+        raw_default_stall = getattr(getattr(getattr(harness, 'config', None), 'features', None), 'default_stall_guard_preset', None)
+        default_stall_preset = raw_default_stall if isinstance(raw_default_stall, str) else None
         resolved_tol = resolve_stage_tolerance(stage_tol_spec, action, profile=profile)
-        resolved_guard = resolve_stall_guard(stage_guard_spec, action, profile=profile)
+        resolved_guard = resolve_stall_guard(stage_guard_spec, action, profile=profile, default_preset=default_stall_preset)
         pos_tol = float(resolved_tol['position_tolerance_m'])
         ori_tol = float(resolved_tol['orientation_tolerance_rad'])
         preset = str(resolved_tol['tolerance_preset'])

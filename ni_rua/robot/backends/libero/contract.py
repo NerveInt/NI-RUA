@@ -555,8 +555,7 @@ def _validate_path_fields(path: dict[str, Any], profile: EmbodimentProfile) -> N
         raise ValueError(f"unsupported_capability: tolerance_preset {preset}")
     stall = path.get("stall_guard_preset")
     divergence = path.get("max_tracking_divergence_m")
-    offered = offered_stall_guard_presets(profile)
-    if stall is not None and stall not in offered:
+    if stall is not None and stall not in profile.stall_guard_presets_m:
         raise ValueError(f"unsupported_capability: stall_guard_preset {stall}")
     if divergence is not None:
         _number(divergence, *profile.tracking_divergence_range_m, "max_tracking_divergence_m", low_open=False)

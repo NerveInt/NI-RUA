@@ -96,7 +96,7 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
     arms = capability_arms(capabilities, profile)
     ids, dependencies, last, counts = set(), {}, {}, dict.fromkeys(arms, 0)
     stage_allowed = {'id', 'arm', 'kind', 'depends_on', 'action', 'reason', 'checkpoint_after_gripper',
-        'allow_jaw_symmetry', 'allow_approach_tilt',
+        'allow_jaw_symmetry', 'allow_approach_tilt', 'allow_contact_ids',
         *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS} | motion_fields
     if profile.gripper.hold_squeeze is not None:
         # grip_squeeze_rad: a jaw-stage field only on a gripper with a bounded holding squeeze (SO-101).
@@ -104,6 +104,13 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
     for stage in stages:
         if not isinstance(stage, dict) or set(stage) - stage_allowed:
             raise ValueError('invalid_batch_stage_fields')
+        if 'allow_contact_ids' in stage:
+            allow_ids = stage['allow_contact_ids']
+            if (
+                not isinstance(allow_ids, list)
+                or any(not isinstance(item, str) or not item for item in allow_ids)
+            ):
+                raise ValueError('invalid_allow_contact_ids')
         if 'allow_jaw_symmetry' in stage and (stage.get('kind') != 'move' or not isinstance(stage['allow_jaw_symmetry'], bool)):
             raise ValueError('invalid_allow_jaw_symmetry')
         if 'allow_approach_tilt' in stage and (stage.get('kind') != 'move' or not isinstance(stage['allow_approach_tilt'], bool)):

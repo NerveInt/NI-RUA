@@ -249,7 +249,7 @@ def developer_instructions(features, profile=None) -> str:
     dual_arm = len(profile.arms) > 1
     has_obstacles = "obstacle_object_ids" in profile.supports
     if getattr(features, "object_table_observe", False):
-        if angles and ik_staged and dual_arm:
+        if angles and ik_staged:
             id_desc = (
                 "persistent episode `track_id`s o1..oN with `track_meta`"
                 if persistent_tracking
@@ -272,7 +272,7 @@ def developer_instructions(features, profile=None) -> str:
             parts.append(
                 f"{cam_title}-camera observations in robot_observe and the final observation of robot_action / robot_wait "
                 f"automatically attach a VGGT 3D object_table ({id_desc}: "
-                "centre_m, top_z, bottom_z, length, width, yaw_deg in [-90,90), tilt_deg, support, quality; "
+                "centre_m, top_z, bottom_z, length, width, yaw_deg in [-90,90), tilt_deg, support, quality, label_px; "
                 "robot_observe also attaches an id overlay image) "
                 f"plus inline `grasp_hints` per object (`pad_z_m`: centre z that seats the {_mm(2 * gripper.fingertip_beyond_reference_m)} mm gripping face on the object; "
                 f"`fingertip_support_clearance_m`: clearance of fingertips {_mm(gripper.fingertip_beyond_reference_m)} mm below `pad_z_m` above support — when <= 0.010 m "
@@ -337,7 +337,13 @@ def developer_instructions(features, profile=None) -> str:
             "and `seen_in` (the observation that listed it). In action deltas, `unmatched_under_arm` lists "
             "unmatched rows from the before observation whose earlier box overlaps the arm; their movement is unknown.")
     if getattr(features, "scene3d_observe", False) or getattr(features, "scene3d", False):
-        if angles and ik_staged and dual_arm:
+        if angles and ik_staged:
+            dual_src_dest = (
+                "`s3.check_source_to_dest(source_pos_m, source_angles_deg, dest_pos_m, dest_angles_deg=None)`, "
+                if dual_arm
+                else ""
+            )
+            bimanual_prefilter_note = " (`min_bimanual_clearance_m`)" if dual_arm else ""
             parts.append(
                 "For fast (<5 ms) in-process 3D point-cloud queries without spawning Python, call "
                 "`geometry_query(request={'kind':'scene3d', 'observation_id':..., 'queries':[{'op':'top_z'|'table_z'|"
@@ -351,11 +357,11 @@ def developer_instructions(features, profile=None) -> str:
                 "`s3.fit_surface_plane(region_or_obj_id, radius=0.08, min_conf=0.05)`, "
                 "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
                 "`s3.triangulate_rays(...)`, "
-                "`s3.check_source_to_dest(source_pos_m, source_angles_deg, dest_pos_m, dest_angles_deg=None)`, "
+                f"{dual_src_dest}"
                 "`s3.check_reachability(arm, position_m, angles_deg, contact_region='pad_center')` (check `yaw +- 180`), "
                 "`s3.solve_reachable_pose(arm, position_m, angles_deg, contact_region='pad_center')` (`s3.jaw_symmetric_angles_deg`), "
                 "`s3.plan_joint_safe_return(target_robot_state)`, "
-                "`s3.prefilter_stages(stages)` (`min_bimanual_clearance_m`), "
+                f"`s3.prefilter_stages(stages)`{bimanual_prefilter_note}, "
                 "`s3.align_feature_to_target(grasp_pos_m, grasp_angles_deg, feature_point_m, feature_axis, target_point_m, target_axis)`, "
                 "and `s3.se3_screw(start_pose, axis, pivot_m=None, angle_rad=0.0, distance_m=0.0, pitch_m_per_rad=0.0, n_steps=4)`). "
                 + ("Pass `obstacle_object_ids=['o1',...]` in `robot_action` only for non-target intermediate `object_table` obstacles (observation-scoped solid AABBs)."
@@ -375,7 +381,7 @@ def developer_instructions(features, profile=None) -> str:
                 "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
                 "and `s3.triangulate_rays(...)`)."
                 + (" Pass `obstacle_object_ids=['o1',...]` in `robot_action` when you want specific 3D objects from "
-                   "`object_table` converted into AABB obstacles." if (dual_arm and "obstacle_object_ids" in profile.supports) else "")
+                   "`object_table` converted into AABB obstacles." if "obstacle_object_ids" in profile.supports else "")
             )
     if getattr(features, "vggt_height", False):
         mode = getattr(features, "vggt_height_mode", "optional")
@@ -946,7 +952,7 @@ def attachments(
             else:
                 try:
                     table, overlay, result = _object_table(runtime, observation_id, timeout_s,
-                                                           int(getattr(features, "obs3d_max_objects", 10)),
+                                                           int(getattr(features, "obs3d_max_objects", 20)),
                                                            camera_id=cam_id,
                                                            targets=attached_targets(
                                                                embodiment_of(runtime),

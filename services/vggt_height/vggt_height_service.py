@@ -797,8 +797,8 @@ def pick_mask(masks, iou, u, v):
 # -> drop support / background / robot masks -> per mask VGGT points -> centre, top, bottom, footprint (PCA yaw,
 # length, width), principal-axis tilt, support relation, depth confidence, plausibility flags. No names, no truth.
 OT_VERSION = "object-table-v5-hp1"
-OT = dict(stride=8, min_above=0.004, bg_height=0.45, max_area_frac=0.08, min_area=40, iou=0.50, stab=0.80, min_relief=0.004,
-          above_frac=0.6, overlap=0.3, batch=64, robot_radius=0.05, robot_frac=0.5, cluster_frac=0.6,
+OT = dict(stride=8, min_above=0.002, bg_height=0.45, max_area_frac=0.08, min_area=40, iou=0.50, stab=0.80, min_relief=0.002,
+          above_frac=0.30, overlap=0.3, batch=64, robot_radius=0.05, robot_frac=0.5, cluster_frac=0.6,
           contact_margin=0.03, max_object_height=0.30, low_conf_rank=0.25, support_gap=0.02, order="area",
           floating=0.03, reanchor=1, reanchor_mode="thickness", reanchor_margin=0.0, reuse_iou=0.5, mask_core=0,
           seg_backend="sam31", label_thr=0.4, label_max=20, label_iou=0.5, text_max_area_frac=0.08, auto_with_labels=0,

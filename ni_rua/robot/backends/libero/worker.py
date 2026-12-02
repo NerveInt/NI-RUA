@@ -575,6 +575,17 @@ class LiberoAdapter:
             merged_thresholds.update({k: v for k, v in raw_thresholds.items() if v is not None})
         self.motion_thresholds = merged_thresholds
 
+        raw_stall_preset = getattr(arguments, "default_stall_guard_preset", None)
+        if raw_stall_preset is None and os.environ.get("NI_RUA_DEFAULT_STALL_GUARD_PRESET"):
+            raw_stall_preset = os.environ["NI_RUA_DEFAULT_STALL_GUARD_PRESET"]
+        if raw_stall_preset is not None:
+            preset_str = str(raw_stall_preset).strip()
+            if preset_str and preset_str not in ("off", "strict", "compliant", "contact_stop"):
+                raise ValueError(f"invalid default_stall_guard_preset: {raw_stall_preset!r}")
+            self.default_stall_guard_preset: str | None = preset_str or None
+        else:
+            self.default_stall_guard_preset = None
+
         spec = _resolve_libero_task(
             libero_root=libero_root,
             task=getattr(arguments, "task", None),
@@ -1655,7 +1666,9 @@ class LiberoAdapter:
         base_tol = prof.tolerance_presets.get(preset, prof.default_tolerance) if preset else prof.default_tolerance
         pos_tol = float(path.get("position_tolerance_m", base_tol.position_m))
         ori_tol = float(path.get("orientation_tolerance_rad", base_tol.orientation_rad))
-        stall_preset = path.get("stall_guard_preset") or "off"
+        stall_preset = path.get("stall_guard_preset")
+        if stall_preset is None:
+            stall_preset = getattr(self, "default_stall_guard_preset", None) or "off"
         upward = path.get("max_upward_dz_m")
         if upward is None:
             if stall_preset == "contact_stop":
@@ -2418,7 +2431,8 @@ class LiberoAdapter:
         pos_err_world = R_wb @ pos_err_base
         rot_err_world = R_wb @ rot_err_base
 
-        cap = min(1.0, max(0.08, 0.65 * float(speed_scale)))
+        # Preserve full speed_scale=1.0 authority (0.05 m / 0.50 rad per OSC tick) so feedforward lead isn't clipped below cruise demand
+        cap = min(1.0, max(0.08, float(speed_scale)))
         clipped_pos = clip_vector_euclidean(pos_err_world, 0.05 * cap)
         clipped_ori = clip_vector_euclidean(rot_err_world, 0.50 * cap)
         raw_pos = clipped_pos / 0.05
@@ -2709,11 +2723,11 @@ class LiberoAdapter:
             pos_tol_m=pos_tol,
             ori_tol_rad=ori_tol,
             tool_basis=tb,
-            max_tracking_divergence_m=div_thresh if stall_preset != "off" else None,
+            max_tracking_divergence_m=div_thresh if (stall_preset != "off" or div_thresh is not None) else None,
         )
         planned_steps = max(1, int(k_nom))
         total_plan_steps = len(samples_se3)
-        max_steps = max(48, min(240, total_plan_steps + 40))
+        max_steps = max(48, total_plan_steps + 40)
         omega_n = nominal_bandwidth_rad_s(self.controller_capabilities)
         dt_s = 1.0 / float(self.controller_capabilities.native_action_hz)
 
@@ -2775,7 +2789,7 @@ class LiberoAdapter:
 
             # Note: T_cmd_world already incorporates co-moving stiffness projection; transform to base frame
             T_ref_base = transform_world_target_to_base(
-                T_cmd_world if compliance.mode == "articulated_arc" else s_plan.T_ref_world,
+                T_cmd_world if compliance.mode != "free_space" else s_plan.T_ref_world,
                 T_world_base_chain,
             )
             R_cf_base = T_world_base_chain[:3, :3].T @ R_c_k
@@ -2784,7 +2798,7 @@ class LiberoAdapter:
                 T_ref_base,
                 jaw_servo_goal=jaw_cmd,
                 speed_scale=speed_scale,
-                task_stiffness_scale=compliance.task_stiffness_scale if compliance.mode != "articulated_arc" else None,
+                task_stiffness_scale=None,
                 contact_frame_R_base=R_cf_base,
                 feedforward_pos_lead_base=ff_lead_base,
                 run=run,
@@ -2920,19 +2934,19 @@ class LiberoAdapter:
                     "hold_confirmation": hold_conf,
                 }
 
-            # Exit once planned trajectory (including any phase-2 overdrive) completed and settled within tolerance
-            # (NO 0.5 * pos_tol Catch-22!)
+            # Exit once planned trajectory (including any vertical window / compliant overdrive) completed and settled
             if (
                 compliance.mode == "free_space"
                 and arrived
-                and not vertical_window_used
-                and steps_used >= planned_steps
-                and step_move < 0.0025
+                and (
+                    (not vertical_window_used and steps_used >= planned_steps and step_move < 0.0025)
+                    or (steps_used >= total_plan_steps and step_move < 0.004)
+                )
             ) or (
-                compliance.mode in ("directional_contact", "compliant_push")
+                compliance.mode != "free_space"
                 and steps_used >= total_plan_steps
                 and (arrived or upd.arrival["arrived"])
-                and step_move < 0.0025
+                and step_move < 0.004
             ):
                 break
 
@@ -4152,6 +4166,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--observation-profile", type=str, default="rgb_proprio_calibrated_v1")
     parser.add_argument("--camera-resolution", type=int, default=512)
     parser.add_argument("--max-episode-steps", type=int, default=1000)
+    parser.add_argument(
+        "--default-stall-guard-preset",
+        type=str,
+        choices=("off", "strict", "compliant", "contact_stop"),
+        default=None,
+        help="Optional episode-level default stall_guard_preset fallback when actions omit stall_guard_preset",
+    )
     parser.add_argument("--stop-on-success", action="store_true")
     parser.add_argument(
         "--max-episodes",

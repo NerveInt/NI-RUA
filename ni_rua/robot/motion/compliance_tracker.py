@@ -267,9 +267,9 @@ class ComplianceTracker:
 
         self._R_meas_0 = self.T_start_world[:3, :3].copy()
         if tool_basis is not None:
-            self._R_c_0 = self._R_meas_0 @ tool_basis.local_basis_matrix()
+            R_base_0 = self._R_meas_0 @ tool_basis.local_basis_matrix()
         else:
-            self._R_c_0 = self._R_meas_0.copy()
+            R_base_0 = self._R_meas_0.copy()
 
         chord = self.T_nom_world[:3, 3] - self.T_start_world[:3, 3]
         chord_len = float(np.linalg.norm(chord))
@@ -279,9 +279,43 @@ class ComplianceTracker:
         elif chord_len > 1e-9:
             t0 = chord / chord_len
         else:
-            t0 = self._R_c_0[:, 0].copy()
+            t0 = R_base_0[:, 0].copy()
         self._tangent_0 = t0
-        self._normal_0 = self._R_c_0[:, 0].copy()
+        self._normal_0 = R_base_0[:, 0].copy()
+
+        if compliance.mode != "free_space" or compliance.contact_direction_world is not None:
+            e0 = t0 / max(float(np.linalg.norm(t0)), 1e-12)
+            # Align col 0 with contact_direction_world so task_stiffness_scale[0] tracks contact/travel
+            # direction, col 1 tracks lateral (cross), and col 2 aligns near world +Z / approach normal.
+            candidates = (
+                np.array([0.0, 0.0, 1.0], dtype=np.float64),
+                R_base_0[:, 2],
+                R_base_0[:, 1],
+                R_base_0[:, 0],
+                np.array([0.0, 1.0, 0.0], dtype=np.float64),
+                np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            )
+            seed = candidates[0]
+            for cand in candidates:
+                c_norm = float(np.linalg.norm(cand))
+                if c_norm < 1e-9:
+                    continue
+                cand_u = cand / c_norm
+                if abs(float(np.dot(cand_u, e0))) < 0.9:
+                    seed = cand_u
+                    break
+            e1 = np.cross(seed, e0)
+            e1_norm = float(np.linalg.norm(e1))
+            if e1_norm < 1e-9:
+                best = max(candidates, key=lambda c: float(np.linalg.norm(np.cross(c, e0))))
+                e1 = np.cross(best, e0)
+                e1_norm = max(float(np.linalg.norm(e1)), 1e-12)
+            e1 = e1 / e1_norm
+            e2 = np.cross(e0, e1)
+            e2 = e2 / max(float(np.linalg.norm(e2)), 1e-12)
+            self._R_c_0 = np.column_stack((e0, e1, e2))
+        else:
+            self._R_c_0 = R_base_0.copy()
 
         # Total desired arc length for articulated_arc: r*theta when orientation rotates, else chord length
         dtheta_total = so3_geodesic_angle_rad(self.T_nom_world[:3, :3], self.T_start_world[:3, :3])
@@ -306,11 +340,26 @@ class ComplianceTracker:
         """Return ``(R_c_k, tangent_k, normal_k)`` co-moving with ``R_meas_world`` (plus EMA tangent on ``articulated_arc``)."""
         R_rel = np.asarray(R_meas_world, dtype=np.float64) @ self._R_meas_0.T
         t_rot = R_rel @ self._tangent_0
+        R_c_k = R_rel @ self._R_c_0
         if self.compliance.mode == "articulated_arc" and self._ema_tangent_world is not None:
             t_k = self._ema_tangent_world.copy()
+            a = R_c_k[:, 0]
+            v = np.cross(a, t_k)
+            v_norm = float(np.linalg.norm(v))
+            c = float(np.dot(a, t_k))
+            if v_norm > 1e-9 and (1.0 + c) > 1e-6:
+                K = np.array(
+                    [
+                        [0.0, -v[2], v[1]],
+                        [v[2], 0.0, -v[0]],
+                        [-v[1], v[0], 0.0],
+                    ],
+                    dtype=np.float64,
+                )
+                R_c_k = (np.eye(3, dtype=np.float64) + K + (K @ K) / (1.0 + c)) @ R_c_k
         else:
             t_k = t_rot
-        return R_rel @ self._R_c_0, t_k, R_rel @ self._normal_0
+        return R_c_k, t_k, R_rel @ self._normal_0
 
     def prepare_step_command(
         self,

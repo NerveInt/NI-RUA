@@ -140,6 +140,7 @@ class LiberoBackend(WorkerProcess):
 
         self.image_settings = image_settings(config.images.to_dict())
         self.motion_thresholds = config.embodiment.thresholds.overrides
+        self.default_stall_guard_preset = getattr(config.features, "default_stall_guard_preset", None)
         self._socket_client: LiberoWorkerClient | None = None
         super().__init__(run_dir)
 
@@ -253,6 +254,7 @@ class LiberoBackend(WorkerProcess):
             "stop_on_success": self.stop_on_success,
             "image_settings": self.image_settings,
             "motion_thresholds": self.motion_thresholds,
+            "default_stall_guard_preset": self.default_stall_guard_preset,
         }
 
     def _rpc(
@@ -313,6 +315,8 @@ class LiberoBackend(WorkerProcess):
                 item for item in (project, environment.get("PYTHONPATH", "")) if item
             ),
         )
+        if self.default_stall_guard_preset is not None:
+            environment["NI_RUA_DEFAULT_STALL_GUARD_PRESET"] = str(self.default_stall_guard_preset)
         command = [
             self.python,
             "-u",
@@ -348,6 +352,8 @@ class LiberoBackend(WorkerProcess):
             command += ["--language-override", str(self.language_override)]
         if self.perturbation is not None:
             command += ["--perturbation-json", json.dumps(self.perturbation)]
+        if self.default_stall_guard_preset is not None:
+            command += ["--default-stall-guard-preset", str(self.default_stall_guard_preset)]
         if self.stop_on_success:
             command.append("--stop-on-success")
         return self.start_process(command, cwd=project, environment=environment)
