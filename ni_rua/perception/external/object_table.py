@@ -1812,7 +1812,19 @@ def object_table_query(
                     T_world_camera=np.asarray(camera["T"]).tolist(), support_z_m=support_z,
                     robot_segments_m=segments, robot_radius_m=LINK_RADIUS_M,
                     max_objects=int(features.object_table_max_objects if max_objects is None else max_objects),
-                    max_object_height_m=float(features.object_table_max_height_m), timeout_s=limit)
+                    max_object_height_m=float(features.object_table_max_height_m), timeout_s=limit,
+                    params={
+                        "min_above": float(getattr(features, "obs3d_min_above_m", 0.002)),
+                        "min_relief": float(getattr(features, "obs3d_min_relief_m", 0.002)),
+                        "relief_sigma_multiplier": float(getattr(features, "obs3d_relief_sigma_multiplier", 1.75)),
+                        "above_frac": float(getattr(features, "obs3d_above_support_frac", 0.30)),
+                        "suppress_non_fixture_color_submasks": bool(
+                            getattr(features, "obs3d_suppress_non_fixture_color_submasks", True)
+                        ),
+                        "control_element_min_collar_step_m": float(
+                            getattr(features, "obs3d_control_element_min_collar_step_m", 0.0015)
+                        ),
+                    })
         prior_surfaces = camera_prior_support_surfaces(camera)
         if prior_surfaces:
             body["prior_support_surfaces"] = list(prior_surfaces)

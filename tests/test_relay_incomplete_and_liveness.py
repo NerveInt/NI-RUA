@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from ni_rua.core.config import Config
 from ni_rua.cortex.agents.mcp_server import mcp_tool_catalog
 from ni_rua.cortex.agents.model_catalogue import CatalogueModel
 from ni_rua.cortex.agents.opencode import config as oc_cfg
@@ -24,6 +25,7 @@ from ni_rua.runtime.supervision import (
     INACTIVITY_REASON,
     INACTIVITY_TIMEOUT_S,
     MODEL_GENERATION_INACTIVITY_TIMEOUT_S,
+    resolve_inactivity_timeouts,
     wait_turn,
 )
 from ni_rua.runtime.tools.definitions import public_definitions
@@ -601,6 +603,63 @@ class OpenCodeOutputLimitAndPromptBloatTests(unittest.TestCase):
         }
         anth_compacted = _compact_guided_tool(anth_tool)
         self.assertNotIn("oneOf", anth_compacted["input_schema"]["properties"]["request"])
+
+    def test_supervision_timeouts_and_opencode_ceiling_are_configurable_and_patch_safe(self):
+        import os
+
+        cfg_default = Config()
+        cfg_loaded = Config.load(environ={}, ignore_local=True)
+        self.assertEqual(cfg_loaded.to_dict(), Config.from_dict({}).to_dict())
+        self.assertEqual(cfg_default.features.runtime_inactivity_timeout_s, 1800.0)
+        self.assertEqual(cfg_default.features.model_generation_inactivity_timeout_s, 14400.0)
+        self.assertEqual(cfg_default.features.opencode_output_limit_ceiling_tokens, 256000)
+        self.assertIsNone(cfg_default.agent.opencode.output_limit_ceiling_tokens)
+
+        custom_cfg = Config.from_dict(
+            {
+                "features": {
+                    "runtime_inactivity_timeout_s": 420.0,
+                    "model_generation_inactivity_timeout_s": 3600.0,
+                    "opencode_output_limit_ceiling_tokens": 65536,
+                }
+            }
+        )
+        self.assertEqual(resolve_inactivity_timeouts(config=custom_cfg), (420.0, 3600.0))
+
+        harness = SimpleNamespace(started_at=100.0, last_native_progress_at=100.0, config=custom_cfg, episode_done=threading.Event())
+        proxy = SimpleNamespace(transport_blocked=False, pending_requests=False, last_activity_at=100.0)
+        session = SimpleNamespace(model_proxy=proxy, turn_done=threading.Event(), last_activity_at=100.0)
+        with mock.patch("ni_rua.runtime.supervision.time", SimpleNamespace(monotonic=lambda: 525.0)):
+            self.assertFalse(asyncio.run(wait_turn(session, asyncio.Event(), harness=harness)))
+        self.assertEqual(harness.wait_stop_reason, INACTIVITY_REASON)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "NI_RUA_INACTIVITY_TIMEOUT_S": "600",
+                "NI_RUA_MODEL_GENERATION_INACTIVITY_TIMEOUT_S": "7200",
+                "NI_RUA_OPENCODE_OUTPUT_LIMIT_CEILING_TOKENS": "131072",
+            },
+            clear=False,
+        ):
+            self.assertEqual(resolve_inactivity_timeouts(), (600.0, 7200.0))
+            env_cat = oc_cfg.resolve_limits(
+                catalogue_model=CatalogueModel(id="m", context_window=262144, max_output_tokens=524288)
+            )
+            self.assertEqual(env_cat["output"], 131072)
+            self.assertEqual(env_cat["source"]["output"], "catalogue_capped")
+
+        explicit_cat = oc_cfg.resolve_limits(
+            catalogue_model=CatalogueModel(id="m", context_window=262144, max_output_tokens=524288),
+            output_limit_ceiling_tokens=custom_cfg.features.opencode_output_limit_ceiling_tokens,
+        )
+        self.assertEqual(explicit_cat["output"], 65536)
+
+        # Monkeypatching module globals still preserves test hooks over defaults
+        with mock.patch("ni_rua.runtime.supervision.MODEL_GENERATION_INACTIVITY_TIMEOUT_S", 123.0):
+            self.assertEqual(resolve_inactivity_timeouts(config=cfg_default), (1800.0, 123.0))
+        with mock.patch.object(oc_cfg, "OUTPUT_LIMIT_CEILING_TOKENS", 65536):
+            self.assertEqual(oc_cfg.resolve_limits(context_limit_tokens=229376)["output"], 65536)
 
 
 if __name__ == "__main__":

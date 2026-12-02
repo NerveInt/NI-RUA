@@ -319,8 +319,14 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
         raise ValueError("invalid_support_scale")
     tilt = math.degrees(math.acos(min(1.0, abs(n[2]))))
     resid = np.abs(cam_z + s * zs - support_z)
-    return s, dict(tilt_deg=tilt, residual_p50_m=float(np.median(resid)), residual_p90_m=float(np.percentile(resid, 90)),
-                   inlier_frac=float(inl.mean()))
+    plane_resid = s * np.abs(pts[inl] @ n + d)
+    return s, dict(
+        tilt_deg=tilt,
+        residual_p50_m=float(np.median(resid)),
+        residual_p90_m=float(np.percentile(resid, 90)),
+        plane_residual_p50_m=float(np.median(plane_resid)),
+        inlier_frac=float(inl.mean()),
+    )
 
 
 def _run_vggt_batch(imgs_rgb):
@@ -395,6 +401,30 @@ def _parse_optional_metric_depth(req, H: int | None = None, W: int | None = None
     return arr.reshape(dh, dw).astype(np.float64)
 
 
+def _local_plane_noise_m(
+    surfaces,
+    table: dict,
+    *,
+    default_m: float,
+    matched_surface_id: str | None = None,
+) -> float:
+    """Estimate orthogonal plane-fit noise (m) without global monocular plane tilt inflation."""
+    if surfaces:
+        chosen = None
+        if matched_surface_id:
+            chosen = next((sf for sf in surfaces if sf.surface_id == matched_surface_id), None)
+        if chosen is None:
+            chosen = next((sf for sf in surfaces if is_table_prior_id(sf.surface_id)), None)
+        if chosen is None:
+            chosen = max(surfaces, key=lambda sf: int(sf.inlier_count))
+        return max(0.0, float(chosen.fit_rms_m))
+    if "plane_residual_p50_m" in table:
+        return max(0.0, 1.4826 * float(table["plane_residual_p50_m"]))
+    if "residual_p50_m" in table:
+        return max(0.0, 1.4826 * float(table["residual_p50_m"]))
+    return float(default_m)
+
+
 def _reconstruct_from_depth(
     depth,
     conf,
@@ -442,6 +472,7 @@ def _reconstruct_from_depth(
             inlier_frac=float(surfaces[0].inlier_frac) if surfaces else 0.0,
             n_surfaces=len(surfaces),
         )
+        raw_sigma_rgbd = _local_plane_noise_m(surfaces, {}, default_m=0.0003)
         return dict(
             X=X.astype(np.float32),
             conf=conf.astype(np.float32),
@@ -449,7 +480,8 @@ def _reconstruct_from_depth(
             s=1.0,
             scale_source="calibrated_rgbd",
             scale_uncertainty_rel=0.0,
-            sigma_fit_m=0.002,
+            sigma_fit_m=max(0.002, raw_sigma_rgbd),
+            raw_sigma_fit_m=raw_sigma_rgbd,
             surfaces=surfaces,
             table=table,
             vggt_s=dt,
@@ -464,6 +496,7 @@ def _reconstruct_from_depth(
     scale_source = "multi_surface_ransac"
     scale_unc_rel = 0.0
     sigma_fit_m = 0.005
+    raw_sigma_fit_m = 0.0
 
     has_multi_priors = bool(prior_support_surfaces)
     if has_multi_priors:
@@ -484,7 +517,13 @@ def _reconstruct_from_depth(
             table = dict(ms["table_fit"], scale_source="multi_surface_ransac")
             surfaces = list(ms["surfaces"])
             scale_unc_rel = float(ms["scale_uncertainty_rel"])
-            sigma_fit_m = max(0.002, 1.4826 * float(table.get("residual_p50_m", 0.004)))
+            raw_sigma_fit_m = _local_plane_noise_m(
+                surfaces,
+                table,
+                default_m=0.004,
+                matched_surface_id=table.get("matched_surface_id"),
+            )
+            sigma_fit_m = max(0.002, raw_sigma_fit_m)
         elif cached_scale_hint is not None and float(cached_scale_hint) > 0:
             s = float(cached_scale_hint)
             scale_source = "cached_episode_scale"
@@ -521,7 +560,8 @@ def _reconstruct_from_depth(
                 support_z_m=support_z,
             )
             p50 = float(table.get("residual_p50_m", 0.004))
-            sigma_fit_m = max(0.002, 1.4826 * p50)
+            raw_sigma_fit_m = _local_plane_noise_m(surfaces, table, default_m=0.0)
+            sigma_fit_m = max(0.002, raw_sigma_fit_m)
             scale_unc_rel = p50 / max(abs(float(support_z - T[2, 3])), 0.1)
         except ValueError as ex:
             if cached_scale_hint is not None and math.isfinite(float(cached_scale_hint)) and float(cached_scale_hint) > 0:
@@ -546,6 +586,7 @@ def _reconstruct_from_depth(
         scale_source=scale_source,
         scale_uncertainty_rel=scale_unc_rel,
         sigma_fit_m=sigma_fit_m,
+        raw_sigma_fit_m=raw_sigma_fit_m,
         surfaces=surfaces,
         table=table,
         vggt_s=dt,
@@ -798,6 +839,8 @@ def pick_mask(masks, iou, u, v):
 # length, width), principal-axis tilt, support relation, depth confidence, plausibility flags. No names, no truth.
 OT_VERSION = "object-table-v5-hp1"
 OT = dict(stride=8, min_above=0.002, bg_height=0.45, max_area_frac=0.08, min_area=40, iou=0.50, stab=0.80, min_relief=0.002,
+          relief_sigma_multiplier=1.75, suppress_non_fixture_color_submasks=True,
+          control_element_min_collar_step_m=0.0015,
           above_frac=0.30, overlap=0.3, batch=64, robot_radius=0.05, robot_frac=0.5, cluster_frac=0.6,
           contact_margin=0.03, max_object_height=0.30, low_conf_rank=0.25, support_gap=0.02, order="area",
           floating=0.03, reanchor=1, reanchor_mode="thickness", reanchor_margin=0.0, reuse_iou=0.5, mask_core=0,
@@ -1164,7 +1207,11 @@ def object_table(req):
     h = rec["X"][..., 2] - support_z
     default_z_ceil = max(float(cfg["bg_height"]), 1.20)
     z_ceil_rel = (float(w_max[2]) - support_z) if w_max is not None else default_z_ceil
-    above = (h > cfg["min_above"]) & (h < z_ceil_rel) & (rec["conf"] > rec["conf_p10"])
+    sigma_noise_m = float(rec["raw_sigma_fit_m"] if "raw_sigma_fit_m" in rec else rec.get("sigma_fit_m", 0.002))
+    sigma_mult = float(cfg["relief_sigma_multiplier"])
+    eff_min_above = max(float(cfg["min_above"]), sigma_mult * sigma_noise_m)
+    eff_min_relief = max(float(cfg["min_relief"]), sigma_mult * sigma_noise_m)
+    above = (h > eff_min_above) & (h < z_ceil_rel) & (rec["conf"] > rec["conf_p10"])
     grid = []
     img_border_np = np.zeros((H, W), dtype=bool)
     img_border_np[:2, :] = True; img_border_np[-2:, :] = True; img_border_np[:, :2] = True; img_border_np[:, -2:] = True
@@ -1186,7 +1233,7 @@ def object_table(req):
                 return None, "robot", True
         rel = relief(rec, mask, support_z, fx=fx_val)          # cheap test first: plain table texture has no relief
         screen_flags = []
-        if rel is not None and rel < cfg["min_relief"]:
+        if rel is not None and rel < eff_min_relief:
             if not explicit:
                 return None, "no_relief", False
             screen_flags.append("low_relief")
@@ -1383,6 +1430,10 @@ def object_table(req):
                 parent_is_fixture_or_panel=parent_is_fixture,
                 query_intent=query_intent,
                 has_explicit_labels=bool(labels),
+                parent_entity_role=parent_b.get("entity_role"),
+                parent_touches_image_border=bool((parent_b["mask"] & img_border_np).any()),
+                suppress_non_fixture_color_submasks=bool(cfg["suppress_non_fixture_color_submasks"]),
+                control_element_min_collar_step_m=float(cfg["control_element_min_collar_step_m"]),
             )
             if not dec.keep:
                 dropped["text_part_of_chosen"] += 1

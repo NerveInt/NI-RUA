@@ -1,13 +1,57 @@
 """Startup, turn and shutdown waits without HTTP, Codex or simulator imports."""
 import asyncio
 import json
+import math
+import os
 import time
 
-INACTIVITY_TIMEOUT_S = 1800
+_DEFAULT_INACTIVITY_TIMEOUT_S = 1800
+_DEFAULT_MODEL_GENERATION_INACTIVITY_TIMEOUT_S = 14400
+INACTIVITY_TIMEOUT_S = _DEFAULT_INACTIVITY_TIMEOUT_S
 # Generous liveness ceiling while an upstream model generation call is actively in flight
 # (e.g. long uncapped single turns at low tok/s or buffered responses during weight sync).
-MODEL_GENERATION_INACTIVITY_TIMEOUT_S = 14400
+MODEL_GENERATION_INACTIVITY_TIMEOUT_S = _DEFAULT_MODEL_GENERATION_INACTIVITY_TIMEOUT_S
 INACTIVITY_REASON = "runtime_inactivity_timeout"
+
+
+def _resolve_timeout_value(
+    cfg_val: object,
+    env_key: str,
+    live_val: float,
+    default_val: float,
+) -> float:
+    """Resolve one inactivity timeout: monkeypatched module global > non-default config > env > config/default."""
+    if float(live_val) != float(default_val):
+        return float(live_val)
+    if type(cfg_val) in (int, float) and math.isfinite(cfg_val) and cfg_val > 0 and float(cfg_val) != float(default_val):
+        return float(cfg_val)
+    raw_env = os.environ.get(env_key)
+    if raw_env:
+        env_val = float(raw_env)
+        if math.isfinite(env_val) and env_val > 0:
+            return env_val
+    if type(cfg_val) in (int, float) and math.isfinite(cfg_val) and cfg_val > 0:
+        return float(cfg_val)
+    return float(live_val)
+
+
+def resolve_inactivity_timeouts(harness=None, *, config=None) -> tuple[float, float]:
+    """Return ``(idle_timeout_s, model_generation_timeout_s)`` from config, env, or supervision defaults."""
+    cfg_obj = config if config is not None else getattr(harness, "config", None)
+    features = getattr(cfg_obj, "features", None)
+    idle_s = _resolve_timeout_value(
+        getattr(features, "runtime_inactivity_timeout_s", None),
+        "NI_RUA_INACTIVITY_TIMEOUT_S",
+        INACTIVITY_TIMEOUT_S,
+        _DEFAULT_INACTIVITY_TIMEOUT_S,
+    )
+    gen_s = _resolve_timeout_value(
+        getattr(features, "model_generation_inactivity_timeout_s", None),
+        "NI_RUA_MODEL_GENERATION_INACTIVITY_TIMEOUT_S",
+        MODEL_GENERATION_INACTIVITY_TIMEOUT_S,
+        _DEFAULT_MODEL_GENERATION_INACTIVITY_TIMEOUT_S,
+    )
+    return idle_s, gen_s
 
 
 def model_budget_exhausted(session):
@@ -92,7 +136,8 @@ async def wait_turn(session, shutdown, budget_s=None, harness=None):
                 if type(stamp) in (int, float):
                     activity.append(stamp)
             in_flight_model = getattr(proxy, "pending_requests", False) is True
-            timeout_s = MODEL_GENERATION_INACTIVITY_TIMEOUT_S if in_flight_model else INACTIVITY_TIMEOUT_S
+            idle_timeout_s, gen_timeout_s = resolve_inactivity_timeouts(harness=harness)
+            timeout_s = gen_timeout_s if in_flight_model else idle_timeout_s
             if now - max(activity) >= timeout_s:
                 reason = INACTIVITY_REASON
         if reason:

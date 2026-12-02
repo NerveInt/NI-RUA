@@ -35,7 +35,7 @@ from ...cortex.context.task_notes import resolve_task_notes, embodiment_handoff_
 from ...runtime.actions.home_check import HOME_CHECK_POLICY
 from ...cortex.supervision.actor_stall import ACTOR_STALL_POLICY, ACTOR_PROGRESS_POLICY, ACTOR_EVIDENCE_POLICY
 from ..library.scoring import SCORING_POLICY
-from ...runtime.supervision import INACTIVITY_TIMEOUT_S
+from ...runtime.supervision import resolve_inactivity_timeouts
 from ..evaluation.episode import BENCHMARK_CONTINUATION, record_evaluation, record_video
 
 from ...core.config import FEATURE_ABSENT_VALUES, Config, cli_overrides, namespace_values
@@ -1068,7 +1068,7 @@ class Workbench:
                             model_request_count_basis="delivered usable completed actor, visual-helper and compaction responses; failed/incomplete attempts excluded",
                             model_attempt_max_retries=DEFAULT_MAX_RETRIES,
                             model_request_timeout_s=None, model_auto_retries=DEFAULT_MAX_RETRIES, model_retry_policy=RETRY_POLICY,
-                            no_progress_timeout_s=INACTIVITY_TIMEOUT_S, startup_timeout_s=900,
+                            no_progress_timeout_s=resolve_inactivity_timeouts(config=self.config)[0], startup_timeout_s=900,
                             progress_clock="last_model_code_robot_or_simulator_activity",
                             read_only_queries_between_actions=None,
                             pi05_enabled=self.pi05_enabled, visual_review_model=self.visual_review_model,

@@ -158,7 +158,10 @@ EXTERNAL_PERCEPTION_FIELDS = (
     'object_table_max_height_m', 'object_table_head_exclude_px', 'scene3d',
     'scene3d_voxel_m', 'scene3d_z_above_m', 'scene3d_z_below_m',
     'object_table_observe', 'scene3d_observe', 'persistent_object_tracking', 'multiview_scene3d',
-    'obs3d_timeout_s', 'obs3d_max_objects', 'obs3d_action_overlay', 'pose_skill', 'held_perception',
+    'obs3d_timeout_s', 'obs3d_max_objects', 'obs3d_action_overlay', 'obs3d_min_above_m',
+    'obs3d_min_relief_m', 'obs3d_relief_sigma_multiplier', 'obs3d_above_support_frac',
+    'obs3d_suppress_non_fixture_color_submasks', 'obs3d_control_element_min_collar_step_m',
+    'pose_skill', 'held_perception',
 )
 
 
@@ -422,8 +425,44 @@ class FeaturesConfig(Section):
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
     obs3d_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
     obs3d_action_overlay: bool = option(True, cli=True, queue_case=True)
+    obs3d_min_above_m: float = option(
+        0.002, minimum=0.0, maximum=0.05, cli=True, queue_case=True,
+        cli_help='Minimum height above support plane (m) before sigma_fit_m noise scaling in VGGT object_table',
+    )
+    obs3d_min_relief_m: float = option(
+        0.002, minimum=0.0, maximum=0.05, cli=True, queue_case=True,
+        cli_help='Minimum local collar relief (m) before sigma_fit_m noise scaling in VGGT object_table',
+    )
+    obs3d_relief_sigma_multiplier: float = option(
+        1.75, minimum=0.0, maximum=10.0, cli=True, queue_case=True,
+        cli_help='Plane-fit noise multiplier (sigma_fit_m * k) scaling adaptive VGGT min_above/min_relief floors',
+    )
+    obs3d_above_support_frac: float = option(
+        0.30, minimum=0.0, maximum=1.0, cli=True, queue_case=True,
+        cli_help='Minimum above-support pixel fraction required for unlabelled object_table candidates',
+    )
+    obs3d_suppress_non_fixture_color_submasks: bool = option(
+        True, cli=True, queue_case=True,
+        cli_help='Keep flush 2D color submasks on movable manipulands suppressed until queried while exposing fixtures',
+    )
+    obs3d_control_element_min_collar_step_m: float = option(
+        0.0015, minimum=0.0, maximum=0.02, cli=True, queue_case=True,
+        cli_help='Minimum 3D collar step (m) to expose a contrasting submask directly on non-fixture parents',
+    )
     pose_skill: bool = option(False, cli=True, queue_case=True)
     held_perception: bool = option(True, cli=True, queue_case=True)
+    runtime_inactivity_timeout_s: float = option(
+        1800.0, minimum=1.0, cli=True, queue_case=True,
+        cli_help='Host supervision inactivity timeout (s) when no model generation request is in flight',
+    )
+    model_generation_inactivity_timeout_s: float = option(
+        14400.0, minimum=1.0, cli=True, queue_case=True,
+        cli_help='Host supervision liveness timeout (s) while a model generation call is actively pending',
+    )
+    opencode_output_limit_ceiling_tokens: int = option(
+        256000, minimum=1, cli=True, queue_case=True,
+        cli_help='Default maximum output token ceiling applied to OpenCode catalogue/fallback models',
+    )
     task_plan_required: bool = option(False, cli=True, queue_case=True)
     grasp_memory_dir: str = option(
         '~/.local/share/ni-rua/grasp-memory', path=True, cli=True, queue_case=True,
@@ -868,6 +907,7 @@ class OpenCodeConfig(Section):
     upstream: UpstreamConfig = field(default_factory=UpstreamConfig)
     context_limit_tokens: int | None = option(None, minimum=1)
     output_limit_tokens: int | None = option(None, minimum=1)
+    output_limit_ceiling_tokens: int | None = option(None, minimum=1)
     thinking_display: str | None = option(None, choices=('summarized', 'omitted'))
     context_delivery: str = option('delta', choices=('full', 'delta'))
     subagents: bool = True
@@ -884,6 +924,8 @@ class OpenCodeConfig(Section):
 
     def to_dict(self):
         value = super().to_dict()
+        if value.get('output_limit_ceiling_tokens') is None:
+            value.pop('output_limit_ceiling_tokens', None)
         if not value.get('tool_search'):
             value.pop('tool_search', None)
         if value.get('allow_shell') is True:

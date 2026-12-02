@@ -844,8 +844,16 @@ class OpenCodeSession(McpSessionMixin, AgentSession):
         else the provider listing's entry (limits, image input), else the fallbacks. An id OpenCode cannot carry in
         a model ref (whitespace, ``#``) raises ``ValueError("invalid_model")``."""
         try:
+            raw_oc_ceiling = getattr(self.oc_config, "output_limit_ceiling_tokens", None)
+            if type(raw_oc_ceiling) is int and raw_oc_ceiling > 0:
+                ceiling_tokens = raw_oc_ceiling
+            else:
+                raw_feat_ceiling = getattr(getattr(getattr(self, "config", None), "features", None),
+                                           "opencode_output_limit_ceiling_tokens", None)
+                ceiling_tokens = raw_feat_ceiling if (type(raw_feat_ceiling) is int and raw_feat_ceiling > 0) else None
             return opencode_config.model_spec(model, context_limit_tokens=self.oc_config.context_limit_tokens,
                                               output_limit_tokens=self.oc_config.output_limit_tokens,
+                                              output_limit_ceiling_tokens=ceiling_tokens,
                                               catalogue_model=self._catalogue_entry(model))
         except opencode_config.OpenCodeConfigError as error:
             if str(error) == "opencode_model_id_invalid":

@@ -359,6 +359,10 @@ def evaluate_contained_submask(
     has_explicit_semantic_match: bool = False,
     parent_cavity_depth_m: float = 0.0,
     parent_is_fixture_or_panel: bool = True,
+    parent_entity_role: str | None = None,
+    parent_touches_image_border: bool = False,
+    suppress_non_fixture_color_submasks: bool = True,
+    control_element_min_collar_step_m: float = 0.0015,
     query_intent: QueryIntent = QueryIntent.MANIPULAND,
     has_explicit_labels: bool = False,
 ) -> SubMaskDecision:
@@ -417,8 +421,20 @@ def evaluate_contained_submask(
     delta_e = compute_cie76_lab_delta_e(img_rgb, mask_a, mask_b, collar_px=5) if img_rgb is not None else 0.0
     allow_flush_control = bool(parent_is_fixture_or_panel or query_intent in (QueryIntent.ARTICULATED_PART, QueryIntent.FULL_SCENE))
     if allow_flush_control and 0.002 <= area_ratio <= 0.30 and delta_e >= 10.0:
-        # Expose contrasting fixture/cabinet handles and control elements directly rather than hiding them.
-        suppress = False
+        is_true_fixture = (
+            parent_entity_role == QueryIntent.FIXTURE_CONTAINER.value
+            if parent_entity_role is not None
+            else bool(parent_is_fixture_or_panel)
+        )
+        expose_control = (
+            is_true_fixture
+            or bool(parent_touches_image_border)
+            or step_m >= float(control_element_min_collar_step_m)
+            or (not suppress_non_fixture_color_submasks)
+            or bool(has_explicit_labels)
+            or query_intent in (QueryIntent.ARTICULATED_PART, QueryIntent.FULL_SCENE)
+        )
+        suppress = not expose_control
         return SubMaskDecision(
             keep=True,
             reason="control_element_lab_contrast",

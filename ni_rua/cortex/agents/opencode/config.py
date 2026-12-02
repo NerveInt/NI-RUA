@@ -86,7 +86,8 @@ _MCP_TIMEOUTS_MS = {"startup": 30000, "catalog": 30000}       # ms; ``execution`
 FALLBACK_CONTEXT_LIMIT_TOKENS = 200000          # limit.context without an explicit value or a catalogue entry
 # limit.output ceiling for a catalogue value and fallback without one: aligned with OpenCode 2.2.7's native
 # 256,000-token output ceiling so uncapped thinking turns are not artificially clamped at 32K.
-OUTPUT_LIMIT_CEILING_TOKENS = 256000
+_DEFAULT_OUTPUT_LIMIT_CEILING_TOKENS = 256000
+OUTPUT_LIMIT_CEILING_TOKENS = _DEFAULT_OUTPUT_LIMIT_CEILING_TOKENS
 THINKING_DISPLAY_CHOICES = ("summarized", "omitted")
 _MODEL_ID = re.compile(r"[^#\s]+\Z")              # "#" separates the variant in an OpenCode model ref
 
@@ -160,24 +161,51 @@ def _positive_tokens(value):
     return value if type(value) is int and value > 0 else None
 
 
+def _resolve_output_limit_ceiling(explicit_ceiling: int | None = None) -> int:
+    """Resolve OpenCode max output ceiling: monkeypatch > explicit > env > OUTPUT_LIMIT_CEILING_TOKENS."""
+    if OUTPUT_LIMIT_CEILING_TOKENS != _DEFAULT_OUTPUT_LIMIT_CEILING_TOKENS:
+        return int(OUTPUT_LIMIT_CEILING_TOKENS)
+    if explicit_ceiling is not None:
+        if _positive_tokens(explicit_ceiling) is None:
+            raise OpenCodeConfigError("opencode_limit_invalid:output_ceiling")
+        if int(explicit_ceiling) != _DEFAULT_OUTPUT_LIMIT_CEILING_TOKENS:
+            return int(explicit_ceiling)
+    raw_env = os.environ.get("NI_RUA_OPENCODE_OUTPUT_LIMIT_CEILING_TOKENS")
+    if raw_env:
+        try:
+            env_val = int(raw_env)
+        except ValueError as exc:
+            raise OpenCodeConfigError("opencode_limit_invalid:output_ceiling") from exc
+        if _positive_tokens(env_val) is None:
+            raise OpenCodeConfigError("opencode_limit_invalid:output_ceiling")
+        return env_val
+    if explicit_ceiling is not None:
+        return int(explicit_ceiling)
+    return int(OUTPUT_LIMIT_CEILING_TOKENS)
+
+
 def resolve_limits(*, context_limit_tokens: int | None = None, output_limit_tokens: int | None = None,
+                   output_limit_ceiling_tokens: int | None = None,
                    catalogue_model: object = None) -> dict:
     """Effective ``limit.context`` / ``limit.output`` (tokens) of one declared model (design 11 section 2.2).
 
     context_limit_tokens: ``agent.opencode.context_limit_tokens`` (positive int, used exactly) or None.
     output_limit_tokens: ``agent.opencode.output_limit_tokens`` (positive int, used exactly) or None.
+    output_limit_ceiling_tokens: optional positive cap for catalogue/fallback output limits (defaults to
+        ``OUTPUT_LIMIT_CEILING_TOKENS`` / env ``NI_RUA_OPENCODE_OUTPUT_LIMIT_CEILING_TOKENS``).
     catalogue_model: the provider catalogue entry of the model (``model_catalogue.CatalogueModel``: positive int
         ``context_window`` / ``max_output_tokens`` or None) or None when the catalogue has no entry or was not read.
 
     context: explicit -> catalogue ``context_window`` -> ``FALLBACK_CONTEXT_LIMIT_TOKENS`` (200000).
-    output: explicit -> ``min(catalogue max_output_tokens, OUTPUT_LIMIT_CEILING_TOKENS)`` -> 256000.
+    output: explicit -> ``min(catalogue max_output_tokens, ceiling)`` -> ceiling.
     Returns ``{"context": int, "output": int, "source": {"context": "explicit" | "catalogue" | "fallback",
     "output": "explicit" | "catalogue" | "catalogue_capped" | "fallback"}}``. A non-positive or non-int explicit value
-    raises ``OpenCodeConfigError("opencode_limit_invalid:<context|output>")``.
+    raises ``OpenCodeConfigError("opencode_limit_invalid:<context|output|output_ceiling>")``.
     """
     for name, value in (("context", context_limit_tokens), ("output", output_limit_tokens)):
         if value is not None and _positive_tokens(value) is None:
             raise OpenCodeConfigError(f"opencode_limit_invalid:{name}")
+    ceiling = _resolve_output_limit_ceiling(output_limit_ceiling_tokens)
     window = _positive_tokens(getattr(catalogue_model, "context_window", None))
     maximum = _positive_tokens(getattr(catalogue_model, "max_output_tokens", None))
     if context_limit_tokens is not None:
@@ -189,15 +217,15 @@ def resolve_limits(*, context_limit_tokens: int | None = None, output_limit_toke
     if output_limit_tokens is not None:
         output, output_source = output_limit_tokens, "explicit"
     elif maximum is not None:
-        output = min(maximum, OUTPUT_LIMIT_CEILING_TOKENS)
-        output_source = "catalogue" if maximum <= OUTPUT_LIMIT_CEILING_TOKENS else "catalogue_capped"
+        output = min(maximum, ceiling)
+        output_source = "catalogue" if maximum <= ceiling else "catalogue_capped"
     else:
-        output, output_source = OUTPUT_LIMIT_CEILING_TOKENS, "fallback"
+        output, output_source = ceiling, "fallback"
     return {"context": context, "output": output, "source": {"context": context_source, "output": output_source}}
 
 
 def model_spec(model_id: str, *, context_limit_tokens: int | None = None, output_limit_tokens: int | None = None,
-               catalogue_model: object = None) -> ModelSpec:
+               output_limit_ceiling_tokens: int | None = None, catalogue_model: object = None) -> ModelSpec:
     """``ModelSpec`` of ``model_id`` (free text, as sent upstream; non-empty, no whitespace and no ``#``, which
     separates the variant in OpenCode's model ref -> ``OpenCodeConfigError("opencode_model_id_invalid")``).
 
@@ -208,7 +236,9 @@ def model_spec(model_id: str, *, context_limit_tokens: int | None = None, output
     image_input = getattr(catalogue_model, "image_input", None)
     return ModelSpec(id=model_id, image_input=image_input if isinstance(image_input, bool) else None,
                      limits=resolve_limits(context_limit_tokens=context_limit_tokens,
-                                           output_limit_tokens=output_limit_tokens, catalogue_model=catalogue_model))
+                                           output_limit_tokens=output_limit_tokens,
+                                           output_limit_ceiling_tokens=output_limit_ceiling_tokens,
+                                           catalogue_model=catalogue_model))
 
 
 def effort_variants(wire_api: str, *, thinking_display: str | None = None) -> list:
