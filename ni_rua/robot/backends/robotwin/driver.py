@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import random
 import sys
 import threading
@@ -201,7 +202,8 @@ def _deterministic_instruction(task_name: str, suite: str, seed: int, candidates
 def _restore_seed_cache_expert_state(task_env: Any, task_name: str, episode_info: dict[str, Any] | None = None) -> None:
     """Restore task-specific expert attributes needed by ``check_success()`` when skipping ``play_once``."""
     if isinstance(episode_info, dict) and hasattr(task_env, "info") and isinstance(task_env.info, dict):
-        task_env.info.setdefault("info", {}).update(episode_info)
+        inner = episode_info.get("info") if isinstance(episode_info.get("info"), dict) else episode_info
+        task_env.info.setdefault("info", {}).update(inner)
 
     if task_name == "open_laptop":
         try:
@@ -248,10 +250,12 @@ def _break_check_arm_cycles(task_env: Any) -> None:
 
 
 def _resolve_robotwin_root(explicit_root: str | Path | None = None) -> Path | None:
+    prefix_robotwin = Path(sys.executable).resolve().parent.parent / "RoboTwin"
     candidates = [
         explicit_root,
         os.environ.get("EAI_ROBOTWIN_ROOT"),
         os.environ.get("ROBOTWIN_ROOT"),
+        prefix_robotwin,
         "/kairos_vepfs_volc/action/liwenhao/projects/FastWAM/third_party/RoboTwin",
     ]
     for item in candidates:
@@ -261,6 +265,41 @@ def _resolve_robotwin_root(explicit_root: str | Path | None = None) -> Path | No
         if (path / "envs").is_dir():
             return path
     return None
+
+
+def _prepare_robotwin_workdir(robotwin_root: Path, asset_root: Path | None) -> Path:
+    """Ensure ``<workdir>/assets`` resolves to ``asset_root`` (symlink in-place or ``/dev/shm`` farm if RO)."""
+    if asset_root is None or not asset_root.is_dir():
+        return robotwin_root
+    target_assets = asset_root.resolve()
+    assets_link = robotwin_root / "assets"
+    if assets_link.exists() or assets_link.is_symlink():
+        return robotwin_root
+    try:
+        assets_link.symlink_to(target_assets)
+        return robotwin_root
+    except FileExistsError:
+        return robotwin_root
+    except OSError:
+        farm_base = Path(os.environ.get("TMPDIR") or "/dev/shm")
+        farm = farm_base / f"ni_rua_robotwin_workdir_{os.getpid()}"
+        farm.mkdir(parents=True, exist_ok=True)
+        for child in robotwin_root.iterdir():
+            if child.name == "assets":
+                continue
+            dst = farm / child.name
+            if not dst.exists() and not dst.is_symlink():
+                try:
+                    dst.symlink_to(child.resolve())
+                except FileExistsError:
+                    pass
+        farm_assets = farm / "assets"
+        if not farm_assets.exists() and not farm_assets.is_symlink():
+            try:
+                farm_assets.symlink_to(target_assets)
+            except FileExistsError:
+                pass
+        return farm
 
 
 def _ensure_robotwin_sys_path(robotwin_root: Path | None) -> None:
@@ -847,30 +886,116 @@ class RoboTwinDriver:
             "unstable_reason": self._unstable_reason,
         }
 
-    def _load_seed_cache_entry(self, task_name: str, suite: str, seed: int, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _load_seed_cache_entry(
+        self,
+        task_name: str,
+        suite: str,
+        seed: int,
+        payload: dict[str, Any],
+        *,
+        layout_id: int = 0,
+    ) -> tuple[dict[str, Any] | None, int, int]:
+        """Resolve ``(cache_entry, effective_sapien_seed, ep_num)`` from ``.pkl`` or ``.json`` seed cache."""
+        candidate_paths: list[Path] = []
         cache_path = payload.get("seed_cache_path")
         if cache_path:
-            p = Path(str(cache_path)).expanduser()
-        elif self.seed_cache_root is not None:
-            p = self.seed_cache_root / suite / f"{task_name}.json"
-        elif self.asset_root is not None:
-            p = self.asset_root / "seed_cache_v2" / suite / f"{task_name}.json"
-        else:
-            return None
-        if not p.is_file():
-            return None
+            candidate_paths.append(Path(str(cache_path)).expanduser())
+        if self.seed_cache_root is not None:
+            candidate_paths.extend(
+                [
+                    self.seed_cache_root / suite / f"{task_name}.pkl",
+                    self.seed_cache_root / suite / f"{task_name}.json",
+                ]
+            )
+        if self.asset_root is not None:
+            candidate_paths.extend(
+                [
+                    self.asset_root / "seed-cache" / suite / f"{task_name}.pkl",
+                    self.asset_root / "seed-cache" / suite / f"{task_name}.json",
+                    self.asset_root / "seed_cache_v2" / suite / f"{task_name}.pkl",
+                    self.asset_root / "seed_cache_v2" / suite / f"{task_name}.json",
+                ]
+            )
+        if self.robotwin_root is not None:
+            candidate_paths.extend(
+                [
+                    self.robotwin_root / "assets" / "seed-cache" / suite / f"{task_name}.pkl",
+                    self.robotwin_root / "assets" / "seed-cache" / suite / f"{task_name}.json",
+                ]
+            )
+
+        p = next((cand for cand in candidate_paths if cand.is_file()), None)
+        default_ep_num = max(0, self._episodes_opened - 1)
+        if p is None:
+            return None, int(seed), default_ep_num
+
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            if p.suffix.lower() == ".pkl":
+                data = pickle.loads(p.read_bytes())
+            else:
+                data = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
-            return None
+            return None, int(seed), default_ep_num
+
         entries = data.get("episodes") if isinstance(data, dict) else data
-        if isinstance(entries, dict):
-            return entries.get(str(seed)) or entries.get(seed)
-        if isinstance(entries, list):
-            for entry in entries:
+        if isinstance(entries, list) and entries:
+            n_entries = len(entries)
+            idx: int | None = None
+            if 0 <= int(seed) < n_entries and (int(seed) != 0 or int(layout_id) == 0 or not (0 <= int(layout_id) < n_entries)):
+                idx = int(seed)
+            elif int(seed) == 0 and 0 <= int(layout_id) < n_entries:
+                idx = int(layout_id)
+            if idx is not None:
+                entry = entries[idx]
+                if isinstance(entry, dict):
+                    eff_seed = int(entry.get("seed", seed))
+                    return entry, eff_seed, idx
+            for pos, entry in enumerate(entries):
                 if isinstance(entry, dict) and int(entry.get("seed", -1)) == int(seed):
-                    return entry
-        return None
+                    return entry, int(entry["seed"]), pos
+            return None, int(seed), default_ep_num
+
+        if isinstance(entries, dict):
+            entry = entries.get(str(seed)) or entries.get(seed)
+            if entry is None and int(seed) == 0 and int(layout_id) > 0:
+                entry = entries.get(str(layout_id)) or entries.get(layout_id)
+            if isinstance(entry, dict):
+                eff_seed = int(entry.get("seed", seed))
+                ep_num = int(seed) if 0 <= int(seed) < 100 else default_ep_num
+                return entry, eff_seed, ep_num
+        return None, int(seed), default_ep_num
+
+    def _generate_official_instructions(
+        self,
+        task_name: str,
+        suite: str,
+        seed: int,
+        info_dict: dict[str, Any] | None,
+    ) -> list[str]:
+        """Generate official RoboTwin task instructions from ``generate_episode_descriptions`` deterministically."""
+        if self.robotwin_root is None or not isinstance(info_dict, dict):
+            return []
+        desc_utils = (self.robotwin_root / "description" / "utils").resolve()
+        if not desc_utils.is_dir():
+            return []
+        utils_str = str(desc_utils)
+        if utils_str not in sys.path:
+            sys.path.append(utils_str)
+        saved_state = random.getstate()
+        try:
+            digest_bytes = hashlib.sha256(f"{task_name}|{suite}|{int(seed)}".encode("utf-8")).digest()
+            random.seed(int.from_bytes(digest_bytes[:8], "big"))
+            from generate_episode_instructions import generate_episode_descriptions
+
+            descs = generate_episode_descriptions(task_name, [info_dict], 100)
+            if isinstance(descs, list) and descs and isinstance(descs[0], dict):
+                seen = descs[0].get("seen") or descs[0].get("unseen") or []
+                return [str(s).strip() for s in seen if isinstance(s, str) and str(s).strip()]
+        except (Exception, SystemExit):
+            return []
+        finally:
+            random.setstate(saved_state)
+        return []
 
     def _load_task_config(self, task_name: str, suite: str) -> dict[str, Any]:
         import yaml
@@ -1011,9 +1136,10 @@ class RoboTwinDriver:
 
         _ensure_robotwin_sys_path(self.robotwin_root)
         if self.robotwin_root is not None:
+            work_root = _prepare_robotwin_workdir(self.robotwin_root, self.asset_root)
             if self._orig_cwd is None:
                 self._orig_cwd = os.getcwd()
-            os.chdir(str(self.robotwin_root))
+            os.chdir(str(work_root))
 
         _install_shared_sapien(self.render_profile)
         _install_lean_cameras()
@@ -1029,11 +1155,17 @@ class RoboTwinDriver:
         env_cls = getattr(env_mod, self._task_name)
         env = env_cls()
 
-        cache_entry = self._load_seed_cache_entry(self._task_name, self._suite, self._seed, payload)
+        cache_entry, effective_seed, ep_num = self._load_seed_cache_entry(
+            self._task_name,
+            self._suite,
+            self._seed,
+            payload,
+            layout_id=self._layout_id,
+        )
+        ep_info = cache_entry.get("episode_info") if isinstance(cache_entry, dict) else None
         try:
-            env.setup_demo(now_ep_num=self._episodes_opened - 1, seed=self._seed, is_test=True, **task_args)
+            env.setup_demo(now_ep_num=ep_num, seed=effective_seed, is_test=True, **task_args)
             _break_check_arm_cycles(env)
-            ep_info = cache_entry.get("episode_info") if isinstance(cache_entry, dict) else None
             _restore_seed_cache_expert_state(env, self._task_name, episode_info=ep_info)
             self._table_z_m = DEFAULT_TABLE_Z_M + float(getattr(env, "table_z_bias", 0.0) or 0.0)
             _sync_mplib_table_box(env, self._table_z_m)
@@ -1052,7 +1184,7 @@ class RoboTwinDriver:
             else:
                 raise
 
-        # Deterministic instruction selection
+        # Deterministic official RoboTwin instruction selection
         candidates: list[str] = []
         if payload.get("language_override"):
             candidates = [str(payload["language_override"])]
@@ -1060,14 +1192,25 @@ class RoboTwinDriver:
             candidates = [str(cache_entry["instruction"])]
         elif isinstance(cache_entry, dict) and isinstance(cache_entry.get("instructions"), list):
             candidates = [str(x) for x in cache_entry["instructions"]]
-        elif self._env is not None and callable(getattr(self._env, "get_instruction", None)):
-            try:
-                inst = self._env.get_instruction()
-                if inst:
-                    candidates = [str(inst)]
-            except Exception:
-                pass
-        self._instruction = _deterministic_instruction(self._task_name, self._suite, self._seed, candidates)
+        else:
+            info_dict: dict[str, Any] | None = None
+            if isinstance(ep_info, dict):
+                info_dict = ep_info.get("info") if isinstance(ep_info.get("info"), dict) else ep_info
+            if not info_dict and self._env is not None:
+                env_info = getattr(self._env, "info", None)
+                if isinstance(env_info, dict) and isinstance(env_info.get("info"), dict):
+                    info_dict = env_info["info"]
+            candidates = self._generate_official_instructions(
+                self._task_name, self._suite, effective_seed, info_dict
+            )
+            if not candidates and self._env is not None and callable(getattr(self._env, "get_instruction", None)):
+                try:
+                    inst = self._env.get_instruction()
+                    if inst:
+                        candidates = [str(inst)]
+                except Exception:
+                    pass
+        self._instruction = _deterministic_instruction(self._task_name, self._suite, effective_seed, candidates)
         if self._env is not None and hasattr(self._env, "set_instruction"):
             try:
                 self._env.set_instruction(self._instruction)
@@ -1319,11 +1462,17 @@ class RoboTwinDriver:
         cameras_obj = getattr(self._env, "cameras", None)
         if cameras_obj is None:
             return None
-        # RoboTwin Camera stores cameras on self.cameras.all_camera or as attributes
-        for attr in (cam_id,):
-            cam = getattr(cameras_obj, attr, None)
-            if cam is not None and not isinstance(cam, _UnusedCameraStub):
-                return cam
+        # Direct attributes (e.g. left_camera, right_camera)
+        cam = getattr(cameras_obj, cam_id, None)
+        if cam is not None and not isinstance(cam, _UnusedCameraStub):
+            return cam
+        # Static cameras (head_camera) live in static_camera_list / static_camera_name
+        static_list = getattr(cameras_obj, "static_camera_list", None) or ()
+        static_names = getattr(cameras_obj, "static_camera_name", None) or ()
+        for static_cam, name in zip(static_list, static_names):
+            if name == cam_id and static_cam is not None and not isinstance(static_cam, _UnusedCameraStub):
+                return static_cam
+        # Fallback dict lookup
         all_cams = getattr(cameras_obj, "all_camera", None)
         if isinstance(all_cams, dict) and cam_id in all_cams:
             cam = all_cams[cam_id]
@@ -1367,6 +1516,19 @@ class RoboTwinDriver:
                 )
             return out
 
+        cameras_obj = getattr(self._env, "cameras", None)
+        robot_obj = getattr(self._env, "robot", None)
+        if (
+            cameras_obj is not None
+            and robot_obj is not None
+            and callable(getattr(cameras_obj, "update_wrist_camera", None))
+            and getattr(robot_obj, "left_camera", None) is not None
+            and getattr(robot_obj, "right_camera", None) is not None
+        ):
+            cameras_obj.update_wrist_camera(
+                robot_obj.left_camera.get_pose(),
+                robot_obj.right_camera.get_pose(),
+            )
         self._env.scene.update_render()
         for cam_id in req_ids:
             cam = self._get_sapien_camera(cam_id)

@@ -38,6 +38,8 @@ from ni_rua.robot.backends.robotwin.driver import (
     _break_check_arm_cycles,
     _deterministic_instruction,
     _is_unstable_error,
+    _prepare_robotwin_workdir,
+    _resolve_robotwin_root,
 )
 from ni_rua.robot.embodiments import robotwin_aloha_agilex as rw_emb
 from ni_rua.robot.ipc import SocketWorkerClient, UnifiedSimAdapter, serve_socket_pool
@@ -268,6 +270,128 @@ class RoboTwinProgressAndReliabilityTests(unittest.TestCase):
 
         self.assertTrue(_is_unstable_error(UnStableError("unstable pose")))
         self.assertFalse(_is_unstable_error(ValueError("other")))
+
+    def test_live_sapien_camera_sync_seed_cache_pkl_instructions_and_workdir(self) -> None:
+        import pickle
+        import random
+
+        # 1 & 2. head_camera from static_camera_list + update_wrist_camera called before update_render
+        call_log: list[str] = []
+
+        class _FakeSapienCam:
+            def __init__(self, name: str, pos: list[float]) -> None:
+                self.name = name
+                self.pos = list(pos)
+
+            def take_picture(self) -> None:
+                call_log.append(f"take:{self.name}")
+
+            def get_picture(self, kind: str):
+                if kind == "Color":
+                    return np.full((8, 8, 4), 0.5, dtype=np.float32)
+                buf = np.zeros((8, 8, 4), dtype=np.float32)
+                buf[..., 2] = -0.85
+                return buf
+
+            def get_intrinsic_matrix(self):
+                return np.array([[600.0, 0.0, 4.0], [0.0, 600.0, 4.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+            def get_model_matrix(self):
+                m = np.eye(4, dtype=np.float64)
+                m[:3, 3] = self.pos
+                return m
+
+        head_cam = _FakeSapienCam("head_camera", [0.0, -0.32, 1.38])
+        left_cam = _FakeSapienCam("left_camera", [0.0, 0.0, 0.0])
+        right_cam = _FakeSapienCam("right_camera", [0.0, 0.0, 0.0])
+
+        class _FakeCameras:
+            def __init__(self) -> None:
+                self.left_camera = left_cam
+                self.right_camera = right_cam
+                self.static_camera_list = [head_cam]
+                self.static_camera_name = ["head_camera"]
+
+            def update_wrist_camera(self, l_pose, r_pose) -> None:
+                call_log.append("update_wrist_camera")
+                self.left_camera.pos = list(l_pose)
+                self.right_camera.pos = list(r_pose)
+
+        class _FakeScene:
+            def update_render(self) -> None:
+                call_log.append("update_render")
+
+        drv = RoboTwinDriver(render_profile="rt", planner="cpu_mplib")
+        drv._env = SimpleNamespace(
+            scene=_FakeScene(),
+            cameras=_FakeCameras(),
+            robot=SimpleNamespace(
+                left_camera=SimpleNamespace(get_pose=lambda: [-0.25, -0.30, 0.95]),
+                right_camera=SimpleNamespace(get_pose=lambda: [0.25, -0.30, 0.95]),
+            ),
+        )
+        frames = drv.capture_cameras(("head_camera", "left_camera", "right_camera"), include_depth=True)
+        self.assertEqual(set(frames.keys()), {"head_camera", "left_camera", "right_camera"})
+        self.assertLess(call_log.index("update_wrist_camera"), call_log.index("update_render"))
+        np.testing.assert_allclose(frames["left_camera"].T_world_camera[:3, 3], [-0.25, -0.30, 0.95])
+        np.testing.assert_allclose(frames["right_camera"].T_world_camera[:3, 3], [0.25, -0.30, 0.95])
+        np.testing.assert_allclose(frames["head_camera"].T_world_camera[:3, 3], [0.0, -0.32, 1.38])
+
+        # 3. seed-cache .pkl loading & 0..99 index -> SAPIEN seed mapping
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_sc_") as tmp_dir:
+            asset_root = Path(tmp_dir) / "assets"
+            sc_dir = asset_root / "seed-cache" / "demo_clean"
+            sc_dir.mkdir(parents=True)
+            entries = [
+                {"seed": 1001000 + i, "episode_info": {"info": {"{A}": "020_hammer/base0", "{a}": "left" if i % 2 == 0 else "right"}}}
+                for i in range(100)
+            ]
+            (sc_dir / "beat_block_hammer.pkl").write_bytes(pickle.dumps(entries))
+            drv2 = RoboTwinDriver(asset_root=asset_root)
+
+            e0, s0, n0 = drv2._load_seed_cache_entry("beat_block_hammer", "demo_clean", 0, {})
+            self.assertIsNotNone(e0)
+            self.assertEqual(s0, 1001000)
+            self.assertEqual(n0, 0)
+
+            e80, s80, n80 = drv2._load_seed_cache_entry("beat_block_hammer", "demo_clean", 80, {})
+            self.assertEqual(s80, 1001080)
+            self.assertEqual(n80, 80)
+
+            e85, s85, n85 = drv2._load_seed_cache_entry("beat_block_hammer", "demo_clean", 0, {}, layout_id=85)
+            self.assertEqual(s85, 1001085)
+            self.assertEqual(n85, 85)
+
+            e_raw, s_raw, n_raw = drv2._load_seed_cache_entry("beat_block_hammer", "demo_clean", 1001042, {})
+            self.assertEqual(s_raw, 1001042)
+            self.assertEqual(n_raw, 42)
+
+            e_miss, s_miss, _ = drv2._load_seed_cache_entry("beat_block_hammer", "demo_clean", 999999, {})
+            self.assertIsNone(e_miss)
+            self.assertEqual(s_miss, 999999)
+
+            # 4. Packaged workdir auto-symlink assets -> asset_root
+            fake_rw = Path(tmp_dir) / "RoboTwin"
+            (fake_rw / "envs").mkdir(parents=True)
+            work = _prepare_robotwin_workdir(fake_rw, asset_root)
+            self.assertEqual(work, fake_rw)
+            self.assertTrue((fake_rw / "assets").is_symlink())
+            self.assertEqual((fake_rw / "assets").resolve(), asset_root.resolve())
+
+            # Official instruction generation (if RoboTwin description files exist locally) preserves global RNG
+            if drv2.robotwin_root is not None and (drv2.robotwin_root / "description" / "utils").is_dir():
+                random.seed(12345)
+                before_rng = random.getstate()
+                cands = drv2._generate_official_instructions(
+                    "beat_block_hammer",
+                    "demo_clean",
+                    1001000,
+                    {"{A}": "020_hammer/base0", "{a}": "left"},
+                )
+                after_rng = random.getstate()
+                self.assertEqual(before_rng, after_rng)
+                if cands:
+                    self.assertTrue(any("hammer" in c.lower() or "block" in c.lower() for c in cands))
 
 
 class RoboTwinBackendAndFactoryTests(unittest.TestCase):
