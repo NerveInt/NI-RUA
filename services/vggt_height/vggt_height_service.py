@@ -107,6 +107,19 @@ except ImportError:
     )
 
 
+def _env_nonneg_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return float(default)
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return float(default)
+
+
 def build_arg_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default=os.environ.get("VGGT_HOST", "127.0.0.1"))
@@ -117,6 +130,12 @@ def build_arg_parser():
     ap.add_argument("--max_queue", type=int, default=64)
     ap.add_argument("--status", default="")
     ap.add_argument("--sam31", default=os.environ.get("SAM31_ENDPOINT", "http://127.0.0.1:8333"), help="SAM 3.1 text-prompt service (sam31/sam31_service.py)")
+    ap.add_argument(
+        "--min_exec_s",
+        type=float,
+        default=_env_nonneg_float("VGGT_MIN_EXEC_S", 1.5),
+        help="minimum remaining timeout budget (s) required before starting GPU inference (capped at 25%% of request timeout_s)",
+    )
     return ap
 
 
@@ -2403,7 +2422,8 @@ SESSION_CACHE_KEYS = collections.OrderedDict()
 SESSION_MAX_TRACK_NUM = collections.OrderedDict()
 SESSION_KNOWN_TRACKS = collections.OrderedDict()
 CLOCK = threading.Lock()
-STATS = dict(requests=0, images=0, cache_hits=0, errors=0, abandoned=0, busy_s=0.0, vggt_s=[], total_s=[], peak_mb=0.0,
+STATS = dict(requests=0, images=0, cache_hits=0, errors=0, abandoned=0, skipped_insufficient_budget=0,
+             client_disconnects=0, busy_s=0.0, vggt_s=[], total_s=[], peak_mb=0.0,
              started=time.strftime("%F %T %Z"))
 Q = queue.Queue(maxsize=args.max_queue)
 _WORKER_STARTED = False
@@ -2641,18 +2661,77 @@ def _classify_and_recover_exception(exc: BaseException) -> tuple[int, dict]:
     return 500, dict(status="error", reason="internal_error", error=msg, http_status=500)
 
 
+def _effective_min_exec_s(timeout_s: float | None, configured_min_exec_s: float | None = None) -> float:
+    """Compute safe minimum remaining execution budget (s) before starting GPU work.
+
+    Scales down to at most 25% of ``timeout_s`` so short unit-test timeouts
+    (e.g. ``timeout_s <= 2.0``) still run when dequeued promptly, while
+    production timeouts (e.g. ``10.0s``) refuse to start a multi-second GPU pass
+    when less than ``min_exec_s`` (default ``1.5s``) remains.
+    """
+    raw_base = getattr(args, "min_exec_s", 1.5) if configured_min_exec_s is None else configured_min_exec_s
+    try:
+        base = float(raw_base)
+    except (TypeError, ValueError):
+        base = 1.5
+    if not math.isfinite(base) or base <= 0.0:
+        return 0.0
+    if timeout_s is None:
+        return base
+    try:
+        t_val = float(timeout_s)
+    except (TypeError, ValueError):
+        return base
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        return 0.0
+    return min(base, t_val * 0.25)
+
+
 def worker():
     while True:
         job = Q.get()
-        t = time.time()
-        cancelled = job.get("cancelled")
         deadline = job.get("deadline")
-        if (cancelled is not None and cancelled.is_set()) or (deadline is not None and (deadline - t) <= 0.0):
+        clock = job.get("clock")
+        if clock == "monotonic":
+            now_fn = time.monotonic
+        elif clock == "wall":
+            now_fn = time.time
+        else:
+            ref = deadline if deadline is not None else job.get("t_enq")
+            now_fn = time.time if (ref is not None and ref > 1e9) else time.monotonic
+        t = now_fn()
+        cancelled = job.get("cancelled")
+        is_cancelled = bool(job.get("abandoned")) or (cancelled is not None and cancelled.is_set())
+        remaining_s = (deadline - t) if deadline is not None else None
+        req_timeout_s = job.get("timeout_s")
+        if req_timeout_s is None and isinstance(job.get("req"), dict):
+            req_timeout_s = job["req"].get("timeout_s")
+        min_exec_s = _effective_min_exec_s(req_timeout_s)
+        insufficient_budget = remaining_s is not None and (remaining_s <= 0.0 or remaining_s < min_exec_s)
+        if is_cancelled or insufficient_budget:
             STATS["abandoned"] += 1
-            job["result"] = dict(status="error", error="abandoned_in_queue", http_status=504, queue_wait_s=t - job["t_enq"])
+            if insufficient_budget and not is_cancelled:
+                STATS["skipped_insufficient_budget"] += 1
+            job["abandoned"] = True
+            if cancelled is not None:
+                cancelled.set()
+            queue_wait_s = max(0.0, t - job.get("t_enq", t))
+            err_code = "abandoned_in_queue" if is_cancelled else "timeout_in_queue"
+            reason = "abandoned_in_queue" if is_cancelled else "insufficient_exec_budget"
+            result = dict(
+                status="error",
+                error=err_code,
+                reason=reason,
+                http_status=504,
+                queue_wait_s=queue_wait_s,
+            )
+            if remaining_s is not None:
+                result["remaining_s"] = round(max(0.0, remaining_s), 4)
+                result["min_exec_s"] = round(min_exec_s, 4)
+            job["result"] = result
             job["done"].set()
             continue
-        req_run = dict(job["req"], timeout_s=deadline - t) if deadline is not None else job["req"]
+        req_run = dict(job["req"], timeout_s=remaining_s) if remaining_s is not None else job["req"]
         fn = {
             "object_table": object_table,
             "points": points,
@@ -2666,9 +2745,9 @@ def worker():
             STATS["errors"] += 1
             _, job["result"] = _classify_and_recover_exception(e)
             log("error", traceback.format_exc()[-800:])
-        STATS["busy_s"] += time.time() - t
+        STATS["busy_s"] += max(0.0, now_fn() - t)
         STATS["requests"] += 1
-        job["result"]["queue_wait_s"] = t - job["t_enq"]
+        job["result"]["queue_wait_s"] = max(0.0, t - job.get("t_enq", t))
         job["done"].set()
 
 
@@ -2708,6 +2787,9 @@ def health():
                peak_request_mb=STATS["peak_mb"],
                requests=STATS["requests"], images=STATS["images"], cache_hits=STATS["cache_hits"], errors=STATS["errors"],
                abandoned=STATS["abandoned"],
+               skipped_insufficient_budget=STATS["skipped_insufficient_budget"],
+               client_disconnects=STATS["client_disconnects"],
+               min_exec_s=float(getattr(args, "min_exec_s", 1.5)),
                vggt_s_p50=float(np.median(nv)) if nv else None, total_s_p50=float(np.median(tv)) if tv else None,
                started=STATS["started"])
     if CUDA_FATAL_ERROR:
@@ -2726,13 +2808,21 @@ class H(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         if close:
             self.close_connection = True
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        if close:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError) as exc:
+            self.close_connection = True
+            STATS["client_disconnects"] += 1
+            log(
+                f"client_disconnect count={STATS['client_disconnects']} "
+                f"path={getattr(self, 'path', '')} code={code} err={type(exc).__name__}"
+            )
 
     def do_GET(self):
         if self.path.startswith("/health"):
@@ -2799,12 +2889,15 @@ class H(BaseHTTPRequestHandler):
         except (ValueError, TypeError, OverflowError):
             return self._send(422, dict(status="error", reason="invalid_input", error="invalid_timeout_s"))
         ensure_worker_started()
-        t_enq = time.time()
+        t_enq = time.monotonic()
         job = dict(
             req=req,
             done=threading.Event(),
             cancelled=threading.Event(),
+            abandoned=False,
             t_enq=t_enq,
+            clock="monotonic",
+            timeout_s=timeout_s,
             deadline=t_enq + timeout_s,
             kind=kind,
         )
@@ -2813,6 +2906,7 @@ class H(BaseHTTPRequestHandler):
         except queue.Full:
             return self._send(503, dict(status="error", error="queue_full"))
         if not job["done"].wait(timeout_s):
+            job["abandoned"] = True
             job["cancelled"].set()
             return self._send(504, dict(status="error", error="timeout_in_queue"))
         res = job["result"]

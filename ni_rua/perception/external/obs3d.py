@@ -45,6 +45,8 @@ overview camera (ARX-X5 cam_head, SO-101 fixed).
 from __future__ import annotations
 
 from copy import deepcopy
+import math
+import os
 import threading
 import time
 
@@ -465,18 +467,51 @@ def attached_targets(profile, camera_id, bundle_cameras):
     return [camera for camera in profile.wrist_cameras.values() if camera != camera_id and camera in bundle_cameras]
 
 
+def _obs3d_http_slack_s(runtime, timeout_s: float) -> float:
+    """Positive client-side HTTP socket slack above server ``timeout_s``.
+
+    Ensures the VGGT server's ``504 timeout_in_queue`` fires before the client
+    closes the TCP socket (preventing ``BrokenPipeError`` storms), while scaling
+    proportionally for short test timeouts (``timeout_s < 5.0``) so client-side
+    bounds stay tight against non-deadline stubs.
+    """
+    features = getattr(getattr(runtime, "config", runtime), "features", runtime)
+    raw_override = getattr(features, "obs3d_timeout_slack_s", None)
+    if raw_override is None:
+        env_val = os.environ.get("NI_RUA_OBS3D_TIMEOUT_SLACK_S")
+        if env_val is not None and env_val.strip():
+            raw_override = env_val
+    if raw_override is not None:
+        try:
+            parsed = float(raw_override)
+            if math.isfinite(parsed) and parsed >= 0.0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    try:
+        t = float(timeout_s)
+    except (TypeError, ValueError):
+        return 3.0
+    if not math.isfinite(t) or t <= 0.0:
+        return 0.5
+    if t >= 5.0:
+        return max(3.0, 0.2 * t)
+    return min(3.0, max(0.05, 0.35 * t))
+
+
 def _object_table(runtime, observation_id, timeout_s, max_objects, *, camera_id=None, targets=(), on_before_send=None):
     from .object_table import object_table_query
     cam_id = camera_id or camera_of(runtime)
     request = {"kind": "object_table", "observation_id": observation_id, "camera_id": cam_id}
     if targets:
         request["target_camera_ids"] = list(targets)
+    slack_s = _obs3d_http_slack_s(runtime, timeout_s)
     result, overlays = object_table_query(
         runtime,
         request,
         timeout_s=timeout_s,
         max_objects=max_objects,
-        slack_s=0.0,
+        slack_s=slack_s,
         on_before_send=on_before_send,
     )
     value = result.get("value") if result.get("status") == "conditional" else None
@@ -527,10 +562,11 @@ def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None):
     from .scene3d import scene3d_query
     features = getattr(getattr(runtime, "config", runtime), "features", runtime)
     include_wrist = bool(getattr(features, "multiview_scene3d", False))
+    slack_s = _obs3d_http_slack_s(runtime, timeout_s)
     return scene3d_query(runtime, {"kind": "scene3d", "observation_id": observation_id,
                                    "camera_id": camera_id or camera_of(runtime),
                                    "include_wrist_views": include_wrist},
-                         timeout_s=timeout_s, slack_s=0.0, auto_filter_wrist_views=True)
+                         timeout_s=timeout_s, slack_s=slack_s, auto_filter_wrist_views=True)
 
 
 def _scene3d_store(runtime, observation_id, correlation, result, data, *, camera_id=None):
@@ -1054,7 +1090,8 @@ def attachments(
                             s3_data_bytes = None
             elif s3_prefetch is not None:
                 s3_thread, s3_box = s3_prefetch
-                s3_thread.join(timeout=max(0.05, timeout_s + 0.5))
+                s3_join_timeout_s = max(0.05, timeout_s + _obs3d_http_slack_s(runtime, timeout_s) + 0.5)
+                s3_thread.join(timeout=s3_join_timeout_s)
                 t_joined = _monotonic()
                 try:
                     if s3_thread.is_alive():
