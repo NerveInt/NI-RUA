@@ -393,6 +393,239 @@ class GripGuardAndTrajectoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid_carry_slip_requires_min_aperture"):
             validate_batch_action(batch([jaw("close", goal=0.0, grip_guard_preset="none")], carry_slip_guard=True))
 
+    def test_batch_contract_carry_slip_prevalidation_and_disabled_execution(self):
+        from ni_rua.robot.backends.libero import contract as libero_contract
+        from ni_rua.robot.backends.robotwin import contract as robotwin_contract
+        from ni_rua.robot.motion.batch_contract import validate_batch_action
+        from ni_rua.robot.motion.grip_guard import after_stage_grip_guard, evaluate_grip_guard, stage_grip_guard
+
+        # 1) Pre-validation at batch header & stage header in batch_contract and preview_batch (zero physics steps)
+        invalid_batches = (
+            # Batch-level invalid carry_slip_* combos (even before frame/stage leaf checks)
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_scope="next_move"), "invalid_carry_slip_guard_disabled"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), slip_consecutive_steps=2), "invalid_carry_slip_guard_disabled"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=False, carry_slip_scope="until_release"), "invalid_carry_slip_guard_disabled"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=False, slip_consecutive_steps=1), "invalid_carry_slip_guard_disabled"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard="true"), "invalid_carry_slip_guard"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=True, carry_slip_scope="bad_scope"), "invalid_carry_slip_scope"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=True, slip_consecutive_steps=0), "invalid_carry_slip_consecutive_steps"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=True, slip_consecutive_steps=51), "invalid_carry_slip_consecutive_steps"),
+            (dict(batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]), carry_slip_guard=True, slip_consecutive_steps=True), "invalid_carry_slip_consecutive_steps"),
+            # Stage-level invalid carry_slip_* combos on jaw and non-jaw stages
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", carry_slip_scope="until_release")]), "invalid_carry_slip_guard_disabled"),
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", slip_consecutive_steps=3)]), "invalid_carry_slip_guard_disabled"),
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", carry_slip_guard=False, carry_slip_scope="next_move")]), "invalid_carry_slip_guard_disabled"),
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", carry_slip_guard=False, slip_consecutive_steps=2)], carry_slip_guard=True, grip_guard_preset="rigid_object"), "invalid_carry_slip_guard_disabled"),
+            (batch([jaw("open", goal=1.0, grip_guard_preset="rigid_object", carry_slip_scope="until_release")], carry_slip_guard=True, grip_guard_preset="rigid_object"), "invalid_carry_slip_guard_disabled"),
+            (batch([move("m1", carry_slip_scope="next_move")], carry_slip_guard=True, grip_guard_preset="rigid_object"), "invalid_carry_slip_guard_disabled"),
+            (batch([move("m1", slip_consecutive_steps=2)]), "invalid_carry_slip_guard_disabled"),
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", carry_slip_guard="no")]), "invalid_carry_slip_guard"),
+            (batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object", carry_slip_guard=True, carry_slip_scope="invalid")]), "invalid_carry_slip_scope"),
+            (batch([jaw("close", goal=0.0, carry_slip_scope="invalid")], carry_slip_guard=True, grip_guard_preset="rigid_object"), "invalid_carry_slip_scope"),
+            (batch([jaw("close", goal=0.0, slip_consecutive_steps=99)], carry_slip_guard=True, grip_guard_preset="rigid_object"), "invalid_carry_slip_consecutive_steps"),
+            (batch([jaw("close", goal=0.0, carry_slip_guard=True)]), "invalid_carry_slip_requires_min_aperture"),
+            (batch([move("m1")], carry_slip_guard=True), "invalid_carry_slip_requires_min_aperture"),
+        )
+        for bad_batch, expected_code in invalid_batches:
+            with self.subTest(bad_batch=bad_batch, expected_code=expected_code):
+                with self.assertRaisesRegex(ValueError, expected_code):
+                    validate_batch_action(bad_batch)
+                ad_bad, _, dispatched_bad = preview_adapter()
+                jaws(ad_bad)
+                with self.assertRaisesRegex(ValueError, expected_code):
+                    ad_bad.preview_batch(bad_batch)
+                self.assertEqual(dispatched_bad, [])
+                self.assertEqual(ad_bad.env.take_action_cnt[0], 0)
+
+        # Header & stage pre-validation fires before downstream frame_id / leaf EEAction checks
+        header_first = dict(
+            batch([jaw("close", goal=0.0, grip_guard_preset="rigid_object")]),
+            frame_id="wrong_frame",
+            carry_slip_scope="until_release",
+        )
+        with self.assertRaisesRegex(ValueError, "invalid_carry_slip_guard_disabled"):
+            validate_batch_action(header_first)
+
+        bad_stage = jaw("close", goal=0.0, grip_guard_preset="rigid_object", slip_consecutive_steps=2)
+        bad_stage["action"] = {"type": "BadType"}
+        with self.assertRaisesRegex(ValueError, "invalid_carry_slip_guard_disabled"):
+            validate_batch_action(batch([bad_stage]))
+
+        # Raw invalid dicts passed directly to evaluate_grip_guard still raise invalid_carry_slip_guard_disabled
+        for raw_bad in (
+            {"grip_guard_preset": "non_empty", "carry_slip_scope": "next_move"},
+            {"grip_guard_preset": "non_empty", "carry_slip_guard": False, "carry_slip_scope": "until_release"},
+            {"grip_guard_preset": "non_empty", "carry_slip_guard": False, "slip_consecutive_steps": 2},
+        ):
+            with self.subTest(raw_bad=raw_bad), self.assertRaisesRegex(ValueError, "invalid_carry_slip_guard_disabled"):
+                evaluate_grip_guard({"measured_aperture_m": 0.02}, raw_bad)
+
+        # 2) Valid explicit carry_slip_guard=False (stage-level, batch-level, and overriding batch carry_slip_guard=True)
+        # must pass preview_batch AND post-stage evaluate_grip_guard / after_stage_grip_guard without crashing mid-batch!
+        resolved_disabled = stage_grip_guard(
+            {"grip_guard_preset": "non_empty", "carry_slip_guard": False},
+            {"grip_guard_preset": "rigid_object", "carry_slip_guard": True, "carry_slip_scope": "until_release", "slip_consecutive_steps": 3},
+            0.0,
+        )
+        self.assertIs(resolved_disabled["carry_slip_guard"], False)
+        ev, trig = after_stage_grip_guard(
+            {},
+            "left",
+            "gripper",
+            0.0,
+            resolved_disabled,
+            {"measured_aperture_m": 0.025, "jaw_delta": -0.5},
+            has_remaining_stages=True,
+            has_arm_remaining=True,
+            is_downward_move=False,
+        )
+        self.assertFalse(trig)
+        self.assertFalse(ev["triggered"])
+
+        for valid_disabled_batch in (
+            batch([
+                jaw("close", goal=0.0, grip_guard_preset="non_empty", carry_slip_guard=False),
+                move("lift", angle=-0.125),
+            ]),
+            dict(
+                batch([
+                    jaw("close", goal=0.0, grip_guard_preset="non_empty"),
+                    move("lift", angle=-0.125),
+                ]),
+                carry_slip_guard=False,
+            ),
+            dict(
+                batch([
+                    jaw("close_no_cs", goal=0.0, grip_guard_preset="non_empty", carry_slip_guard=False),
+                    move("lift", angle=-0.125),
+                    jaw("close_with_cs", goal=0.0),
+                    move("carry", angle=-0.25),
+                ]),
+                grip_guard_preset="rigid_object",
+                carry_slip_guard=True,
+                carry_slip_scope="until_release",
+                slip_consecutive_steps=2,
+            ),
+        ):
+            with self.subTest(valid_disabled_batch=valid_disabled_batch):
+                validate_batch_action(valid_disabled_batch)
+                ad_ok, _, _ = preview_adapter()
+                jaws(ad_ok)
+                ad_ok.last_dispatched_goals["left"] = 1.0
+                orig_st = ad_ok.state
+
+                def held_state(orig=orig_st):
+                    st = orig()
+                    st["arms"]["left"]["gripper"]["position_m"] = [0.03]
+                    return st
+
+                ad_ok.state = held_state
+                plan_ok = ad_ok.preview_batch(valid_disabled_batch)
+                self.assertEqual(plan_ok["status"], "planned")
+                res_ok = self.execute(ad_ok, valid_disabled_batch, plan_ok)
+                self.assertEqual(res_ok["status"], "completed")
+
+        # 3) Valid batch carry_slip_guard=True with stage-only min_aperture_m and stage-level sub-key override
+        # across batch_contract, libero.contract, and robotwin.contract
+        from ni_rua.core.contracts import SCHEMA_VERSION
+
+        def _caps_for(prof):
+            return {
+                "robot_model_id": prof.robot_model_id,
+                "arms": list(prof.arms),
+                "dual_arm": len(prof.arms) > 1,
+                "frame_id": prof.frame_id,
+                "tcp_config_id": prof.tcp_config_id,
+                "limits_profile": prof.limits_profiles[0],
+                "limits_profiles": list(prof.limits_profiles),
+                "path_kinds": ["hold", "backend_free"],
+                "orientation_modes": ["backend_free"],
+                "motion_execution_mode": "resampled",
+                "gripper_after_motion": True,
+                "gripper_phases": ["after_motion", "during_motion"],
+                "default_timeout_s": prof.default_action_timeout_s,
+                "max_timeout_s": prof.max_timeout_s,
+                "action_speed": {
+                    "available": True,
+                    "speed_scale": {"min": prof.speed_scale.min, "max": prof.speed_scale.max, "default": prof.speed_scale.default},
+                    "gripper_speed_scale": {"min": prof.gripper_speed_scale.min, "max": prof.gripper_speed_scale.max, "default": prof.gripper_speed_scale.default},
+                },
+            }
+
+        libero_prof = libero_contract.libero_franka_panda_profile()
+        libero_caps = _caps_for(libero_prof)
+        libero_batch = {
+            "type": "BatchAction",
+            "mode": "absolute",
+            "frame_id": libero_prof.frame_id,
+            "tcp_config_id": libero_prof.tcp_config_id,
+            "limits_profile": libero_prof.limits_profiles[0],
+            "timeout_s": 30.0,
+            "action_id": "act_1",
+            "based_on_observation_id": "obs_1",
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "r1",
+            "episode_id": "e1",
+            "env_instance_id": "i1",
+            "env_generation": 1,
+            "world_kind": "observed",
+            "carry_slip_guard": True,
+            "grip_guard_preset": "none",
+            "stages": [
+                {
+                    "id": "close",
+                    "kind": "gripper",
+                    "arm": libero_prof.arms[0],
+                    "min_aperture_m": 0.012,
+                    "slip_consecutive_steps": 3,
+                    "action": {
+                        "type": "EEAction",
+                        "mode": "absolute",
+                        "frame_id": libero_prof.frame_id,
+                        "tcp_config_id": libero_prof.tcp_config_id,
+                        "limits_profile": libero_prof.limits_profiles[0],
+                        "timeout_s": 10.0,
+                        "action_id": "act_leaf_1",
+                        "based_on_observation_id": "obs_1",
+                        "schema_version": SCHEMA_VERSION,
+                        "run_id": "r1",
+                        "episode_id": "e1",
+                        "env_instance_id": "i1",
+                        "env_generation": 1,
+                        "world_kind": "observed",
+                        "path": {"kind": "hold", "waypoints": []},
+                        "gripper_events": [{"arm": libero_prof.arms[0], "phase": "after_motion", "goal_normalized": 0.0}],
+                    },
+                }
+            ],
+        }
+        validate_batch_action(libero_batch, libero_caps, profile=libero_prof)
+        libero_contract.validate_action(libero_batch, libero_prof)
+
+        rt_prof = robotwin_contract.robotwin_aloha_agilex_profile()
+        rt_caps = _caps_for(rt_prof)
+        rt_batch = {
+            **libero_batch,
+            "frame_id": rt_prof.frame_id,
+            "tcp_config_id": rt_prof.tcp_config_id,
+            "limits_profile": rt_prof.limits_profiles[0],
+            "stages": [
+                {
+                    **libero_batch["stages"][0],
+                    "arm": rt_prof.arms[0],
+                    "action": {
+                        **libero_batch["stages"][0]["action"],
+                        "frame_id": rt_prof.frame_id,
+                        "tcp_config_id": rt_prof.tcp_config_id,
+                        "limits_profile": rt_prof.limits_profiles[0],
+                        "gripper_events": [{"arm": rt_prof.arms[0], "phase": "after_motion", "goal_normalized": 0.0}],
+                    },
+                }
+            ],
+        }
+        validate_batch_action(rt_batch, rt_caps, profile=rt_prof)
+        robotwin_contract.validate_action(rt_batch, rt_prof)
+
     def test_carry_slip_guard_per_step_pause_scopes_streak_and_release_disarm(self):
         # 1) Mid-transport drop on step k=1 of multi-step lift (scope="next_move") stops immediately before remaining lift steps
         adapter, _, dispatched = preview_adapter()

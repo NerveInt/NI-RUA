@@ -708,7 +708,7 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
                 stall_guard_preset=str(action.get("stall_guard_preset") or "off"),
                 explicit_compliance=action["compliance"],
             )
-        validate_grip_guard(action, prof)
+        validate_grip_guard({k: action[k] for k in GRIP_GUARD_FIELDS if k in action}, prof)
         validate_batch_carry_slip_guard(action, **guard_parameters(prof))
         for stage in stages:
             if not isinstance(stage, dict):
@@ -766,7 +766,7 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
                     stall_guard_preset=str(leaf["path"].get("stall_guard_preset") or "off"),
                     explicit_compliance=stage["compliance"],
                 )
-            validate_grip_guard(stage, prof)
+            validate_grip_guard({k: stage[k] for k in GRIP_GUARD_FIELDS if k in stage}, prof)
             validate_grip_squeeze(stage, profile=prof)
         return arms[0], None
     if kind != "EEAction":

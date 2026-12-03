@@ -478,7 +478,22 @@ def evaluate_grip_guard(grip_facts, guard_config, **gripper):
     if not guard_config:
         return {"triggered": False, "reason": None, "message": None}
     if any(k in guard_config for k in GRIP_GUARD_FIELDS) or _has_carry_slip_fields(guard_config):
-        resolved = validate_grip_guard_fields(guard_config, **gripper)
+        from collections.abc import Mapping
+
+        eval_config = guard_config
+        if (
+            isinstance(guard_config, Mapping)
+            and guard_config.get("carry_slip_guard") is False
+            and guard_config.get("carry_slip_scope") == "next_move"
+            and type(guard_config.get("slip_consecutive_steps")) is int
+            and guard_config.get("slip_consecutive_steps") == 1
+        ):
+            eval_config = {
+                k: v
+                for k, v in guard_config.items()
+                if k not in ("carry_slip_scope", "slip_consecutive_steps")
+            }
+        resolved = validate_grip_guard_fields(eval_config, **gripper)
     else:
         resolved = guard_config
     min_ap = resolved.get("min_aperture_m")

@@ -784,7 +784,7 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
         for bkey in ("allow_jaw_symmetry", "allow_approach_tilt"):
             if bkey in action and action[bkey] is not None and not isinstance(action[bkey], bool):
                 raise ValueError(f"invalid_action: {bkey} must be a boolean")
-        validate_grip_guard(action, prof)
+        validate_grip_guard({k: action[k] for k in GRIP_GUARD_FIELDS if k in action}, prof)
         validate_batch_carry_slip_guard(action, **guard_parameters(prof))
         for stage in stages:
             if not isinstance(stage, dict):
@@ -830,7 +830,7 @@ def validate_action(action: dict[str, Any], profile: EmbodimentProfile | None = 
             for bkey in ("allow_jaw_symmetry", "allow_approach_tilt"):
                 if bkey in stage and stage[bkey] is not None and not isinstance(stage[bkey], bool):
                     raise ValueError(f"invalid_action: {bkey} must be a boolean")
-            validate_grip_guard(stage, prof)
+            validate_grip_guard({k: stage[k] for k in GRIP_GUARD_FIELDS if k in stage}, prof)
             validate_grip_squeeze(stage, profile=prof)
         return "both", None
     if kind != "EEAction":

@@ -38,7 +38,10 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         CARRY_SLIP_GUARD_FIELDS,
         GRIP_GUARD_FIELDS,
         GRIP_SQUEEZE_FIELD,
+        jaw_goal,
+        stage_grip_guard,
         validate_batch_carry_slip_guard,
+        validate_carry_slip_syntax,
         validate_grip_guard_fields,
         validate_grip_squeeze,
     )
@@ -68,6 +71,8 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
     validate_stall_guard_fields(action, profile=profile)
     if any(k in action for k in GRIP_GUARD_FIELDS):
         validate_grip_guard_fields({k: action[k] for k in GRIP_GUARD_FIELDS if k in action}, profile=profile)
+    if any(k in action for k in CARRY_SLIP_GUARD_FIELDS):
+        validate_carry_slip_syntax(action)
     if any(k in action for k in JOINT_TRAVEL_FIELDS):
         extract_joint_travel_options(action)
     frame = capabilities.get('frame_id') if custom else profile.frame_id
@@ -153,6 +158,19 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
                     raise ValueError('checkpoint_after_gripper_requires_gripper_event')
             if any(k in stage for k in GRIP_GUARD_FIELDS):
                 validate_grip_guard_fields({k: stage[k] for k in GRIP_GUARD_FIELDS if k in stage}, profile=profile)
+            if any(k in stage for k in CARRY_SLIP_GUARD_FIELDS):
+                if kind == 'move' and not own.get('gripper_events'):
+                    validate_carry_slip_syntax(stage)
+                    if stage.get('carry_slip_guard') is True:
+                        raise ValueError(
+                            'invalid_carry_slip_requires_jaw_stage: carry_slip_guard applies to closing jaw stages'
+                        )
+                elif 'carry_slip_guard' in stage or action.get('carry_slip_guard') is not True:
+                    validate_carry_slip_syntax(stage)
+                else:
+                    validate_carry_slip_syntax(
+                        {'carry_slip_guard': True, **{k: stage[k] for k in CARRY_SLIP_GUARD_FIELDS if k in stage}}
+                    )
             if GRIP_SQUEEZE_FIELD in stage:
                 validate_grip_squeeze(stage, profile=profile)
                 if kind == 'move' and not own.get('gripper_events'):
@@ -196,6 +214,11 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
                 raise ValueError('batch_gripper_requires_one_jaw_event')
             if any(event['arm'] != arm for event in own.get('gripper_events', [])):
                 raise ValueError('batch_stage_cannot_control_peer_jaw')
+            if (kind == 'gripper' or own.get('gripper_events')) and (
+                any(k in stage for k in CARRY_SLIP_GUARD_FIELDS)
+                or any(k in action for k in CARRY_SLIP_GUARD_FIELDS)
+            ):
+                stage_grip_guard(stage, action, jaw_goal(own), profile=profile)
     validate_batch_carry_slip_guard(action, profile=profile)
     if any(count > profile.stages_per_arm for count in counts.values()):
         raise ValueError('batch_exceeds_sixteen_stages_per_arm')
