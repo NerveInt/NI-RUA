@@ -1,10 +1,10 @@
 """Observer-only E-SPR subgoal evaluator and GiGPO semantic anchor builder for RoboTwin 2.0.
 
-Strictly observer-only (NEVER exposed to the actor observation). Guarantees:
-1. Zero-action episodes ALWAYS yield ``newly_satisfied_count == 0`` and ``native_process_score == 0.0``.
-2. Tasks without verified multi-stage milestones safely fall back to
-   ``total_clauses=1, initial_unsatisfied_count=1`` (0.0 partial credit on failure).
-3. Pure Python 3.10+ + NumPy (Gate 0B compliant).
+Thin wrapper delegating all E-SPR outcome decomposition to the standalone
+cross-environment ``ni_rua.robot.scoring`` module (strictly observer-only —
+NEVER exposed to actor observations).
+
+Pure Python 3.10+ stdlib + NumPy (Gate 0B compliant).
 """
 from __future__ import annotations
 
@@ -13,127 +13,55 @@ from typing import Any
 
 import numpy as np
 
+from ...scoring import OutcomeDecompositionScorer, OutcomeScoreReport
+from ...scoring.specs.robotwin import get_robotwin_task_outcome_spec
+
 MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
 ANCHOR_CELL_M = 0.20
 
-# Multi-stage tasks whose RoboTwin env attributes expose clean actor lists/targets.
-_STACK_BLOCK_TASKS = frozenset({"stack_blocks_two", "stack_blocks_three", "blocks_ranking_rgb", "blocks_ranking_size"})
-_STACK_BOWL_TASKS = frozenset({"stack_bowls_two", "stack_bowls_three"})
-_DUAL_OBJECT_TASKS = frozenset({"place_dual_shoes", "dual_bottles_pick_easy", "dual_bottles_pick_hard", "put_bottles_dustbin"})
-
-
-def _actor_pos_xyz(actor: Any) -> np.ndarray | None:
-    if actor is None:
-        return None
-    try:
-        pose = actor.get_pose() if callable(getattr(actor, "get_pose", None)) else None
-        if pose is None:
-            return None
-        p = getattr(pose, "p", None)
-        if p is None:
-            return None
-        arr = np.asarray(p, dtype=np.float64).reshape(-1)
-        if arr.size >= 3 and np.isfinite(arr[:3]).all():
-            return arr[:3].copy()
-    except Exception:
-        return None
-    return None
-
-
-def _collect_named_actors(env: Any, candidate_names: tuple[str, ...]) -> list[tuple[str, np.ndarray]]:
-    found: list[tuple[str, np.ndarray]] = []
-    for attr in candidate_names:
-        obj = getattr(env, attr, None)
-        if obj is None:
-            continue
-        if isinstance(obj, (list, tuple)):
-            for idx, item in enumerate(obj):
-                pos = _actor_pos_xyz(item)
-                if pos is not None:
-                    found.append((f"{attr}_{idx}", pos))
-        else:
-            pos = _actor_pos_xyz(obj)
-            if pos is not None:
-                found.append((attr, pos))
-    return found
-
 
 class RoboTwinProgressTracker:
-    """Tracks observer-only E-SPR subgoal clauses and GiGPO semantic anchors across an episode."""
+    """Tracks observer-only E-SPR outcome clauses and GiGPO semantic anchors across an episode."""
 
-    def __init__(self, task_name: str, *, table_z_m: float = 0.74) -> None:
+    def __init__(
+        self,
+        task_name: str,
+        *,
+        table_z_m: float = 0.74,
+        enable_articulation_progress: bool | None = None,
+    ) -> None:
         self.task_name = str(task_name or "")
         self.table_z_m = float(table_z_m)
-        self._initial_actor_positions: dict[str, np.ndarray] = {}
-        self._initial_clause_mask: list[bool] = [False]
+        self._enable_articulation_progress = enable_articulation_progress
+        self._scorer = OutcomeDecompositionScorer(
+            get_robotwin_task_outcome_spec(self.task_name),
+            enable_articulation_progress=enable_articulation_progress,
+        )
+        self._last_clause_bits: str = "0"
         self._anchor_timeline: list[dict[str, Any]] = []
 
-    def _evaluate_clauses(self, env: Any, *, task_success: bool) -> list[bool]:
-        """Compute observer-only boolean milestone clauses for the current simulator state."""
-        if env is None:
-            return [bool(task_success)]
+    @property
+    def scorer(self) -> OutcomeDecompositionScorer:
+        return self._scorer
 
-        # 1. Stacking blocks / bowls: evaluate per-object vertical stacking progress + final task_success
-        if self.task_name in _STACK_BLOCK_TASKS:
-            blocks = _collect_named_actors(env, ("block1", "block2", "block3", "blocks"))
-            if len(blocks) >= 2:
-                base_name, base_pos = blocks[0]
-                clauses: list[bool] = []
-                for name, pos in blocks[1:]:
-                    # Elevated and horizontally aligned above first block
-                    horiz = float(np.linalg.norm(pos[:2] - base_pos[:2]))
-                    elevated = float(pos[2]) > (self.table_z_m + 0.045)
-                    clauses.append(bool(elevated and horiz < 0.08))
-                clauses.append(bool(task_success))
-                return clauses
-
-        if self.task_name in _STACK_BOWL_TASKS:
-            bowls = _collect_named_actors(env, ("bowl1", "bowl2", "bowl3", "bowls"))
-            if len(bowls) >= 2:
-                base_name, base_pos = bowls[0]
-                clauses = []
-                for name, pos in bowls[1:]:
-                    horiz = float(np.linalg.norm(pos[:2] - base_pos[:2]))
-                    elevated = float(pos[2]) > (self.table_z_m + 0.03)
-                    clauses.append(bool(elevated and horiz < 0.10))
-                clauses.append(bool(task_success))
-                return clauses
-
-        if self.task_name in _DUAL_OBJECT_TASKS:
-            objs = _collect_named_actors(
-                env,
-                ("shoe1", "shoe2", "bottle1", "bottle2", "bottle3", "bottles", "left_bottle", "right_bottle"),
-            )
-            if len(objs) >= 2 and self._initial_actor_positions:
-                clauses = []
-                for name, pos in objs:
-                    p0 = self._initial_actor_positions.get(name)
-                    if p0 is not None:
-                        moved = float(np.linalg.norm(pos - p0)) > 0.05
-                        clauses.append(bool(moved))
-                if clauses:
-                    clauses.append(bool(task_success))
-                    return clauses
-
-        # Safe default: single terminal clause -> 0.0 partial credit unless full success.
-        return [bool(task_success)]
-
-    def on_reset(self, env: Any, *, left_tcp_xyz: Any = None, right_tcp_xyz: Any = None, left_grip: float = 1.0, right_grip: float = 1.0) -> None:
-        """Capture initial object positions and initial clause mask right after episode reset."""
-        self._initial_actor_positions = {}
-        if env is not None:
-            actors = _collect_named_actors(
-                env,
-                (
-                    "block1", "block2", "block3", "blocks",
-                    "bowl1", "bowl2", "bowl3", "bowls",
-                    "shoe1", "shoe2", "bottle1", "bottle2", "bottle3", "bottles",
-                    "left_bottle", "right_bottle", "object",
-                ),
-            )
-            for name, pos in actors:
-                self._initial_actor_positions[name] = pos.copy()
-        self._initial_clause_mask = self._evaluate_clauses(env, task_success=False)
+    def on_reset(
+        self,
+        env: Any,
+        *,
+        left_tcp_xyz: Any = None,
+        right_tcp_xyz: Any = None,
+        left_grip: float = 1.0,
+        right_grip: float = 1.0,
+    ) -> None:
+        """Bind dynamic task spec (e.g. ``bottle_num`` / ``bread`` count), freeze reset state, and record anchor 0."""
+        spec = get_robotwin_task_outcome_spec(self.task_name, env=env)
+        self._scorer = OutcomeDecompositionScorer(
+            spec,
+            enable_articulation_progress=self._enable_articulation_progress,
+        )
+        self._scorer.on_reset(env)
+        init_mask = list(self._scorer.initial_clause_mask)
+        self._last_clause_bits = "".join("1" if b else "0" for b in init_mask)
         self._anchor_timeline = []
         self.record_anchor(
             step=0,
@@ -141,7 +69,7 @@ class RoboTwinProgressTracker:
             right_tcp_xyz=right_tcp_xyz,
             left_grip=left_grip,
             right_grip=right_grip,
-            clause_mask=self._initial_clause_mask,
+            clause_mask=init_mask,
             is_reset=True,
         )
 
@@ -168,11 +96,17 @@ class RoboTwinProgressTracker:
         left_grip: float = 1.0,
         right_grip: float = 1.0,
         clause_mask: list[bool] | None = None,
+        clause_bits: str | None = None,
         is_reset: bool = False,
     ) -> dict[str, Any]:
         """Append a compact GiGPO semantic anchor to ``observer_anchor_timeline``."""
-        mask = clause_mask if clause_mask is not None else self._initial_clause_mask
-        bits = "".join("1" if b else "0" for b in mask)
+        if clause_bits is not None:
+            bits = str(clause_bits)
+        elif clause_mask is not None:
+            bits = "".join("1" if b else "0" for b in clause_mask)
+        else:
+            bits = self._last_clause_bits
+        self._last_clause_bits = bits
         l_zone = self._quantize_zone(left_tcp_xyz)
         r_zone = self._quantize_zone(right_tcp_xyz)
         lg_bin = "closed" if float(left_grip) < 0.35 else "open"
@@ -207,38 +141,11 @@ class RoboTwinProgressTracker:
         right_grip: float = 1.0,
     ) -> dict[str, Any]:
         """Compute canonical E-SPR ``subgoal_summary``, ``native_process_score``, and GiGPO timeline."""
-        final_mask = self._evaluate_clauses(env, task_success=bool(task_success))
-        init_mask = (
-            list(self._initial_clause_mask)
-            if len(self._initial_clause_mask) == len(final_mask)
-            else [False] * len(final_mask)
+        report: OutcomeScoreReport = self._scorer.evaluate(
+            env,
+            task_success=bool(task_success),
+            valid_episode=bool(valid_episode),
         )
-
-        total_clauses = len(final_mask)
-        initial_unsatisfied_count = sum(1 for ok in init_mask if not ok)
-        newly_satisfied_count = sum(1 for init_ok, fin_ok in zip(init_mask, final_mask) if (not init_ok) and fin_ok)
-        all_initial_maintained = all(fin_ok for init_ok, fin_ok in zip(init_mask, final_mask) if init_ok)
-        workspace_bounds_ok = bool(valid_episode)
-
-        # Guarantee safe E-SPR fallback invariant: single-clause tasks always have >=1 initial unsatisfied clause
-        if total_clauses == 0:
-            total_clauses = 1
-            initial_unsatisfied_count = 1
-            newly_satisfied_count = 1 if task_success else 0
-            all_initial_maintained = True
-
-        if task_success:
-            native_process_score = 100.0
-        elif (
-            initial_unsatisfied_count >= 2
-            and newly_satisfied_count > 0
-            and all_initial_maintained
-            and workspace_bounds_ok
-        ):
-            native_process_score = round(100.0 * newly_satisfied_count / initial_unsatisfied_count, 4)
-        else:
-            native_process_score = 0.0
-
         if not self._anchor_timeline or int(self._anchor_timeline[-1]["step"]) != int(step):
             self.record_anchor(
                 step=step,
@@ -246,19 +153,12 @@ class RoboTwinProgressTracker:
                 right_tcp_xyz=right_tcp_xyz,
                 left_grip=left_grip,
                 right_grip=right_grip,
-                clause_mask=final_mask,
+                clause_bits=report.clause_bits,
                 is_reset=(int(step) == 0),
             )
-
         return {
-            "subgoal_summary": {
-                "total_clauses": int(total_clauses),
-                "initial_unsatisfied_count": int(initial_unsatisfied_count),
-                "newly_satisfied_count": int(newly_satisfied_count),
-                "all_initial_maintained": bool(all_initial_maintained),
-                "workspace_bounds_ok": bool(workspace_bounds_ok),
-            },
-            "native_process_score": float(native_process_score),
+            "subgoal_summary": report.to_subgoal_summary(),
+            "native_process_score": float(report.native_process_score),
             "observer_anchor_timeline": list(self._anchor_timeline),
         }
 

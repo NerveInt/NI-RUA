@@ -200,6 +200,8 @@ class RoboTwinProgressAndReliabilityTests(unittest.TestCase):
             block1=_Actor([0.0, 0.0, 0.76]),
             block2=_Actor([0.2, 0.0, 0.76]),
             block3=_Actor([-0.2, 0.0, 0.76]),
+            is_left_gripper_open=lambda: True,
+            is_right_gripper_open=lambda: True,
         )
         tracker = RoboTwinProgressTracker("stack_blocks_three", table_z_m=0.74)
         tracker.on_reset(env, left_tcp_xyz=[0.0, -0.2, 0.9], right_tcp_xyz=[0.2, -0.2, 0.9])
@@ -210,13 +212,20 @@ class RoboTwinProgressAndReliabilityTests(unittest.TestCase):
         self.assertEqual(ev0["native_process_score"], 0.0)
         self.assertGreaterEqual(len(ev0["observer_anchor_timeline"]), 1)
 
-        # Stack block2 on block1 -> partial credit (1 of 3 unsatisfied clauses)
+        # Stack block2 on block1 with open grippers -> partial credit (1 of 2 verbatim clauses)
         env.block2._p = np.array([0.01, -0.01, 0.81])
         ev1 = tracker.evaluate(env, task_success=False, valid_episode=True, step=5)
-        self.assertEqual(ev1["subgoal_summary"]["total_clauses"], 3)
-        self.assertEqual(ev1["subgoal_summary"]["initial_unsatisfied_count"], 3)
+        self.assertEqual(ev1["subgoal_summary"]["total_clauses"], 2)
+        self.assertEqual(ev1["subgoal_summary"]["initial_unsatisfied_count"], 2)
         self.assertEqual(ev1["subgoal_summary"]["newly_satisfied_count"], 1)
-        self.assertAlmostEqual(ev1["native_process_score"], round(100.0 / 3.0, 4), places=3)
+        self.assertTrue(ev1["subgoal_summary"]["all_initial_maintained"])
+        self.assertAlmostEqual(ev1["native_process_score"], 50.0, places=3)
+
+        # Holding block2 with closed gripper violates maintenance guard -> 0.0 partial credit
+        env.is_left_gripper_open = lambda: False
+        ev_held = tracker.evaluate(env, task_success=False, valid_episode=True, step=6)
+        self.assertFalse(ev_held["subgoal_summary"]["all_initial_maintained"])
+        self.assertEqual(ev_held["native_process_score"], 0.0)
 
         # Fallback single-clause task -> 0.0 on failure, 100.0 on success
         fb = RoboTwinProgressTracker("click_bell", table_z_m=0.74)
