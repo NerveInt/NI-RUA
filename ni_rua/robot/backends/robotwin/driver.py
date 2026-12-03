@@ -1670,6 +1670,7 @@ class RoboTwinDriver:
                     right_tcp_xyz=r_tcp,
                     left_grip=self._last_grip_cmd["left"],
                     right_grip=self._last_grip_cmd["right"],
+                    env=self._env if self._valid_episode else None,
                 )
             return new_snap
 
@@ -1721,6 +1722,7 @@ class RoboTwinDriver:
                 right_tcp_xyz=r_tcp,
                 left_grip=self._last_grip_cmd["left"],
                 right_grip=self._last_grip_cmd["right"],
+                env=self._env if self._valid_episode else None,
             )
         return new_snap
 

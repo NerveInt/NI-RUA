@@ -145,12 +145,16 @@ def _spec_stack_bowls_three() -> TaskOutcomeSpec:
 
     def _any_two_stacked(env: Any) -> bool:
         b1, b2, b3, th = _sorted_bowls(env)
+        bias = _table_z_bias(env)
+        min_table_z = 0.72 + bias
         ordered = (b1, b2, b3)
         for i in range(3):
             for j in range(i + 1, 3):
                 lo, hi = ordered[i], ordered[j]
                 if (
                     bool(np.all(np.abs(lo[:2] - hi[:2]) < 0.04))
+                    and (float(lo[2]) >= min_table_z)
+                    and ((float(hi[2]) - float(lo[2])) >= 0.015)
                     and (float(lo[2]) - th[0] < 0.02)
                     and (float(hi[2]) - th[1] < 0.02)
                 ):
@@ -379,7 +383,9 @@ def _spec_dump_bin_bigbin(env: Any = None) -> TaskOutcomeSpec:
             n_garbage = int(raw_n)
 
     def _deskbin_raised(e: Any) -> bool:
-        return bool(float(_pose_p(e.deskbin)[2]) >= 1.0)
+        if float(_pose_p(e.deskbin)[2]) < 1.0:
+            return False
+        return any(0.13 <= float(_pose_p(e.sphere_lst[i])[2]) <= 0.25 for i in range(n_garbage))
 
     def _make_sphere_clause(idx: int) -> OutcomeClause:
         def _check(e: Any) -> bool:
@@ -410,6 +416,8 @@ def _spec_place_can_basket() -> TaskOutcomeSpec:
         return bool(not_table and on_basket and dist_l1 < 0.15)
 
     def _lifted_upright(env: Any) -> bool:
+        if not _can_in_basket(env):
+            return False
         can_p = _pose_p(env.can)
         basket_p = _pose_p(env.basket)
         rot = np.asarray(env.basket.get_pose().to_transformation_matrix(), dtype=np.float64)[:3, :3]
@@ -441,6 +449,8 @@ def _spec_place_object_basket() -> TaskOutcomeSpec:
         return bool(not_table and on_basket and dist_l1 < 0.15)
 
     def _lifted_upright(env: Any) -> bool:
+        if not _obj_in_basket(env):
+            return False
         toy_p = _pose_p(env.object)
         basket_p = _pose_p(env.basket)
         rot = np.asarray(env.basket.get_pose().to_transformation_matrix(), dtype=np.float64)[:3, :3]

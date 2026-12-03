@@ -95,15 +95,19 @@ class RoboTwinProgressTracker:
         right_tcp_xyz: Any = None,
         left_grip: float = 1.0,
         right_grip: float = 1.0,
+        env: Any = None,
         clause_mask: list[bool] | None = None,
         clause_bits: str | None = None,
         is_reset: bool = False,
+        replace_same_step: bool = False,
     ) -> dict[str, Any]:
-        """Append a compact GiGPO semantic anchor to ``observer_anchor_timeline``."""
+        """Append (or update in-place on same step) a compact GiGPO semantic anchor."""
         if clause_bits is not None:
             bits = str(clause_bits)
         elif clause_mask is not None:
             bits = "".join("1" if b else "0" for b in clause_mask)
+        elif env is not None:
+            bits = self._scorer.current_clause_bits(env)
         else:
             bits = self._last_clause_bits
         self._last_clause_bits = bits
@@ -122,7 +126,9 @@ class RoboTwinProgressTracker:
             "right_gripper_state": rg_bin,
             "clause_bits": bits,
         }
-        if len(self._anchor_timeline) < MAX_OBSERVER_ANCHOR_TIMELINE_LEN:
+        if replace_same_step and self._anchor_timeline and int(self._anchor_timeline[-1]["step"]) == int(step):
+            self._anchor_timeline[-1] = entry
+        elif len(self._anchor_timeline) < MAX_OBSERVER_ANCHOR_TIMELINE_LEN:
             self._anchor_timeline.append(entry)
         else:
             self._anchor_timeline[-1] = entry
@@ -146,16 +152,16 @@ class RoboTwinProgressTracker:
             task_success=bool(task_success),
             valid_episode=bool(valid_episode),
         )
-        if not self._anchor_timeline or int(self._anchor_timeline[-1]["step"]) != int(step):
-            self.record_anchor(
-                step=step,
-                left_tcp_xyz=left_tcp_xyz,
-                right_tcp_xyz=right_tcp_xyz,
-                left_grip=left_grip,
-                right_grip=right_grip,
-                clause_bits=report.clause_bits,
-                is_reset=(int(step) == 0),
-            )
+        self.record_anchor(
+            step=step,
+            left_tcp_xyz=left_tcp_xyz,
+            right_tcp_xyz=right_tcp_xyz,
+            left_grip=left_grip,
+            right_grip=right_grip,
+            clause_bits=report.clause_bits,
+            is_reset=(int(step) == 0),
+            replace_same_step=True,
+        )
         return {
             "subgoal_summary": report.to_subgoal_summary(),
             "native_process_score": float(report.native_process_score),

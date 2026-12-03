@@ -528,6 +528,143 @@ class UnbiasedOutcomeScoringInvariantTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
+    def test_adversarial_loophole_regressions_basket_dump_and_bowls_floor_drop(self) -> None:
+        # 1. place_can_basket: dual-arm independent lift (+3cm each, 25cm apart, can NOT in basket) -> strictly 0.0
+        can_reset = SimpleNamespace(
+            can=_Actor([0.25, 0.0, 0.76]),
+            basket=_Actor([-0.25, 0.0, 0.74], rot=_upright_basket_rot()),
+            start_height=0.74,
+            object_start_height=0.76,
+            check_actors_contact=lambda a, b: (a, b) in {("071_can", "table"), ("table", "071_can")},
+        )
+        can_spec = get_robotwin_task_outcome_spec("place_can_basket", env=can_reset)
+        can_scorer = OutcomeDecompositionScorer(can_spec)
+        can_scorer.on_reset(can_reset)
+        can_indep_lift = SimpleNamespace(
+            can=_Actor([0.25, 0.0, 0.80]),
+            basket=_Actor([-0.25, 0.0, 0.78], rot=_upright_basket_rot()),
+            start_height=0.74,
+            object_start_height=0.76,
+            check_actors_contact=lambda a, b: False,
+        )
+        rep_can = can_scorer.evaluate(can_indep_lift, task_success=False, valid_episode=True)
+        self.assertEqual(rep_can.newly_satisfied_count, 0)
+        self.assertEqual(compute_reference_espr_partial(rep_can.to_subgoal_summary()), 0.0)
+
+        # 2. place_object_basket: dual-arm independent lift -> strictly 0.0
+        obj_reset = SimpleNamespace(
+            object=_Actor([0.25, 0.0, 0.76]),
+            basket=_Actor([-0.25, 0.0, 0.74], rot=_upright_basket_rot()),
+            object_name="toy_0",
+            basket_name="basket_0",
+            start_height=0.74,
+            object_start_height=0.76,
+            check_actors_contact=lambda a, b: (a, b) in {("toy_0", "table"), ("table", "toy_0")},
+        )
+        obj_spec = get_robotwin_task_outcome_spec("place_object_basket", env=obj_reset)
+        obj_scorer = OutcomeDecompositionScorer(obj_spec)
+        obj_scorer.on_reset(obj_reset)
+        obj_indep_lift = SimpleNamespace(
+            object=_Actor([0.25, 0.0, 0.80]),
+            basket=_Actor([-0.25, 0.0, 0.78], rot=_upright_basket_rot()),
+            object_name="toy_0",
+            basket_name="basket_0",
+            start_height=0.74,
+            object_start_height=0.76,
+            check_actors_contact=lambda a, b: False,
+        )
+        rep_obj = obj_scorer.evaluate(obj_indep_lift, task_success=False, valid_episode=True)
+        self.assertEqual(rep_obj.newly_satisfied_count, 0)
+        self.assertEqual(compute_reference_espr_partial(rep_obj.to_subgoal_summary()), 0.0)
+
+        # 3. dump_bin_bigbin: lifting deskbin to z>=1.0 with 0 spheres dumped -> strictly 0.0
+        dump_reset = SimpleNamespace(
+            deskbin=_Actor([0.0, 0.0, 0.78]),
+            garbage_num=3,
+            sphere_lst=[_Actor([0.0, 0.0, 0.80]) for _ in range(3)],
+        )
+        dump_spec = get_robotwin_task_outcome_spec("dump_bin_bigbin", env=dump_reset)
+        dump_scorer = OutcomeDecompositionScorer(dump_spec)
+        dump_scorer.on_reset(dump_reset)
+        dump_empty_lift = SimpleNamespace(
+            deskbin=_Actor([0.0, 0.0, 1.05]),
+            garbage_num=3,
+            sphere_lst=[_Actor([0.0, 0.0, 1.06]) for _ in range(3)],
+        )
+        rep_dump = dump_scorer.evaluate(dump_empty_lift, task_success=False, valid_episode=True)
+        self.assertEqual(rep_dump.newly_satisfied_count, 0)
+        self.assertEqual(compute_reference_espr_partial(rep_dump.to_subgoal_summary()), 0.0)
+
+        # 4. stack_bowls_three: knocking bowl1 onto floor (z=0.05) under bowl2 on table (z=0.74) -> strictly 0.0
+        bowls_reset = SimpleNamespace(
+            bowl1=_Actor([0.0, 0.0, 0.74]),
+            bowl2=_Actor([0.2, 0.0, 0.74]),
+            bowl3=_Actor([-0.2, 0.0, 0.74]),
+            table_z_bias=0.0,
+            is_left_gripper_open=lambda: True,
+            is_right_gripper_open=lambda: True,
+        )
+        bowls_spec = get_robotwin_task_outcome_spec("stack_bowls_three", env=bowls_reset)
+        bowls_scorer = OutcomeDecompositionScorer(bowls_spec)
+        bowls_scorer.on_reset(bowls_reset)
+        bowls_floor_drop = SimpleNamespace(
+            bowl1=_Actor([0.20, 0.0, 0.05]),
+            bowl2=_Actor([0.20, 0.0, 0.74]),
+            bowl3=_Actor([-0.2, 0.0, 0.74]),
+            table_z_bias=0.0,
+            is_left_gripper_open=lambda: True,
+            is_right_gripper_open=lambda: True,
+        )
+        rep_bowls = bowls_scorer.evaluate(bowls_floor_drop, task_success=False, valid_episode=True)
+        self.assertEqual(rep_bowls.newly_satisfied_count, 0)
+        self.assertEqual(compute_reference_espr_partial(rep_bowls.to_subgoal_summary()), 0.0)
+
+    def test_gigpo_observer_anchor_timeline_tracks_mid_episode_and_post_settle_clause_bits(self) -> None:
+        env = SimpleNamespace(
+            block1=_Actor([0.0, 0.0, 0.76]),
+            block2=_Actor([0.2, 0.0, 0.76]),
+            block3=_Actor([-0.2, 0.0, 0.76]),
+            is_left_gripper_open=lambda: True,
+            is_right_gripper_open=lambda: True,
+        )
+        tracker = RoboTwinProgressTracker("stack_blocks_three", table_z_m=0.74)
+        tracker.on_reset(env, left_tcp_xyz=[0.0, -0.2, 0.9], right_tcp_xyz=[0.2, -0.2, 0.9])
+        self.assertEqual(tracker._anchor_timeline[0]["clause_bits"], "00")
+        self.assertTrue(tracker._anchor_timeline[0]["anchor"].endswith("|M:00"))
+
+        # Mid-episode step 1: stack block2 on block1 -> record_anchor(env=env) transitions M:00 -> M:10
+        env.block2._p = np.array([0.0, 0.0, 0.81])
+        a1 = tracker.record_anchor(
+            step=1,
+            left_tcp_xyz=[0.0, 0.0, 0.95],
+            right_tcp_xyz=[0.2, -0.2, 0.9],
+            env=env,
+        )
+        self.assertEqual(a1["clause_bits"], "10")
+        self.assertTrue(a1["anchor"].endswith("|M:10"))
+
+        # Step 2 recorded BEFORE settle (still M:10), then block3 settles onto block2 before evaluate(step=2)
+        a2 = tracker.record_anchor(
+            step=2,
+            left_tcp_xyz=[0.0, 0.0, 0.95],
+            right_tcp_xyz=[0.0, 0.0, 0.98],
+            env=env,
+        )
+        self.assertEqual(a2["clause_bits"], "10")
+        env.block3._p = np.array([0.0, 0.0, 0.86])
+        ev = tracker.evaluate(
+            env,
+            task_success=True,
+            valid_episode=True,
+            step=2,
+            left_tcp_xyz=[0.0, 0.0, 0.95],
+            right_tcp_xyz=[0.0, 0.0, 0.98],
+        )
+        timeline = ev["observer_anchor_timeline"]
+        self.assertEqual(len(timeline), 3)  # step 0, step 1, step 2 (updated in-place, not duplicated)
+        self.assertEqual([t["clause_bits"] for t in timeline], ["00", "10", "11"])
+        self.assertTrue(timeline[-1]["anchor"].endswith("|M:11"))
+
 
 if __name__ == "__main__":
     unittest.main()

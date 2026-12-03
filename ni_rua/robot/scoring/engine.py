@@ -108,10 +108,14 @@ class OutcomeDecompositionScorer:
         self._reset_called = True
 
     def current_clause_mask(self, env: Any, *, task_success: bool = False) -> list[bool]:
-        """Read current clause boolean mask for GiGPO anchor bitstrings."""
+        """Read current clause boolean mask for GiGPO anchor bitstrings (non-mutating)."""
         if not self.spec.goal_clauses:
             return [bool(task_success)]
         return [_safe_check(c.check_fn, env) for c in self.spec.goal_clauses]
+
+    def current_clause_bits(self, env: Any, *, task_success: bool = False) -> str:
+        """Return compact non-mutating bitstring of current goal clause satisfaction."""
+        return "".join("1" if ok else "0" for ok in self.current_clause_mask(env, task_success=task_success))
 
     def evaluate(
         self,
