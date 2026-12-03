@@ -43,7 +43,12 @@ from ni_rua.robot.scoring import (
     verify_zero_action_invariance,
 )
 from ni_rua.robot.scoring.invariants import compute_reference_espr_partial
-from ni_rua.robot.scoring.specs.libero import get_libero_task_outcome_spec
+from ni_rua.robot.scoring.specs.libero import (
+    _eval_domain_predicate,
+    _region_belongs_to_container,
+    _resolve_articulated_handle,
+    get_libero_task_outcome_spec,
+)
 
 
 # ----------------------------------------------------------- realistic mocks --
@@ -695,6 +700,258 @@ class LiberoOutcomeScoringInvariantsTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=f"Gate 0B import failed:\n{proc.stderr}")
+
+    # ------------------------- 7. Hardening invariants (multi-joint, _side, fail-closed, vis_site, -S)
+    def test_multi_joint_object_state_falls_back_to_atomic_binary(self) -> None:
+        """Multi-joint ObjectState goals like (Close/Open wooden_cabinet_1) must fall back to atomic_binary."""
+        cab, sites = _wooden_cabinet_fixture()
+        for label, goal_state, init_q, partial_q in (
+            (
+                "close_whole_cabinet",
+                [["Close", "wooden_cabinet_1"]],
+                {"top_level": -0.15, "middle_level": -0.15, "bottom_level": -0.15},
+                ("top_level", 0.002),
+            ),
+            (
+                "open_whole_cabinet",
+                [["Open", "wooden_cabinet_1"]],
+                {"top_level": 0.0, "middle_level": 0.0, "bottom_level": 0.0},
+                ("top_level", -0.10),
+            ),
+        ):
+            with self.subTest(case=label):
+                env, _dom, sim, _preds = _make_libero_domain(
+                    goal_state=goal_state,
+                    joint_qpos=init_q,
+                    objects={"wooden_cabinet_1": cab},
+                    sites=sites,
+                )
+                spec = get_libero_task_outcome_spec(env, task_name=label)
+                self.assertIsNone(spec.articulation_spec)
+                self.assertEqual(len(spec.goal_clauses), 1)
+                scorer = OutcomeDecompositionScorer(spec, enable_articulation_progress=True)
+                scorer.on_reset(env)
+                sim.set_q(partial_q[0], partial_q[1])
+                rep = scorer.evaluate(env, task_success=False, valid_episode=True)
+                self.assertEqual(rep.scoring_mode, "atomic_binary")
+                self.assertEqual(rep.native_process_score, 0.0)
+                self.assertEqual(compute_reference_espr_partial(rep.to_subgoal_summary()), 0.0)
+
+    def test_free_joint_7dof_qpos_slice_rejected_to_atomic_binary(self) -> None:
+        """7-DoF free-joint qpos slices (0, 7) must be rejected and fall back to atomic_binary."""
+        box = _MockArticulatedObj(
+            "free_box_1",
+            ["free_joint"],
+            {"default_open_ranges": [-1.5, -1.0], "default_close_ranges": [-0.01, 0.0]},
+        )
+        env, dom, sim, _preds = _make_libero_domain(
+            goal_state=[["Open", "free_box_1"]],
+            joint_qpos={"free_joint": 0.0},
+            objects={"free_box_1": box},
+        )
+        sim.data.qpos = np.zeros(7, dtype=np.float64)
+        sim.model.get_joint_qpos_addr = lambda _jn: (0, 7)
+
+        spec = get_libero_task_outcome_spec(env, task_name="open_free_box_7dof")
+        self.assertIsNone(spec.articulation_spec)
+        scorer = OutcomeDecompositionScorer(spec, enable_articulation_progress=True)
+        scorer.on_reset(env)
+        sim.data.qpos[0] = -0.8
+        rep = scorer.evaluate(env, task_success=False, valid_episode=True)
+        self.assertEqual(rep.scoring_mode, "atomic_binary")
+        self.assertEqual(rep.native_process_score, 0.0)
+        self.assertEqual(compute_reference_espr_partial(rep.to_subgoal_summary()), 0.0)
+
+        # Sanity check: a genuine 1-DoF (0, 1) slice IS still accepted.
+        sim.data.qpos[0] = 0.0
+        sim.model.get_joint_qpos_addr = lambda _jn: (0, 1)
+        spec_1dof = get_libero_task_outcome_spec(env, task_name="open_box_1dof_tuple")
+        self.assertIsNotNone(spec_1dof.articulation_spec)
+
+    def test_microwave_exterior_top_side_not_container_door_and_not_gated(self) -> None:
+        """microwave_1_top_side must neither resolve as container door nor trigger In+Close gating."""
+        mw, sites = _microwave_fixture()
+
+        # 1. Direct handle & region ownership checks
+        env_closed, dom_closed, _sim_c, _preds_c = _make_libero_domain(
+            goal_state=[["In", "akita_black_bowl_1", "microwave_1_top_side"]],
+            pred_values={("in", "akita_black_bowl_1", "microwave_1_top_side"): False},
+            joint_qpos={"microjoint": 0.0},
+            objects={"microwave_1": mw},
+            sites=sites,
+        )
+        self.assertIsNone(_resolve_articulated_handle(dom_closed, "microwave_1_top_side"))
+        self.assertFalse(_region_belongs_to_container(dom_closed, "microwave_1_top_side", "microwave_1"))
+        self.assertIsNotNone(_resolve_articulated_handle(dom_closed, "microwave_1_heating_region"))
+        self.assertTrue(_region_belongs_to_container(dom_closed, "microwave_1_heating_region", "microwave_1"))
+
+        # Case 2A must NOT treat exterior microwave_1_top_side as a closed container interior
+        spec_top = get_libero_task_outcome_spec(env_closed, task_name="in_microwave_top_side")
+        self.assertEqual(len(spec_top.goal_clauses), 1)
+        scorer_top = OutcomeDecompositionScorer(spec_top)
+        scorer_top.on_reset(env_closed)
+        rep_top = scorer_top.evaluate(env_closed, task_success=False, valid_episode=True)
+        self.assertEqual(rep_top.scoring_mode, "atomic_binary")
+
+        # 2. Multi-goal Close(microwave_1) + In(bowl, microwave_1_top_side) must NOT gate Close
+        env_open, _dom_o, sim_o, _preds_o = _make_libero_domain(
+            goal_state=[
+                ["Close", "microwave_1"],
+                ["In", "akita_black_bowl_1", "microwave_1_top_side"],
+            ],
+            pred_values={("in", "akita_black_bowl_1", "microwave_1_top_side"): False},
+            joint_qpos={"microjoint": -1.6},
+            objects={"microwave_1": mw},
+            sites=sites,
+        )
+        spec_multi = get_libero_task_outcome_spec(env_open, task_name="close_mw_and_in_top_side")
+        clause_names = [c.name for c in spec_multi.goal_clauses]
+        self.assertIn("close:microwave_1", clause_names)
+        self.assertNotIn("close:microwave_1[gated_on_in]", clause_names)
+
+        scorer_m = OutcomeDecompositionScorer(spec_multi)
+        scorer_m.on_reset(env_open)
+        sim_o.set_q("microjoint", 0.0)
+        rep_m = scorer_m.evaluate(env_open, task_success=False, valid_episode=True)
+        self.assertEqual(rep_m.newly_satisfied_count, 1)
+        self.assertEqual(rep_m.native_process_score, 50.0)
+
+    def test_case2b_prereq_fails_closed_when_eval_predicate_returns_none(self) -> None:
+        """Case 2B prerequisite must fail closed (False) when _eval_domain_predicate returns None."""
+        cab, sites = _wooden_cabinet_fixture()
+        env, dom, _sim, _preds = _make_libero_domain(
+            goal_state=[["On", "akita_black_bowl_1", "plate_1"]],
+            initial_state=[["In", "akita_black_bowl_1", "wooden_cabinet_1_top_region"]],
+            pred_values={
+                ("on", "akita_black_bowl_1", "plate_1"): False,
+                ("in", "akita_black_bowl_1", "wooden_cabinet_1_top_region"): True,
+            },
+            joint_qpos={"top_level": 0.0, "middle_level": 0.0, "bottom_level": 0.0},
+            objects={"wooden_cabinet_1": cab},
+            sites=sites,
+        )
+        spec = get_libero_task_outcome_spec(env, task_name="case2b_fail_closed")
+        self.assertEqual(len(spec.goal_clauses), 2)
+        self.assertEqual(spec.goal_clauses[0].name, "prerequisite_open_source:wooden_cabinet_1_top_region")
+
+        scorer = OutcomeDecompositionScorer(spec)
+        scorer.on_reset(env)
+
+        # Simulate predicate evaluation returning None (or raising) while drawer stays closed
+        dom._eval_predicate = lambda _clause: None
+        self.assertFalse(spec.goal_clauses[0].check_fn(env))
+        rep_none = scorer.evaluate(env, task_success=False, valid_episode=True)
+        self.assertEqual(rep_none.newly_satisfied_count, 0)
+        self.assertEqual(rep_none.native_process_score, 0.0)
+        self.assertEqual(compute_reference_espr_partial(rep_none.to_subgoal_summary()), 0.0)
+
+        def _raising_eval(_clause: list[str]) -> bool:
+            raise RuntimeError("predicate unavailable")
+
+        dom._eval_predicate = _raising_eval
+        self.assertFalse(spec.goal_clauses[0].check_fn(env))
+
+    def test_flat_stove_turnoff_preserves_vis_site_names(self) -> None:
+        """Observer polling of Turnoff/Turnon must leave FlatStove vis_site_names['burner'] untouched."""
+        stove = _flat_stove_fixture()
+        orig_vis = {"burner": ("flat_stove_1_burner", False)}
+        stove.object_properties["vis_site_names"] = dict(orig_vis)
+        vis_dict_ref = stove.object_properties["vis_site_names"]
+
+        env, dom, sim, _preds = _make_libero_domain(
+            goal_state=[["Turnoff", "flat_stove_1"]],
+            joint_qpos={"button": 0.2},  # OFF zone [0.0, 0.5) where upstream turn_off mutates burner=True
+            objects={"flat_stove_1": stove},
+        )
+        stove_state = dom.object_states_dict["flat_stove_1"]
+
+        def _mutating_turn_off() -> bool:
+            q = sim.get_q("button")
+            if q < 0.0:
+                stove.object_properties["vis_site_names"]["burner"] = ("flat_stove_1_burner", False)
+                return True
+            # Mirrors upstream LIBERO FlatStove.turn_off side effect for q >= 0.0
+            stove.object_properties["vis_site_names"]["burner"] = ("flat_stove_1_burner", True)
+            return False
+
+        stove_state.turn_off = _mutating_turn_off
+
+        # Direct predicate evaluation must restore vis_site_names in-place
+        val_off_zone = _eval_domain_predicate(env, ("Turnoff", "flat_stove_1"))
+        self.assertFalse(val_off_zone)
+        self.assertIs(stove.object_properties["vis_site_names"], vis_dict_ref)
+        self.assertEqual(stove.object_properties["vis_site_names"], orig_vis)
+
+        # Full spec build + scorer reset + evaluate must also leave vis_site_names unchanged
+        spec = get_libero_task_outcome_spec(env, task_name="turnoff_flat_stove_no_side_effect")
+        scorer = OutcomeDecompositionScorer(spec, enable_articulation_progress=True)
+        scorer.on_reset(env)
+        sim.set_q("button", 0.1)
+        _ = scorer.evaluate(env, task_success=False, valid_episode=True)
+        self.assertEqual(stove.object_properties["vis_site_names"], orig_vis)
+
+        # LiberoProgressTracker on_reset / current_clause_mask / evaluate must also leave vis_site_names unchanged
+        sim.set_q("button", 0.25)
+        tracker = LiberoProgressTracker("turnoff_flat_stove_no_side_effect", enable_articulation_progress=True)
+        self.assertEqual(tracker.on_reset(env), [False])
+        self.assertIs(stove.object_properties["vis_site_names"], vis_dict_ref)
+        self.assertEqual(stove.object_properties["vis_site_names"], orig_vis)
+        self.assertEqual(tracker.current_clause_mask(env), [False])
+        self.assertEqual(stove.object_properties["vis_site_names"], orig_vis)
+        _ = tracker.evaluate(env, task_success=False, workspace_bounds_ok=True)
+        self.assertEqual(stove.object_properties["vis_site_names"], orig_vis)
+
+        # Turning off past threshold returns True and still preserves original snapshot
+        sim.set_q("button", -0.002)
+        stove.object_properties["vis_site_names"]["burner"] = ("flat_stove_1_burner", True)
+        val_done = _eval_domain_predicate(env, ("Turnoff", "flat_stove_1"))
+        self.assertTrue(val_done)
+        self.assertEqual(
+            stove.object_properties["vis_site_names"]["burner"],
+            ("flat_stove_1_burner", True),
+        )
+
+    def test_gate0b_specs_libero_pure_stdlib_python_S(self) -> None:
+        """ni_rua.robot.scoring.specs.libero must import cleanly under `python3 -S` (pure stdlib, no numpy)."""
+        repo_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo_root)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "import sys; "
+                    "import ni_rua.robot.scoring.specs as specs_pkg; "
+                    "import ni_rua.robot.scoring.specs.libero as s; "
+                    "from ni_rua.robot.scoring.specs import ("
+                    "MALFORMED_BDDL_NOTE, extract_bddl_clauses, "
+                    "get_libero_task_outcome_spec, unwrap_libero_domain"
+                    "); "
+                    "assert get_libero_task_outcome_spec is s.get_libero_task_outcome_spec; "
+                    "assert 'numpy' not in sys.modules, f'numpy loaded: {sys.modules.get(\"numpy\")}'; "
+                    "assert 'ni_rua.robot.scoring.specs.robotwin' not in sys.modules; "
+                    "assert set(specs_pkg.__all__) >= {"
+                    "'ARTICULATION_TASKS', 'COMPOSITIONAL_MULTI_GOAL_TASKS', "
+                    "'MALFORMED_BDDL_NOTE', 'STATE_PREREQUISITE_BASKET_TASKS', "
+                    "'extract_bddl_clauses', 'get_libero_task_outcome_spec', "
+                    "'get_robotwin_task_outcome_spec', 'unwrap_libero_domain'"
+                    "}"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"python3 -S pure-stdlib import failed:\n{proc.stderr}")
+
+        # Verify lazy robotwin exports remain 100% intact in normal interpreter
+        import ni_rua.robot.scoring.specs as specs_pkg
+
+        for export_name in specs_pkg.__all__:
+            self.assertTrue(hasattr(specs_pkg, export_name), f"Missing lazy export: {export_name}")
 
 
 if __name__ == "__main__":

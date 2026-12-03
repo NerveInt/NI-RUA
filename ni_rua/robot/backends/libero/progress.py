@@ -13,6 +13,7 @@ from typing import Any
 from ...scoring import OutcomeDecompositionScorer, OutcomeScoreReport, TaskOutcomeSpec
 from ...scoring.specs.libero import (
     MALFORMED_BDDL_NOTE,
+    _eval_domain_predicate,
     _sim_forward_preserving_warmstart,
     extract_bddl_clauses,
     get_libero_task_outcome_spec,
@@ -74,10 +75,7 @@ class LiberoProgressTracker:
             return False
         # Also verify every raw clause still evaluates without raising or returning None.
         for clause in clauses:
-            try:
-                val = eval_fn(list(clause))
-            except Exception:
-                return False
+            val = _eval_domain_predicate(env, clause)
             if val is None:
                 return False
         return True

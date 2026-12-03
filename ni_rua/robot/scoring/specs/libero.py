@@ -44,10 +44,11 @@ trajectory, reach, grasp, lift, or distance process guidance:
      ``push_the_plate``) receive clean binary 0/1 scoring (strictly ``0.0`` on failure),
      preserving maximum agent autonomy and zero trajectory bias.
 
-Pure Python 3.10+ stdlib + NumPy (Gate 0B compliant).
+Pure Python 3.10+ stdlib (Gate 0B compliant).
 """
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -133,10 +134,38 @@ def _eval_domain_predicate(env: Any, clause: tuple[str, ...]) -> bool | None:
     eval_fn = getattr(domain, "_eval_predicate", None)
     if not callable(eval_fn):
         return None
+    vis_snapshot: tuple[dict[str, Any], dict[str, Any]] | None = None
+    if len(clause) >= 2 and clause[0].lower() in ("turnon", "turnoff"):
+        get_object = getattr(domain, "get_object", None)
+        if callable(get_object):
+            try:
+                target_obj = get_object(clause[1])
+                props = getattr(target_obj, "object_properties", None)
+                if not isinstance(props, dict):
+                    parent_name = _entity_parent_name(domain, clause[1])
+                    if parent_name:
+                        target_obj = get_object(parent_name)
+                        props = getattr(target_obj, "object_properties", None)
+                if isinstance(props, dict) and isinstance(props.get("vis_site_names"), dict):
+                    vis_snapshot = (props, copy.deepcopy(props["vis_site_names"]))
+            except Exception:
+                vis_snapshot = None
     try:
         val = eval_fn(list(clause))
     except Exception:
         return None
+    finally:
+        if vis_snapshot is not None:
+            props_ref, saved_vis = vis_snapshot
+            try:
+                cur_vis = props_ref.get("vis_site_names")
+                if isinstance(cur_vis, dict):
+                    cur_vis.clear()
+                    cur_vis.update(saved_vis)
+                else:
+                    props_ref["vis_site_names"] = saved_vis
+            except Exception:
+                pass
     if val is None:
         return None
     return bool(val)
@@ -159,6 +188,8 @@ def _entity_parent_name(domain: Any, entity_name: str) -> str | None:
 
 def _region_belongs_to_container(domain: Any, region_name: str, container_name: str) -> bool:
     """Return True iff BDDL region ``region_name`` is ``container_name`` or a child site of it."""
+    if region_name != container_name and region_name.endswith("_side"):
+        return False
     if region_name == container_name:
         return True
     parent = _entity_parent_name(domain, region_name)
@@ -220,7 +251,13 @@ def _resolve_articulated_handle(
         if site_joints and art_props is not None:
             return (entity_name, state, parent_obj, site_joints, art_props)
         # Child site with no own joints (e.g. microwave_1_heating_region -> microwave_1)
-        if parent_name and parent_name in states and parent_obj is not None and art_props is not None:
+        if (
+            parent_name
+            and parent_name in states
+            and parent_obj is not None
+            and art_props is not None
+            and not entity_name.endswith("_side")
+        ):
             parent_joints = list(getattr(parent_obj, "joints", None) or [])
             if len(parent_joints) == 1:
                 return (parent_name, states[parent_name], parent_obj, parent_joints, art_props)
@@ -254,6 +291,8 @@ def _read_joint_qpos_scalar(domain: Any, joint_names: list[str]) -> float | None
         try:
             addr = get_addr(jname)
             if isinstance(addr, (tuple, list)):
+                if len(addr) < 2 or int(addr[1]) - int(addr[0]) != 1:
+                    continue
                 val = float(qpos_arr[int(addr[0])])
             else:
                 val = float(qpos_arr[int(addr)])
@@ -278,6 +317,8 @@ def _build_articulation_spec(
     if handle is None:
         return None
     handle_name, _state, _art_obj, joints, art_props = handle
+    if len(joints) != 1:
+        return None
     goal_key, opp_key = range_keys
     raw_goal = art_props.get(goal_key)
     raw_opp = art_props.get(opp_key)
@@ -559,7 +600,7 @@ def get_libero_task_outcome_spec(
                     ) -> bool:
                         return (
                             _check_container_open(live_env, _c)
-                            or (not bool(_eval_domain_predicate(live_env, _in_src)))
+                            or (_eval_domain_predicate(live_env, _in_src) is False)
                             or bool(_eval_domain_predicate(live_env, _g))
                         )
 
