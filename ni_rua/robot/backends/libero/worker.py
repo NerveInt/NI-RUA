@@ -98,6 +98,7 @@ from ni_rua.robot.motion.grip_guard import (
     validate_batch_carry_slip_guard,
 )
 from ni_rua.robot.motion.motion_tolerance import orientation_is_free
+from ni_rua.robot.backends.libero.progress import LiberoProgressTracker
 from ni_rua.robot.motion.unified_planner import (
     MotionAndContactPlanner,
     nominal_bandwidth_rad_s,
@@ -543,6 +544,7 @@ class LiberoAdapter:
         self._prior_support_surfaces: tuple[SupportSurface3D, ...] = ()
         self._initial_goal_mask: list[bool] = []
         self._last_goal_mask: list[bool] = []
+        self._progress_tracker: LiberoProgressTracker = LiberoProgressTracker()
         self._initial_object_z_base: dict[str, float] = {}
         self._observer_anchor_timeline: list[dict[str, Any]] = []
         self.open_episode(arguments)
@@ -793,7 +795,12 @@ class LiberoAdapter:
         self._initial_object_z_base = {
             name: float(pos[2]) for name, pos in self._movable_object_positions_base().items()
         }
-        self._initial_goal_mask = self._eval_bddl_goal_clauses()
+        tracker = self._ensure_progress_tracker()
+        self._initial_goal_mask = tracker.on_reset(
+            self.env,
+            task_name=str(getattr(self, "task_name", "") or ""),
+            sim_override=getattr(self, "sim", None),
+        )
         self._last_goal_mask = list(self._initial_goal_mask)
         self._observer_anchor_timeline = []
         self._record_observer_anchor(is_reset=True, sample=sample, goal_mask=self._last_goal_mask)
@@ -3634,71 +3641,36 @@ class LiberoAdapter:
             "reset_strategy": "libero_set_init_state",
         }
 
+    def _ensure_progress_tracker(self) -> LiberoProgressTracker:
+        tracker = getattr(self, "_progress_tracker", None)
+        if tracker is None:
+            tracker = LiberoProgressTracker(task_name=str(getattr(self, "task_name", "") or ""))
+            self._progress_tracker = tracker
+        return tracker
+
     def _eval_bddl_goal_clauses(self) -> list[bool]:
-        """Safely evaluate top-level atomic BDDL goal clauses, returning ``[]`` on any unexpected structure."""
-        qacc_ws = None
-        sim_data = None
+        """Safely evaluate decomposed observer-only BDDL outcome clauses, returning ``[]`` on unexpected structure."""
         try:
             if self.env is None:
                 self._last_goal_mask = []
                 return []
-            domain = getattr(self.env, "env", None)
-            if domain is None or not hasattr(domain, "parsed_problem"):
-                domain = self.env
-            sim = getattr(self, "sim", None) or getattr(domain, "sim", None)
-            if sim is not None and callable(getattr(sim, "forward", None)):
-                sim_data = getattr(sim, "data", None)
-                raw_ws = getattr(sim_data, "qacc_warmstart", None)
-                if raw_ws is not None and hasattr(raw_ws, "copy"):
-                    qacc_ws = raw_ws.copy()
-                sim.forward()
-            parsed_problem = getattr(domain, "parsed_problem", None)
-            eval_fn = getattr(domain, "_eval_predicate", None)
-            if not isinstance(parsed_problem, dict) or not callable(eval_fn):
-                self._last_goal_mask = []
-                return []
-            raw_clauses = parsed_problem.get("goal_state", [])
-            if not isinstance(raw_clauses, (list, tuple)) or len(raw_clauses) == 0:
-                self._last_goal_mask = []
-                return []
-            clauses: list[Any] | tuple[Any, ...] = raw_clauses
-            if isinstance(clauses[0], str) and clauses[0].lower() == "and":
-                clauses = clauses[1:]
-            elif (
-                len(clauses) == 1
-                and isinstance(clauses[0], (list, tuple))
-                and len(clauses[0]) >= 2
-                and isinstance(clauses[0][0], str)
-                and clauses[0][0].lower() == "and"
-            ):
-                clauses = clauses[0][1:]
-            if len(clauses) == 0:
-                self._last_goal_mask = []
-                return []
-            mask: list[bool] = []
-            for state in clauses:
-                if not isinstance(state, (list, tuple)) or len(state) < 2:
-                    self._last_goal_mask = []
-                    return []
-                if any(isinstance(tok, (list, tuple, dict)) for tok in state):
-                    self._last_goal_mask = []
-                    return []
-                val = eval_fn(state)
-                if val is None:
-                    self._last_goal_mask = []
-                    return []
-                mask.append(bool(val))
+            tracker = getattr(self, "_progress_tracker", None)
+            if tracker is None:
+                tracker = self._ensure_progress_tracker()
+                tracker.on_reset(
+                    self.env,
+                    task_name=str(getattr(self, "task_name", "") or ""),
+                    sim_override=getattr(self, "sim", None),
+                )
+            mask = tracker.current_clause_mask(
+                self.env,
+                sim_override=getattr(self, "sim", None),
+            )
             self._last_goal_mask = list(mask)
             return mask
         except Exception:
             self._last_goal_mask = []
             return []
-        finally:
-            if qacc_ws is not None and sim_data is not None:
-                try:
-                    sim_data.qacc_warmstart[:] = qacc_ws
-                except Exception:
-                    pass
 
     def _movable_object_positions_base(self) -> dict[str, np.ndarray]:
         """Return tracked movable object positions in ``franka_base`` (empty dict if unavailable)."""
@@ -3887,44 +3859,25 @@ class LiberoAdapter:
         task_success = bool(terminal["success"]) if (terminal["ended"] and terminal["success"] is not None) else raw_success
         reward = 1.0 if task_success else 0.0
 
-        final_goal_mask = self._eval_bddl_goal_clauses()
-        raw_initial_mask = getattr(self, "_initial_goal_mask", None)
-        if isinstance(raw_initial_mask, (list, tuple)) and len(raw_initial_mask) == len(final_goal_mask):
-            initial_goal_mask = [bool(v) for v in raw_initial_mask]
-        else:
-            initial_goal_mask = list(final_goal_mask)
-
-        total_clauses = len(final_goal_mask)
-        initial_unsatisfied_count = sum(1 for init_ok in initial_goal_mask if not init_ok)
-        newly_satisfied_count = sum(
-            1
-            for init_ok, fin_ok in zip(initial_goal_mask, final_goal_mask)
-            if (not init_ok) and fin_ok
-        )
-        all_initial_maintained = all(
-            fin_ok
-            for init_ok, fin_ok in zip(initial_goal_mask, final_goal_mask)
-            if init_ok
-        )
         workspace_bounds_ok = self._check_workspace_bounds_ok()
-        subgoal_summary = {
-            "total_clauses": int(total_clauses),
-            "initial_unsatisfied_count": int(initial_unsatisfied_count),
-            "newly_satisfied_count": int(newly_satisfied_count),
-            "all_initial_maintained": bool(all_initial_maintained),
-            "workspace_bounds_ok": bool(workspace_bounds_ok),
-        }
-        if task_success:
-            native_process_score = 100.0
-        elif (
-            initial_unsatisfied_count >= 2
-            and newly_satisfied_count > 0
-            and all_initial_maintained
-            and workspace_bounds_ok
-        ):
-            native_process_score = round(100.0 * newly_satisfied_count / initial_unsatisfied_count, 4)
-        else:
-            native_process_score = 0.0
+        tracker = getattr(self, "_progress_tracker", None)
+        if tracker is None:
+            tracker = self._ensure_progress_tracker()
+            tracker.on_reset(
+                self.env,
+                task_name=str(getattr(self, "task_name", "") or ""),
+                sim_override=getattr(self, "sim", None),
+            )
+        progress_eval = tracker.evaluate(
+            self.env,
+            task_success=task_success,
+            workspace_bounds_ok=workspace_bounds_ok,
+            sim_override=getattr(self, "sim", None),
+        )
+        subgoal_summary = progress_eval["subgoal_summary"]
+        native_process_score = float(progress_eval["native_process_score"])
+        final_goal_mask = list(progress_eval["final_clause_mask"])
+        self._last_goal_mask = list(final_goal_mask)
 
         if not getattr(self, "_observer_anchor_timeline", None):
             self._record_observer_anchor(is_reset=(int(getattr(self, "control_step", 0)) == 0), goal_mask=final_goal_mask)

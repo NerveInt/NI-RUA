@@ -212,6 +212,8 @@ class LiberoEsprSubgoalEvaluationTests(unittest.TestCase):
                     "newly_satisfied_count": 0,
                     "all_initial_maintained": True,
                     "workspace_bounds_ok": True,
+                    "necessity_consistent": True,
+                    "scoring_mode": "multi_goal_discrete",
                 },
             )
 
@@ -286,6 +288,8 @@ class LiberoEsprSubgoalEvaluationTests(unittest.TestCase):
                     "newly_satisfied_count": 1,
                     "all_initial_maintained": True,
                     "workspace_bounds_ok": True,
+                    "necessity_consistent": True,
+                    "scoring_mode": "multi_goal_discrete",
                 },
             )
 
