@@ -132,7 +132,7 @@
   },
   "images": {
     "feedback_policy": "all",
-    "action_feedback_policy": "all",
+    "action_feedback_policy": "on_anomaly",
     "transport_format": "webp",
     "webp_quality": 85,
     "webp_method": 4,

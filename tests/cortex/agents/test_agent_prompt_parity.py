@@ -343,9 +343,10 @@ class OpenCodeToolResultLimit(unittest.TestCase):
     item by text item, so the session reports no budget (replies are ordered, nothing is replaced)."""
 
     def test_no_limit_up_to_six_hundred_thousand_bytes(self):
+        from ni_rua.core.presentation.reply_budget import OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES
         from ni_rua.cortex.agents.opencode.session import OpenCodeSession
         from support.prompt_capture import tool_result_delivery
-        self.assertIsNone(OpenCodeSession.tool_output_text_budget_bytes(None))
+        self.assertEqual(OpenCodeSession.tool_output_text_budget_bytes(None), OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES)
         items = _items(200_000, "image", 200_000, 200_000)
         delivered = tool_result_delivery("opencode_anthropic", items)
         self.assertEqual([text for kind, text in delivered if kind == "text"],

@@ -34,13 +34,40 @@ and, only while the text is over budget, the least valuable blocks are replaced 
 renamed or deleted, and a block without such an entry is never replaced.
 """
 import json
+import os
 
 from ..contracts import INSPECT_STEP_LIMIT, canonical
 from .feedback_delivery import is_clean_completed_receipt, is_requested_checkpoint_receipt, is_unexecuted_stage
 
 BYTES_PER_TOKEN = 4  # the host's estimate: one token per started 4 UTF-8 bytes of a text item
+# Explicit per-turn text budget for OpenCode tool outputs (12,000 UTF-8 bytes = 3,000 tokens at 4 B/tok).
+# OpenCode's binary does not truncate MCP tool results up to 16 MB, so without an explicit budget routine action
+# replies retain bulky compact_3d_trajectory, clean stages, and dense object_table rows (~4.3k-5k tok/turn).
+OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES = 12_000
+_OPENCODE_BUDGET_ENV = "NI_RUA_OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES"
+_SCENE_OBJECT_TABLE_MIN_ROWS = 5
 _TEXT_TYPES = ("inputText", "input_text")
 _IMAGE_TYPES = ("inputImage", "input_image")
+
+
+def opencode_tool_output_budget_bytes():
+    """Return the per-turn UTF-8 byte budget for OpenCode tool outputs.
+
+    Defaults to ``OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES`` (12,000 bytes / 3,000 tokens). Can be overridden via
+    ``NI_RUA_OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES`` (positive integer bytes, or ``none``/``off`` to disable).
+    """
+    raw = os.environ.get(_OPENCODE_BUDGET_ENV)
+    if raw is not None:
+        text = raw.strip().lower()
+        if text in ("none", "off", "unlimited"):
+            return None
+        try:
+            parsed = int(text)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES
 
 # Replacement order, least valuable first. A cleanly completed action keeps its per-stage residuals longest; after a
 # failure, pause or slip the measured path and the 3D process summary outrank the detail of the stages that did
@@ -309,6 +336,76 @@ def _blocks(result):
     return blocks
 
 
+def _scene_object_table_replaceable(group):
+    """True when a ``scene`` group carries a large ``object_table`` (>= ``_SCENE_OBJECT_TABLE_MIN_ROWS`` rows)
+    and an ``observation_id`` so ``geometry_query(kind="object_table")`` can retrieve it."""
+    if group[0] != "scene" or not isinstance(group[1], dict):
+        return False
+    value = group[1]
+    ot = value.get("object_table")
+    if not isinstance(ot, dict):
+        return False
+    obs_id = value.get("observation_id") or ot.get("observation_id")
+    if not isinstance(obs_id, str) or not obs_id:
+        return False
+    rows = ot.get("rows") if isinstance(ot.get("rows"), list) else ot.get("objects")
+    return isinstance(rows, list) and len(rows) >= _SCENE_OBJECT_TABLE_MIN_ROWS
+
+
+def _delta_object_ids(delta):
+    """Collect object IDs referenced in ``object_state_delta`` (moved/appeared/vacated)."""
+    if not isinstance(delta, dict):
+        return set()
+    ids = set()
+    for bucket in ("moved", "appeared", "vacated"):
+        entries = delta.get(bucket)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    oid = entry.get("id") or entry.get("object_id") or entry.get("track_id")
+                    if isinstance(oid, str) and oid:
+                        ids.add(oid)
+        elif isinstance(entries, dict) and isinstance(entries.get("columns"), list) and isinstance(entries.get("rows"), list):
+            cols = entries["columns"]
+            id_col = next((i for i, c in enumerate(cols) if c in ("id", "object_id", "track_id")), None)
+            if id_col is not None:
+                for row in entries["rows"]:
+                    if isinstance(row, list) and id_col < len(row) and isinstance(row[id_col], str):
+                        ids.add(row[id_col])
+    return ids
+
+
+def _trim_scene_group(group):
+    """Return a copy of ``group[2]`` with bulky ``object_table`` rows/grasp_hints replaced by reference while
+    keeping ``object_state_delta``, ``scene3d``, table metadata, and any rows for moved/appeared objects intact."""
+    value = group[1]
+    text_item, *images = group[2]
+    ot = value["object_table"]
+    obs_id = value.get("observation_id") or ot.get("observation_id")
+    rows_key = "rows" if isinstance(ot.get("rows"), list) else "objects"
+    rows = ot[rows_key]
+    read = dict(tool="geometry_query", request=dict(kind="object_table", observation_id=obs_id))
+    kept_ot = {k: v for k, v in ot.items() if k not in ("rows", "objects", "grasp_hints")}
+    delta_ids = _delta_object_ids(value.get("object_state_delta"))
+    if delta_ids:
+        active = []
+        id_col = 0
+        if rows_key == "rows" and isinstance(ot.get("columns"), list):
+            id_col = next((i for i, c in enumerate(ot["columns"]) if c in ("id", "object_id", "track_id")), 0)
+        for row in rows:
+            oid = (row[id_col] if isinstance(row, list) and id_col < len(row)
+                   else row.get("id") or row.get("object_id") if isinstance(row, dict) else None)
+            if isinstance(oid, str) and oid in delta_ids:
+                active.append(row)
+                if len(active) >= 4:
+                    break
+        if active:
+            kept_ot["active_rows"] = active
+    kept_ot[rows_key] = _note(read, "object_table", row_count=len(rows))
+    trimmed_value = dict(value, object_table=kept_ot)
+    return [{"type": text_item["type"], "text": canonical(trimmed_value)}, *images]
+
+
 def _render(result, text_type, replaced):
     """(head item, stage item | None, trajectory item | None) with the named blocks replaced."""
     head = {key: value for key, value in result.items() if key not in ("stages", "trajectory_feedback")}
@@ -381,15 +478,26 @@ def fit_reply_report(items, budget_bytes, compact=None, profile="full", layout=F
             group[0] = "other"
     budget = None if budget_bytes is None else budget_bytes // BYTES_PER_TOKEN
     shorten = compact if compact is not None else (lambda content: content)
+    raw_rest = [(group[0], group[1], list(group[2])) for group in rest]
     for group in rest:
         group[2] = list(shorten(group[2]))
-    rest_cost = sum(reply_cost_tokens(group[2]) for group in rest)
+    trimmed_scene_items = {}
+    for idx, raw_group in enumerate(raw_rest):
+        if _scene_object_table_replaceable(raw_group):
+            trimmed_scene_items[idx] = list(shorten(_trim_scene_group(raw_group)))
+    base_rest_cost = sum(reply_cost_tokens(group[2]) for group in rest)
+    trimmed_rest_cost = sum(
+        reply_cost_tokens(trimmed_scene_items[idx]) if idx in trimmed_scene_items else reply_cost_tokens(group[2])
+        for idx, group in enumerate(rest)
+    )
 
     def render(replaced):
-        return tuple(part and shorten([part])[0] for part in _render(result, result_item["type"], replaced))
+        result_replaced = [name for name in replaced if name != "object_table_rows"]
+        return tuple(part and shorten([part])[0] for part in _render(result, result_item["type"], result_replaced))
 
     def cost(replaced):
-        return rest_cost + reply_cost_tokens([part for part in render(replaced) if part])
+        r_cost = trimmed_rest_cost if "object_table_rows" in replaced else base_rest_cost
+        return r_cost + reply_cost_tokens([part for part in render(replaced) if part])
 
     available = _blocks(result)
     routine = _routine(result) or (profile == "summary_first" and _requested_checkpoint(result))
@@ -397,6 +505,8 @@ def fit_reply_report(items, budget_bytes, compact=None, profile="full", layout=F
     if profile == "summary_first":
         fixed = [name for name in (_SUMMARY_ROUTINE if routine else _SUMMARY_EXCEPTION) if name in available]
     order = [name for name in (_ROUTINE_ORDER if routine else _EXCEPTION_ORDER) if name in available and name not in fixed]
+    if trimmed_scene_items:
+        order.append("object_table_rows")
     replaced = list(fixed)
     if budget is not None:
         for name in order:
@@ -409,13 +519,14 @@ def fit_reply_report(items, budget_bytes, compact=None, profile="full", layout=F
             if cost(trial) <= budget:
                 replaced = trial
     head, stages, trajectory = render(replaced)
+    trim_scene = "object_table_rows" in replaced
     # 锁死后置契约违例警告始终位于首项，避免被动作回执重排挤到末尾
     out = [item for group in rest if group[0] == "contract_error" for item in group[2]]
     out += [head] + ([] if trajectory else result_images)
     for kind in ("scene", "observation", "other"):
-        for group in rest:
+        for idx, group in enumerate(rest):
             if group[0] == kind:
-                out += group[2]
+                out += trimmed_scene_items[idx] if (trim_scene and idx in trimmed_scene_items) else group[2]
     if stages:
         out.append(stages)
     if trajectory:

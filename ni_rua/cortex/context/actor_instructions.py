@@ -262,8 +262,17 @@ BUDGET_SENTENCES = {
 }
 
 
-def _feedback_section(pose_form, clock):
+def _feedback_section(pose_form, clock, *, concise=False):
     triangulate_helper = " or s3.triangulate_rays" if pose_form == "grasp_angles" else ""
+    if concise:
+        return ("## Feedback and next decision\n"
+                "Action replies return completion status, measured robot_state, grip_facts, trajectory feedback, and inline 3D object_table/object_state_delta/scene3d when enabled (and RGB on anomalies or explicit robot_observe/image_delivery). "
+                "Inspect feedback before re-observing; never replay completed stages.\n"
+                "For sub-cm detail request 1:1 crops via robot_observe(focus_3d=...) or history_view_observation(..., focus_3d=...) and map crop pixels via full_uv = [crop_xywh_px[0] + local_u, crop_xywh_px[1] + local_v].\n"
+                f"For 3D localization use geometry_query triangulate (two views) or pixel_plane (known support plane){triangulate_helper}; both return gripper_relative (point_minus_grasp_world_m and "
+                + GRIPPER_RELATIVE_TARGET_SENTENCES[pose_form]
+                + "Use history_list_actions(anchor='failures'|'gripper_commands'|'events') during multi-step recovery.\n"
+                + BUDGET_SENTENCES[clock])
     return ("## Feedback and next decision\n"
             "Action results include actual completion/partial execution and the updated observation (RGB images, measured\n"
             "robot_state, grip_facts, trajectory feedback, and inline 3D object_table/object_state_delta/scene3d when enabled).\n"
@@ -304,13 +313,19 @@ Direct-action programs do not receive a new model decision between inner actions
 branching in the program or return to actor review when judgment is needed; a stored concern is not a monitor."""
 
 
+PROGRAMS_INSTRUCTIONS_CONCISE = """## Programs and reviews
+program_run pauses new physical actions for YOUR review unless allow_direct_actions=true; resume autonomously with approve/reject.
+Use client.action(..., require_completed=True) so loops stop on non-completed receipts; process exit 0 does not prove physical/task success."""
+
+
 def _execution_sections(*, arm_count, source_root, motion, pose_form, clock, operation_memory, external_agent=False,
-                        supports_6r_ik=True, allow_shell=True, allow_external_read=True):
+                        supports_6r_ik=True, allow_shell=True, allow_external_read=True, concise=False):
     """Tools .. reusable experience (the part between the task plan and the observation contract)."""
     return (_tools_section(arm_count, source_root, external_agent, pose_form=pose_form, supports_6r_ik=supports_6r_ik,
                            allow_shell=allow_shell, allow_external_read=allow_external_read)
             + "\n" + motion.rstrip("\n") + "\n\n"
-            + _feedback_section(pose_form, clock) + "\n" + PROGRAMS_INSTRUCTIONS
+            + _feedback_section(pose_form, clock, concise=concise) + "\n"
+            + (PROGRAMS_INSTRUCTIONS_CONCISE if concise else PROGRAMS_INSTRUCTIONS)
             + (OPERATION_MEMORY_INSTRUCTIONS if operation_memory else "\n"))
 
 
@@ -531,12 +546,14 @@ def instructions(observation_contract, handoff_text=None, *, source_root=None, o
     else:
         motion_text = embodiment_motion
     supports_6r_ik = _supports_6r_ik(profile)
+    is_default_x5 = profile.robot_model_id == _default_profile().robot_model_id
     execution = _execution_sections(
         arm_count=len(profile.arms), source_root=source_root,
         motion=motion_text,
         pose_form="grasp_angles" if grasp_angles else "tcp_quaternion", clock=profile.clock,
         operation_memory=operation_memory, external_agent=external_agent,
-        supports_6r_ik=supports_6r_ik, allow_shell=allow_shell, allow_external_read=allow_external_read)
+        supports_6r_ik=supports_6r_ik, allow_shell=allow_shell, allow_external_read=allow_external_read,
+        concise=not is_default_x5)
     text = (_task_section(profile.clock) + "\n## Task plan and current concerns\n" + planning_instructions(profile.clock)
             + "\n\n" + execution + "\n## Observation contract\n" + observation_contract)
     if handoff_text is not None:
@@ -597,214 +614,83 @@ def operation_notes(profile=None, *, contract=None):
         return OPERATION_NOTES
 
     row_task = (
-        "| Task, roles or geometry are uncertain | Match the public task to the visible object, support and "
-        "destination; prefer two-view triangulate when matchable (for sub-centimetre holes, slots, ports, hooks or "
-        "cloth folds/corners, request 1:1 local crops via robot_observe(focus_3d={...}) or "
-        "history_view_observation(..., focus_3d={...}) and convert crop coordinates [local_u, local_v] via "
-        "full_uv = [crop_xywh_px[0] + local_u, crop_xywh_px[1] + local_v]), or use pixel_plane with cross-camera "
-        "projection checks on demand when a target lies on a known support plane. A robot contact reference or image "
-        "overlap is not object contact. | Correct the task interpretation or geometric relation; inspect a targeted "
-        "view or focus_3d crop only when it can distinguish the alternatives. |"
+        "| Geometry/task uncertain | Match visible target/support/destination via triangulate or pixel_plane "
+        "(use focus_3d crops for sub-cm detail). | Adjust interpretation or inspect a targeted view. |"
     )
 
-    grasp_title = "Grasp, transport or cooperation is uncertain" if dual_arm else "Grasp or transport is uncertain"
+    grasp_title = "Grasp, transport or cooperation uncertain" if dual_arm else "Grasp or transport uncertain"
     exec_clause = (
-        "Execute clear open-area batches in one turn via mode='execute_if_clean' or mode='direct'"
+        "Run clear multi-stage batches via mode='execute_if_clean'"
         if has_execute_if_clean
-        else "Execute clear open-area batches via mode='direct' or mode='preview' -> mode='execute'"
+        else "Run clear batches via mode='direct' or mode='preview' -> mode='execute'"
     )
     obstacle_clause = (
-        " (pass obstacle_object_ids only for non-target intermediate obstacles to cross over, never for the target "
-        "object or hollow racks/hooks/slots/open containers being entered)"
+        " (pass obstacle_object_ids only for non-target intermediate obstacles, never target/containers)"
         if has_obstacles
         else ""
     )
     contact_clause = (
-        " Choose the contact section from object height and mass distribution (deeper contact is not automatically "
-        "better: `contact_region='finger_middle'` reduces slip during mid-air wrist rotations when support clearance "
-        "permits, whereas shallow `pad_center`"
-        + (" + `contact_stop`" if has_stall_guard else "")
-        + " avoids support collision on low-clearance surface picks);"
-        + (
-            " on open-jaw grasp moves (`allow_jaw_symmetry=true` by default; set `false` for strict finger polarity), "
-            "the planner automatically resolves the exact 180° parallel-jaw twin (and small contact-invariant approach "
-            "tilts when `allow_approach_tilt=true` is opted in);"
-            if supports_6r_ik
-            else ""
-        )
-        + " keep `[0, 0, yaw]` vertical during descent/release inside open-top containers when reachable so the "
-        "forearm clears rims/flaps, and tilt `[pitch, roll, yaw]` when slanted/lateral geometry or extended reaches "
-        "constrain a top-down approach."
+        " Match contact_region (pad_center vs finger_middle) and grip_guard_preset to object thickness/clearance."
         if grasp_angles
-        else " Choose grasp depth and approach orientation from object height, support clearance and jaw geometry."
+        else " Match grasp depth, orientation and grip_guard_preset to object clearance."
     )
     row_grasp = (
-        f"| {grasp_title} | Check target co-motion and in-place progress (via RGB visual feedback, grip_facts, "
-        f"object_state_delta and trajectory feedback), retention through turns, fingertip/support clearance and "
-        f"whole-arm/held-object sweep. {exec_clause}{obstacle_clause}, and inspect rendered trajectory overlays via "
-        f"mode='preview' -> mode='execute' when swept-arm clearance around complex 3D structures is ambiguous."
-        f"{contact_clause} Match verification to incompressible thickness: reserve rigid_object/wide_object for "
-        "incompressible rigid blocks/cylinders >=8 mm thick; for compressible/soft items, thin items (<=4 mm), slender "
-        "rods/tubes (<=8 mm), or deformable sheets where a pinched jaw closes near empty-close aperture, use "
-        "thin_object or none (or pause with checkpoint_after_gripper=true when deformable/edge co-motion is uncertain "
-        "before lifting or folding), checking visual RGB evidence alongside grip_facts (measured_aperture_m). | "
-        + (
-            "Change the contact, support, arm or route hypothesis before repeating a failed pattern; "
-            if dual_arm
-            else "Change the contact, support or route hypothesis before repeating a failed pattern; "
-        )
-        + "lift clear of the support and neighbors before lateral transport or folding, and retract clear along the "
-        "entry axis before opening jaws wide inside narrow slots/housings, as a closed jaw or initial lift is not "
-        "proof of retention. |"
+        f"| {grasp_title} | Verify co-motion via grip_facts, object_state_delta and RGB. "
+        f"{exec_clause}{obstacle_clause}; use mode='preview' for ambiguous clearance.{contact_clause} | "
+        f"Change contact, support{', arm' if dual_arm else ''} or route before retrying; lift clear before lateral move. |"
     )
 
     if dual_arm:
-        check_reach = (
-            "via full-batch preview or s3.check_source_to_dest"
-            if supports_6r_ik
-            else "via full-batch preview" + (" or mode='reach'" if has_reach else "")
-        )
-        handoff_clause = (
-            "when cross-arm transfer is genuinely needed, follow the Run handoff policy; "
-            if has_handoff
-            else ""
-        )
-        travel_clause = (
-            ", and use joint_travel_preset='extended' (or custom max_joint_travel_rad/max_backtracking_rad) when "
-            "wide-arc sweeps, large orientation flips or deformable folding require wider joint travel"
-            if has_joint_travel
-            else ""
-        )
+        check_reach = "mode='preview' or s3.check_source_to_dest" if supports_6r_ik else "mode='preview'" + (" or mode='reach'" if has_reach else "")
+        handoff_clause = "follow Run handoff policy when transfer is needed; " if has_handoff else ""
+        travel_clause = " Use joint_travel_preset='extended' for wide sweeps." if has_joint_travel else ""
         row_reach = (
-            f"| Working arm cannot reach or object needs two arms | Before picking, check whether one single arm can "
-            f"reach both source and destination ({check_reach}), or whether a wide/deformable object needs "
-            f"synchronized two-arm support or folding. | Choose the single arm that reaches both source and "
-            f"destination when available; {handoff_clause}put synchronized two-arm grasps/folds in one "
-            f"shared-timeline robot_action batch{travel_clause}. |"
+            f"| Reach/two-arm check | Check single-arm reachability ({check_reach}) before picking. | "
+            f"Prefer single-arm when reachable; {handoff_clause}batch synchronized two-arm stages together.{travel_clause} |"
         )
     else:
-        reach_tool = "mode='reach' or full-batch mode='preview'" if has_reach else "full-batch mode='preview'"
-        travel_clause = (
-            " Use joint_travel_preset='extended' (or custom max_joint_travel_rad/max_backtracking_rad) when wide-arc "
-            "sweeps or large orientation flips require wider joint travel."
-            if has_joint_travel
-            else ""
-        )
+        reach_tool = "mode='reach' or mode='preview'" if has_reach else "mode='preview'"
+        travel_clause = " Use joint_travel_preset='extended' for wide sweeps." if has_joint_travel else ""
         row_reach = (
-            f"| Target pose is hard to reach or near workspace limits | Before committing to a grasp or placement, "
-            f"verify reachability across source and destination poses (via {reach_tool}) and check approach "
-            f"orientation and wrist/forearm clearance. | Adjust approach orientation, contact section, or an "
-            f"intermediate staging/regrasp pose on a stable support when a direct grasp-to-place posture hits "
-            f"kinematic or workspace limits.{travel_clause} |"
+            f"| Reach near limits | Check reachability via {reach_tool}. | "
+            f"Adjust approach orientation, contact section, or intermediate staging.{travel_clause} |"
         )
 
     row_place = (
-        "| Placement or release is uncertain | Check the required position/orientation, support or rim clearance, then "
-        "separation and continued presence after withdrawal; execute open-area placements uninterrupted without "
-        "trailing observe checkpoints, while placing at most one pre-entry hover observe when sub-centimetre "
-        "hole/slot/post/stack clearance requires visual verification of in-hand alignment. Near the destination is not "
-        "completion. | Keep the placement unresolved and choose a useful correction or verification; an open jaw and "
-        "completed receipt do not prove release. |"
+        "| Placement/release uncertain | Verify clearance, separation and support stability; skip trailing observe on open placements. | "
+        "Adjust before releasing; open jaw alone does not prove release. |"
     )
 
-    stall_note = (
-        " (adding stall_guard_preset='contact_stop' on low-clearance support descents)"
-        if has_stall_guard
-        else ""
-    )
-    tight_scope = "millimeter free-space pre-entry or handoff alignment" if has_handoff else "millimeter free-space pre-entry alignment"
-    compliant_note = (
-        ", max_upward_dz_m=0.040 m, or explicit max_upward_dz_m up to 0.15 m"
-        if has_max_upward_dz
-        else ""
-    )
-    safe_return_note = (
-        "; if final return to initial flange poses hits path_infeasible, use s3.plan_joint_safe_return "
-        "(safe_transition_stages)"
-        if supports_6r_ik and has_home_check
-        else ""
-    )
+    stall_note = " + stall_guard_preset='contact_stop' on low-clearance descents" if has_stall_guard else ""
+    compliant_note = " + max_upward_dz_m" if has_max_upward_dz else ""
+    safe_return_note = "; use s3.plan_joint_safe_return if final return is infeasible" if supports_6r_ik and has_home_check else ""
     if contract is not None:
         emitted = contract.backend.emitted_receipt_fields
         stage_fields = contract.backend.implemented_stage_fields
     else:
         stage_fields, emitted = _profile_stage_and_receipt_fields(profile)
     arrival_metrics = [
-        m for m in (
-            "actual_contact_position_m",
-            "approach_shortfall_m",
-            "endpoint_residual_m",
-            "first_divergence",
-            "position_error_m",
-            "orientation_error_rad",
-        )
+        m for m in ("actual_contact_position_m", "approach_shortfall_m", "endpoint_residual_m", "first_divergence", "position_error_m", "orientation_error_rad")
         if m in emitted
     ]
-    if len(arrival_metrics) > 1:
-        metrics_str = ", ".join(arrival_metrics[:-1]) + " and " + arrival_metrics[-1]
-    elif arrival_metrics:
-        metrics_str = arrival_metrics[0]
-    else:
-        metrics_str = "stage_results"
-    downward_note = (
-        " (pairing max_downward_dz_m in [0, 0.15] m when holding a payload that sags in -Z under gravity)"
-        if "max_downward_dz_m" in stage_fields
-        else ""
-    )
-    endpoint_axis_note = (
-        " Read endpoint_residual_m={dx_m, dy_m, dz_m} by axis: horizontal (dx_m, dy_m) error means planar "
-        "misalignment, whereas vertical dz_m (>0 stopped higher on contact, <0 sagged under load) reflects "
-        "vertical contact or payload compliance."
-        if "endpoint_residual_m" in emitted
-        else ""
-    )
-    in_hand_tag = " (in_hand_tracking_error)" if "in_hand_tracking_error" in emitted else ""
+    metrics_str = ", ".join(arrival_metrics) if arrival_metrics else "stage_results"
+    downward_note = " (+ max_downward_dz_m for payload sag)" if "max_downward_dz_m" in stage_fields else ""
     row_fail = (
-        f"| A motion or expected event fails | Compare the measured arrival (such as {metrics_str}) and visible "
-        "event with the intended target, or use history_list_actions(anchor='failures' or 'gripper_commands') on "
-        "demand in multi-step recovery to compare prior measured_delta; count observed object events, not commands. "
-        "| State a cause hypothesis and choose a distinguishing observation or changed mechanism. Match orthogonal "
-        "tolerances to stage physics: use tolerance_preset='coarse' (0.025 m, 0.35 rad) for unloaded transit, "
-        f"approach waypoints or retract, 'normal' (0.010 m, 0.15 rad) for surface grasps{stall_note} and loaded "
-        f"lift/transport/hover moves{downward_note}, 'tight' (0.003 m, 0.05 rad) for {tight_scope} before contact, "
-        f"and 'compliant' (0.015 m, 0.20 rad{compliant_note}) for contact seating onto support{safe_return_note}."
-        f"{endpoint_axis_note} If a motion stops while an object is still held between the fingers{in_hand_tag}, "
-        "lift clear and adjust alignment before descending again rather than releasing at a blocked pose. |"
+        f"| Motion/event fails | Check {metrics_str} and history_list_actions(anchor='failures'). | "
+        f"Match tolerance_preset: coarse (transit), normal (grasp{stall_note}, lift{downward_note}), tight (pre-entry), "
+        f"compliant (seating{compliant_note}){safe_return_note}; lift clear before adjusting blocked holds. |"
     )
 
-    if dual_arm:
-        row_budget = (
-            "| Parallel work or budget matters | Compare dependencies, shared sweeps and the remaining cost of "
-            "manipulation, verification, recovery and required return. | Overlap independent work when safe; "
-            "otherwise sequence it and preserve reserve for correction and verification. |"
-        )
-        footer = (
-            "Budget for the whole remaining operation, verification, recovery and any task-required\n"
-            "final return. Avoid unnecessary intermediate home returns between subtasks; keep working\n"
-            "arms in clear workspace postures and return to initial poses only when required at final\n"
-            "completion. Recheck object order, reachability and whole-arm/held-object clearance as the scene changes."
-        )
-    else:
-        return_part = " and any task-required final return" if has_home_check else ""
-        return_tail = " and return to the initial pose only when required at final completion" if has_home_check else ""
-        row_budget = (
-            f"| Sequencing or budget matters | Compare subtask dependencies, clearance and the remaining cost of "
-            f"manipulation, verification and recovery{return_part}. | Sequence subtasks cleanly and preserve reserve "
-            f"for correction and verification. |"
-        )
-        footer = (
-            f"Budget for the whole remaining operation, verification and recovery{return_part}. Avoid unnecessary\n"
-            f"intermediate home returns between subtasks; keep the arm in a clear workspace posture{return_tail}.\n"
-            "Recheck object order, reachability and arm/held-object clearance as the scene changes."
-        )
+    return_part = " and required final return" if has_home_check else ""
+    row_budget = (
+        f"| Budget/sequencing | Track remaining steps for manipulation, verification and recovery{return_part}. | "
+        + ("Overlap safe independent stages; preserve recovery reserve. |" if dual_arm else "Sequence cleanly; preserve recovery reserve. |")
+    )
+    footer = f"Avoid unnecessary intermediate home returns; budget for remaining operation, verification and recovery{return_part}."
 
     return (
-        "Reusable operation experience: select only the rows that matter now and reselect them when\n"
-        "the scene or evidence changes. These are fallible reminders, not a fixed sequence,\n"
-        "extra completion rules or an action checklist. Turn a selected row into a short\n"
-        "task_plan attention entry only when it affects the next decision; normal task\n"
-        "progress can provide the check.\n\n"
-        "| Situation | Visible check | Adjustment when evidence disagrees |\n"
+        "Reusable operation notes (advisory; select only rows relevant to the next decision):\n\n"
+        "| Situation | Check | Adjustment |\n"
         "| --- | --- | --- |\n"
         f"{row_task}\n"
         f"{row_grasp}\n"

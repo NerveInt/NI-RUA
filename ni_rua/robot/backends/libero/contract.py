@@ -785,32 +785,27 @@ def actor_motion_instructions(
     presets_txt = "; ".join(f"{name} {val:g} m" for name, val in offered.items() if val is not None)
     low_div, high_div = prof.tracking_divergence_range_m
     table_clause = (
-        f"In this episode's scene, the measured primary support/table surface is at z={table_z_m:.3f} m in {prof.frame_id}."
+        f"Measured primary support/table surface: z={table_z_m:.3f} m in {prof.frame_id}."
         if table_z_m is not None
         else (
-            f"Scene support surface elevations vary across LIBERO arenas (-0.012 m on standard tabletop arenas, "
-            f"-0.010 m on living-room tables, 0.000 m on floor arenas, plus elevated stove/cabinet/rack fixtures in {prof.frame_id}); "
-            "read scene_manifest.prior_support_surfaces or object_table bottom_z rather than assuming z=0."
+            f"Support z varies by LIBERO arena (-0.012 m tabletop, -0.010 m living-room, 0.000 m floor, plus fixtures in {prof.frame_id}); "
+            "read scene_manifest.prior_support_surfaces or object_table bottom_z."
         )
     )
     return f"""## Motion planning
-SIMULATION-ONLY EMBODIMENT: You control ONE simulated 7-DoF Franka Emika Panda arm + parallel-jaw PandaGripper inside the LIBERO benchmark (robosuite MuJoCo OperationalSpaceController at {prof.control_hz:g} Hz). This model is strictly simulation-only and NOT calibrated for physical Franka hardware.
-Its only arm id is "{prof.arms[0]}"; any other arm id is rejected. Simulation time advances ONLY during robot_action / robot_wait execution and pauses completely while you reason.
-robot_action plans and executes 1..{prof.max_stages} sequential stages on "{prof.arms[0]}":
-- Use 1-turn mode='execute_if_clean' (recommended) to validate 7-DoF URDF IK and swept-envelope obstacle safety across all stages and execute closed-loop at {prof.control_hz:g} Hz directly through robosuite's native OSC_POSE controller (max per-step delta 0.05 m / 0.5 rad scaled by speed_scale in [{prof.speed_scale.min:g}, {prof.speed_scale.max:g}]), verifying measured arrival on {prof.tcp_label} (auto-downgrading to a 0-step preview with a plan_id only on hard hazards).
-- Optional mode='preview' checks 7-DoF reachability without advancing physics and renders the 3D candidate trajectory overlay on "{prof.overview_camera}" for risky checks; mode='execute' runs a reviewed plan_id or inline stages.
-- mode='reach' checks up to {prof.max_stages} candidate move poses (position_m + quaternion_xyzw or grasp_position_m + angles_deg) independently from the current measured joints without creating a plan or moving.
-- After a stage pauses (observe stage, checkpoint_after_gripper, grip_guard, carry_slip_guard) or fails, continue from current measured joints via source_plan_id + start_from_stage_id (with optional stage_overrides) or resume an awaiting_observation checkpoint with mode='execute' and the same plan_id.
-- Stall guard (move stages): stall_guard_preset (default off; {presets_txt}) or max_tracking_divergence_m in [{low_div:g}, {high_div:g}] m {prof.stall_guard_semantics}. Sustained physical stall is required over multiple {prof.control_hz:g} Hz steps so initial inertia never false-triggers.
-- Vertical arrival windows: max_upward_dz_m (0..{MAX_UPWARD_DZ_M:g} m) accepts arrivals resting above target when horizontal (dx, dy) and orientation are within tolerance (combine with stall_guard_preset='contact_stop' for gentle support/seating descents); max_downward_dz_m (0..{MAX_DOWNWARD_DZ_M:g} m) accepts deeper seated arrivals below target.
-- Jaw during a move: gripper_goal_normalized with gripper_motion {{start_fraction, end_fraction}} ramps the gripper target continuously during the move; without gripper_motion, the jaw actuates after the move arrives.
+SIMULATION-ONLY EMBODIMENT: 1 simulated 7-DoF Franka Emika Panda arm ("{prof.arms[0]}", any other arm id rejected) + PandaGripper in LIBERO (OSC_POSE at {prof.control_hz:g} Hz); NOT calibrated for physical Franka hardware. Sim time advances only during robot_action/robot_wait.
+robot_action runs 1..{prof.max_stages} stages on "{prof.arms[0]}":
+- mode='execute_if_clean' (recommended): validates 7-DoF IK and obstacle safety, then executes at {prof.control_hz:g} Hz (speed_scale in [{prof.speed_scale.min:g}, {prof.speed_scale.max:g}]) verifying arrival on {prof.tcp_label}; returns preview plan_id only on hard hazards.
+- mode='preview': 0-step reachability check + trajectory overlay on "{prof.overview_camera}"; mode='execute' runs a plan_id or inline stages; mode='reach' checks up to {prof.max_stages} move poses without planning/moving.
+- Resume/continue after pause/failure via source_plan_id + start_from_stage_id (+ stage_overrides) or mode='execute' with plan_id.
+- Stall guard: stall_guard_preset (default off; {presets_txt}) or max_tracking_divergence_m in [{low_div:g}, {high_div:g}] m {prof.stall_guard_semantics}.
+- Vertical compliance: max_upward_dz_m (0..{MAX_UPWARD_DZ_M:g} m, pair with stall_guard_preset='contact_stop' on seating descents); max_downward_dz_m (0..{MAX_DOWNWARD_DZ_M:g} m).
+- Jaw during move: gripper_goal_normalized + gripper_motion {{start_fraction, end_fraction}} ramps during motion; without gripper_motion, actuates after arrival.
 
 ## Coordinates and timing
-All coordinates are metres in {prof.frame_id} (Panda link0 base frame: +X forward across the workspace, +Y left, +Z up).
-Move stages accept EITHER:
-1. Direct TCP pose: position_m + quaternion_xyzw [qx, qy, qz, qw] of {prof.tcp_label} (the point directly between the left and right finger pad centres, 0.0 m offset; local +Z points outward along the finger approach direction, local +-X is the parallel-jaw opening line, local +Y points toward the "{prof.wrist_cameras[prof.arms[0]]}" wrist camera).
-2. Grasp pose: grasp_position_m + angles_deg = [pitch_deg, roll_deg, yaw_deg] with optional contact_region ('pad_center' = 0.0 m at {prof.tcp_label}, 'finger_middle' = +0.0176 m deeper toward palm, 'fingertip' = -0.0093 m distal tip). At angles_deg = [0, 0, 0] (quaternion_xyzw == [0, 1, 0, 0]), approach (+Z) points straight down [0, 0, -1] and the jaws (+X) open along world +-X; at angles_deg = [0, 0, -90], quaternion_xyzw == [0.707107, 0.707107, 0, 0] (LIBERO's nominal spawn orientation of {prof.tcp_label}, opening the jaws along world +-Y).
-Default arrival tolerances are {prof.default_tolerance.position_m * 1000:.0f} mm and {prof.default_tolerance.orientation_rad:g} rad.
-{table_clause}
-Gripper control is continuous closed-loop aperture servo: goal_normalized in [0.0, 1.0] maps linearly to target_aperture_m = goal_normalized * {prof.gripper.full_open_aperture_m:.3f} m across [0.000, {prof.gripper.full_open_aperture_m:.3f}] m (no binary snap; partial openings such as 0.35 hold ~0.028 m). On an empty goal=0.0 close, the 4 mm finger pad collision boxes meet at measured_aperture_m ≈ {prof.gripper.empty_close_aperture_m:.4f} m (1.0 mm). Grip-guard presets ('non_empty', 'thin_object', 'rigid_object', 'wide_object') resolve relative to this {prof.gripper.empty_close_aperture_m:.4f} m empty-close baseline; use grip_guard_preset='non_empty' (and optional carry_slip_guard=true) on grasp closes so an empty grasp pauses before lifting air.
+Frame: {prof.frame_id} (metres; +X forward, +Y left, +Z up). Move targets accept:
+1. TCP: position_m + quaternion_xyzw [qx,qy,qz,qw] of {prof.tcp_label} (between finger pad centres; local +Z outward approach, local +-X is the parallel-jaw opening line, local +Y points toward the "{prof.wrist_cameras[prof.arms[0]]}" wrist camera).
+2. Grasp: grasp_position_m + angles_deg=[pitch,roll,yaw] + optional contact_region ('pad_center'=0.0 m, 'finger_middle'=+0.0176 m toward palm, 'fingertip'=-0.0093 m distal). angles_deg=[0,0,0] -> quaternion_xyzw=[0,1,0,0] (+Z down, jaws +-X); [0,0,-90] -> [0.707107,0.707107,0,0] (spawn, jaws +-Y).
+Default tolerances: {prof.default_tolerance.position_m * 1000:.0f} mm, {prof.default_tolerance.orientation_rad:g} rad. {table_clause}
+Gripper: continuous goal_normalized in [0,1] -> target_aperture_m = goal_normalized * {prof.gripper.full_open_aperture_m:.3f} m; empty goal=0.0 closes to ~{prof.gripper.empty_close_aperture_m:.4f} m. Use grip_guard_preset='non_empty' (+ optional carry_slip_guard=true) on grasps.
 """

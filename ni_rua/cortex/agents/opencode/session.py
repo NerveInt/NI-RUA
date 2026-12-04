@@ -297,6 +297,11 @@ class OpenCodeSession(McpSessionMixin, AgentSession):
     context_delivery = "delta"
     tool_name_prefix = TOOL_NAME_PREFIX
 
+    def tool_output_text_budget_bytes(self):
+        """Explicit per-turn UTF-8 byte budget for OpenCode tool outputs to bound context bloat."""
+        from ....core.presentation.reply_budget import opencode_tool_output_budget_bytes
+        return opencode_tool_output_budget_bytes()
+
     def host_tool_output_truncation_limit(self):
         """OpenCode 工具输出受 tool_output.max_bytes / max_lines 双阈值约束。"""
         return (opencode_config.TOOL_OUTPUT["max_bytes"], opencode_config.TOOL_OUTPUT["max_lines"], False)

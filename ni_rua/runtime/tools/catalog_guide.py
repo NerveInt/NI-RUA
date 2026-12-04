@@ -113,18 +113,17 @@ def _has_evidence(robot) -> bool:
 _INTRO = 'Input field guide (use only fields applicable to the selected mode/kind).'
 #: Notation sentences; a guide's header names only the ones its lines use (``_header``).
 _NOTATION = (
-    ('list', '[T] list of T'),
-    ('tuple', '[A, B] exactly these items in this order'),
-    ('range', 'a..b inclusive range'),
-    ('bound', '>a <b exclusive and >=a <=b inclusive bounds'),
-    ('count', 'xN exactly N items'),
+    ('list', '[T] list'),
+    ('tuple', '[A,B] tuple'),
+    ('range', 'a..b range'),
+    ('bound', '>a <b >=a <=b bounds'),
+    ('count', 'xN N items'),
     ('default', '=v default'),
-    ('values', 'a|b allowed values'),
-    ('alternatives', '" / " separates signatures or rules that hold in different forms'),
-    ('forms', '"when X:" holds only in form X of the enclosing object (X is a value of its selecting field), '
-              '"except X:" in its other forms'),
-    ('closed', '"closed" objects accept only the listed fields'),
-    ('needs', '"a needs b" allows a only together with b'),
+    ('values', 'a|b enum'),
+    ('alternatives', '" / " alt'),
+    ('forms', '"when X:"/"except X:" form'),
+    ('closed', '"closed" no extra keys'),
+    ('needs', '"a needs b" dep'),
 )
 #: Heads the block of cold fields of a layered guide: signatures only (``layered_v1``) / with gists (``layered_v2``).
 #: Every line that heads a block of cold items starts with this (``share_lines`` stops at the first one).
@@ -143,15 +142,12 @@ COLD_NO_SHELL_GIST_HEADER = (_COLD_MARK + 'fields: type, bounds and the descript
                              'line of a field, its rules and its nested fields are in {name} in your working directory; read '
                              'them with your native read or grep file tool (pattern "^{example}" in {name}) before first using '
                              'a field whose line is cut or that has nested fields.')
-COLD_LINE_HEADER = (_COLD_MARK + 'fields: type, bounds and the description, cut where it ends in "...". The file {name} '
-                    'in your working directory has one complete line per field, starting with the field path and a '
-                    'colon, with its rules, and lines for its nested fields; read them before first using a field '
-                    'whose line is cut or that has nested fields.')
-COLD_FORMS_HEADER = _COLD_MARK + 'forms of {path} (their rule lines start with "  {path} when" in {name}): {forms}.'
+COLD_LINE_HEADER = (_COLD_MARK + 'fields (gist; full spec and nested fields in {name} by field path):')
+COLD_FORMS_HEADER = _COLD_MARK + 'forms of {path} (full rules in {name}): {forms}.'
 #: Longest gist of a cold field's help, in characters.
-GIST_LIMIT = 140
+GIST_LIMIT = 100
 #: A field line is shared between tools only when its text after the path has at least this many characters.
-SHARED_MIN = 150
+SHARED_MIN = 60
 SHARED_TEXT = 'same as in {tool}'
 ON_DEMAND_HEADER = ('## Tools loaded on demand\nThese tools are available but not loaded. To use one, search for its '
                     'name with your tool-search tool, then call it.')
@@ -176,16 +172,23 @@ _COLD_ROBOT_ACTION = frozenset({
     'orientation_tolerance_rad', 'path_kind', 'placement_contact', 'position_tolerance_m', 'settle',
     'skip_failed_stage', 'slip_consecutive_steps', 'stall_guard_preset', 'start_native_step',
     'target_exemption_preset', 'target_exemption_radius_m', 'timeout_s', 'tolerance_preset', 'trajectory_ref',
-    # stage fields
-    'stages[].clearance_height_m', 'stages[].clearance_preset', 'stages[].compliance',
-    'stages[].gripper_speed_scale', 'stages[].max_backtracking_rad', 'stages[].max_joint_travel_rad',
-    'stages[].max_tracking_divergence_m', 'stages[].slip_consecutive_steps',
+    # stage fields (optional tuning/guard/compliance controls; full spec in tool_reference.md)
+    'stages[].allow_approach_tilt', 'stages[].allow_jaw_symmetry', 'stages[].carry_slip_guard',
+    'stages[].carry_slip_scope', 'stages[].checkpoint_after_gripper', 'stages[].clearance_height_m',
+    'stages[].clearance_preset', 'stages[].compliance', 'stages[].contact_depth_m', 'stages[].contact_region',
+    'stages[].grip_guard_preset', 'stages[].gripper_motion', 'stages[].gripper_speed_preset',
+    'stages[].gripper_speed_scale', 'stages[].max_aperture_m', 'stages[].max_backtracking_rad',
+    'stages[].max_downward_dz_m', 'stages[].max_joint_travel_rad', 'stages[].max_tracking_divergence_m',
+    'stages[].max_upward_dz_m', 'stages[].min_aperture_m', 'stages[].orientation_tolerance_rad',
+    'stages[].position_tolerance_m', 'stages[].slip_consecutive_steps', 'stages[].speed_preset',
+    'stages[].speed_scale', 'stages[].stall_guard_preset', 'stages[].tolerance_preset',
 })
 # geometry_query request kinds used by fewer than 5% of those episodes; a request field is cold when every kind
 # that declares it is listed here.
 _COLD_GEOMETRY_KINDS = frozenset({
-    'fk', 'camera_pose', 'pixel_ray', 'ray_surface', 'project_geometry', 'preview_ee', 'sparse_track', 'build_scene',
-    'alignment', 'help',
+    'fk', 'camera_pose', 'pixel_ray', 'ray_surface', 'project_points', 'project_geometry', 'preview_ee',
+    'sparse_track', 'build_scene', 'alignment', 'help', 'solve_grasp_pose', 'placement_candidates',
+    'plan_interaction_waypoints', 'wrist_inspect_pose',
 })
 #: ``{tool: predicate(path, forms that declare the field) -> True when cold}`` for ``EVIDENCE_ROBOT``.
 COLD = {
@@ -823,6 +826,8 @@ def _render(schema, cold=None, forms=None, layer=None):
                 cold_form_items.append((path, selector))
                 continue
             clauses = _clauses(form, own_fields=True, skip=union['fields'])
+            if cold and path == 'stages[]' and not layer['nested']:
+                clauses = [c for c in clauses if not c.startswith('optional ')]
             form_lines.append(f'  {path} when {selector}: ' + ('; '.join(clauses) or 'no further rule') + '.')
         lines.extend(form_lines)
         notes.update(used)
