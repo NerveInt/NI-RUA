@@ -290,7 +290,7 @@ class TestTier3NoiseAdaptiveAndFixtureGatedSubmasks(unittest.TestCase):
             def _fake_sam_seg(_img_b64, _phrases, _cfg, _h, _w, _timeout=60.0):
                 # Emulate auto_phrase="object" (1 phrase -> generic instances)
                 out = [(m, 0, 0.92) for m in cand_masks]
-                return out, [len(out)], {"total_s": 0.001}, None
+                return out, [len(out)], {"total_s": 0.001}, None, [0.92 if out else None]
 
             try:
                 with (
@@ -367,7 +367,7 @@ class TestTier3NoiseAdaptiveAndFixtureGatedSubmasks(unittest.TestCase):
                 mock.patch.object(
                     vggt_height_service,
                     "sam31_segment",
-                    lambda *_a, **_kw: ([(ripple, 0, 0.92)], [1], {"total_s": 0.001}, None),
+                    lambda *_a, **_kw: ([(ripple, 0, 0.92)], [1], {"total_s": 0.001}, None, [0.92]),
                 ),
                 mock.patch.object(vggt_height_service, "sam31_points", lambda *_a, **_kw: []),
             ):
@@ -446,7 +446,7 @@ class TestTier3NoiseAdaptiveAndFixtureGatedSubmasks(unittest.TestCase):
                 mock.patch.object(
                     vggt_height_service,
                     "sam31_segment",
-                    lambda *_a, **_kw: ([(plate_3mm, 0, 0.92)], [1], {"total_s": 0.001}, None),
+                    lambda *_a, **_kw: ([(plate_3mm, 0, 0.92)], [1], {"total_s": 0.001}, None, [0.92]),
                 ),
                 mock.patch.object(vggt_height_service, "sam31_points", lambda *_a, **_kw: []),
             ):
@@ -491,7 +491,7 @@ class TestTier3NoiseAdaptiveAndFixtureGatedSubmasks(unittest.TestCase):
                 mock.patch.object(
                     vggt_height_service,
                     "sam31_segment",
-                    lambda *_a, **_kw: ([(plate_3mm, 0, 0.92)], [1], {"total_s": 0.001}, None),
+                    lambda *_a, **_kw: ([(plate_3mm, 0, 0.92)], [1], {"total_s": 0.001}, None, [0.92]),
                 ),
                 mock.patch.object(vggt_height_service, "sam31_points", lambda *_a, **_kw: []),
             ):

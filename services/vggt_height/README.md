@@ -16,7 +16,7 @@ The service runs as two local processes bound to `127.0.0.1` by default:
 | `vggt_height_service.py` | `8331` | VGGT-Omega 1B-512 + SAM 2.1 `hiera-large` | `GET /health`, `POST /height`, `POST /object_table`, `POST /points`, `POST /held`, `POST /session_close` | `vggt-height-v2`, `object-table-v5-hp1`, `scene3d-points-v1`, `held-v1` |
 | `sam31/sam31_service.py` | `8333` | SAM 3.1 (image detector + streaming video tracker from `sam3.1_multiplex.pt`) | `GET /health`, `POST /segment`, `POST /track`, `POST /session_close` | `sam31-text-v1` |
 
-`vggt_height_service.py` queries the SAM 3.1 sidecar during `POST /object_table` (and `POST /held`) using text prompts: any caller-supplied `labels` plus the generic class-agnostic prompt `"object"`. If the SAM 3.1 process is stopped or not installed, `/object_table` automatically falls back to the SAM 2.1 point-prompt grid (`backend: "sam21_auto"`, reporting `backend_unavailable` for text labels); `/height` and `/points` do not use SAM 3.1. Host addresses, ports, and checkpoint paths are configured via CLI flags or environment variables (`VGGT_HOST`, `VGGT_PORT`, `VGGT_CKPT`, `SAM2_MODEL`, `SAM31_ENDPOINT`; `SAM31_HOST`, `SAM31_PORT`, `SAM31_CKPT`).
+`vggt_height_service.py` queries the SAM 3.1 sidecar during `POST /object_table` (and `POST /held`) using text prompts: any caller-supplied `labels` plus the generic class-agnostic prompt `"object"` (score threshold `label_thr = 0.4`). `/segment` and `/track` report per phrase `max_score`, the best detector score over all scored candidates including those below the threshold (`null` when nothing was scored), and `/object_table` returns it for the generic prompt as `generic: {phrase, threshold, n_instances, max_score}` (`n_instances` = candidates at or above the threshold, before the geometric filters). A near-empty table with a `max_score` near or below `threshold` means low detector confidence for that word, not an empty scene: on the SO-101 top-down frames of 2026-12-04 `"object"` scored at most `0.24-0.43` while specific nouns scored `0.7-0.96` (RoboDojo reference frames: `0.55-0.62`). If the SAM 3.1 process is stopped or fails, `/object_table` answers HTTP `503` `sam31_unavailable` (no silent empty table and no SAM 2.1 grid fallback; `params.seg_backend: "sam21"` selects the SAM 2.1 grid explicitly); `/height` and `/points` do not use SAM 3.1. Host addresses, ports, and checkpoint paths are configured via CLI flags or environment variables (`VGGT_HOST`, `VGGT_PORT`, `VGGT_CKPT`, `SAM2_MODEL`, `SAM31_ENDPOINT`; `SAM31_HOST`, `SAM31_PORT`, `SAM31_CKPT`).
 
 ## Hardware and System Requirements
 
@@ -167,7 +167,7 @@ A clean installation into an empty `VGGT_HOME` was compared request-for-request 
 - **GPUs older than Ampere (e.g., Turing T4 or Volta V100)**: VGGT-Omega selects `bfloat16` whenever `torch.cuda.is_bf16_supported()` returns true; on `sm_75` this falls back to emulated `bfloat16` without memory-efficient attention and runs out of VRAM ([`vggt-omega#66`](https://github.com/facebookresearch/vggt-omega/issues/66)). Use an Ampere (`sm_80`+) or newer GPU with native `bfloat16`.
 - **SAM 3 `CUDA error: no kernel image is available`**: Caused by installing `cu126` wheels on newer GPU architectures ([`sam3#374`](https://github.com/facebookresearch/sam3/issues/374)); keep the `torch==2.8.0+cu128` wheels installed by `setup.sh`.
 - **SAM 3.1 returns no match for a label**: SAM 3 text prompting works best with concise singular noun phrases rather than plurals ([`sam3#353`](https://github.com/facebookresearch/sam3/issues/353)).
-- **`/object_table` reports `backend: "sam21_auto"` and `backend_unavailable`**: The SAM 3.1 sidecar is not reachable at `SAM31_ENDPOINT`; check `bash status.sh` and restart it with `bash start.sh sam31`.
+- **`/object_table` answers `503` `sam31_unavailable`**: The SAM 3.1 sidecar is not reachable at `SAM31_ENDPOINT` or failed; check `bash status.sh` and restart it with `bash start.sh sam31`.
 - **SAM 3.1 startup logs `"4 missing keys"`**: Expected behavior when loading the image detector (`detector.*`) from `sam3.1_multiplex.pt` (`backbone.vision_backbone.convs.3.*` is pruned by `scalp=1`, and the 36 unexpected keys belong to video tracker necks).
 
 ## Version History
@@ -182,6 +182,7 @@ A clean installation into an empty `VGGT_HOME` was compared request-for-request 
 | `10-20` | `object-table-v5` | Added SAM 3.1 text-prompt sidecar (`sam31_service.py`) and optional `labels` (`params.seg_backend: "sam21"` reproduces v4) |
 | `10-22` | Standalone packaging | Parameterized host/port/checkpoint paths via CLI flags and environment variables with bit-identical outputs |
 | `10-26` | `object-table-v5-hp1` + `held-v1` | Added `robot_mask_b64`/`robot_mask_shape` and `held` on `/object_table` plus `POST /held` for `features.held_perception` |
+| `12-04` | (additive, versions unchanged) | `/segment` and `/track` report per-phrase `max_score`; `/object_table` reports the generic prompt's `generic: {phrase, threshold, n_instances, max_score}` |
 
 ## Licenses
 

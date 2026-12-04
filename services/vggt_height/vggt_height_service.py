@@ -870,11 +870,19 @@ OT = dict(stride=8, min_above=0.002, bg_height=0.45, max_area_frac=0.08, min_are
 # same filters and geometry as the automatic masks; an instance overlapping an already chosen object (IoU >= label_iou)
 # adds its phrase to that object. With labels the automatic SAM 2.1 grid is skipped (auto_with_labels=1 keeps it).
 # Every object carries label / label_score / labels; the response lists per phrase the object indices and a status.
-# Without labels, or with seg_backend "sam21", or when the SAM 3.1 service fails: the v4 automatic SAM 2.1 path.
+# With seg_backend "sam31" the class-agnostic auto_phrase below is always sent, so the automatic SAM 2.1 grid runs only
+# with seg_backend "sam21" or auto_phrase "" and no labels; a failing SAM 3.1 service raises sam31_unavailable (no grid
+# fallback, and a VGGT-only deployment does not load SAM 2.1).
 # Requested pixels always use the SAM 2.1 point prompt with the v4 reuse rule.
 # Automatic part (seg_backend sam31): the class-agnostic prompt auto_phrase ("object"; a fixed generic word, not an
 # object name) runs with the caller's phrases; its instances are added after the labelled ones, unlabelled, unless they
 # repeat a chosen object (IoU >= label_iou) or lie mostly (> part_frac of their area) inside one. auto_phrase "" = labels only.
+# Response field generic {phrase, threshold, n_instances, max_score} (when auto_phrase ran on SAM 3.1): instances of the
+# generic phrase at or above label_thr and the highest score of any of its candidates (also below label_thr; null when the
+# sidecar does not report it). A small max_score with n_instances 0 means the detector found nothing it calls an
+# "object" at this threshold, not that the table is empty: detector confidence for the generic word depends on the image
+# domain (measured 2026-12-04: about 0.55-0.62 on the RoboDojo reference frame, 0.24-0.43 on real SO-101 overhead frames),
+# while caller phrases naming the objects score 0.7-0.96 on the same real frames.
 # reanchor_mode: "always" = rescale every floating object (lowest visible point > floating above the support plane,
 # no supporting object) onto the table (object-table-v1); "thickness" = rescale only when the floating height
 # (low_z - support_z) also exceeds the visible thickness of the raw point set (top_z - low_z) + reanchor_margin.
@@ -1017,20 +1025,22 @@ def _label_px(mask):
 
 
 def sam31_segment(image_b64, phrases, cfg, H, W, timeout_s=60.0):
-    """SAM 3.1 text prompts on the second process -> [(mask HxW bool, phrase index, score)], per-phrase counts."""
+    """SAM 3.1 text prompts on the second process -> [(mask HxW bool, phrase index, score)], per-phrase counts, timing,
+    GPU peak, per-phrase max_score (highest score also below the threshold; None when unknown)."""
     body = dict(image_b64=image_b64, phrases=phrases, threshold=float(cfg["label_thr"]), max_per_phrase=int(cfg["label_max"]))
     ans = _sam31_post_json("/segment", body, timeout_s)
     if ans.get("status") != "ok":
         raise RuntimeError(str(ans.get("error", "sam31_error"))[:200])
     if list(ans["image_size"]) != [W, H]:
         raise RuntimeError(f"sam31_image_size {ans['image_size']} != {[W, H]}")
-    out, counts = [], []
+    out, counts, max_scores = [], [], []
     for li, ph in enumerate(ans["phrases"]):
         counts.append(len(ph["instances"]))
+        max_scores.append(ph.get("max_score"))   # None from a sidecar older than max_score: unknown, not 0
         for inst in ph["instances"]:
             m = np.unpackbits(np.frombuffer(base64.b64decode(inst["mask_b64"]), np.uint8))[:H * W].reshape(H, W).astype(bool)
             out.append((m, li, float(inst["score"])))
-    return out, counts, ans.get("timing"), ans.get("gpu_peak_allocated_mb")
+    return out, counts, ans.get("timing"), ans.get("gpu_peak_allocated_mb"), max_scores
 
 
 def sam31_track(
@@ -1089,6 +1099,8 @@ def sam31_track(
 
     ph_map = {str(ph.get("phrase")): int(ph.get("n_instances", 0)) for ph in (ans.get("phrases") or [])}
     counts = [ph_map.get(p, 0) for p in phrases]
+    ph_max = {str(ph.get("phrase")): ph.get("max_score") for ph in (ans.get("phrases") or [])}
+    max_scores = [ph_max.get(p) for p in phrases]
 
     pt_out = []
     for pt_res in ans.get("points") or []:
@@ -1100,7 +1112,8 @@ def sam31_track(
         ious = np.asarray([float(m["iou"]) for m in pt_res["masks"]], np.float32)
         pt_out.append((masks, ious))
 
-    return tracked_insts, counts, pt_out, ans.get("tracking") or {}, ans.get("timing"), ans.get("gpu_peak_allocated_mb")
+    return (tracked_insts, counts, pt_out, ans.get("tracking") or {}, ans.get("timing"), ans.get("gpu_peak_allocated_mb"),
+            max_scores)
 
 
 def object_table(req):
@@ -1170,6 +1183,7 @@ def object_table(req):
     tracked_insts, track_meta, track_fallback_err = [], None, None
     pt_masks_list = None
     text_cands, text_counts, text_err, text_timing, text_peak = [], [], None, None, None
+    text_max_scores = []
 
     t = time.time()
     if session_id and cfg["seg_backend"] == "sam31" and bool(phrases or track_reanchor):
@@ -1177,7 +1191,7 @@ def object_table(req):
             min_next = SESSION_MAX_TRACK_NUM.get(session_id, 0) + 1 if session_id in SESSION_MAX_TRACK_NUM else None
             has_known_tracks = bool(SESSION_KNOWN_TRACKS.get(session_id))
         try:
-            tracked_insts, text_counts, pt_masks_list, track_meta, text_timing, text_peak = sam31_track(
+            tracked_insts, text_counts, pt_masks_list, track_meta, text_timing, text_peak, text_max_scores = sam31_track(
                 session_id,
                 req["image_b64"],
                 phrases,
@@ -1206,7 +1220,7 @@ def object_table(req):
     use_text = bool(phrases) and cfg["seg_backend"] == "sam31"
     if not persistent_ids and use_text:
         try:
-            text_cands, text_counts, text_timing, text_peak = sam31_segment(
+            text_cands, text_counts, text_timing, text_peak, text_max_scores = sam31_segment(
                 req["image_b64"], phrases, cfg, H, W, timeout_s
             )
         except Exception as ex:
@@ -1786,6 +1800,12 @@ def object_table(req):
                   else "ok" if idx else "no_match" if n_inst == 0 else "filtered")
         label_report.append(dict(label=p, status=status, indices=idx, n_instances=n_inst,
                                  **({"filtered": dict(label_drop[li])} if label_drop and label_drop[li] else {})))
+    generic_report = None
+    if auto_phrase and cfg["seg_backend"] == "sam31" and (persistent_ids or use_text):
+        gi = phrases.index(auto_phrase)
+        generic_report = dict(phrase=auto_phrase, threshold=float(cfg["label_thr"]),
+                              n_instances=int(text_counts[gi]) if gi < len(text_counts) else 0,
+                              max_score=text_max_scores[gi] if gi < len(text_max_scores) else None)
     t_obj = time.time() - t
     total = time.time() - t_all
     peak = _peak_mem_mb()
@@ -1802,7 +1822,8 @@ def object_table(req):
                 tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
                 rejected=dict(reject), n_prompts=len(grid), n_candidates=n_cands,
                 params=dict(cfg, max_objects=max_objects, max_object_height=max_h),
-                backend=backend, labels=label_report, **({"backend_error": diag_err} if diag_err else {}),
+                backend=backend, labels=label_report, **({"generic": generic_report} if generic_report else {}),
+                **({"backend_error": diag_err} if diag_err else {}),
                 **({"held": held_out, "held_s": t_held} if held_out is not None else {}),
                 **({"robot_mask": "pixels"} if pix_mask is not None else {}),
                 timing=dict(vggt_s=None if hit else rec["vggt_s"], embed_s=t_embed, sam_s=t_sam, text_s=t_text,
@@ -1895,7 +1916,7 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
         phrases.append(cfg["generic"])
     cands, err = [], None
     try:
-        tc, _, _, _ = sam31_segment(image_b64, phrases, dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+        tc, _, _, _, _ = sam31_segment(image_b64, phrases, dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
                                     H, W, float(item.get("timeout_s", 30)))
         cands = [(m, "sam31_text", phrases[li], s) for m, li, s in tc]
     except Exception as ex:

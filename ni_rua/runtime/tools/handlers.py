@@ -65,6 +65,9 @@ def robot_observe(context, args, correlation):
     from ..actions.inspection import embodiment_of
     overview_cam = embodiment_of(runtime).overview_camera or 'cam_head'
     mode, focus_spec = validate_observation_view_args(args, overview_camera=overview_cam)
+    if 'object_labels' in args:   # sticky episode labels for every later attached object_table, set before capturing
+        from ...perception.external.obs3d import set_object_labels
+        set_object_labels(runtime, args['object_labels'], correlation)
     camera_id, roi, scale = args.get('camera_id'), args.get('roi'), args.get('scale', 1)
     detail = args.get('detail')
     focus_result = None

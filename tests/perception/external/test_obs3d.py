@@ -34,7 +34,7 @@ from perception.external.test_scene3d import TABLE, synthetic_cloud
 
 class FakeService:
     """/object_table and /points of the VGGT service; status != 'ok' answers an error, delay_s waits on stop event."""
-    def __init__(self, status="ok", delay_s=0.0):
+    def __init__(self, status="ok", delay_s=0.0, generic=None):
         self.requests, self.windows, owner = [], [], self
         self._stop_event = threading.Event()
         objects = [fake_object((0.0, 0.0, 0.05), 0.10, 0.0),
@@ -58,6 +58,12 @@ class FakeService:
                     answer, code = dict(status="ok", version="fake-ot", objects=objects[:body["max_objects"]],
                                         requested=[], omitted=max(0, len(objects) - body["max_objects"]),
                                         support_z_m=body["support_z_m"], timing=dict(total_s=0.01)), 200
+                    if body.get("labels"):   # the first caller phrase matches o1, the others nothing
+                        answer["labels"] = [dict(label=text, status="ok" if i == 0 else "no_match",
+                                                 indices=[0] if i == 0 else [])
+                                            for i, text in enumerate(body["labels"])]
+                    if generic is not None:
+                        answer["generic"] = generic
                 else:
                     answer, code = dict(status="ok", version="fake-points", n_points=3000, n_above_support=600, n_robot=25,
                                         voxel_m=body["voxel_m"], support_z_m=body["support_z_m"],
@@ -143,7 +149,9 @@ class Obs3dCheck(unittest.TestCase):
             create_registry().catalog(self.catalog_runtime(), role="actor")).encode()).hexdigest())
         self.assertEqual(scene3d.workspace_modules(runtime), ())
 
-    def test_catalog_changes_only_robot_observe_description(self):
+    def test_catalog_changes_only_robot_observe(self):
+        """The switches change only robot_observe: its description (catalogue sentence) and, with the object table,
+        the documented object_labels input field."""
         off = {d["name"]: d for d in public_definitions()}
         for flags in ((True, False), (False, True), (True, True), (True, False, True), (True, True, True)):
             on = {d["name"]: d for d in public_definitions(observe3d=flags)}
@@ -152,10 +160,23 @@ class Obs3dCheck(unittest.TestCase):
                     self.assertEqual(canonical(on[name]), canonical(off[name]), name)
             added = obs3d.catalogue_sentence(*flags)
             self.assertEqual(on["robot_observe"]["description"].count(added), 1)
-            self.assertEqual(on["robot_observe"]["description"].replace(added, "", 1), off["robot_observe"]["description"])
             self.assertLessEqual(len(added), 300)
-            self.assertLessEqual(len(canonical(on["robot_observe"])) - len(canonical(off["robot_observe"])), 300)
-            self.assertEqual(canonical(on["robot_observe"]["inputSchema"]), canonical(off["robot_observe"]["inputSchema"]))
+            description = on["robot_observe"]["description"].replace(added, "", 1)
+            schema = canonical(on["robot_observe"]["inputSchema"])
+            if flags[0]:
+                properties = dict(on["robot_observe"]["inputSchema"]["properties"])
+                field = properties.pop("object_labels")
+                self.assertEqual(field, dict(obs3d.OBJECT_LABELS_SCHEMA, description=obs3d.OBJECT_LABELS_DESCRIPTION))
+                schema = canonical(dict(on["robot_observe"]["inputSchema"], properties=properties))
+                # the field guide gains the object_labels entry after the unchanged guide of the other fields
+                self.assertTrue(description.startswith(off["robot_observe"]["description"]))
+                guide = description[len(off["robot_observe"]["description"]):]
+                self.assertTrue(guide.startswith("\nobject_labels: " + obs3d.OBJECT_LABELS_DESCRIPTION), guide)
+                self.assertLessEqual(len(obs3d.OBJECT_LABELS_DESCRIPTION), 400)
+            else:
+                self.assertEqual(description, off["robot_observe"]["description"])
+                self.assertLessEqual(len(canonical(on["robot_observe"])) - len(canonical(off["robot_observe"])), 300)
+            self.assertEqual(schema, canonical(off["robot_observe"]["inputSchema"]))
         rt = self.catalog_runtime(ot=True, s3o=True)
         text = canonical(create_registry(runtime=rt).catalog(rt, role="actor"))
         self.assertIn(obs3d.catalogue_sentence(True, True), text)
@@ -189,6 +210,56 @@ class Obs3dCheck(unittest.TestCase):
         self.assertEqual(sent["max_objects"], 10)
         self.assertNotIn("labels", sent); self.assertNotIn("pixels", sent)
         self.assertLess(len(canonical(value)), 1500)
+
+    def test_object_labels_are_sticky_echoed_and_key_the_table_reuse(self):
+        generic = dict(phrase="object", threshold=0.4, n_instances=0, max_score=0.2731)
+        fake = FakeService(generic=generic); self.addCleanup(fake.close)
+        runtime = self.action_runtime(ot=True, endpoint=fake.url)
+        table_requests = lambda: [body for path, body in fake.requests if path == "/object_table"]
+        label_events = lambda: [e["payload"] for e in self.artifacts.events_by_type(["geometry.object_labels_set"])]
+
+        value, _ = self.attached(self.observe(runtime))
+        self.assertEqual(value["object_labels"], [])
+        self.assertEqual(value["object_table"]["generic"], dict(generic, max_score=0.273))
+        self.assertNotIn("labels", value["object_table"])
+        self.assertNotIn("labels", table_requests()[-1])
+
+        # Set: phrases are stripped, sent with this observation and echoed with their per-phrase outcome.
+        value, _ = self.attached(handlers.robot_observe(runtime, {"object_labels": [" phone charger ", "power strip"]}, {}))
+        self.assertEqual(table_requests()[-1]["labels"], ["phone charger", "power strip"])
+        self.assertEqual(value["object_labels"], ["phone charger", "power strip"])
+        self.assertEqual(value["object_table"]["columns"][-1], "label")
+        self.assertEqual(value["object_table"]["labels"], [dict(label="phone charger", status="ok", ids=["o1"]),
+                                                           dict(label="power strip", status="no_match", ids=[])])
+
+        # Omission keeps the list: the table already computed for this observation with these labels is reused.
+        value, _ = self.attached(self.observe(runtime))
+        self.assertEqual((len(table_requests()), value["object_labels"]), (2, ["phone charger", "power strip"]))
+        # Later action / wait replies use the same labels.
+        # A later robot_action reply on the same observation carries the same labels and reuses the same table.
+        action_values, _, _ = self.obs3d_parts(self.action_reply(runtime))
+        self.assertEqual(action_values[0]["object_labels"], ["phone charger", "power strip"])
+        self.assertEqual(action_values[0]["object_table"]["labels"], value["object_table"]["labels"])
+        self.assertEqual(len(table_requests()), 2)
+
+        # Invalid lists are refused before capturing and leave the list unchanged.
+        for bad, code in (([" power strip", "power strip "], "duplicate_object_labels"), (["  "], "invalid_object_labels"),
+                          (["x" * 81], "invalid_object_labels"), (["a"] * 17, "invalid_object_labels"),
+                          ("charger", "invalid_object_labels")):
+            with self.assertRaisesRegex(ValueError, code):
+                handlers.robot_observe(runtime, {"object_labels": bad}, {})
+        self.assertEqual(obs3d.object_labels(runtime), ("phone charger", "power strip"))
+
+        # [] clears: this observation's table is recomputed without labels.
+        value, _ = self.attached(handlers.robot_observe(runtime, {"object_labels": []}, {}))
+        self.assertEqual(value["object_labels"], [])
+        self.assertNotIn("labels", table_requests()[-1])
+        self.assertEqual(label_events(), [dict(object_labels=["phone charger", "power strip"], previous=[]),
+                                          dict(object_labels=[], previous=["phone charger", "power strip"])])
+
+        # Without the attached object table the field is refused (the catalogue does not publish it either).
+        with self.assertRaisesRegex(ValueError, "object_labels_requires_object_table_observe"):
+            handlers.robot_observe(self.runtime(s3o=True, endpoint=fake.url), {"object_labels": ["charger"]}, {})
 
     def test_row_limit(self):
         fake = FakeService(); self.addCleanup(fake.close)

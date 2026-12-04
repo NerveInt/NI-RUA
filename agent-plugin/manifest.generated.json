@@ -5218,6 +5218,16 @@
               "summary",
               "full"
             ]
+          },
+          "object_labels": {
+            "type": "array",
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
           }
         },
         "required": [],

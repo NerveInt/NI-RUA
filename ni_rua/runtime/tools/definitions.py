@@ -468,6 +468,8 @@ def parameter_descriptions(profile=None):
     result["robot_observe"]["camera_id"] = camera + " Optional unless manual roi is supplied or scale differs from 1; omit with image_delivery='none'/'all', or use focus_3d.cameras for 3D multi-view crops."
     result["robot_observe"]["image_delivery"] = img_deliv_help
     result["robot_observe"]["focus_3d"] = focus_help
+    from ...perception.external.obs3d import OBJECT_LABELS_DESCRIPTION
+    result["robot_observe"]["object_labels"] = OBJECT_LABELS_DESCRIPTION   # published only with object_table_observe
     overlay = result["robot_contact_overlay"]
     overlay["camera_id"] = camera
     if _contact_sections(profile):
@@ -1099,6 +1101,9 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
             item["description"] += catalogue_sentence(*observe3d, profile=profile)
+        if name == "robot_observe" and observe3d[0]:   # features.object_table_observe: model-named attached-table labels
+            from ...perception.external.obs3d import OBJECT_LABELS_SCHEMA
+            item["inputSchema"]["properties"]["object_labels"] = deepcopy(OBJECT_LABELS_SCHEMA)
         if name == "task_plan":
             item["inputSchema"] = dict(type="object", additionalProperties=False,
                 properties=dict(operation=dict(type="string", enum=["submit", "update", "read"]),

@@ -716,6 +716,18 @@ class TestEndToEndServicesHTTP(unittest.TestCase):
         self.assertEqual(seg["status"], "ok")
         self.assertEqual([p["phrase"] for p in seg["phrases"]], ["box", "peg"])
         self.assertEqual(len(seg["phrases"][0]["instances"]), 1)
+        self.assertEqual([p["max_score"] for p in seg["phrases"]], [0.93, 0.86])
+
+        # A phrase whose best candidate scores below the threshold reports that score with zero instances, so callers
+        # can tell low detector confidence from an absent object (``none`` when nothing was scored at all).
+        self.fake_sam.score_overrides = {"peg": 0.31}
+        code, low = _http_json(
+            f"http://127.0.0.1:{self.sam_port}/segment",
+            {"image_b64": img_b64, "phrases": ["peg", "lamp"], "threshold": 0.4},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual([(p["phrase"], len(p["instances"]), p["max_score"]) for p in low["phrases"]],
+                         [("peg", 0, 0.31), ("lamp", 0, None)])
 
         code_h, hlth = _http_json(f"http://127.0.0.1:{self.sam_port}/health", method="GET")
         self.assertEqual(code_h, 200)
@@ -743,6 +755,8 @@ class TestEndToEndServicesHTTP(unittest.TestCase):
         self.assertEqual(ot1["tracking"]["active_tracks"], 2)
         self.assertEqual([o["track_id"] for o in ot1["objects"]], ["o1", "o2"])
         self.assertEqual([o["track_status"] for o in ot1["objects"]], ["new", "new"])
+        # Caller labels keep the class-agnostic prompt; the tracked path reports it like the stateless one.
+        self.assertEqual(ot1["generic"], dict(phrase="object", threshold=0.4, n_instances=2, max_score=0.93))
 
         box_obj, peg_obj = ot1["objects"][0], ot1["objects"][1]
         self.assertGreater(box_obj["cavity_depth_m"], 0.045)
@@ -956,6 +970,8 @@ class TestEndToEndServicesHTTP(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(ot_stateless["tracking"]["persistent_ids"])
         self.assertTrue(all(o["track_status"] == "stateless" for o in ot_stateless["objects"]))
+        # The class-agnostic prompt reports its threshold, accepted instances and best detector score.
+        self.assertEqual(ot_stateless["generic"], dict(phrase="object", threshold=0.4, n_instances=2, max_score=0.93))
 
         # 模拟旧版 SAM3.1 服务无 /track 路由（返回 404）但有 /segment：平滑回退并记录诊断
         orig_do_post = sam31_svc.H.do_POST

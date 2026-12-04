@@ -9,7 +9,10 @@ import asyncio
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import signal
+import sys
 import tempfile
 import threading
 import time
@@ -746,6 +749,48 @@ def health_server(answer):
     return server
 
 
+FAKE_MULTIPLEXING_SSH = r'''
+import os, signal, socket, sys, time
+args = sys.argv[1:]
+options = {args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-o"}
+local_port = int(args[args.index("-L") + 1].split(":")[1])
+
+
+def hold_forward(lifetime_s):
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", local_port))
+    listener.listen(8)
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    deadline = time.monotonic() + lifetime_s
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+    os._exit(0)
+
+
+if "ControlPath=none" in options:
+    hold_forward(60.0)   # no multiplexing: this process owns the forward until terminated
+child = os.fork()        # a live ControlMaster takes the forward (bounded lifetime) and the client exits
+if child == 0:
+    os.setsid()
+    hold_forward(10.0)
+with open(os.environ["FAKE_SSH_MASTER_PID_FILE"], "w") as handle:
+    handle.write(str(child))
+for _ in range(200):
+    try:
+        socket.create_connection(("127.0.0.1", local_port), 0.05).close()
+        break
+    except OSError:
+        time.sleep(0.01)
+sys.exit(0)
+'''
+
+
+def _terminate_pid_in(path):
+    with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
+        os.kill(int(Path(path).read_text()), signal.SIGTERM)
+
+
 class RemoteTunnel(unittest.TestCase):
     def test_ssh_command_binds_loopback_and_fails_fast(self):
         command = tunnel.ssh_command("gpuhost", [8331, 8333])
@@ -756,6 +801,32 @@ class RemoteTunnel(unittest.TestCase):
         self.assertIn("127.0.0.1:8333:127.0.0.1:8333", command)
         self.assertEqual(command[-1], "gpuhost")
         self.assertFalse(any("0.0.0.0" in part for part in command))
+        options = [command[i + 1] for i, part in enumerate(command[:-1]) if part == "-o"]
+        self.assertIn("ControlMaster=no", options)
+        self.assertIn("ControlPath=none", options)
+
+    def test_forward_belongs_to_the_supervised_ssh_even_with_a_live_control_master(self):
+        # Regression: with the user's `ControlMaster auto` and a live master, a plain `ssh -N -L` handed its forwards to the
+        # master and exited, so the tunnel read `down` and the forwards outlived close(). The fake ssh below behaves like
+        # that unless multiplexing is switched off with ControlPath=none.
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake = tmp / "ssh"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_MULTIPLEXING_SSH}")
+        fake.chmod(0o755)
+        master_pid = tmp / "master.pid"
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        supervisor = Supervisor("gpuhost", [port], {}, ssh=str(fake), connect_timeout_s=5)
+        self.addCleanup(_terminate_pid_in, master_pid)
+        self.addCleanup(supervisor.close)
+        with patch.dict(os.environ, {"FAKE_SSH_MASTER_PID_FILE": str(master_pid)}):
+            supervisor.open()
+        self.assertTrue(supervisor.tunnel_alive())
+        self.assertFalse(master_pid.exists())
+        supervisor.close()
+        self.assertIsNotNone(supervisor.process.returncode)
+        self.assertFalse(tunnel.port_open(port))
 
     def test_health_keeps_versions_only(self):
         server = health_server({"status": "ok", "version": "vggt-height-v2", "object_table": "object-table-v5-hp1",

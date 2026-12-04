@@ -5,9 +5,13 @@ enable_inst_interactivity=False) loaded from facebook/sam3.1 sam3.1_multiplex.pt
 grounding model (same key mapping as sam3/model_builder.py _load_checkpoint); tracker keys are not used for single images.
   GET  /health
   POST /segment {image_b64, phrases:[str], threshold?: 0.5, max_per_phrase?: 20}
-    -> {status, image_size [W,H], phrases:[{phrase, instances:[{score, box_xyxy, area, mask_b64}]}], timing}
+    -> {status, image_size [W,H], phrases:[{phrase, instances:[{score, box_xyxy, area, mask_b64}], n_scored, n_above_0_3,
+        max_score}], timing}
        mask_b64 = base64 of np.packbits(mask HxW bool, row-major); unpack with np.unpackbits(...)[:H*W].reshape(H, W).
+       max_score = highest detector score of the phrase over all scored candidates, also below threshold (null when none
+       was scored): tells a caller whether an empty phrase missed the threshold narrowly or found nothing.
   POST /track {session_id, image_b64, phrases?:[str], points?:[[u,v],...], reanchor?:dict, threshold?:0.4, max_per_phrase?:20}
+    -> {..., phrases:[{phrase, n_instances, n_scored, max_score}], ...}
   POST /session_close {session_id: str}
 One GPU worker (lock), per-image backbone cache (LRU). Phrases are whatever the caller sends; this service never names objects.
 """
@@ -278,6 +282,11 @@ def _predict_points(points, bb, H: int, W: int):
     return pts_out
 
 
+def _max_score(scores):
+    """Highest detector score of one phrase (below the threshold too), rounded; None when nothing was scored."""
+    return round(float(np.max(scores)), 4) if len(scores) else None
+
+
 def segment(req):
     if not isinstance(req, dict):
         raise ValueError("request_must_be_object")
@@ -316,7 +325,8 @@ def segment(req):
                         mask_b64=_encode_mask_b64(m),
                     )
                 )
-            out.append(dict(phrase=p, instances=inst, n_scored=int(len(sc)), n_above_0_3=int((sc >= 0.3).sum())))
+            out.append(dict(phrase=p, instances=inst, n_scored=int(len(sc)), n_above_0_3=int((sc >= 0.3).sum()),
+                            max_score=_max_score(sc)))
         pts_out = _predict_points(points, bb, H, W)
         t_txt = time.time() - t
     peak = _peak_mem_mb()
@@ -422,7 +432,7 @@ def track(req):
             masks = _to_numpy(state["masks"][:, 0], bool) if len(sc) else np.zeros((0, H, W), bool)
             logits = _to_numpy(state.get("masks_logits"), np.float32) if "masks_logits" in state and len(sc) else None
             if p in phrases:
-                phrase_summaries.append(dict(phrase=p, n_instances=len(order), n_scored=int(len(sc))))
+                phrase_summaries.append(dict(phrase=p, n_instances=len(order), n_scored=int(len(sc)), max_score=_max_score(sc)))
             is_generic = (p in generic_set) and (p not in reanchor_phrases)
             for i in order:
                 m = masks[i].astype(bool)

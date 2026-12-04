@@ -34,8 +34,14 @@ def forward_pairs(ports):
 
 
 def ssh_command(host, ports, *, ssh="ssh", alive_interval_s=15, alive_count=3, connect_timeout_s=None):
-    """`ssh -N` with one `-L 127.0.0.1:L:127.0.0.1:R` per port (bare port P = L and R both P); fails fast if a local port cannot be bound."""
+    """`ssh -N` with one `-L 127.0.0.1:L:127.0.0.1:R` per port (bare port P = L and R both P); fails fast if a local port cannot be bound.
+
+    Connection multiplexing is off (`ControlMaster=no` and `ControlPath=none`): with a user's `ControlMaster auto` and a live
+    master, ssh would hand the forwards to that master and exit, so the tunnel would read as down while the forwards outlive
+    `close()`. `ControlMaster=no` alone still joins an existing master through `ControlPath`.
+    """
     command = [ssh, "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+               "-o", "ControlMaster=no", "-o", "ControlPath=none",
                "-o", f"ServerAliveInterval={int(alive_interval_s)}", "-o", f"ServerAliveCountMax={int(alive_count)}"]
     if connect_timeout_s is not None:
         command += ["-o", f"ConnectTimeout={int(connect_timeout_s)}"]

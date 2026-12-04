@@ -602,6 +602,8 @@ class ObservationPipeline:
                         for key in ("object_table", "scene3d", "object_state_delta"):
                             if isinstance(shown_3d.get(key), dict):
                                 metadata[key] = deepcopy(shown_3d[key])
+                        if isinstance(shown_3d.get("object_labels"), list):   # labels the attached table used
+                            metadata["object_labels"] = list(shown_3d["object_labels"])
                 elif isinstance(feedback_action, dict) and (
                     feedback_action.get("type") == "BatchAction" or "hold_native_steps" in feedback_action
                 ):

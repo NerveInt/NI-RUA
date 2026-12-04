@@ -281,6 +281,7 @@ class TestScaleDepthAndSupportSurfaceGraph(unittest.TestCase):
                 [1, 1],
                 {"total_s": 0.01},
                 0.0,
+                [0.95, 0.94],
             )
             out = vhs.object_table(
                 dict(
