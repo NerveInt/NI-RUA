@@ -1555,7 +1555,8 @@ def inspect_cavity_geometry(
     """测量目标物体或局部三维区域的凹腔几何剖面（边缘高程、内底高程、凹腔深度、开口中心与最大内切无碰撞半径）。
 
     参数:
-        field_or_cloud_data: `PointCloudSpatialField` 实例或归一化点云字典 `_cloud_data`。
+        field_or_cloud_data: `PointCloudSpatialField` 实例或归一化点云字典 `_cloud_data`；字典中的点视为目标物体
+            当前位姿下的点（虚拟移动后的物体同样直接使用），场实例自带的原始点云对虚拟移动物体视为过时而不使用。
         target_id_or_region: 持久物体 ID（如 `'o2'`）或空间查询区域（`[x, y]`、`{'center': [x, y], 'radius': r}` 或 `(lo, hi)`）。
         radius_m: 水平搜索半径，单位 `m` (`> 0`)，默认 `0.06`。
         objects: 可选物体字典覆盖值。
@@ -1614,7 +1615,9 @@ def inspect_cavity_geometry(
         )
         if surf_pts is not None:
             pts = surf_pts
-        elif not obj.virtual_moved and len(valid_xyz) > 0:
+        elif (field_obj is None or not obj.virtual_moved) and len(valid_xyz) > 0:
+            # A field's own raw cloud still shows a virtually moved object at its old pose; a caller-supplied cloud
+            # dictionary (evaluate_rim_safe_hollow_cavity) already holds the object's current-pose points.
             obb = obj.obb()
             rel = (valid_xyz - obb.center[None, :]) @ obb.axes
             z_lo_bound = (float(eff_table_z) - 0.005) if eff_table_z is not None else (float(obj.bottom_z) - 0.005)

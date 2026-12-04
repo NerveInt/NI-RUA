@@ -36,8 +36,8 @@ API = (  # 与 ni_rua/perception/external/scene3d.py API 逐字符一致（由 t
     "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
     *IK_API,
-    "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg)",
-    "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg)",
+    "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis,arm=None) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg); arm: +reachability, reachable_roll_about_target_axis_deg",
+    "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4,arm=None) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg; arm: +reachability per waypoint)",
     "kwargs: min_conf=0.1 (surface_extrema/cavity_profile/fit_surface_plane=0.05; 0-1), robot=False, xyz=False",
 )
 _API_ALL = API   # API itself loses IK_API below when ik_prefilter is not staged in this workspace
@@ -1426,6 +1426,7 @@ def se3_screw(
     *,
     axis_dir=None,
     translation_m: float | None = None,
+    arm: str | None = None,
 ) -> list[dict]:
     """按 Chasles 旋量几何离散采样绕轴圆弧、铰链拨动、纯自旋或螺旋运动航点（纯函数，无外部类状态）。
 
@@ -1437,6 +1438,9 @@ def se3_screw(
         distance_m: 沿 `axis` 正向叠加的纯平移位移量，单位 `m`，默认 `0.0`（兼容关键字别名 `translation_m`）。
         pitch_m_per_rad: 螺旋螺距，单位 `m/rad`，默认 `0.0`。
         n_steps: 均匀采样航点个数（正整数 `>= 1`），默认 `4`。
+        arm: 可选机械臂名称；给定时每个航点另附 `reachability`（同 `check_reachability` 默认容差的
+            `{reachable, reason, pos_err_m, rot_err_rad[, approach_err_rad, roll_err_rad]}`，需本工作区已提供 IK 预筛），
+            默认 `None` 不做逆解。少于 6 自由度的臂只能到达部分姿态，沿轴转动时常有航点不可达。
 
     返回:
         采样航点字典列表 `[{'s': float, 'grasp_position_m': [x, y, z], 'angles_deg': [p, r, y]}, ...]`，
@@ -1483,7 +1487,23 @@ def se3_screw(
                     angles_deg=_matrix_to_angles_deg(R_s),
                 )
             )
+    if arm is not None:
+        for waypoint in out:
+            waypoint["reachability"] = _pose_reachability(arm, waypoint)
     return out
+
+
+def _pose_reachability(arm: str, pose: dict, contact_region: str = "pad_center", contact_depth_m: float | None = None) -> dict:
+    """``check_reachability`` (default tolerances) of one pose in grasp (``grasp_position_m`` + ``angles_deg``) or TCP
+    (``position_m`` + ``quaternion_xyzw``) form, cut to the verdict and its residuals (m, rad)."""
+    if "grasp_position_m" in pose:
+        res = _ik_check_pose(arm=arm, position_m=pose["grasp_position_m"], angles_deg=pose["angles_deg"],
+                             contact_region=contact_region, contact_depth_m=contact_depth_m)
+    else:
+        res = _ik_check_pose(arm=arm, position_m=pose["position_m"], quaternion_xyzw=pose["quaternion_xyzw"],
+                             pose_kind="flange")
+    return {key: res[key] for key in ("reachable", "reason", "pos_err_m", "rot_err_rad", "approach_err_rad", "roll_err_rad")
+            if key in res}
 
 
 def align_feature_to_target(
@@ -1499,6 +1519,8 @@ def align_feature_to_target(
     roll_about_target_axis_deg: float = 0.0,
     contact_region: str = "pad_center",
     contact_depth_m: float | None = None,
+    arm: str | None = None,
+    roll_scan_step_deg: float = 15.0,
 ) -> dict:
     """三维刚体手内功能特征精确配准（求解将手内特征点与特征主轴对齐到任意三维倾斜目标点与目标轴所需的夹爪位姿）。
 
@@ -1514,6 +1536,11 @@ def align_feature_to_target(
         roll_about_target_axis_deg: 配准后绕单位 `target_axis` 附加的右手滚转微调角，单位 `deg`，默认 `0.0`。
         contact_region: 接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
         contact_depth_m: 可选自定义接触截面深度偏移，单位 `m`（范围 `[-0.0075, 0.0625]`），默认 `None`。
+        arm: 可选机械臂名称；给定时另返回所得夹爪位姿的 `reachability`（同 `se3_screw`），且在未给副轴（绕 `target_axis`
+            的滚转不影响配准）时返回 `reachable_roll_about_target_axis_deg`：按 `roll_scan_step_deg` 扫描一周后该臂可达的
+            `roll_about_target_axis_deg` 取值列表（`deg`），选一个值再调用即得可达配准位姿；列表为空时另给
+            `closest_roll_about_target_axis`（位置残差最小、其次姿态残差最小的取值及其 `reachability`）。默认 `None` 不做逆解。
+        roll_scan_step_deg: 上述扫描步长，单位 `deg`（`0 < step <= 180`），默认 `15.0`。
 
     返回:
         字典 `{target_pos_m, target_grasp_position_m, target_angles_deg, flange_position_m, quaternion_xyzw, rotation_angle_deg, feature_pos_err_m, feature_axis_err_deg}`，
@@ -1522,19 +1549,42 @@ def align_feature_to_target(
     示例:
         `reg = s3.align_feature_to_target([0.0, -0.2, 0.85], [0.0, 0.0, 0.0], [0.04, -0.2, 0.83], [1.0, 0.0, 0.0], [0.16, -0.1, 0.93], [0.6, 0.0, -0.8])`
     """
-    return _fo_align_feature(
-        grasp_pos_m=grasp_pos_m,
-        grasp_angles_deg=grasp_angles_deg,
-        feature_point_m=feature_point_m,
-        feature_axis=feature_axis,
-        target_point_m=target_point_m,
-        target_axis=target_axis,
-        feature_secondary_axis=feature_secondary_axis,
-        target_secondary_axis=target_secondary_axis,
-        roll_about_target_axis_deg=roll_about_target_axis_deg,
-        contact_region=contact_region,
-        contact_depth_m=contact_depth_m,
-    )
+    def _solve(roll_deg: float) -> dict:
+        return _fo_align_feature(
+            grasp_pos_m=grasp_pos_m,
+            grasp_angles_deg=grasp_angles_deg,
+            feature_point_m=feature_point_m,
+            feature_axis=feature_axis,
+            target_point_m=target_point_m,
+            target_axis=target_axis,
+            feature_secondary_axis=feature_secondary_axis,
+            target_secondary_axis=target_secondary_axis,
+            roll_about_target_axis_deg=roll_deg,
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+        )
+
+    reg = _solve(roll_about_target_axis_deg)
+    if arm is None:
+        return reg
+
+    def _reach(item: dict) -> dict:
+        return _pose_reachability(arm, dict(grasp_position_m=item["target_grasp_position_m"], angles_deg=item["target_angles_deg"]),
+                                  contact_region, contact_depth_m)
+
+    reg = dict(reg, reachability=_reach(reg))
+    if feature_secondary_axis is None and target_secondary_axis is None:
+        step = float(roll_scan_step_deg)
+        if not (math.isfinite(step) and 0.0 < step <= 180.0):
+            raise ValueError("roll_scan_step_deg must be in (0, 180] degrees")
+        rolls = [round(wrap180(float(roll_about_target_axis_deg) + k * step), 3) for k in range(int(math.floor(360.0 / step + 1e-9)))]
+        scanned = [(roll, _reach(_solve(roll))) for roll in rolls]
+        reg["reachable_roll_about_target_axis_deg"] = [roll for roll, verdict in scanned if verdict["reachable"]]
+        if not reg["reachable_roll_about_target_axis_deg"]:
+            roll, verdict = min(scanned, key=lambda item: (item[1]["pos_err_m"] is None, item[1]["pos_err_m"] or 0.0,
+                                                           item[1]["rot_err_rad"] or 0.0))
+            reg["closest_roll_about_target_axis"] = dict(roll_about_target_axis_deg=roll, reachability=verdict)
+    return reg
 
 
 align_in_hand_feature_to_target = align_feature_to_target
@@ -1556,26 +1606,30 @@ def check_reachability(
     table_z_m: float | None = None,
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict:
-    """在沙盒内毫秒级 (`< 1 ms`) 预筛单臂三维目标位姿的 6R 逆运动学可达性、关节余量、单臂自碰与可选支撑面净空（支持对比平行夹爪 `yaw` 与 `yaw +- 180` `deg` 对称等价姿态）。
+    """在沙盒内毫秒级 (`< 1 ms`) 预筛单臂三维目标位姿的逆运动学可达性（本机器人各臂自身运动学链）、关节余量与可选支撑面净空；ARX X5 另检单臂自碰（其余机器人 `self_clearance_m=None`，未检查）。
 
     参数:
-        arm: 机械臂名称（`'left'` | `'right'`）。
+        arm: 机械臂名称（本机器人的臂名，如 `'left'` | `'right'`）。
         position_m: 目标三维位置 `[x, y, z]`，单位 `m`（`pose_kind='grasp'` 时为夹爪接触点，`'flange'` 时为法兰中心）。
         angles_deg: 夹爪姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`（`pose_kind='grasp'` 时必填）。
         contact_region: 接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
         quaternion_xyzw: 可选法兰单位四元数 `[qx, qy, qz, qw]`（`pose_kind='flange'` 时必填）。
         pose_kind: `'grasp'`（默认）或 `'flange'`。
         contact_depth_m: 可选自定义接触截面深度偏移，单位 `m`，默认 `None`。
-        q_seed: 可选 6 轴关节角逆解初值 `[q1..q6]`，单位 `rad`；省略时从 `robot_state` 读取，再无则取关节中点并做均匀确定性流形扰动。
-        robot_model: 可选运行时机器人运动学模型对象/字典（默认 `None` 使用 ARX X5 URDF 硬件规格）。
-        robot_state: 可选实测双臂状态字典；省略时自动从沙盒 `_spatial_snapshot.json` 预载。
+        q_seed: 可选逆解初值（每个臂关节一个值），单位 `rad`；省略时从 `robot_state` 读取，再无则取默认位形。
+        robot_model: 可选运行时机器人运动学模型对象/字典（默认 `None` 使用沙盒内本机器人的运动学）。
+        robot_state: 可选实测机器人状态字典；省略时自动从沙盒 `_spatial_snapshot.json` 预载。
         table_z_m: 可选显式支撑台面高度，单位 `m`；默认 `None`（不做任何隐式桌面高度假设，仅在显式提供时检测台面穿透）。
         pos_tol_m: 可达判定位置容差，单位 `m`，默认 `0.002 m`。
-        rot_tol_rad: 可达判定姿态容差，单位 `rad`，默认 `0.02 rad`。
+        rot_tol_rad: 可达判定姿态容差（达成与目标姿态的测地角），单位 `rad`，默认 `0.02 rad`，原样生效。
+        approach_tol_rad: 可选接近轴夹角上限，单位 `rad`（`>= pi` 为自由）；与 `roll_tol_rad` 任一给定即按分量判定，未给定分量取 `rot_tol_rad`。仅非 ARX X5 机器人。例：5 自由度臂远处俯视抓取 `approach_tol_rad=0.35`。
+        roll_tol_rad: 可选绕接近轴滚转残差上限，单位 `rad`（`>= pi` 为自由）；仅非 ARX X5 机器人。
 
     返回:
-        字典 `{reachable, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, reason}`。
+        字典 `{reachable, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, reason}`；非 ARX X5 机器人另含 `approach_err_rad`、`roll_err_rad`（`rad`）、`achieved_angles_deg`（实际可达姿态角 `deg`）与 `effective_tolerances`；`reason='orientation_out_of_tolerance'` 表示位置可达而姿态超出上限。
 
     示例:
         `chk = s3.check_reachability('right', [0.18, -0.15, 0.82], [0.0, 0.0, -30.0])`
@@ -1594,6 +1648,8 @@ def check_reachability(
         table_z_m=table_z_m,
         pos_tol_m=pos_tol_m,
         rot_tol_rad=rot_tol_rad,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
     )
 
 
@@ -1610,18 +1666,21 @@ def prefilter_stages(
     rot_tol_rad: float = 0.02,
     bimanual_min_clearance_m: float = 0.0,
     batch_joint_travel_preset: str | None = None,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict:
-    """在沙盒内毫秒级 (`< 3 ms`) 预筛整批 `robot_action` `stages` 的双臂 6R 运动学可达性、关节行程准入与自碰撞/互碰撞风险。
+    """在沙盒内毫秒级 (`< 3 ms`) 预筛整批 `robot_action` `stages` 的运动学可达性与关节行程准入；ARX X5 另检自碰撞/双臂互碰撞（其余机器人这几项为 `None`，未检查），一固定一活动指夹爪另接受 `grasp_centre_m` 移动阶段（报告 `tcp_target`）。
 
     参数:
         stages: 标准 `robot_action` 阶段字典列表（支持 `move`、`gripper`、`observe` 及跨臂 `depends_on`）。
-        initial_robot_state: 可选实测双臂起始状态字典（含 `q_rad` `rad` 与 `ee_pose` `m`）；省略时从沙盒快照自动预载。
-        robot_model: 可选运行时机器人运动学模型对象/字典（默认 `None` 使用 ARX X5 URDF 硬件规格）。
+        initial_robot_state: 可选实测起始状态字典（含 `q_rad` `rad` 与 `ee_pose` `m`）；省略时从沙盒快照自动预载。
+        robot_model: 可选运行时机器人运动学模型对象/字典（默认 `None` 使用沙盒内本机器人的运动学）。
         table_z_m: 可选显式支撑台面高度，单位 `m`；默认 `None`（仅显式提供时检测支撑面穿透）。
         pos_tol_m: 逆解位置容差，单位 `m`，默认 `0.002 m`。
         rot_tol_rad: 逆解姿态容差，单位 `rad`，默认 `0.02 rad`。
         bimanual_min_clearance_m: 双臂连杆胶囊包络最小允许净空阈值，单位 `m`，默认 `0.0 m`。
         batch_joint_travel_preset: 批次默认关节行程预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `None`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_reachability`（仅非 ARX X5 机器人）。
 
     返回:
         字典 `{valid, blocking_stage_ids, reasons, min_bimanual_clearance_m, min_self_clearance_m, min_table_clearance_m, max_joint_step_travel_rad, stage_reports, terminal_joint_q_rad}`。
@@ -1639,25 +1698,29 @@ def prefilter_stages(
         rot_tol_rad=rot_tol_rad,
         bimanual_min_clearance_m=bimanual_min_clearance_m,
         batch_joint_travel_preset=batch_joint_travel_preset,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
     )
 
 
 prefilter_stages_kinematics = prefilter_stages
 
 
-def jaw_symmetric_angles_deg(angles_deg) -> list[float]:
-    """求解任意三维夹爪姿态角 `angles_deg` 精确的 $SO(3)$ 平行夹爪对称姿态（绕接近轴 `+X_local` 滚转 `180 deg`，保持接近向量与夹持闭合线不变）。
+def jaw_symmetric_angles_deg(angles_deg, arm: str | None = None) -> list[float]:
+    """求解任意三维夹爪姿态角 `angles_deg` 精确的 $SO(3)$ 平行夹爪对称姿态（绕接近轴滚转 `180 deg`，保持接近向量与夹持闭合线不变）。
 
     参数:
         angles_deg: 夹爪姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`。
+        arm: 可选机械臂名称，默认 `None` 取第一条臂。
 
     返回:
         规约至 `[-180, 180] x [-90, 90] x [-180, 180]` 的等价姿态角列表 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`。
+        一固定一活动指的夹爪（如 SO-101）转 `180 deg` 会互换两指，没有等价姿态：抛出 `ValueError('jaw_has_no_180deg_twin: ...')`。
 
     示例:
         `twin = s3.jaw_symmetric_angles_deg([90.0, 0.0, 0.0])  # -> [-90.0, 0.0, -180.0]`
     """
-    return _ik_jaw_symmetric(angles_deg)
+    return _ik_jaw_symmetric(angles_deg, arm)
 
 
 def solve_reachable_pose(
@@ -1678,11 +1741,13 @@ def solve_reachable_pose(
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
     joint_travel_preset: str | None = "standard",
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict:
-    """在固定三维抓取点 `position_m` 处毫秒级搜索无自碰撞、关节余量与行程合规的最优可达 6R 姿态（涵盖 $SO(3)$ 平行夹爪对称解与绕闭合轴接近角倾角）。
+    """在固定三维抓取点 `position_m` 处毫秒级搜索无自碰撞、关节余量与行程合规的最优可达姿态（涵盖绕接近轴 `180 deg` 对称的夹爪对称解与绕闭合轴接近角倾角；非 ARX X5 机器人的 `selected_angles_deg` 为逆解实际达到的姿态角，`requested_angles_deg` 为所选候选）。
 
     参数:
-        arm: 机械臂名称（`'left'` | `'right'`）。
+        arm: 机械臂名称（本机器人的臂名）。
         position_m: 目标抓取接触点三维坐标 `[x, y, z]`，单位 `m`（`env_origin` 世界系）。
         angles_deg: 参考夹爪姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`。
         contact_region: 接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
@@ -1691,13 +1756,14 @@ def solve_reachable_pose(
         yaw_offsets_deg: 绕世界竖直轴 `Z` 的偏航微调候选，单位 `deg`，默认 `(0.0,)`。
         candidate_angles_deg: 可选显式附加候选姿态列表 `[[p, r, y], ...]`，单位 `deg`，默认 `None`。
         contact_depth_m: 可选自定义接触截面深度偏移，单位 `m`，默认 `None`。
-        q_seed: 可选起始 6 轴关节角 `[q1..q6]`，单位 `rad`；省略时从 `robot_state` 或工作区快照读取。
+        q_seed: 可选起始关节角（每个臂关节一个值），单位 `rad`；省略时从 `robot_state` 或工作区快照读取。
         robot_model: 可选运行时机器人运动学模型对象/字典，默认 `None`。
         robot_state: 可选实测双臂状态字典；省略时自动从沙盒 `_spatial_snapshot.json` 预载。
         table_z_m: 可选显式支撑台面高度，单位 `m`，默认 `None`。
         pos_tol_m: 逆解位置容差，单位 `m`，默认 `0.002 m`。
         rot_tol_rad: 逆解姿态容差，单位 `rad`，默认 `0.02 rad`。
         joint_travel_preset: 关节行程预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `'standard'`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_reachability`（仅非 ARX X5 机器人）。
 
     返回:
         字典 `{reachable, selected_angles_deg, is_jaw_symmetric_twin, approach_tilt_deg, yaw_offset_deg, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, max_joint_travel_rad, joint_travel_admissible, recommended_joint_travel_preset, jaw_symmetric_twin_angles_deg, candidates, reason}`。
@@ -1722,6 +1788,8 @@ def solve_reachable_pose(
         pos_tol_m=pos_tol_m,
         rot_tol_rad=rot_tol_rad,
         joint_travel_preset=joint_travel_preset,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
     )
 
 
@@ -1733,7 +1801,7 @@ def check_source_to_dest(
     contact_region: str = "pad_center",
     *,
     dest_contact_region: str | None = None,
-    arms: tuple[str, ...] | list[str] = ("left", "right"),
+    arms: tuple[str, ...] | list[str] | None = None,
     include_jaw_symmetry: bool = True,
     dest_include_jaw_symmetry: bool | None = None,
     approach_tilt_offsets_deg: tuple[float, ...] | list[float] = (0.0, -20.0, 20.0, -35.0, 35.0, -50.0, 50.0, -65.0, 65.0),
@@ -1746,8 +1814,10 @@ def check_source_to_dest(
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
     joint_travel_preset: str | None = "standard",
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict:
-    """在执行物理抓取前毫秒级 (`< 3 ms`) 评估双臂中是否存在单臂可同时直达源抓取点 `source_pos_m` 与目标放置/插入点 `dest_pos_m`（含 $SO(3)$ 平行夹爪对称解与源到目标真实关节行程 `rad`）。
+    """在执行物理抓取前毫秒级 (`< 3 ms`) 评估各臂中是否存在单臂可同时直达源抓取点 `source_pos_m` 与目标放置/插入点 `dest_pos_m`（含 $SO(3)$ 平行夹爪对称解与源到目标真实关节行程 `rad`）。
 
     参数:
         source_pos_m: 源抓取接触点三维世界坐标 `[x, y, z]`，单位 `m`（`env_origin` 世界系）。
@@ -1756,7 +1826,7 @@ def check_source_to_dest(
         dest_angles_deg: 可选目标参考姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`；省略时沿用 `source_angles_deg`。
         contact_region: 源点接触截面（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
         dest_contact_region: 可选目标点接触截面；省略时沿用 `contact_region`。
-        arms: 待核验机械臂列表，默认 `('left', 'right')`。
+        arms: 待核验机械臂列表，默认 `None` 为本机器人全部臂（单臂机器人 `requires_handoff` 恒为 `False`）。
         include_jaw_symmetry: 源点是否自动评估绕接近轴 `180 deg` 对称等价姿态，默认 `True`。
         dest_include_jaw_symmetry: 目标点是否评估平行夹爪对称等价姿态；省略时沿用 `include_jaw_symmetry`。
         approach_tilt_offsets_deg: 绕指间闭合轴的接近角倾角候选，单位 `deg`，默认 `(0.0, -20.0, 20.0, -35.0, 35.0, -50.0, 50.0, -65.0, 65.0)`。
@@ -1769,6 +1839,7 @@ def check_source_to_dest(
         pos_tol_m: 逆解位置容差，单位 `m`，默认 `0.002 m`。
         rot_tol_rad: 逆解姿态容差，单位 `rad`，默认 `0.02 rad`。
         joint_travel_preset: 关节行程预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `'standard'`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_reachability`（仅非 ARX X5 机器人）。
 
     返回:
         字典 `{single_arm_candidates, recommended_arm, requires_handoff, source_reachable_arms, dest_reachable_arms, arms}`。
@@ -1796,6 +1867,8 @@ def check_source_to_dest(
         pos_tol_m=pos_tol_m,
         rot_tol_rad=rot_tol_rad,
         joint_travel_preset=joint_travel_preset,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
     )
 
 
@@ -1803,19 +1876,19 @@ def plan_joint_safe_return(
     target_robot_state: dict,
     current_robot_state: dict | None = None,
     *,
-    arms: tuple[str, ...] | list[str] = ("left", "right"),
+    arms: tuple[str, ...] | list[str] | None = None,
     stage_prefix: str = "return_home",
     intermediate_z_offset_m: float = 0.08,
     bimanual_min_clearance_m: float = 0.02,
     robot_model=None,
     table_z_m: float | None = None,
 ) -> dict:
-    """生成经 6R 逆解、关节行程缠绕准入与双臂胶囊互碰核验的安全复位 `stages` 序列（按需自动设置 `'extended'`、插入抬升中点或通过 `depends_on` 串行化双臂）。
+    """生成经逆解与关节行程缠绕准入（ARX X5 另含双臂胶囊互碰）核验的安全复位 `stages` 序列（按需自动设置 `'extended'`、插入抬升中点，ARX X5 另可通过 `depends_on` 串行化双臂）。
 
     参数:
         target_robot_state: 目标复位状态字典（支持初始观测 `obs_1`、`obs_1['robot_state']` 或 `{arm: {'position_m', 'quaternion_xyzw'}}`，位置单位 `m`）。
         current_robot_state: 可选当前实测状态字典；省略时自动从沙盒 `_spatial_snapshot.json` 预载。
-        arms: 需要复位的机械臂列表，默认 `('left', 'right')`。
+        arms: 需要复位的机械臂列表，默认 `None` 为本机器人全部臂。
         stage_prefix: 生成阶段 `id` 命名前缀，默认 `'return_home'`。
         intermediate_z_offset_m: 单段直返受阻时自动插入过渡中点的抬升高度，单位 `m`，默认 `0.08 m`。
         bimanual_min_clearance_m: 双臂同步回位允许的最小连杆胶囊净空，单位 `m`，默认 `0.02 m`。

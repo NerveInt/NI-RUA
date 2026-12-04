@@ -632,9 +632,9 @@ class Obs3dCheck(unittest.TestCase):
             "yaw+-180 deg",
             "prefilter_stages(stages)",
             "valid,blocking_stage_ids,reasons,min_bimanual_clearance_m",
-            "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis)",
+            "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis,arm=None)",
             "target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg",
-            "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4)",
+            "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4,arm=None)",
         )
         for token in required_api_tokens:
             self.assertIn(token, api_text)

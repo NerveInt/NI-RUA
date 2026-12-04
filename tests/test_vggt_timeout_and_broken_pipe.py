@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -262,7 +263,10 @@ class TestVggtWorkerAbandonmentAndBudget(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", self._port), timeout=2.0) as sock:
             sock.sendall(raw_req)
             self.assertTrue(entered.wait(timeout=1.5))
-        # Socket is now closed; release worker so H._send() hits BrokenPipeError/ConnectionResetError.
+            # Abort (linger 0: RST, not FIN). After a graceful FIN the server's first write still succeeds and only
+            # a later write can fail, so whether the disconnect is seen would depend on RST/write timing.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        # Socket is now reset; release worker so H._send() hits BrokenPipeError/ConnectionResetError.
         release.set()
 
         # Server must stay responsive and record the disconnect cleanly.

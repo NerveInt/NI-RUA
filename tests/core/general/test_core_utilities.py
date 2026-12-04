@@ -1,6 +1,7 @@
 """Host-capability gating and scheduling advisory contract checks."""
 import json
 import os
+import platform
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -11,8 +12,12 @@ from support.motion_fixtures import setup_dual_arm_harness
 NI_RUA_TEST_TIER = "fast"
 
 
-def _capability(available, detail="fixture detail"):
-    return lambda: caps.Capability("fixture_capability", available, detail)
+def _capability(available, detail="fixture detail", platforms=None):
+    def probe():
+        return caps.Capability("fixture_capability", available, detail)
+    if platforms is not None:
+        probe.platforms = platforms
+    return probe
 
 
 def _run(case_class):
@@ -81,6 +86,24 @@ class RequireTests(unittest.TestCase):
                                         r"\[probe: no fixture kernel\].*forbids the fallback"):
                 caps.expect(_capability(False, "no fixture kernel"), "fixture reason")
 
+    def test_require_records_the_requirement_on_the_gated_item_in_every_mode(self):
+        linux_missing = _capability(False, platforms=(caps.LINUX,))
+        for strict, available in (("", True), ("", False), ("1", False)):
+            with self.subTest(strict=strict, available=available), mock.patch.dict(os.environ, {caps.REQUIRE_ENV: strict}):
+                probe = _capability(available, platforms=(caps.LINUX,))
+
+                @caps.require(probe, "fixture reason")
+                class Gated(unittest.TestCase):
+                    @caps.require(linux_missing, "inner reason")
+                    @caps.require(_capability(True), "undeclared platforms")
+                    def test_gated(self):
+                        pass
+                own = ("fixture_capability", (caps.LINUX,), available)
+                self.assertEqual(getattr(Gated, caps.REQUIREMENTS_ATTR), (own,))
+                self.assertEqual(getattr(Gated.test_gated, caps.REQUIREMENTS_ATTR),
+                                 (("fixture_capability", caps.ALL_PLATFORMS, True),
+                                  ("fixture_capability", (caps.LINUX,), False)))
+
     def test_strict_flag_values(self):
         for value, expected in (("1", True), ("true", True), ("on", True), ("0", False), ("", False)):
             with self.subTest(value=value), mock.patch.dict(os.environ, {caps.REQUIRE_ENV: value}):
@@ -112,6 +135,14 @@ class ProbeTests(unittest.TestCase):
         if caps.program_isolation():
             self.assertTrue(caps.linux_runtime_tools())
             self.assertGreaterEqual(caps.landlock_abi(), 4)
+
+    def test_every_probe_declares_its_platforms_and_is_missing_elsewhere(self):
+        for probe in caps.PROBES:
+            with self.subTest(probe=probe.__name__):
+                self.assertTrue(probe.platforms)
+                self.assertLessEqual(set(probe.platforms), set(caps.ALL_PLATFORMS))
+                if platform.system() not in probe.platforms:
+                    self.assertFalse(probe(), "a probe available outside its declared platforms misclassifies tests")
 
 
 class SchedulingFeedbackTests(unittest.TestCase):

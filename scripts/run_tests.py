@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import selectors
 import shutil
@@ -2329,6 +2330,75 @@ def _iter_cases(suite: unittest.TestSuite):
             yield item
 
 
+# ``tests/support/host_capabilities.require`` 在受门控的测试方法或类上记录的属性：每项所需主机能力一个
+# ``(探针名, 可提供该能力的 platform.system() 名称, 本机是否可用)`` 元组。运行器只读取它，不导入 support、不执行探针。
+HOST_REQUIREMENTS_ATTR = "__ni_rua_host_requirements__"
+PLATFORM_LABELS: dict[str, str] = {"Linux": "Linux", "Darwin": "macOS"}
+
+
+@dataclass(frozen=True)
+class HostPlatformReport:
+    """运行前的平台分类：``classes`` 键为 ``"all"``（不需要主机能力）或可运行平台的有序元组（空元组表示能力要求互斥）。"""
+    classes: Counter
+    missing_capabilities: tuple[str, ...]
+    unrunnable_here: int
+
+
+def _host_requirements(test: unittest.TestCase) -> tuple:
+    method = getattr(test, getattr(test, "_testMethodName", ""), None)
+    return (*getattr(type(test), HOST_REQUIREMENTS_ATTR, ()), *getattr(method, HOST_REQUIREMENTS_ATTR, ()))
+
+
+def classify_host_platforms(cases: Iterable[unittest.TestCase]) -> HostPlatformReport:
+    """按 ``require`` 记录把用例分为通用 / 仅 Linux / 仅 macOS，并统计本机缺少能力而无法运行的用例。"""
+    classes: Counter = Counter()
+    missing: set[str] = set()
+    unrunnable = 0
+    for case in cases:
+        requirements = _host_requirements(case)
+        platforms = set(PLATFORM_LABELS)
+        for _, required_platforms, _ in requirements:
+            platforms &= set(required_platforms)
+        classes["all" if platforms == set(PLATFORM_LABELS) else tuple(sorted(platforms))] += 1
+        absent = {name for name, _, available in requirements if not available}
+        if absent:
+            unrunnable += 1
+            missing |= absent
+    return HostPlatformReport(classes, tuple(sorted(missing)), unrunnable)
+
+
+def _host_description() -> str:
+    system = platform.system()
+    if system == "Darwin":
+        name = f"macOS {platform.mac_ver()[0]}"
+    elif system == "Linux":
+        try:
+            name = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+        except OSError:
+            name = "Linux"
+    else:
+        name = system
+    return f"{name} {platform.machine()}（{system} {platform.release()}）· Python {platform.python_version()}"
+
+
+def format_host_report(report: HostPlatformReport) -> list[str]:
+    def label(key: object) -> str:
+        if key == "all":
+            return "通用"
+        return "仅 " + "/".join(PLATFORM_LABELS[name] for name in key) if key else "无可运行平台"
+
+    keys: list[object] = ["all", *((name,) for name in PLATFORM_LABELS)]  # 三类始终列出（含 0）
+    keys += sorted((key for key in report.classes if key not in keys), key=str)
+    counts = " · ".join(f"{label(key)} {report.classes.get(key, 0)}" for key in keys)
+    lines = [f"[host] 本机: {_host_description()}",
+             f"[host] 平台分类: {counts}（共 {sum(report.classes.values())}）"]
+    if report.unrunnable_here:
+        lines.append(f"[host] 本机缺少能力 {', '.join(report.missing_capabilities)}: {report.unrunnable_here} 项不运行"
+                     "（跳过；NI_RUA_REQUIRE_SANDBOX_TESTS=1 时判失败）；"
+                     "能力详情: PYTHONPATH=tests python -m support.host_capabilities")
+    return lines
+
+
 def _has_module_fixtures(module_name: str) -> bool:
     mod = sys.modules.get(module_name)
     return mod is not None and (hasattr(mod, "setUpModule") or hasattr(mod, "tearDownModule"))
@@ -3416,6 +3486,11 @@ def main(argv: list[str] | None = None) -> int:
             print("-" * 70)
             print("Ran 0 tests in 0.000s\n\nNO TESTS RAN")
             return 5 if (args.strict_empty or args.changed is None) else 0
+
+        if not args.quiet:
+            for line in format_host_report(classify_host_platforms(_iter_cases(suite))):
+                print(line)
+            sys.stdout.flush()
 
         module_timings = _load_module_timings(project_root, start_dir)
         loader_failures, units = build_work_units(

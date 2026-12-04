@@ -277,6 +277,73 @@ class ParallelRunnerContractTests(unittest.TestCase):
                 single_events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(single_events, ["cls_up", "cls_1", "cls_down"])
 
+    def test_host_platform_report_classifies_require_gated_cases_before_running(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        from support import host_capabilities as caps
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        suite_dir = root / "suite"
+        suite_dir.mkdir()
+        module_file = suite_dir / "test_platform_gated.py"
+        module_file.write_text(textwrap.dedent(
+            """
+            import unittest
+            from support import host_capabilities as caps
+
+            def _fixture(name, available, platforms):
+                def probe():
+                    return caps.Capability(name, available, "fixture detail")
+                probe.platforms = platforms
+                return probe
+
+            LINUX_KERNEL = _fixture("fixture_linux_kernel", False, (caps.LINUX,))
+            MACOS_SERVICE = _fixture("fixture_macos_service", True, (caps.MACOS,))
+
+            class Everywhere(unittest.TestCase):
+                def test_plain(self): pass
+
+                @caps.require(LINUX_KERNEL, "fixture")
+                def test_linux_only(self): raise AssertionError("missing capability must skip")
+
+            @caps.require(MACOS_SERVICE, "fixture")
+            class MacOnly(unittest.TestCase):
+                def test_a(self): pass
+                def test_b(self): pass
+
+                @caps.require(LINUX_KERNEL, "fixture")
+                def test_contradictory(self): raise AssertionError("missing capability must skip")
+            """
+        ), encoding="utf-8")
+
+        spec = importlib.util.spec_from_file_location("_ni_rua_run_tests_host_report", RUNNER_SCRIPT)
+        runner = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = runner
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(runner)
+        self.assertEqual(runner.HOST_REQUIREMENTS_ATTR, caps.REQUIREMENTS_ATTR)
+        gated_spec = importlib.util.spec_from_file_location("_ni_rua_platform_gated_fixture", module_file)
+        gated = importlib.util.module_from_spec(gated_spec)
+        with mock.patch.dict(os.environ, {caps.REQUIRE_ENV: ""}):
+            gated_spec.loader.exec_module(gated)
+        report = runner.classify_host_platforms(runner._iter_cases(unittest.defaultTestLoader.loadTestsFromModule(gated)))
+        self.assertEqual(dict(report.classes), {"all": 1, ("Linux",): 1, ("Darwin",): 2, (): 1})
+        self.assertEqual((report.missing_capabilities, report.unrunnable_here), (("fixture_linux_kernel",), 2))
+
+        env = {"PYTHONPATH": os.pathsep.join(filter(None, [str(REPO_ROOT / "tests"), os.environ.get("PYTHONPATH")])),
+               caps.REQUIRE_ENV: ""}
+        proc = self._run_runner("-s", str(suite_dir), "-j", "2", env_overrides=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("OK (skipped=2)", proc.stdout)
+        lines = proc.stdout.splitlines()
+        host_lines = [index for index, line in enumerate(lines) if line.startswith("[host] ")]
+        self.assertEqual(len(host_lines), 3, proc.stdout)  # host, platform classes, capabilities missing here
+        self.assertLess(host_lines[-1], next(i for i, line in enumerate(lines) if line.startswith("Ran ")))
+        quiet = self._run_runner("-q", "-s", str(suite_dir), "-j", "2", env_overrides=env)
+        self.assertEqual(quiet.returncode, 0, quiet.stdout + quiet.stderr)
+        self.assertNotIn("[host] ", quiet.stdout)
+
     def test_worker_crash_is_reported_and_sibling_units_complete_on_replacement_worker(self) -> None:
         with tempfile.TemporaryDirectory() as root_str:
             suite_dir = Path(root_str) / "suite"

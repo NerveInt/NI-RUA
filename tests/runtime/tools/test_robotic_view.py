@@ -278,6 +278,111 @@ class RoboticViewTests(unittest.TestCase):
 """The optional wrist-camera suggestion tool follows existing config, CLI and queue precedence."""
 
 
+class RoboticViewReducedDofTests(unittest.TestCase):
+    """5-joint SO-101: the camera link (gripper_link) is the TCP link's parent, and an arbitrary camera pose is not
+    reachable, so the view is solved in joint space over the formal robot model and checks.ik reports residuals."""
+
+    def setUp(self):
+        from support.embodiment_golden import compile_harness
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.h = compile_harness('so101', root)
+        self.addCleanup(self.h.robot.close)
+        self.addCleanup(self.h.store.close)
+        self.oid = self.h.latest['observation_id']
+        self.model = self.h.geometry.store.resolve_json(self.h.latest['robot_model_ref'])
+        camera = self.h.geometry.camera(self.h.identity, self.oid, 'wrist')
+        self.calibration = camera['calibration']
+        self.T_link_camera = np.asarray(self.calibration['T_link_camera'], dtype=float)
+        self.joints = list(self.h.embodiment.arm_joint_names['right'])
+        measured = dict(zip(camera['state']['arms']['right']['joint_names'], camera['state']['arms']['right']['q_rad']))
+        base = self.base_poses([measured[name] for name in self.joints])
+        self.T_frame_base = np.asarray(camera['T']) @ np.linalg.inv(base[self.calibration['link_name']] @ self.T_link_camera)
+        self.spec = make_robotic_view_tool(lambda *_: None, profile=self.h.embodiment)
+
+    def base_poses(self, q):
+        from ni_rua.robot.model.kinematics import fk_manifest
+        return fk_manifest(self.model, dict(zip(self.joints, q)), T_world_base=np.eye(4), require_source_kind=False)
+
+    def frame_poses(self, q):
+        return {link: self.T_frame_base @ pose for link, pose in self.base_poses(q).items()}
+
+    def view(self, eye, target, up, call_id='so101-view'):
+        args = dict(observation_id=self.oid, camera_id='wrist', eye_position_m=[float(v) for v in eye],
+                    target_position_m=[float(v) for v in target], up_vector=[float(v) for v in up])
+        data = read_robotic_view(self.h, args, dict(tool_call_id=call_id)).data
+        validator_for(self.spec.output_schemas['robotic_view']).validate(data)
+        return data
+
+    def test_mount_composes_through_the_common_fixed_ancestor(self):
+        tcp = self.h.embodiment.tcp_link
+        poses = self.base_poses([0.0] * len(self.joints))
+        expected = np.linalg.inv(poses[tcp]) @ poses[self.calibration['link_name']] @ self.T_link_camera
+        np.testing.assert_allclose(_link6_optical_mount(self.model, self.calibration, tcp_link=tcp), expected, atol=1e-12)
+        movable = deepcopy(self.model)
+        next(joint for joint in movable['joints'] if joint['child'] == tcp)['type'] = 'revolute'
+        with self.assertRaisesRegex(ValueError, '^robotic_view_mount_chain_is_movable$'):
+            _link6_optical_mount(movable, self.calibration, tcp_link=tcp)
+
+    def test_reachable_view_is_solved_in_joint_space_and_accepted_by_the_backend(self):
+        q = [0.3, -0.4, 0.6, 0.9, 0.5]
+        poses = self.frame_poses(q)
+        camera = poses[self.calibration['link_name']] @ self.T_link_camera
+        data = self.view(camera[:3, 3], camera[:3, 3] + 0.2 * camera[:3, 2], -camera[:3, 1])
+        ik = data['checks']['ik']
+        tolerance = self.h.embodiment.default_tolerance
+        self.assertEqual(ik['tolerances'], dict(eye_position_m=tolerance.position_m,
+                                                optical_axis_deg=round(np.degrees(tolerance.orientation_rad), 2)))
+        self.assertEqual(ik['status'], 'solved')
+        self.assertLessEqual(ik['eye_position_error_m'], 1e-4)
+        self.assertLessEqual(ik['optical_axis_error_deg'], 0.05)
+        self.assertLessEqual(abs(ik['image_roll_error_deg']), 0.05)
+        stage = data['robot_action_preview']['arguments']['stages'][0]
+        tcp = poses[self.h.embodiment.tcp_link]
+        np.testing.assert_allclose(stage['position_m'], tcp[:3, 3], atol=1e-5)
+        self.assertGreater(abs(float(np.dot(stage['quaternion_xyzw'], Rotation.from_matrix(tcp[:3, :3]).as_quat()))),
+                           1 - 1e-8)
+        reach = self.h.invoke('robot_action', dict(mode='reach', observation_id=self.oid, stages=[stage]),
+                              dict(tool_call_id='so101-view-reach'), role='actor')
+        self.assertTrue(reach.success, reach.contract_error)
+        self.assertTrue(reach.data['stage_results']['view']['ok'])
+
+    def test_unreachable_view_reports_unsolved_residuals(self):
+        data = self.view([0.6, 0.4, 0.5], [0.2, 0.0, 0.0], [0.0, 0.0, 1.0])
+        ik = data['checks']['ik']
+        self.assertEqual(ik['status'], 'unsolved')
+        self.assertGreater(ik['eye_position_error_m'], ik['tolerances']['eye_position_m'])
+        self.assertEqual(len(data['robot_action_preview']['arguments']['stages']), 1)
+
+    def test_six_joint_arms_keep_the_closed_form_contract(self):
+        from ni_rua.robot.model.embodiments import ARX_X5_PROFILE
+        six = make_robotic_view_tool(lambda *_: None, profile=ARX_X5_PROFILE).output_schemas['robotic_view']
+        self.assertEqual(six['properties']['checks']['properties']['ik'], {'const': 'not_checked'})
+        ik = self.spec.output_schemas['robotic_view']['properties']['checks']['properties']['ik']
+        self.assertEqual(ik['properties']['status'], {'enum': ['solved', 'unsolved']})
+
+    def test_registry_renders_the_gateway_plugin_for_the_run_embodiment(self):
+        # The gateway configures plugins before the robot exists (no profile); the registry the Harness builds with
+        # the run's embodiment must publish that robot's TCP config and ik contract, or every non-X5 result fails
+        # output validation.
+        from ni_rua.robot.model import embodiments
+        from ni_rua.runtime.tools.builtins import create_registry
+        from ni_rua.runtime.tools.plugins import configured_tool_specs
+        config = Config.from_dict(dict(features=dict(robotic_view=True, observation_profile='rgb_proprio_calibrated_v1')))
+        unbound = make_robotic_view_tool(lambda *_: None)
+        for name in ('ARX_X5_PROFILE', 'LIBERO_FRANKA_PANDA_PROFILE', 'ROBOTWIN_ALOHA_AGILEX_PROFILE', 'SO101_PROFILE'):
+            with self.subTest(profile=name):
+                profile = getattr(embodiments, name)
+                runtime = SimpleNamespace(config=config, embodiment=profile, disabled_tools=frozenset())
+                spec = create_registry(configured_tool_specs(config), runtime=runtime).spec('robotic_view', role='actor')
+                expected = make_robotic_view_tool(lambda *_: None, profile=profile)
+                self.assertEqual(canonical(spec.definition), canonical(expected.definition))
+                self.assertEqual(canonical(spec.output_schemas), canonical(expected.output_schemas))
+                self.assertEqual(spec.output_schemas['robotic_view']['properties']['tcp_config_id'],
+                                 {'const': profile.tcp_config_id})
+                if name == 'ARX_X5_PROFILE':  # the default robot's rendering is unchanged
+                    self.assertEqual(canonical(spec.definition), canonical(unbound.definition))
+                    self.assertEqual(canonical(spec.output_schemas), canonical(unbound.output_schemas))
+
 
 class RoboticViewConfigurationTests(unittest.TestCase):
     def setUp(self):

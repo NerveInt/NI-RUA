@@ -713,7 +713,7 @@ class TestDecoupledApertureOverlaysAnd3DPreview(unittest.TestCase):
 
 
 class TestSandboxContractSubprocessGate4(unittest.TestCase):
-    """Gate 4: Staged _embodiment_contract.json (0o444 + SHA-256) + subprocess os.chdir('/dev/shm') FK round-trip."""
+    """Gate 4: Staged _embodiment_contract.json (0o444 + SHA-256) + subprocess os.chdir('/') FK round-trip."""
 
     def test_subprocess_s3_geodesic_fk_roundtrip_and_tamper_guard_across_all_embodiments(self):
         profiles = [
@@ -763,7 +763,7 @@ import pose_math as pm
 import field_ops as fo
 import scene3d_helpers as s3
 
-os.chdir("/dev/shm")
+os.chdir(os.sep)
 
 assert pm.LOADED_FROM_STAGED_CONTRACT is True
 assert pm.ROBOT_MODEL_ID == {prof.robot_model_id!r}
@@ -855,6 +855,139 @@ print(json.dumps({{"samples": results, "reg": reg, "screw_len": len(screw), "sta
                     )
                     self.assertNotEqual(bad_proc.returncode, 0)
                     self.assertIn("sandbox_contract_sha256_mismatch", bad_proc.stderr)
+
+    def test_staged_kinematics_place_every_joint_and_reach_host_fk_poses_on_so101(self):
+        # so101/physical.json lists joint axes and limits without origins; staging it made the sandbox chain put every
+        # joint at its parent's origin, so check_reachability reported ik_unconverged for poses the arm reaches.
+        from ni_rua.core.embodiment import get_embodiment_spec
+        from ni_rua.robot.model.kinematics import fk_manifest
+        from ni_rua.robot.model.universal_pinocchio import load_urdf_bundle
+        from scipy.spatial.transform import Rotation
+
+        tmp_root = "/dev/shm/eai_tmp" if Path("/dev/shm/eai_tmp").is_dir() else None
+        for prof in (embodiments.ARX_X5_PROFILE, embodiments.LIBERO_FRANKA_PANDA_PROFILE, _so101_profile()):
+            with self.subTest(robot_model_id=prof.robot_model_id):
+                ws = Path(self.enterContext(tempfile.TemporaryDirectory(dir=tmp_root, prefix="kin_stage_")))
+                scene3d.copy_workspace_modules(["scene3d_helpers.py"], ws, profile=prof)
+                joints = json.loads((ws / "_kinematics.json").read_text(encoding="utf-8"))["joints"]
+                self.assertTrue(joints)
+                self.assertTrue(all("origin" in j or "T_parent_joint" in j for j in joints), joints)
+
+        spec = get_embodiment_spec("so101")
+        chain = spec.chain("right")
+        _, manifest, _ = load_urdf_bundle(spec.robot_model_id, spec.urdf_package_dir, spec.urdf_archive_member)
+        configurations = ([0.2, 0.4, 0.3, 1.0, 0.1], [-0.5, 0.9, -0.2, -1.1, 1.5], [0.0, 0.0, 0.0, 0.0, 0.0])
+        poses = []
+        for q in configurations:
+            tcp = fk_manifest(manifest, dict(zip(chain.arm_joint_names, q)), require_source_kind=False)[
+                chain.end_effector.tool_basis.tcp_link]
+            poses.append(([float(v) for v in tcp[:3, 3]], [float(v) for v in Rotation.from_matrix(tcp[:3, :3]).as_quat()]))
+        ws = Path(self.enterContext(tempfile.TemporaryDirectory(dir=tmp_root, prefix="kin_reach_")))
+        scene3d.copy_workspace_modules(["scene3d_helpers.py"], ws, profile=_so101_profile())
+        child_code = f"""
+import json, os
+import scene3d_helpers as s3
+os.chdir(os.sep)
+print(json.dumps([s3.check_reachability("right", p, quaternion_xyzw=q, pose_kind="flange") for p, q in {poses!r}]))
+"""
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws), *[p for p in sys.path if p and "NI-RUA" not in p]]))
+        proc = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, text=True, timeout=60,
+                              check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for q, report in zip(configurations, json.loads(proc.stdout.strip().splitlines()[-1])):
+            self.assertTrue(report["reachable"], report)
+            self.assertLess(report["pos_err_m"], 1e-3)
+            self.assertLess(report["rot_err_rad"], 1e-2)
+
+    def test_so101_sandbox_prefilter_agrees_with_backend_reach_and_reports_single_arm_facts(self):
+        # The sandbox prefilter of a 5-DoF arm judges the caller's tolerances (no hidden 0.38 rad floor), reads robot_action
+        # grasp_centre_m moves, and so gives the backend's own reach verdict; one arm means no jaw twin and no handoff.
+        import copy
+        from support.embodiment_golden import compile_harness
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        harness = compile_harness("so101", root)
+        self.addCleanup(harness.robot.close)
+        self.addCleanup(harness.store.close)
+        yaws = (0, 45, 90, 180)
+        moves = [dict(id=f"c{yaw}", kind="move", arm="right", grasp_centre_m=[0.23, 0.0, 0.03], object_width_m=0.03,
+                      fixed_jaw_yaw_deg=yaw) for yaw in yaws]
+        reach = harness.invoke("robot_action", {"mode": "reach", "observation_id": harness.latest["observation_id"],
+                                                "stages": moves}, {"tool_call_id": "reach_jaw"}, role="actor")
+        backend = reach.data["stage_results"]
+        home_state = harness.geometry.store.resolve_json(harness.latest["robot_state_ref"])
+        moved_state = copy.deepcopy(home_state)
+        moved_state["arms"]["right"]["q_rad"] = [0.4, -0.6, 0.9, 0.6, 0.5, -0.17]
+
+        tmp_root = "/dev/shm/eai_tmp" if Path("/dev/shm/eai_tmp").is_dir() else None
+        ws = Path(self.enterContext(tempfile.TemporaryDirectory(dir=tmp_root, prefix="so101_pf_")))
+        scene3d.copy_workspace_modules(["scene3d_helpers.py"], ws, profile=_so101_profile())
+        child_code = f"""
+import json, os
+import scene3d_helpers as s3
+os.chdir(os.sep)
+moves, home, moved = {moves!r}, {home_state!r}, {moved_state!r}
+out = dict(single=[s3.prefilter_stages([m], rot_tol_rad=0.15)["stage_reports"][0] for m in moves])
+out["free_roll"] = s3.prefilter_stages([moves[0]], roll_tol_rad=3.2)["stage_reports"][0]
+try:
+    s3.jaw_symmetric_angles_deg([0.0, 0.0, 30.0])
+except ValueError as exc:
+    out["twin_error"] = str(exc)
+route = s3.check_source_to_dest([0.2, 0.0, 0.03], [0.0, 0.0, 90.0], [0.22, 0.05, 0.03], [0.0, 0.0, 90.0])
+out["route"] = dict(arms=sorted(route["arms"]), recommended_arm=route["recommended_arm"], requires_handoff=route["requires_handoff"])
+ret = s3.plan_joint_safe_return(home, moved)
+out["ret"] = dict(valid=ret["valid"], ids=[st["id"] for st in ret["stages"]], terminal=ret["prefilter_report"]["terminal_joint_q_rad"])
+out["screw"] = s3.se3_screw(([0.20, 0.0, 0.08], [0, 0, 90]), axis=[0, 0, 1], angle_rad=1.2, n_steps=3, arm="right")
+out["screw_plain"] = s3.se3_screw(([0.20, 0.0, 0.08], [0, 0, 90]), axis=[0, 0, 1], angle_rad=1.2, n_steps=3)
+held = ([0.2, 0.0, 0.10], [0, 0, 90], [0.2, 0.0, 0.05], [0, 0, -1])
+upright = s3.align_feature_to_target(*held, [0.22, 0.03, 0.04], [0.0, 0.0, -1.0], arm="right")
+rolls = upright["reachable_roll_about_target_axis_deg"]
+out["upright"] = dict(rolls=rolls, picked=s3.align_feature_to_target(*held, [0.22, 0.03, 0.04], [0.0, 0.0, -1.0],
+                      roll_about_target_axis_deg=rolls[-1], arm="right")["reachability"])
+out["tilted"] = s3.align_feature_to_target(*held, [0.24, 0.05, 0.04], [0.3, 0.0, -0.95], arm="right")
+out["plain"] = sorted(s3.align_feature_to_target(*held, [0.22, 0.03, 0.04], [0.0, 0.0, -1.0]))
+print(json.dumps(out))
+"""
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ws), *[p for p in sys.path if p and "NI-RUA" not in p]]))
+        proc = subprocess.run([sys.executable, "-c", child_code], env=env, capture_output=True, text=True, timeout=120,
+                              check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        for yaw, report in zip(yaws, out["single"]):
+            with self.subTest(fixed_jaw_yaw_deg=yaw):
+                self.assertEqual(report["valid"], backend[f"c{yaw}"]["ok"], (report, backend[f"c{yaw}"]))
+                converted = backend[f"c{yaw}"]["grasp_centre"]
+                np.testing.assert_allclose(report["tcp_target"]["position_m"], converted["tcp_target_position_m"], atol=1e-4)
+                self.assertGreater(abs(float(np.dot(report["tcp_target"]["quaternion_xyzw"],
+                                                    converted["tcp_target_quaternion_xyzw"]))), 1.0 - 1e-6)
+                self.assertEqual(report["effective_tolerances"], {"pos_tol_m": 0.002, "rot_tol_rad": 0.15})
+                self.assertIsNone(report["self_clearance_m"])
+        unreachable = out["single"][0]  # yaw 0: the wrist_roll it needs is past its limit
+        self.assertFalse(backend["c0"]["ok"])
+        self.assertEqual(unreachable["reason"], "orientation_out_of_tolerance")
+        self.assertLess(unreachable["approach_err_rad"], 0.01)
+        self.assertAlmostEqual(unreachable["roll_err_rad"], unreachable["rot_err_rad"], places=3)
+        self.assertTrue(out["free_roll"]["valid"], out["free_roll"])
+        self.assertEqual(out["free_roll"]["effective_tolerances"],
+                         {"pos_tol_m": 0.002, "approach_tol_rad": 0.02, "roll_tol_rad": 3.2})
+        self.assertTrue(out["twin_error"].startswith("jaw_has_no_180deg_twin:"), out["twin_error"])
+        self.assertEqual(out["route"], {"arms": ["right"], "recommended_arm": "right", "requires_handoff": False})
+        self.assertTrue(out["ret"]["valid"], out["ret"])
+        self.assertEqual(out["ret"]["ids"], ["return_home_right"])
+        np.testing.assert_allclose(out["ret"]["terminal"]["right"], home_state["arms"]["right"]["q_rad"][:5], atol=1e-3)
+        # Pure-geometry helpers answer reachability only when an arm is named; the roll about a target axis is then the
+        # model's to pick from the reachable values (the needed wrist_roll is past its limit near 90 deg).
+        self.assertTrue(all(wp["reachability"]["reachable"] for wp in out["screw"]), out["screw"])
+        self.assertFalse(any("reachability" in wp for wp in out["screw_plain"]))
+        self.assertTrue(out["upright"]["rolls"])
+        self.assertNotIn(90.0, out["upright"]["rolls"])
+        self.assertTrue(out["upright"]["picked"]["reachable"], out["upright"])
+        self.assertEqual(out["tilted"]["reachable_roll_about_target_axis_deg"], [])
+        closest = out["tilted"]["closest_roll_about_target_axis"]["reachability"]
+        self.assertEqual(closest["reason"], "orientation_out_of_tolerance")
+        self.assertGreater(closest["approach_err_rad"], 0.02)  # the tilt leaves the plane the arm can swing its wrist in
+        self.assertFalse({"reachability", "reachable_roll_about_target_axis_deg"} & set(out["plain"]))
 
     def test_copy_workspace_modules_honours_explicit_resolved_run_contract_sha256(self):
         from ni_rua.core.specs.controller_spec import ControllerCapabilities

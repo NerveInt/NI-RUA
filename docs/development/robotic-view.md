@@ -26,6 +26,27 @@ On success, the tool returns a typed response with `kind="robotic_view"` and `da
 
 In the returned `checks` block, `checks.ik` and `checks.collision` are marked `not_checked`, while `checks.visibility` and `checks.retention` are marked `unknown`. A status of `calculated` indicates only that the rigid-body coordinate transformation succeeded; it does not prove that the pose is kinematically reachable, that the path is collision-free, that the target will be visible unoccluded, or that a held object will remain stable.
 
+## Arms With Fewer Than Six Joints (SO-101)
+
+On an embodiment whose arms have fewer than `FULL_POSE_ARM_DOF = 6` joints (the 5-joint SO-101), an arbitrary camera pose is generally unreachable, so the closed-form conversion above would return a TCP pose the arm cannot take. There the tool solves the view in joint space over the formal robot model of the observation instead:
+
+- **Unknowns and bounds**: the arm joints (rad) within the robot model's joint `limits`, starting from the measured joints of the observation.
+- **Residual** (least squares, all terms in metres at the requested eye–target distance `d`): optical centre minus `eye_position_m`; the point `d` along the optical axis minus `target_position_m`; and `IMAGE_ROLL_RESIDUAL_WEIGHT = 0.01` times `d` times the camera `+y` minus the requested one. The small weight ranks image roll below eye position and aim: it only turns the camera within the poses that keep both (a wrist camera looking along the roll axis can turn freely).
+- **Starts**: the residual has local minima, so it also starts from the joint-range midpoint and from every combination of the quarter points of the inner joints' ranges with the first (base yaw) joint turned toward the eye (10 starts for 5 joints; about 0.2 s in total on an Apple-silicon development host).
+- **Result**: the stage carries the reached TCP pose (`position_m`, `quaternion_xyzw` from FK of the solution, so `robot_action` can reach it), and `checks.ik` is an object instead of `not_checked`:
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `solved` when `eye_position_error_m <= tolerances.eye_position_m` and `optical_axis_error_deg <= tolerances.optical_axis_deg`; otherwise `unsolved` with the closest view found (no error is raised, so the residuals stay visible). |
+| `eye_position_error_m` | Distance (m) between the reached optical centre and `eye_position_m`. |
+| `optical_axis_error_deg` | Angle (deg) between the reached optical axis and the reached-eye-to-target direction; `null` if the camera sits on the target. |
+| `image_roll_error_deg` | Signed angle (deg, about the optical axis) from `up_vector` projected into the image to the reached image-up direction; `null` if `up_vector` lies along the reached optical axis. |
+| `tolerances` | `eye_position_m` and `optical_axis_deg`: the embodiment's default move tolerance (`default_tolerance`: SO-101 `0.01 m`, `0.15 rad` = `8.59 deg`). |
+
+`checks.collision`, `checks.visibility` and `checks.retention` keep their meaning. On arms with six or more joints (ARX-X5, LIBERO Panda, RoboTwin) the description, schemas and output are unchanged.
+
+The camera mount is composed through the nearest link that both the calibrated camera link and the TCP link reach through fixed joints only: on SO-101 the camera is calibrated on `gripper_link`, the parent of the TCP link `gripper_frame_link`. A chain that needs a movable joint is still refused (`robotic_view_mount_chain_is_movable`).
+
 ## Calling the Tool and Chaining with `robot_action`
 
 Inside `program_run`, callers can compute a wrist camera pose from the current formal observation and immediately request a motion preview without moving the robot:
@@ -58,4 +79,4 @@ The plugin is implemented in [`ni_rua/runtime/tools/plugins/robotic_view.py`](..
 
 Both before and after computing the transform, the tool verifies formal observation identity, freshness, and current idle status, reading only permitted camera calibration, the public robot model, and proprioceptive state. Calling `robotic_view` never clears an `unknown` or `stopped` execution gate, and any subsequent physical motion still routes through `robot_action` and the single `Harness.execute` entrypoint.
 
-Feature-gate, archive-compatibility, and tool-catalog checks live in [`tests/core/config/test_config.py`](../../tests/core/config/test_config.py) and [`tests/runtime/tools/test_tool_registry.py`](../../tests/runtime/tools/test_tool_registry.py). Verified geometric math does not guarantee that a chosen viewpoint will be informative in practice or improve task success rates, which must be evaluated under frozen benchmark conditions with the official native evaluator.
+The reduced-joint solve and the fixed-ancestor mount are covered on the SO-101 fixture by `RoboticViewReducedDofTests` in [`tests/runtime/tools/test_robotic_view.py`](../../tests/runtime/tools/test_robotic_view.py) (a reachable view recovers the generating pose and the backend `mode=reach` accepts it; an unreachable view reports `unsolved` residuals). Feature-gate, archive-compatibility, and tool-catalog checks live in [`tests/core/config/test_config.py`](../../tests/core/config/test_config.py) and [`tests/runtime/tools/test_tool_registry.py`](../../tests/runtime/tools/test_tool_registry.py). Verified geometric math does not guarantee that a chosen viewpoint will be informative in practice or improve task success rates, which must be evaluated under frozen benchmark conditions with the official native evaluator.

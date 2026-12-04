@@ -8,7 +8,7 @@ Enforces single-source ``ResolvedRunContract`` invariants across all registered
 - Gate 1: Schema <-> Backend bijection and [min, mid, max] numeric bound compilation/validation.
 - Gate 2: Mode equivalence across schema/contract/capabilities and step-budget prose gating.
 - Gate 3: Zero cross-embodiment or un-emitted receipt field leaks on non-X5 embodiments (allow_shell=False).
-- Gate 4: Sandbox ``_embodiment_contract.json`` CWD-immune (``os.chdir('/dev/shm')``) geodesic FK round-trip + tamper guard.
+- Gate 4: Sandbox ``_embodiment_contract.json`` CWD-immune (``os.chdir('/')``) geodesic FK round-trip + tamper guard.
 - Gate 5: Multi-regime supervision (real_time physical_action_count, all 5 diagnostic modes, contact_stop probing exemption).
 """
 from __future__ import annotations
@@ -622,7 +622,7 @@ class CiContractGatesTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_sandbox_contract_dict(bad_file)
 
-            # Subprocess stress test with os.chdir("/dev/shm") proving CWD-immunity & geodesic SE(3) accuracy
+            # Subprocess stress test with os.chdir("/") proving CWD-immunity & geodesic SE(3) accuracy
             child_script = """
 import json, math, os, sys
 import numpy as np
@@ -633,7 +633,7 @@ workspaces = json.loads(sys.argv[1])
 for robot_id, ws_dir in workspaces.items():
     os.environ["NI_RUA_ACTOR_WORKSPACE"] = ws_dir
     os.environ["NI_RUA_CONTRACT_PATH"] = os.path.join(ws_dir, "_embodiment_contract.json")
-    os.chdir("/dev/shm")
+    os.chdir(os.sep)
     doc = load_sandbox_contract_dict(os.environ["NI_RUA_CONTRACT_PATH"])
     assert doc["robot_model_id"] == robot_id
     for chain_id, ch in doc["chains"].items():

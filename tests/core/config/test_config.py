@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from ni_rua.core.config import Config, ConfigError
+from ni_rua.core.config import PERCEPTION_DEFAULT_ON_ABSENT, Config, ConfigError
 from ni_rua.apps.gateway.workbench import Workbench
 from ni_rua.apps.gateway.cli import main
 from ni_rua.runtime.harness import Harness
@@ -202,18 +202,19 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config.features.scene3d)
         self.assertTrue(config.features.object_table_observe)
         self.assertTrue(config.features.scene3d_observe)
-        self.assertFalse(config.features.persistent_object_tracking)
+        self.assertTrue(config.features.persistent_object_tracking)
         self.assertFalse(config.features.multiview_scene3d)
-        self.assertFalse(self.default_config.features.persistent_object_tracking)
+        self.assertTrue(self.default_config.features.persistent_object_tracking)
         self.assertFalse(self.default_config.features.multiview_scene3d)
-        self.assertFalse(config.features.held_perception)
+        self.assertTrue(config.features.held_perception)
+        self.assertFalse(config.features.obs3d_action_overlay)
         self.assertEqual(config.features.action_trajectory_delivery, 'automatic')
         self.assertEqual(config.images.action_feedback_policy, 'on_anomaly')
-        self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
-        self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
+        self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
+        self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.multiview_scene3d)
-        self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'held_perception': True}}).features.held_perception)
-        self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'persistent_object_tracking': True}}).features.persistent_object_tracking)
+        self.assertFalse(Config.from_dict({'features': {'external_perception': True, 'held_perception': False}}).features.held_perception)
+        self.assertFalse(Config.from_dict({'features': {'external_perception': True, 'persistent_object_tracking': False}}).features.persistent_object_tracking)
         self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'multiview_scene3d': True}}).features.multiview_scene3d)
         self.assertFalse(config.features.self_briefing)
         self.assertTrue(config.features.startup_inline_grounding)
@@ -451,9 +452,12 @@ class ArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
         """Resume / replay: an effective_config written before the reply-delivery settings existed restores the form
         it ran with (every setting absent = off), an archive that states them keeps what it states, and neither is
         overridden by the configuration of the resuming process."""
-        from ni_rua.core.config import FEATURE_ABSENT_VALUES
+        from ni_rua.core.config import CATALOGUE_DELIVERY_ABSENT, FEATURE_ABSENT_VALUES, REPLY_DELIVERY_ABSENT
         from support.reply_defaults import DEFAULT_REPLY_FEATURES, LEGACY_REPLY_FEATURES
-        self.assertEqual(dict(FEATURE_ABSENT_VALUES, actor_payload_profile="lean_v1"), LEGACY_REPLY_FEATURES)
+        self.assertEqual(FEATURE_ABSENT_VALUES,
+                         {**REPLY_DELIVERY_ABSENT, **CATALOGUE_DELIVERY_ABSENT, **PERCEPTION_DEFAULT_ON_ABSENT})
+        self.assertEqual(dict(REPLY_DELIVERY_ABSENT, **CATALOGUE_DELIVERY_ABSENT, actor_payload_profile="lean_v1"),
+                         LEGACY_REPLY_FEATURES)
         current = Config().to_dict()
         old = json.loads(json.dumps(current))
         for name in FEATURE_ABSENT_VALUES:
@@ -468,7 +472,8 @@ class ArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
         explicit_old["features"].update(tool_catalog_profile="full_v1", robot_urdf_delivery="inline")
         mixed = json.loads(json.dumps(current))
         mixed["features"].update(reply_float32=False, action_reply_profile="full", actor_payload_profile="full_v1")
-        cases = dict(old=(old, LEGACY_REPLY_FEATURES), current=(current, DEFAULT_REPLY_FEATURES),
+        cases = dict(old=(old, dict(LEGACY_REPLY_FEATURES, **PERCEPTION_DEFAULT_ON_ABSENT)),
+                     current=(current, DEFAULT_REPLY_FEATURES),
                      catalogue_only=(catalogue_only, dict(LEGACY_REPLY_FEATURES, tool_catalog_profile="layered_v1")),
                      explicit_old=(explicit_old, dict(DEFAULT_REPLY_FEATURES, tool_catalog_profile="full_v1",
                                                       robot_urdf_delivery="inline")),
@@ -508,10 +513,14 @@ class ArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(FEATURE_ABSENT_VALUES) & set(projected["features"]), set())
         self.assertEqual({item["key"]: item["value"] for item in omissions},
                          {"features." + name: value for name, value in FEATURE_ABSENT_VALUES.items()})
-        for name in FEATURE_ABSENT_VALUES:
+        defaults = Config().to_dict()["features"]
+        for name, absent_value in FEATURE_ABSENT_VALUES.items():
             with self.subTest(name=name):
                 document = json.loads(json.dumps(absent))
-                document["features"][name] = Config().to_dict()["features"][name]     # the current default: on
+                document["features"][name] = defaults[name]
+                if defaults[name] == absent_value:      # the default is the absent value again: nothing to refuse
+                    self.assertNotIn(name, queue.project_config_for_runtimes(document, [schema])["features"])
+                    continue
                 with self.assertRaisesRegex(ValueError, "unified_config_incompatible:features." + name):
                     queue.project_config_for_runtimes(document, [schema])
         # a runtime that has the fields takes the document as it is
@@ -725,9 +734,9 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertTrue(cfg.features.external_perception)
         for flag in ("vggt_height", "object_table", "scene3d", "object_table_observe", "scene3d_observe"):
             self.assertTrue(getattr(cfg.features, flag), flag)
-        self.assertFalse(cfg.features.held_perception)
+        self.assertTrue(cfg.features.held_perception)
         self.assertFalse(cfg.features.pose_skill)
-        self.assertFalse(cfg.features.persistent_object_tracking)
+        self.assertTrue(cfg.features.persistent_object_tracking)
         self.assertFalse(cfg.features.multiview_scene3d)
         self.assertEqual(cfg.features.vggt_height_mode, "optional")
         self.assertEqual(vggt_height.mode(cfg), "optional")
@@ -740,18 +749,19 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertNotIn("pose_plan", catalog)
         self.assertIn("object_table", catalog["geometry_query"]["description"])
         self.assertIn("scene3d", catalog["geometry_query"]["description"])
-        self.assertNotIn("reanchor_tracks", catalog["geometry_query"]["description"])
+        self.assertIn("reanchor_tracks", catalog["geometry_query"]["description"])
         self.assertIn("VGGT", catalog["robot_observe"]["description"])
         dev_prompt = obs3d.developer_instructions(cfg.features)
         self.assertIn("## 3D Perception (VGGT + SAM)", dev_prompt)
         self.assertIn("object_table", dev_prompt)
         self.assertIn("scene3d_helpers", dev_prompt)
-        self.assertNotIn("reanchor_tracks", dev_prompt)
-        cfg_track = cfg.with_overrides({"features": {"persistent_object_tracking": True}})
-        rt_track = _catalog_runtime(cfg_track)
-        catalog_track = {item["name"]: item for item in create_registry(runtime=rt_track).catalog(rt_track, role="actor")}
-        self.assertIn("reanchor_tracks", catalog_track["geometry_query"]["description"])
-        self.assertIn("reanchor_tracks", obs3d.developer_instructions(cfg_track.features))
+        self.assertIn("reanchor_tracks", dev_prompt)
+        cfg_untracked = cfg.with_overrides({"features": {"persistent_object_tracking": False}})
+        rt_untracked = _catalog_runtime(cfg_untracked)
+        catalog_untracked = {item["name"]: item
+                             for item in create_registry(runtime=rt_untracked).catalog(rt_untracked, role="actor")}
+        self.assertNotIn("reanchor_tracks", catalog_untracked["geometry_query"]["description"])
+        self.assertNotIn("reanchor_tracks", obs3d.developer_instructions(cfg_untracked.features))
         _ = canonical
 
     def test_explicit_false_restores_native_standalone_mode(self):
@@ -791,9 +801,9 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertTrue(feat.scene3d)
         self.assertTrue(feat.object_table_observe)
         self.assertTrue(feat.scene3d_observe)
-        self.assertFalse(feat.held_perception)
+        self.assertTrue(feat.held_perception)
         self.assertFalse(feat.pose_skill)
-        self.assertFalse(feat.persistent_object_tracking)
+        self.assertTrue(feat.persistent_object_tracking)
         self.assertFalse(feat.multiview_scene3d)
         self.assertEqual(feat.vggt_height_mode, "optional")
 
@@ -819,7 +829,7 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
             self.assertFalse(getattr(feat_off, flag), flag)
 
         cfg_on = Config.from_dict({"features": {"external_perception": True}})
-        self.assertFalse(cfg_on.features.persistent_object_tracking)
+        self.assertTrue(cfg_on.features.persistent_object_tracking)
         self.assertFalse(cfg_on.features.multiview_scene3d)
         cfg_off = cfg_on.with_overrides({"features": {"external_perception": False}})
         self.assertFalse(cfg_off.features.external_perception)
@@ -1072,8 +1082,11 @@ DEFAULT_FALSE_EXPERIMENTAL_FLAGS = (
     "robotic_view",
     "stereo_guide",
     "pose_skill",
-    "held_perception",
+    "obs3d_action_overlay",
 )
+# Default-on perception switches: an archive that lacks the key ran with the switch off.
+DEFAULT_ON_ABSENT_OFF_FLAGS = tuple(name for name in PERCEPTION_DEFAULT_ON_ABSENT if name not in DEFAULT_FALSE_EXPERIMENTAL_FLAGS)
+ARCHIVED_EXPERIMENTAL_FLAGS = (*DEFAULT_FALSE_EXPERIMENTAL_FLAGS, *DEFAULT_ON_ABSENT_OFF_FLAGS)
 
 
 class OperationAblationConfigTests(unittest.TestCase):
@@ -1241,20 +1254,24 @@ class OperationAblationConfigTests(unittest.TestCase):
 
     def test_default_false_experimental_flags_validate_strict_booleans_and_roundtrip(self):
         defaults = self.default_config
-        for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS:
-            self.assertFalse(getattr(defaults.features, flag), flag)
+        for flag in ARCHIVED_EXPERIMENTAL_FLAGS:
+            self.assertIs(getattr(defaults.features, flag), flag not in DEFAULT_FALSE_EXPERIMENTAL_FLAGS, flag)
             for invalid in (0, 1, None, "false", "true"):
                 with self.subTest(flag=flag, invalid=invalid), self.assertRaises(ConfigError):
                     Config.from_dict({"features": {flag: invalid}})
         enabled = Config.from_dict({
             "features": {
                 "external_perception": True,
-                **{flag: True for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS},
+                **{flag: True for flag in ARCHIVED_EXPERIMENTAL_FLAGS},
             }
         })
         restored = Config.from_dict(enabled.to_dict())
-        for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS:
+        for flag in ARCHIVED_EXPERIMENTAL_FLAGS:
             self.assertTrue(getattr(restored.features, flag), flag)
+        disabled = Config.from_dict({"features": {flag: False for flag in ARCHIVED_EXPERIMENTAL_FLAGS}})
+        restored = Config.from_dict(disabled.to_dict())
+        for flag in ARCHIVED_EXPERIMENTAL_FLAGS:
+            self.assertFalse(getattr(restored.features, flag), flag)
 
 
 class OperationAblationArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
@@ -1268,8 +1285,8 @@ class OperationAblationArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
         cls._mixed_saved = Config.from_dict({"features": {"motion_review": False,
             **cls._mixed_selected, "action_trajectory_delivery": "diagnostic"}}).to_dict()
         cls._incoming_cache = {}
-        cls._exp_all_true = {flag: True for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS}
-        cls._exp_all_false = {flag: False for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS}
+        cls._exp_all_true = {flag: True for flag in ARCHIVED_EXPERIMENTAL_FLAGS}
+        cls._exp_all_false = {flag: False for flag in ARCHIVED_EXPERIMENTAL_FLAGS}
         cls._exp_mixed_rv_only = {**cls._exp_all_false, "robotic_view": True, "stereo_guide": False}
         cls._exp_mixed_sg_only = {**cls._exp_all_false, "robotic_view": False, "stereo_guide": True}
 
@@ -1283,7 +1300,7 @@ class OperationAblationArchivedConfigTests(unittest.IsolatedAsyncioTestCase):
                 }
             }).to_dict()
             if omit_experimental:
-                for flag in DEFAULT_FALSE_EXPERIMENTAL_FLAGS:
+                for flag in ARCHIVED_EXPERIMENTAL_FLAGS:
                     cfg["features"].pop(flag, None)
             return cfg
 

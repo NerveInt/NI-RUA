@@ -493,15 +493,29 @@ class AffordancesCavityAndAntiCheatTests(unittest.TestCase):
         self.assertTrue(s_panda["reachable"], s_panda)
         self.assertIsNotNone(s_panda["selected_angles_deg"])
 
-        # 5-DoF SO-101 reachability (tabletop reachable vs high-z wrist_flex saturation)
+        # 5-DoF SO-101 reachability, judged against the requested rot_tol_rad (no hidden floor): a straight-down tabletop
+        # grasp is reachable at yaw 90 deg; at yaw 0 the needed wrist_roll lies past its limit, so the position is reached
+        # with only a roll residual; high up, wrist_flex saturates and the approach axis cannot point straight down.
         so_arm = SO101_PROFILE.arms[0]
-        r_so = s3.check_reachability(so_arm, [0.20, 0.00, 0.03], [0.0, 0.0, 0.0], robot_model=SO101_PROFILE)
+        r_so = s3.check_reachability(so_arm, [0.20, 0.00, 0.03], [0.0, 0.0, 90.0], robot_model=SO101_PROFILE)
         self.assertTrue(r_so["reachable"], r_so)
         self.assertEqual(len(r_so["joint_q_rad"]), 5)
-        r_so_sat = s3.check_reachability(so_arm, [0.18, 0.00, 0.12], [0.0, 0.0, 0.0], robot_model=SO101_PROFILE)
-        self.assertFalse(r_so_sat["reachable"])
-        self.assertTrue(r_so["reachable"], r_so)
-        self.assertEqual(len(r_so["joint_q_rad"]), 5)
+        self.assertEqual(r_so["effective_tolerances"], {"pos_tol_m": 0.002, "rot_tol_rad": 0.02})
+        self.assertIsNone(r_so["self_clearance_m"])  # no link collision geometry for N-DoF chains: not checked
+        r_so_roll = s3.check_reachability(so_arm, [0.20, 0.00, 0.03], [0.0, 0.0, 0.0], robot_model=SO101_PROFILE)
+        self.assertEqual(r_so_roll["reason"], "orientation_out_of_tolerance")
+        self.assertLess(r_so_roll["pos_err_m"], 0.002)
+        self.assertLess(r_so_roll["approach_err_rad"], 0.01)
+        self.assertGreater(r_so_roll["roll_err_rad"], 0.2)
+        r_so_free_roll = s3.check_reachability(so_arm, [0.20, 0.00, 0.03], [0.0, 0.0, 0.0], robot_model=SO101_PROFILE,
+                                               roll_tol_rad=math.pi)
+        self.assertTrue(r_so_free_roll["reachable"], r_so_free_roll)
+        r_so_sat = s3.check_reachability(so_arm, [0.18, 0.00, 0.12], [0.0, 0.0, 90.0], robot_model=SO101_PROFILE)
+        self.assertEqual(r_so_sat["reason"], "orientation_out_of_tolerance")
+        self.assertGreater(r_so_sat["approach_err_rad"], 0.2)
+        from ni_rua.perception.external.ik_prefilter import jaw_symmetric_angles_deg
+        with self.assertRaisesRegex(ValueError, "^jaw_has_no_180deg_twin:"):  # one fixed and one moving jaw
+            jaw_symmetric_angles_deg([0.0, 0.0, 30.0], so_arm, robot_model=SO101_PROFILE)
 
         # Build slanted-plane + bowl cloud for `s3` helper tests
         rng = np.random.default_rng(19)

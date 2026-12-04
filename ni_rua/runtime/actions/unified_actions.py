@@ -769,95 +769,80 @@ def ergonomic_resolve_compliance_preset(
     raise ValueError(f"invalid_compliance_preset:{preset_name}")
 
 
+def wrist_look_at_inputs(harness, *, arm: str, profile, emb_spec, observation_id=None, camera_id=None) -> dict:
+    """What the wrist look-at solver needs about ``arm`` from one formal observation (default: the latest).
+
+    Returns ``camera_id`` (``camera_id`` when given, else the arm's wrist camera ``profile.wrist_cameras[arm]``),
+    ``camera_mount`` (``{'link_name', 'T_link_camera'}`` from that camera's formal calibration: the robot link it is
+    rigidly fixed to and the 4x4 link-to-optical transform in metres, optical axes +x right / +y down / +z forward),
+    ``seed_q_rad`` (the arm's measured joint angles in rad, chain order, matched by joint name when the state names
+    them; None when the state does not report every chain joint)
+    and ``T_world_base`` (4x4 arm base in the observation frame, None when the robot model gives none).
+
+    Raises ``ValueError`` when calibration is not permitted or the camera is not a calibrated wrist camera of ``arm``:
+    the solver never assumes a mount.
+    """
+    from ...core.observation_policy import has_calibration
+    if not has_calibration(getattr(harness, "observation_profile", None)):
+        raise ValueError("wrist_look_at_requires_permitted_calibration")
+    latest = getattr(harness, "latest", None)
+    obs_id = observation_id or (latest.get("observation_id") if isinstance(latest, dict) else None)
+    if not obs_id:
+        raise ValueError("wrist_look_at_requires_observation")
+    obs_doc = latest if isinstance(latest, dict) and latest.get("observation_id") == obs_id else harness.store.read("observation", obs_id)
+    cam_id = camera_id or dict(getattr(profile, "wrist_cameras", None) or {}).get(arm)
+    if not cam_id:
+        raise ValueError(f"wrist_look_at_arm_has_no_wrist_camera:{arm}")
+    geometry = getattr(harness, "geometry", None)
+    if geometry is None:
+        raise ValueError("wrist_look_at_requires_camera_geometry")
+    calibration = geometry.camera(harness.identity, obs_id, cam_id)["calibration"]
+    if calibration.get("arm") not in (None, arm):
+        raise ValueError(f"wrist_look_at_camera_not_on_arm:{cam_id}:{arm}")
+    if not isinstance(calibration.get("link_name"), str) or calibration.get("T_link_camera") is None:
+        raise ValueError(f"wrist_look_at_camera_has_no_link_mount:{cam_id}")
+    seed_q = t_world_base = None
+    state = _resolve_obs_artifact_dict(harness, obs_doc, "robot_state", "robot_state_ref")
+    arm_state = (state.get("arms") or {}).get(arm) if isinstance(state, dict) else None
+    q_rad = arm_state.get("q_rad") if isinstance(arm_state, dict) else None
+    chain_joints = list(emb_spec.chain(arm).arm_joint_names)
+    names = arm_state.get("joint_names") if isinstance(arm_state, dict) else None
+    if isinstance(q_rad, (list, tuple)) and isinstance(names, (list, tuple)) and len(names) == len(q_rad):
+        by_name = dict(zip(names, q_rad))  # the state may also list gripper joints after the arm joints
+        if all(j in by_name for j in chain_joints):
+            seed_q = [float(by_name[j]) for j in chain_joints]
+    elif isinstance(q_rad, (list, tuple)) and len(q_rad) == len(chain_joints):
+        seed_q = [float(v) for v in q_rad]
+    model = _resolve_obs_artifact_dict(harness, obs_doc, "robot_model", "robot_model_ref")
+    if isinstance(model, dict):
+        bases = model.get("T_world_bases")
+        t_world_base = bases[arm] if isinstance(bases, dict) and arm in bases else model.get("T_world_base")
+    return dict(camera_id=cam_id, seed_q_rad=seed_q, T_world_base=t_world_base,
+                camera_mount=dict(link_name=calibration["link_name"], T_link_camera=calibration["T_link_camera"]))
+
+
 def ergonomic_solve_wrist_look_at(
     *,
     embodiment_spec,
     target_point_m,
-    T_link_camera=None,
+    camera_mount,
     standoff_m: float = 0.18,
     seed_q_rad=None,
     T_world_base=None,
     arm: str | None = None,
-    camera_parent_link: str | None = None,
-    current_tcp_pos_m=None,
 ) -> dict:
-    """Monotone 1 - z_c·d_hat + nadir-safe wrist optical zoom solver across 4/5/6/7-DoF (§1.2.4)."""
-    import numpy as np
-    if T_link_camera is None:
-        T_link_cam = np.eye(4, dtype=np.float64)
-    else:
-        T_link_cam = np.asarray(T_link_camera, dtype=np.float64).reshape(4, 4)
-    try:
-        from ...robot.motion.ergonomic_solvers import solve_wrist_look_at_pose
-        return solve_wrist_look_at_pose(
-            embodiment_spec=embodiment_spec,
-            target_point_m=target_point_m,
-            T_link_camera=T_link_cam,
-            standoff_m=standoff_m,
-            seed_q_rad=seed_q_rad,
-            T_world_base=T_world_base,
-            arm=arm,
-            camera_parent_link=camera_parent_link,
-        )
-    except ImportError:
-        pass
-
-    from ...robot.model.roboprobe_pose import quat_to_angles
-
-    p_star = np.asarray(target_point_m, dtype=np.float64).reshape(3)
-    rho = max(0.05, min(0.50, float(standoff_m)))
-    if current_tcp_pos_m is not None:
-        p_ref = np.asarray(current_tcp_pos_m, dtype=np.float64).reshape(3)
-        ray_from_target = p_ref - p_star
-        ray_from_target[2] = max(float(ray_from_target[2]), 0.12)
-        rn = float(np.linalg.norm(ray_from_target))
-        view_back = (ray_from_target / rn) if rn > 1e-4 else np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
-    else:
-        view_back = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
-
-    p_cam = p_star + rho * view_back
-    d_hat = (p_star - p_cam) / max(float(np.linalg.norm(p_star - p_cam)), 1e-12)
-    z_w = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
-    u_ref = z_w if abs(float(np.dot(d_hat, z_w))) <= 0.98 else np.asarray([1.0, 0.0, 0.0], dtype=np.float64)
-    x_c = np.cross(d_hat, u_ref)
-    x_c /= max(float(np.linalg.norm(x_c)), 1e-12)
-    y_c = np.cross(d_hat, x_c)
-    y_c /= max(float(np.linalg.norm(y_c)), 1e-12)
-    R_world_cam = np.column_stack([x_c, y_c, d_hat])
-    T_world_cam = np.eye(4, dtype=np.float64)
-    T_world_cam[:3, :3] = R_world_cam
-    T_world_cam[:3, 3] = p_cam
-    T_world_tcp = T_world_cam @ np.linalg.inv(T_link_cam)
-    R_wt = T_world_tcp[:3, :3]
-    p_wt = T_world_tcp[:3, 3]
-
-    ch = _chain_for_arm(embodiment_spec, arm)
-    ee = ch.end_effector if ch is not None else None
-    tb = ee.tool_basis if ee is not None else None
-    out = {
-        "ok": True,
-        "arm": ch.chain_id if ch is not None else (arm or "right"),
-        "position_m": [float(v) for v in p_wt],
-        "quaternion_xyzw": _quat_xyzw_from_rot_np(R_wt),
-        "camera_position_m": [float(v) for v in p_cam],
-        "optical_axis_alignment": float(np.dot(R_world_cam[:, 2], d_hat)),
-        "monotone_loss": float(1.0 - float(np.dot(R_world_cam[:, 2], d_hat))),
-        "standoff_m": float(rho),
-    }
-    if "grasp_angles" in set(getattr(embodiment_spec, "pose_input_forms", ())) and tb is not None:
-        a_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
-        c_local = np.asarray(tb.closing_axis_local, dtype=np.float64)
-        a_local /= max(float(np.linalg.norm(a_local)), 1e-12)
-        c_local = c_local - float(np.dot(a_local, c_local)) * a_local
-        c_local /= max(float(np.linalg.norm(c_local)), 1e-12)
-        L = np.column_stack([a_local, c_local, np.cross(a_local, c_local)])
-        L_x5 = np.asarray([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
-        q_eq = _quat_xyzw_from_rot_np(R_wt @ L @ L_x5.T)
-        ang = quat_to_angles(np.asarray([q_eq[3], q_eq[0], q_eq[1], q_eq[2]], dtype=np.float64))
-        p_grasp = p_wt + float(tb.grasp_point_offset_m) * (R_wt @ a_local)
-        out["grasp_position_m"] = [float(v) for v in p_grasp]
-        out["angles_deg"] = [round(float(v), 4) for v in ang]
-    return out
+    """Joint-space wrist look-at for any chain length (4–7 DoF): ``solve_wrist_look_at_pose`` with the calibrated
+    ``camera_mount`` (``{'link_name', 'T_link_camera'}``, see ``wrist_look_at_inputs``)."""
+    from ...robot.motion.ergonomic_solvers import solve_wrist_look_at_pose
+    return solve_wrist_look_at_pose(
+        embodiment_spec=embodiment_spec,
+        target_point_m=target_point_m,
+        T_link_camera=camera_mount,
+        standoff_m=standoff_m,
+        seed_q_rad=seed_q_rad,
+        T_world_base=T_world_base,
+        arm=arm,
+    )
 
 
 def ergonomic_plan_interaction_waypoints(
@@ -1940,13 +1925,27 @@ def _expand_compile_time_stages(harness, args: dict, profile, resolved_contract)
                 p_star = meta["target_point_m"]
             else:
                 p_star = [float(v) for v in st["position_m"]]
+            look_inputs = wrist_look_at_inputs(harness, arm=arm, profile=profile, emb_spec=emb_spec,
+                                               observation_id=args.get("observation_id"), camera_id=st.get("camera_id"))
             solved_look = ergonomic_solve_wrist_look_at(
                 embodiment_spec=emb_spec,
                 target_point_m=p_star,
+                camera_mount=look_inputs["camera_mount"],
                 standoff_m=standoff,
+                seed_q_rad=look_inputs["seed_q_rad"],
+                T_world_base=look_inputs["T_world_base"],
                 arm=arm,
-                current_tcp_pos_m=cur_tcp_by_arm[arm][:3, 3],
             )
+            if not solved_look["ok"]:
+                # Fail before motion with the achieved residuals instead of moving to a view that misses the target.
+                raise ValueError(
+                    f"look_at_unsolved:{sid}:camera={look_inputs['camera_id']},"
+                    f"optical_axis_error_deg={solved_look['optical_axis_error_deg']:.1f},"
+                    f"standoff_achieved_m={solved_look['standoff_achieved_m']:.3f},"
+                    f"standoff_requested_m={solved_look['standoff_requested_m']:.3f},"
+                    f"collision_free={solved_look['collision_free']},"
+                    f"max_optical_axis_error_deg={solved_look['tolerances']['optical_axis_deg']:g},"
+                    f"max_standoff_error_m={solved_look['tolerances']['standoff_m']:g}")
             look_pose = _pose_fields_from_solved(solved_look, profile)
             sub_ids = [f"{sid}/move", f"{sid}/observe"]
             _check_sub_ids(sub_ids)

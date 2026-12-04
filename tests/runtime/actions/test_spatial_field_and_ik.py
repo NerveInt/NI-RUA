@@ -1903,12 +1903,25 @@ print(json.dumps({{
         self.assertNotIn("repulsive_margin_m", stage_props)
 
         dev_doc = obs3d.developer_instructions(Config().features)
-        match = re.search(r"align_feature_to_target\([^)]+\)`\s*\(returns `\{([^}]+)\}`", dev_doc)
-        self.assertIsNotNone(match, dev_doc)
+        self.assertIn("s3.align_feature_to_target(", dev_doc)
+        # The return contract (keys, units) lives in the helper API entry delivered with scene3d replies and in
+        # program workspaces (s3.api_for); the developer instructions only name the helper and its arguments.
+        entries = [entry for entry in s3.api_for(True) if entry.startswith("align_feature_to_target(")]
+        self.assertEqual(len(entries), 1, s3.api_for(True))
+        match = re.fullmatch(r"align_feature_to_target\([^)]+\) -> ([^()]+) \(m,deg\)(?:; arm: \+reachability, ([^()]+))?",
+                             entries[0])
+        self.assertIsNotNone(match, entries[0])
         documented_keys = [k.strip() for k in match.group(1).split(",") if k.strip()]
-        actual_reg = s3.align_feature_to_target([0.20, -0.15, 0.85], [0.0, 0.0, 0.0], [0.20, -0.15, 0.80], [0.0, 0.0, 1.0], [0.10, 0.10, 0.85], [0.0, 0.0, 1.0])
+        args = ([0.20, -0.15, 0.85], [0.0, 0.0, 0.0], [0.20, -0.15, 0.80], [0.0, 0.0, 1.0], [0.10, 0.10, 0.85], [0.0, 0.0, 1.0])
+        actual_reg = s3.align_feature_to_target(*args)
         for key in documented_keys:
             self.assertIn(key, actual_reg, key)
+        # The keys documented for an arm appear only with it (the roll scan runs when no secondary axes fix the roll).
+        arm_keys = ["reachability", *(k.strip() for k in (match.group(2) or "").split(",") if k.strip())]
+        with_arm = s3.align_feature_to_target(*args, arm="left")
+        for key in arm_keys:
+            self.assertNotIn(key, actual_reg, key)
+            self.assertIn(key, with_arm, key)
 
     def test_jaw_symmetric_angles_safe_return_and_source_to_dest_reachability(self) -> None:
         """覆盖 jaw_symmetric_angles_deg、plan_joint_safe_return、solve_reachable_pose 倾角优先级与 check_source_to_dest。"""

@@ -441,6 +441,54 @@ def _resolve_ndof_context(
     }
 
 
+#: Nominal radius (m) of every link of an N-DoF chain in the sandbox table check: only joint frames are staged (no link
+#: collision geometry), so ``table_clearance_m`` is the lowest link-frame origin minus this radius minus ``table_z_m``.
+NDOF_TABLE_LINK_RADIUS_M = 0.025
+
+
+def _orientation_components(R_achieved: np.ndarray, R_target: np.ndarray, approach_local: np.ndarray) -> tuple[float, float]:
+    """``(approach_err_rad, roll_err_rad)`` of an achieved TCP rotation against a target (3x3, same frame).
+
+    ``approach_err_rad`` (0..pi): angle between the achieved and the target approach axis (``approach_local`` mapped by
+    each rotation). ``roll_err_rad`` (0..pi): rotation about the achieved approach axis left after swinging the target
+    by the smallest rotation that puts its approach axis on the achieved one (the jaw-direction error seen along the
+    approach). Same meaning as robot_action ``approach_tolerance_rad`` / ``roll_tolerance_rad``."""
+    a_loc = np.asarray(approach_local, dtype=np.float64)
+    a_loc = a_loc / np.linalg.norm(a_loc)
+    a_ach = np.asarray(R_achieved, dtype=np.float64) @ a_loc
+    a_tgt = np.asarray(R_target, dtype=np.float64) @ a_loc
+    approach = math.acos(float(np.clip(a_ach @ a_tgt, -1.0, 1.0)))
+    axis = np.cross(a_tgt, a_ach)
+    sine = float(np.linalg.norm(axis))
+    if sine > 1e-12:
+        swing = _rodrigues_local(axis / sine, approach)
+    elif a_ach @ a_tgt > 0.0:
+        swing = np.eye(3, dtype=np.float64)
+    else:  # antiparallel: any half-turn about an axis normal to the approach
+        normal = np.cross(a_tgt, [1.0, 0.0, 0.0] if abs(a_tgt[0]) < 0.9 else [0.0, 1.0, 0.0])
+        swing = _rodrigues_local(normal / np.linalg.norm(normal), math.pi)
+    residual = np.asarray(R_achieved, dtype=np.float64).T @ (swing @ np.asarray(R_target, dtype=np.float64))
+    roll = math.acos(float(np.clip((np.trace(residual) - 1.0) / 2.0, -1.0, 1.0)))
+    return approach, roll
+
+
+def _effective_orientation_tolerances(
+    rot_tol_rad: float, approach_tol_rad: float | None, roll_tol_rad: float | None
+) -> dict[str, float]:
+    """The orientation bounds a reachability verdict uses: ``{'rot_tol_rad'}`` (one geodesic angle), or, when either
+    split bound is given, ``{'approach_tol_rad', 'roll_tol_rad'}`` with an unset component at ``rot_tol_rad`` (rad;
+    a value >= pi leaves that component free)."""
+    for name, value in (("approach_tol_rad", approach_tol_rad), ("roll_tol_rad", roll_tol_rad)):
+        if value is not None and not (math.isfinite(float(value)) and float(value) > 0.0):
+            raise ValueError(f"{name} must be a positive number of radians or None")
+    if approach_tol_rad is None and roll_tol_rad is None:
+        return {"rot_tol_rad": float(rot_tol_rad)}
+    return {
+        "approach_tol_rad": float(rot_tol_rad if approach_tol_rad is None else approach_tol_rad),
+        "roll_tol_rad": float(rot_tol_rad if roll_tol_rad is None else roll_tol_rad),
+    }
+
+
 def _ndof_top_down_rot(ctx: Mapping[str, Any]) -> np.ndarray:
     a_l = np.asarray(ctx["approach_local"], dtype=np.float64)
     c_l = np.asarray(ctx["closing_local"], dtype=np.float64)
@@ -500,10 +548,13 @@ def _check_ndof_pose_reachability(
     eff_table_z: float | None,
     pos_tol_m: float,
     rot_tol_rad: float,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict[str, Any]:
     pos_in = _finite_vec(position_m, 3, "position_m")
     dof = int(ctx["dof"])
     R_top = _ndof_top_down_rot(ctx)
+    tolerances = _effective_orientation_tolerances(rot_tol_rad, approach_tol_rad, roll_tol_rad)
 
     if pose_kind == "grasp":
         if angles_deg is None:
@@ -516,11 +567,15 @@ def _check_ndof_pose_reachability(
                     joint_q_rad=None,
                     pos_err_m=None,
                     rot_err_rad=None,
+                    approach_err_rad=None,
+                    roll_err_rad=None,
+                    achieved_angles_deg=None,
                     min_joint_margin_rad=None,
                     self_clearance_m=None,
                     table_clearance_m=None,
                     joint_travel_from_seed_rad=None,
                     flange_position_m=None,
+                    effective_tolerances=dict(pos_tol_m=float(pos_tol_m), **tolerances),
                     reason="angles_out_of_canonical_bounds",
                 )
         R_target = _euler_xyz_deg_to_mat(float(ang[0]), float(ang[1]), float(ang[2])) @ R_top
@@ -558,58 +613,75 @@ def _check_ndof_pose_reachability(
     q_ref = seed_vec if seed_vec is not None else np.asarray(ctx["home_q"], dtype=np.float64)
     q_anchor = np.clip(q_ref, lim_lo, lim_hi)
 
-    eff_rot_tol = math.pi if dof <= 4 else (max(float(rot_tol_rad), 0.38) if (dof == 5 and pose_kind == "grasp") else float(rot_tol_rad))
+    # Orientation is always judged against the caller's bounds; a 4/5-DoF chain gets the position-first task order
+    # (position exact, then the closest orientation on that position's manifold) so an unreachable orientation is
+    # reported with its residual instead of costing position accuracy.
     opts = _GenIKOptions(
         tasks=("pose", "posture") if dof >= 6 else ("position", "orientation"),
         position_weight=1.0,
-        orientation_weight=0.0 if dof <= 4 else (0.3 if dof == 5 else 0.5),
+        orientation_weight=0.3 if dof <= 5 else 0.5,
         posture_weight=1e-2 if dof >= 7 else 1e-3,
         position_tolerance_m=float(pos_tol_m),
-        orientation_tolerance_rad=eff_rot_tol,
+        orientation_tolerance_rad=min(tolerances.values()),
         max_iterations=180,
         restarts=4,
         damping="adaptive_lm",
     )
     res = _solve_gen_ik(ctx["k_chain"], _GenIKTarget(T_base_tip=T_base_tip, posture_rad=q_anchor), q_anchor, opts)
     q_sol = np.asarray(res.q_rad, dtype=np.float64)
-    pos_err = float(res.position_error_m)
-    rot_err = float(res.orientation_error_rad)
     min_margin = float(np.minimum(np.min(q_sol - lim_lo), np.min(lim_hi - q_sol)))
+
+    state_map = {jn: float(val) for jn, val in zip(ctx["joint_names"], q_sol)}
+    poses = _fk_manifest(ctx["manifest"], state_map, T_world_base=t_wb, require_source_kind=False)
+    T_tip = poses[ctx["tip_link"]]
+    R_ach = T_tip[:3, :3]
+    pos_err = float(np.linalg.norm(T_tip[:3, 3] - flange_world_target))
+    rot_err = math.acos(float(np.clip((np.trace(R_ach.T @ R_target) - 1.0) / 2.0, -1.0, 1.0)))
+    approach_err, roll_err = _orientation_components(R_ach, R_target, ctx["approach_local"])
 
     table_clr: float | None = None
     if eff_table_z is not None:
-        state_map = {jn: float(val) for jn, val in zip(ctx["joint_names"], q_sol)}
-        poses = _fk_manifest(ctx["manifest"], state_map, T_world_base=t_wb, require_source_kind=False)
         zs = [
-            float(mat[2, 3]) - 0.025
+            float(mat[2, 3]) - NDOF_TABLE_LINK_RADIUS_M
             for lname, mat in poses.items()
             if lname != ctx["base_link"]
         ]
-        table_clr = float(min(zs) - eff_table_z) if zs else 0.05
+        table_clr = float(min(zs) - eff_table_z) if zs else None
 
-    conv_ok = (pos_err <= float(pos_tol_m)) and (dof <= 4 or rot_err <= eff_rot_tol)
+    if "rot_tol_rad" in tolerances:
+        orient_ok = rot_err <= tolerances["rot_tol_rad"]
+    else:
+        orient_ok = approach_err <= tolerances["approach_tol_rad"] and roll_err <= tolerances["roll_tol_rad"]
+    pos_ok = pos_err <= float(pos_tol_m)
     lim_ok = min_margin >= -1e-6
     tbl_ok = True if table_clr is None else (table_clr >= 0.0)
-    reachable = conv_ok and lim_ok and tbl_ok
+    reachable = pos_ok and orient_ok and lim_ok and tbl_ok
     if reachable:
         reason = "ok"
-    elif conv_ok and not lim_ok:
-        reason = "joint_limit_exceeded"
-    elif conv_ok and not tbl_ok:
-        reason = "arm_body_below_table"
-    else:
+    elif not pos_ok:
         reason = "ik_unconverged"
+    elif not lim_ok:
+        reason = "joint_limit_exceeded"
+    elif not orient_ok:
+        reason = "orientation_out_of_tolerance"
+    else:
+        reason = "arm_body_below_table"
 
+    achieved_angles = _mat_to_euler_xyz_deg(R_ach @ R_top.T)
     return dict(
         reachable=bool(reachable),
         joint_q_rad=[round(float(v), 6) for v in (np.clip(q_sol, lim_lo, lim_hi) if reachable else q_sol)],
         pos_err_m=round(pos_err, 6),
         rot_err_rad=round(rot_err, 6),
+        approach_err_rad=round(approach_err, 6),
+        roll_err_rad=round(roll_err, 6),
+        achieved_angles_deg=achieved_angles,
         min_joint_margin_rad=round(min_margin, 6),
-        self_clearance_m=0.04,
+        self_clearance_m=None,  # no link collision geometry is staged for N-DoF chains: not checked
         table_clearance_m=round(float(table_clr), 5) if table_clr is not None else None,
         joint_travel_from_seed_rad=round(float(np.max(np.abs(q_sol - q_ref))), 5) if seed_vec is not None else None,
         flange_position_m=[round(float(v), 5) for v in flange_world_target],
+        effective_tolerances=dict(pos_tol_m=float(pos_tol_m), **tolerances),
         reason=reason,
     )
 
@@ -655,8 +727,11 @@ def check_pose_reachability(
     table_z_m: float | None = None,
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict[str, Any]:
-    """检验单臂三维目标位姿的 6R 逆运动学可达性、关节限位裕度、单臂自碰撞及可选支撑面净空。
+    """检验单臂三维目标位姿的逆运动学可达性（ARX X5 为 6R 解析链，其余机器人为其 N 自由度运动学链）、关节限位裕度、
+    单臂自碰撞（仅 6R 链有连杆胶囊模型；N 自由度链 `self_clearance_m=None` 表示未检查）及可选支撑面净空。
 
     参数:
         arm: 目标机械臂名称，取值 `'left'` 或 `'right'`。
@@ -675,10 +750,20 @@ def check_pose_reachability(
         joint_limits_rad: 可选 `(6, 2)` 关节角上下限数组，单位 `rad`。
         table_z_m: 可选显式支撑面高度，单位 `m`；默认 `None`（不假设任何固定桌面高度，仅显式给定时检查结构件潜入支撑面）。
         pos_tol_m: 运动学可达位置残差上限，单位 `m`（`> 0`），默认 `0.002 m`。
-        rot_tol_rad: 运动学可达姿态残差上限，单位 `rad`（`> 0`），默认 `0.02 rad`。
+        rot_tol_rad: 运动学可达姿态残差上限（达成与目标姿态间的测地角），单位 `rad`（`> 0`），默认 `0.02 rad`；
+            原样生效，不按自由度放宽。
+        approach_tol_rad: 可选接近轴夹角上限，单位 `rad`（`> 0`，`>= pi` 表示接近方向自由）；与 `roll_tol_rad`
+            任一给定时改为分量判定（未给定分量取 `rot_tol_rad`），语义同 robot_action `approach_tolerance_rad`。
+            仅 N 自由度链支持（ARX X5 6R 链给定时报错）。例：5 自由度臂远处俯视抓取 `approach_tol_rad=0.35`。
+        roll_tol_rad: 可选绕接近轴滚转残差上限，单位 `rad`（`> 0`，`>= pi` 表示夹爪朝向自由），语义同
+            robot_action `roll_tolerance_rad`；仅 N 自由度链支持。
 
     返回:
-        字典 `{reachable, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, joint_travel_from_seed_rad, flange_position_m, reason}`。
+        字典 `{reachable, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, joint_travel_from_seed_rad, flange_position_m, reason}`；
+        N 自由度链另含 `approach_err_rad`、`roll_err_rad`（`rad`，同上分量定义）、`achieved_angles_deg`（逆解关节角正解得到的
+        实际姿态角 `deg`）与 `effective_tolerances`（实际使用的判定上限）。`reason` 取值 `ok`、`ik_unconverged`（位置未达）、
+        `joint_limit_exceeded`、`orientation_out_of_tolerance`（位置可达但姿态超限）、`arm_body_below_table`、
+        `angles_out_of_canonical_bounds`。
 
     示例:
         `res = check_pose_reachability('right', [0.18, -0.15, 0.82], [0.0, 0.0, -30.0])`
@@ -686,6 +771,7 @@ def check_pose_reachability(
     pos_in = _finite_vec(position_m, 3, "position_m")
     if pos_tol_m <= 0 or rot_tol_rad <= 0:
         raise ValueError("pos_tol_m and rot_tol_rad must be positive")
+    _effective_orientation_tolerances(rot_tol_rad, approach_tol_rad, roll_tol_rad)
     eff_table_z: float | None = None
     if table_z_m is not None:
         eff_table_z = float(table_z_m)
@@ -713,9 +799,13 @@ def check_pose_reachability(
             eff_table_z=eff_table_z,
             pos_tol_m=pos_tol_m,
             rot_tol_rad=rot_tol_rad,
+            approach_tol_rad=approach_tol_rad,
+            roll_tol_rad=roll_tol_rad,
         )
+    if approach_tol_rad is not None or roll_tol_rad is not None:
+        raise ValueError("approach_tol_rad_and_roll_tol_rad_need_an_ndof_chain: the 6R check judges orientation with rot_tol_rad")
     if arm not in ARMS:
-        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
+        raise ValueError(f"invalid_arm: {arm!r}; expected one of {tuple(ARMS)}")
     chain = resolve_6r_chain_spec(arm, robot_model=robot_model, joint_limits_rad=joint_limits_rad)
 
     if pose_kind == "grasp":
@@ -989,6 +1079,194 @@ def bimanual_capsule_clearance_m(
     return min_clr, (_CAPSULE_NAMES[best_pair[0]], _CAPSULE_NAMES[best_pair[1]])
 
 
+def _jaw_grasp_centre_tcp_pose(ctx: Mapping[str, Any], st: Mapping[str, Any], sid: str) -> tuple[np.ndarray, np.ndarray]:
+    """TCP target ``(position_m, quaternion_xyzw)`` of a robot_action ``grasp_centre_m`` move (one fixed and one moving
+    jaw, ``jaw_grasp_cad`` in the staged contract), by the published conversion: TCP position = ``grasp_centre_m`` +
+    R(orientation) @ ``[object_width_m/2 + fixed_jaw_clearance_m - fixed_face_x_m, 0, grasp_depth_m]`` (m, TCP axes);
+    ``fixed_jaw_yaw_deg`` (deg) stands for ``quaternion_xyzw = [cos(yaw/2), sin(yaw/2), 0, 0]`` (straight down)."""
+    cad = ctx.get("jaw_grasp_cad")
+    if not isinstance(cad, Mapping):
+        raise ValueError(f"move stage {sid!r}: grasp_centre_m needs a gripper with one fixed and one moving jaw "
+                         f"({ctx['robot_model_id']} arm {ctx['arm']} has none); give position_m + quaternion_xyzw")
+    centre = _finite_vec(st["grasp_centre_m"], 3, "grasp_centre_m")
+    if "object_width_m" not in st:
+        raise ValueError(f"move stage {sid!r}: object_width_m (m) is required with grasp_centre_m")
+    width = float(st["object_width_m"])
+    clearance = float(st.get("fixed_jaw_clearance_m", 0.0))
+    depth = float(st.get("grasp_depth_m", 0.0))
+    if not (math.isfinite(width) and width >= 0.0 and math.isfinite(clearance) and clearance >= 0.0 and math.isfinite(depth)):
+        raise ValueError(f"move stage {sid!r}: object_width_m and fixed_jaw_clearance_m must be finite >= 0 m, grasp_depth_m finite")
+    if ("quaternion_xyzw" in st) == ("fixed_jaw_yaw_deg" in st):
+        raise ValueError(f"move stage {sid!r}: give exactly one orientation with grasp_centre_m: quaternion_xyzw or fixed_jaw_yaw_deg")
+    if "fixed_jaw_yaw_deg" in st:
+        half = 0.5 * math.radians(float(st["fixed_jaw_yaw_deg"]))
+        q_xyzw = np.array([math.cos(half), math.sin(half), 0.0, 0.0], dtype=np.float64)
+    else:
+        q_xyzw = _finite_vec(st["quaternion_xyzw"], 4, "quaternion_xyzw")
+        q_xyzw = q_xyzw / float(np.linalg.norm(q_xyzw))
+    rot = quat_wxyz_to_matrix(np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=np.float64))
+    offset = np.array([0.5 * width + clearance - float(cad.get("fixed_face_x_m", 0.0)), 0.0, depth], dtype=np.float64)
+    return centre + rot @ offset, q_xyzw
+
+
+def _ndof_path_table_clearance_m(ctx: Mapping[str, Any], q_path: np.ndarray, t_wb: np.ndarray, table_z: float) -> float:
+    """Lowest link-frame origin minus ``NDOF_TABLE_LINK_RADIUS_M`` minus ``table_z`` (m) over joint-space samples."""
+    lowest = math.inf
+    for q in q_path:
+        poses = _fk_manifest(ctx["manifest"], dict(zip(ctx["joint_names"], (float(v) for v in q))), T_world_base=t_wb,
+                             require_source_kind=False)
+        for lname, mat in poses.items():
+            if lname != ctx["base_link"]:
+                lowest = min(lowest, float(mat[2, 3]) - NDOF_TABLE_LINK_RADIUS_M)
+    return lowest - float(table_z)
+
+
+def _prefilter_stages_ndof(
+    stages: list[dict[str, Any]],
+    eff_rs: dict[str, Any] | None,
+    first_ctx: Mapping[str, Any],
+    *,
+    robot_model: Any,
+    joint_limits_rad: Any,
+    eff_table_z: float | None,
+    pos_tol_m: float,
+    rot_tol_rad: float,
+    approach_tol_rad: float | None,
+    roll_tol_rad: float | None,
+    n_samples: int,
+    batch_joint_travel_preset: str | None,
+) -> dict[str, Any]:
+    """``prefilter_stages_kinematics`` for an N-DoF embodiment (every robot but the ARX X5): per-arm IK on that arm's
+    own chain, joint-travel admission and the optional table check along the joint-space path. No link collision
+    geometry is staged for these chains, so self- and inter-arm clearances are not checked (``None``)."""
+    arm_ids = tuple(str(a) for a in first_ctx["arm_ids"])
+    ctxs: dict[str, Mapping[str, Any]] = {str(first_ctx["arm"]): first_ctx}
+    t_wb: dict[str, np.ndarray] = {}
+    q_cur: dict[str, np.ndarray] = {}
+
+    def _arm(arm: Any, sid: str) -> str:
+        if arm not in arm_ids:
+            raise ValueError(f"stage {sid!r} requires arm in {arm_ids}")
+        if arm not in ctxs:
+            ctx = _resolve_ndof_context(arm, robot_model, eff_rs, joint_limits_rad=joint_limits_rad)
+            if ctx is None:
+                raise ValueError(f"stage {sid!r}: no kinematic chain for arm {arm!r}")
+            ctxs[arm] = ctx
+        if arm not in q_cur:
+            base, seed = _ndof_resolve_base_and_seed(ctxs[arm], eff_rs, None, None)
+            t_wb[arm] = base
+            q_cur[arm] = seed if seed is not None else np.asarray(ctxs[arm]["home_q"], dtype=np.float64).copy()
+        return arm
+
+    alphas = np.linspace(0.0, 1.0, max(2, int(n_samples)), dtype=np.float64)[:, None]
+    stage_reports: list[dict[str, Any]] = []
+    blocking_ids: list[str] = []
+    reason_set: list[str] = []
+    min_table_all = math.inf
+    max_step_travel_all = 0.0
+    for idx, st in enumerate(stages):
+        if not isinstance(st, dict):
+            raise ValueError(f"stage[{idx}] must be a dict")
+        sid = str(st.get("id") or f"stage_{idx + 1}")
+        kind = st.get("kind")
+        if kind not in ("move", "gripper", "observe"):
+            raise ValueError(f"unsupported_stage_kind: {kind!r} in stage {sid!r}")
+        if kind != "move":
+            arm_opt = st.get("arm")
+            if kind == "gripper" or arm_opt is not None:
+                _arm(arm_opt, sid)
+            stage_reports.append(dict(id=sid, kind=kind, arm=arm_opt, valid=True, reason="ok"))
+            continue
+        arm = _arm(st.get("arm"), sid)
+        ctx = ctxs[arm]
+        common = dict(q_seed=q_cur[arm], eff_rs=eff_rs, base_pose_world=t_wb[arm], eff_table_z=eff_table_z,
+                      pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, approach_tol_rad=approach_tol_rad,
+                      roll_tol_rad=roll_tol_rad, contact_depth_m=st.get("contact_depth_m"),
+                      contact_region=st.get("contact_region", "pad_center"))
+        tcp_target: dict[str, Any] | None = None
+        if "grasp_centre_m" in st:
+            tcp_pos, tcp_quat = _jaw_grasp_centre_tcp_pose(ctx, st, sid)
+            tcp_target = dict(position_m=[round(float(v), 5) for v in tcp_pos],
+                              quaternion_xyzw=[round(float(v), 6) for v in tcp_quat])
+            reach = _check_ndof_pose_reachability(ctx, position_m=tcp_pos, angles_deg=None, quaternion_xyzw=tcp_quat,
+                                                  pose_kind="flange", **common)
+        elif "grasp_position_m" in st:
+            reach = _check_ndof_pose_reachability(ctx, position_m=st["grasp_position_m"], angles_deg=st.get("angles_deg"),
+                                                  quaternion_xyzw=None, pose_kind="grasp", **common)
+        elif "position_m" in st and "quaternion_xyzw" in st:
+            reach = _check_ndof_pose_reachability(ctx, position_m=st["position_m"], angles_deg=None,
+                                                  quaternion_xyzw=st["quaternion_xyzw"], pose_kind="flange", **common)
+        else:
+            raise ValueError(f"move stage {sid!r} requires (grasp_position_m, angles_deg), (position_m, quaternion_xyzw)"
+                             + (" or (grasp_centre_m, object_width_m, quaternion_xyzw | fixed_jaw_yaw_deg)"
+                                if ctx.get("jaw_grasp_cad") else ""))
+
+        stage_valid = bool(reach["reachable"])
+        stage_reason = str(reach["reason"])
+        q_start = q_cur[arm].copy()
+        q_goal = np.asarray(reach["joint_q_rad"], dtype=np.float64) if reach["joint_q_rad"] is not None else q_start.copy()
+        travel_ok, max_step_t, travel_witnesses = _check_joint_travel_admission(
+            q_start,
+            q_goal,
+            limits=np.asarray(ctx["limits"], dtype=np.float64),
+            joint_names=tuple(ctx["joint_names"]),
+            joint_travel_preset=st.get("joint_travel_preset", batch_joint_travel_preset),
+            max_joint_travel_rad=st.get("max_joint_travel_rad"),
+            max_backtracking_rad=st.get("max_backtracking_rad"),
+        )
+        max_step_travel_all = max(max_step_travel_all, max_step_t)
+        path_table: float | None = None
+        if eff_table_z is not None:
+            path_table = _ndof_path_table_clearance_m(ctx, (1.0 - alphas) * q_start[None, :] + alphas * q_goal[None, :],
+                                                      t_wb[arm], eff_table_z)
+            min_table_all = min(min_table_all, path_table)
+        if stage_valid and not travel_ok:
+            stage_valid, stage_reason = False, "abnormal_joint_travel"
+        elif stage_valid and path_table is not None and path_table < 0.0:
+            stage_valid, stage_reason = False, "arm_body_below_table"
+        if stage_valid:
+            q_cur[arm] = q_goal
+
+        rep = dict(
+            id=sid,
+            kind="move",
+            arm=arm,
+            valid=stage_valid,
+            reason=stage_reason,
+            joint_q_rad=reach["joint_q_rad"],
+            pos_err_m=reach["pos_err_m"],
+            rot_err_rad=reach["rot_err_rad"],
+            approach_err_rad=reach["approach_err_rad"],
+            roll_err_rad=reach["roll_err_rad"],
+            min_joint_margin_rad=reach["min_joint_margin_rad"],
+            self_clearance_m=None,
+            table_clearance_m=round(path_table, 5) if path_table is not None else None,
+            max_joint_travel_rad=round(max_step_t, 5),
+            effective_tolerances=reach["effective_tolerances"],
+        )
+        if tcp_target is not None:
+            rep["tcp_target"] = tcp_target
+        if travel_witnesses:
+            rep["travel_witnesses"] = travel_witnesses
+        stage_reports.append(rep)
+        if not stage_valid:
+            blocking_ids.append(sid)
+            if stage_reason not in reason_set:
+                reason_set.append(stage_reason)
+
+    return dict(
+        valid=len(blocking_ids) == 0,
+        blocking_stage_ids=blocking_ids,
+        reasons=reason_set,
+        min_bimanual_clearance_m=None,
+        min_self_clearance_m=None,
+        min_table_clearance_m=round(min_table_all, 5) if math.isfinite(min_table_all) else None,
+        max_joint_step_travel_rad=round(max_step_travel_all, 5),
+        stage_reports=stage_reports,
+        terminal_joint_q_rad={arm: [round(float(v), 6) for v in q] for arm, q in q_cur.items()},
+    )
+
+
 def prefilter_stages_kinematics(
     stages: list[dict[str, Any]],
     initial_robot_state: dict[str, Any] | None = None,
@@ -1001,8 +1279,15 @@ def prefilter_stages_kinematics(
     bimanual_min_clearance_m: float = 0.0,
     num_interp_samples: int = 7,
     batch_joint_travel_preset: str | None = None,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict[str, Any]:
-    """对整批 `robot_action` 阶段执行 6R 逆运动学、关节行程准入、单臂自碰撞、双臂互碰撞与可选支撑面穿透核验。
+    """对整批 `robot_action` 阶段执行逆运动学、关节行程准入与可选支撑面穿透核验；ARX X5（6R 解析链）另核验单臂自碰撞与
+    双臂互碰撞。其余机器人按各臂自身 N 自由度运动学链逆解，未建模连杆碰撞几何：`min_self_clearance_m` /
+    `min_bimanual_clearance_m` / 各阶段 `self_clearance_m` 为 `None`（未检查，不代表无碰撞），各阶段另报
+    `approach_err_rad`、`roll_err_rad` 与 `effective_tolerances`；一固定一活动指的夹爪（如 SO-101）另接受
+    robot_action 的 `grasp_centre_m` + `object_width_m` +（`quaternion_xyzw` | `fixed_jaw_yaw_deg`）移动阶段并在报告
+    `tcp_target` 中给出换算后的 TCP 目标。
 
     参数:
         stages: 标准 `robot_action` 阶段字典列表（支持 `kind='move' | 'gripper' | 'observe'` 及 `depends_on`）。
@@ -1016,6 +1301,7 @@ def prefilter_stages_kinematics(
         bimanual_min_clearance_m: 双臂连杆胶囊包络最小安全间距阈值，单位 `m`，默认 `0.0 m`。
         num_interp_samples: 每段关节空间轨迹插值碰撞采样点数（`>= 2`），默认 `7`。
         batch_joint_travel_preset: 批次级默认关节行程预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `None`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_pose_reachability`（仅 N 自由度链）。
 
     返回:
         字典 `{valid, blocking_stage_ids, reasons, min_bimanual_clearance_m, min_self_clearance_m, min_table_clearance_m, max_joint_step_travel_rad, stage_reports, terminal_joint_q_rad}`。
@@ -1031,8 +1317,19 @@ def prefilter_stages_kinematics(
         eff_table_z = float(table_z_m)
         if not math.isfinite(eff_table_z):
             raise ValueError("invalid_table_z_m: expected finite number or None")
+    _effective_orientation_tolerances(rot_tol_rad, approach_tol_rad, roll_tol_rad)
 
     eff_rs = initial_robot_state if initial_robot_state is not None else _autoload_workspace_robot_state()
+    probe_arm = next((st.get("arm") for st in stages if isinstance(st, dict) and st.get("kind") == "move"),
+                     tuple(ARMS)[0])
+    first_ctx = _resolve_ndof_context(str(probe_arm), robot_model, eff_rs, joint_limits_rad=joint_limits_rad)
+    if first_ctx is not None:
+        return _prefilter_stages_ndof(
+            stages, eff_rs, first_ctx, robot_model=robot_model, joint_limits_rad=joint_limits_rad,
+            eff_table_z=eff_table_z, pos_tol_m=pos_tol_m, rot_tol_rad=rot_tol_rad, approach_tol_rad=approach_tol_rad,
+            roll_tol_rad=roll_tol_rad, n_samples=n_samples, batch_joint_travel_preset=batch_joint_travel_preset)
+    if approach_tol_rad is not None or roll_tol_rad is not None:
+        raise ValueError("approach_tol_rad_and_roll_tol_rad_need_an_ndof_chain: the 6R check judges orientation with rot_tol_rad")
     chains = {
         arm: resolve_6r_chain_spec(arm, robot_model=robot_model, joint_limits_rad=joint_limits_rad)
         for arm in ARMS
@@ -1262,7 +1559,7 @@ def prefilter_stages_kinematics(
 _JAW_SYMMETRY_QUAT_WXYZ = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
 
 
-def jaw_symmetric_angles_deg(angles_deg: Any) -> list[float]:
+def jaw_symmetric_angles_deg(angles_deg: Any, arm: str | None = None, *, robot_model: Any = None) -> list[float]:
     """求解任意三维夹爪姿态角 `angles_deg` 精确的 $SO(3)$ 平行夹爪对称等价姿态（绕局部接近轴 `+X_local` 滚转 `180 deg`）。
 
     物理含义：
@@ -1273,14 +1570,30 @@ def jaw_symmetric_angles_deg(angles_deg: Any) -> list[float]:
 
     参数:
         angles_deg: 夹爪姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`。
+        arm: 可选机械臂名称；默认 `None` 取本机器人第一条臂（N 自由度链按该臂的接近轴求对称姿态）。
+        robot_model: 可选运行时机器人模型（同 `check_pose_reachability`），默认 `None`。
 
     返回:
         规约至标准主值域 `[-180, 180] x [-90, 90] x [-180, 180]` 的等价姿态角列表 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`。
+        夹爪绕接近轴 `180 deg` 不对称（`rotational_symmetry_order` 为奇数，如 SO-101 一固定一活动指）时没有等价姿态，
+        抛出 `ValueError('jaw_has_no_180deg_twin: ...')`。
 
     示例:
         `twin = jaw_symmetric_angles_deg([90.0, 0.0, 0.0])  # -> [-90.0, 0.0, -180.0]`
     """
     ang = _finite_vec(angles_deg, 3, "angles_deg")
+    eff_arm = str(arm) if arm is not None else str(tuple(ARMS)[0])
+    ndof_ctx = _resolve_ndof_context(eff_arm, robot_model, None)
+    if ndof_ctx is not None:
+        sym_order = int(ndof_ctx["sym_order"])
+        if not (sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)):
+            raise ValueError(
+                f"jaw_has_no_180deg_twin: {ndof_ctx['robot_model_id']} arm {eff_arm} has rotational_symmetry_order "
+                f"{sym_order}; a half-turn about the approach axis swaps the fixed and the moving jaw")
+        R_top = _ndof_top_down_rot(ndof_ctx)
+        R_twin = (_euler_xyz_deg_to_mat(float(ang[0]), float(ang[1]), float(ang[2])) @ R_top
+                  @ _rodrigues_local(np.asarray(ndof_ctx["approach_local"], dtype=np.float64), math.pi))
+        return _mat_to_euler_xyz_deg(R_twin @ R_top.T)
     q_orig = angles_deg_to_quat_wxyz(float(ang[0]), float(ang[1]), float(ang[2]))
     q_twin = quat_multiply(q_orig, _JAW_SYMMETRY_QUAT_WXYZ)
     p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(q_twin)
@@ -1328,6 +1641,8 @@ def solve_reachable_pose(
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
     joint_travel_preset: str | None = "standard",
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict[str, Any]:
     """在固定三维抓取接触点 `position_m` 处并行搜索无自碰撞、关节限位与行程合规的最优可达 6R 夹爪姿态。
 
@@ -1357,6 +1672,11 @@ def solve_reachable_pose(
         pos_tol_m: 逆解收敛位置容差，单位 `m`（`> 0`），默认 `0.002 m`。
         rot_tol_rad: 逆解收敛姿态容差，单位 `rad`（`> 0`），默认 `0.02 rad`。
         joint_travel_preset: 关节行程准入预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `'standard'`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_pose_reachability`（仅 N 自由度链）。
+
+    N 自由度链（非 ARX X5）：`selected_angles_deg` 为所选候选逆解后正解得到的实际姿态角（`requested_angles_deg` 为该
+    候选的请求姿态角）；仅当夹爪绕接近轴 `180 deg` 对称（`rotational_symmetry_order` 为偶数）时评估对称姿态，否则
+    `jaw_symmetric_twin_angles_deg=None`；`self_clearance_m=None`（未建模连杆自碰）。
 
     返回:
         字典 `{reachable, selected_angles_deg, is_jaw_symmetric_twin, approach_tilt_deg, yaw_offset_deg, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, max_joint_travel_rad, joint_travel_admissible, recommended_joint_travel_preset, jaw_symmetric_twin_angles_deg, candidates, reason}`。
@@ -1366,6 +1686,7 @@ def solve_reachable_pose(
     """
     pos_in = _finite_vec(position_m, 3, "position_m")
     ang_in = _finite_vec(angles_deg, 3, "angles_deg")
+    _effective_orientation_tolerances(rot_tol_rad, approach_tol_rad, roll_tol_rad)
 
     eff_rs = (
         robot_state
@@ -1383,7 +1704,7 @@ def solve_reachable_pose(
         has_pi_sym = sym_order == 0 or (sym_order >= 2 and sym_order % 2 == 0)
         R_sym_loc = _rodrigues_local(a_loc, math.pi) if has_pi_sym else np.eye(3, dtype=np.float64)
         R_twin_0 = R_0 @ R_sym_loc
-        twin_ang_ndof = _mat_to_euler_xyz_deg(R_twin_0 @ R_top_inv) if has_pi_sym else [round(float(v), 4) for v in ang_in]
+        twin_ang_ndof = _mat_to_euler_xyz_deg(R_twin_0 @ R_top_inv) if has_pi_sym else None
         flips_nd = (False, True) if (include_jaw_symmetry and has_pi_sym) else (False,)
         tilts_nd = [float(v) for v in approach_tilt_offsets_deg]
         yaws_nd = [float(v) for v in yaw_offsets_deg]
@@ -1397,81 +1718,103 @@ def solve_reachable_pose(
             [(t_d, y_d) for t_d in tilts_nd for y_d in yaws_nd],
             key=lambda item: (abs(item[0]) + abs(item[1]), abs(item[0]), abs(item[1])),
         )
-        cands_nd: list[dict[str, Any]] = []
+        # (angles_deg, is_twin, tilt_deg, yaw_deg, deviation_deg): the grid around the request (and its jaw twin), then
+        # every explicit candidate_angles_deg entry (tilt/yaw 0, deviation = geodesic angle to the request or its twin).
+        specs_nd: list[tuple[list[float], bool, float, float, float]] = []
         seen_R: list[np.ndarray] = []
+
+        def _add_spec_nd(R_cand: np.ndarray, spec: tuple[list[float], bool, float, float, float]) -> None:
+            if any(float(np.trace(R_cand.T @ prev)) > 2.9998 for prev in seen_R):
+                return
+            seen_R.append(R_cand)
+            specs_nd.append(spec)
+
         for t_d, y_d in ordered_nd:
             R_tilt_loc = _rodrigues_local(c_loc, math.radians(t_d))
             R_yaw_w = _rodrigues_local(np.array([0.0, 0.0, 1.0]), math.radians(y_d))
             dev_d = round(math.hypot(t_d, y_d), 3)
             for flip in flips_nd:
                 R_cand = R_yaw_w @ (R_0 @ R_tilt_loc @ (R_sym_loc if flip else np.eye(3)))
-                if any(float(np.trace(R_cand.T @ prev)) > 2.9998 for prev in seen_R):
-                    continue
-                seen_R.append(R_cand)
                 c_ang = (
                     (twin_ang_ndof if flip else [round(float(v), 4) for v in ang_in])
                     if (t_d == 0.0 and y_d == 0.0)
                     else _mat_to_euler_xyz_deg(R_cand @ R_top_inv)
                 )
-                res_c = _check_ndof_pose_reachability(
-                    ndof_ctx,
-                    position_m=pos_in,
-                    angles_deg=c_ang,
-                    quaternion_xyzw=None,
-                    pose_kind="grasp",
-                    contact_region=contact_region,
-                    contact_depth_m=contact_depth_m,
-                    q_seed=seed_nd,
-                    eff_rs=eff_rs,
-                    base_pose_world=base_pose_world,
-                    eff_table_z=float(table_z_m) if table_z_m is not None else None,
-                    pos_tol_m=pos_tol_m,
-                    rot_tol_rad=rot_tol_rad,
+                _add_spec_nd(R_cand, (c_ang, bool(flip), float(t_d), float(y_d), dev_d))
+        for extra_ang in candidate_angles_deg or ():
+            ea = _finite_vec(extra_ang, 3, "candidate_angles_deg")
+            R_extra = _euler_xyz_deg_to_mat(float(ea[0]), float(ea[1]), float(ea[2])) @ R_top
+            geo = [math.degrees(math.acos(float(np.clip((np.trace(R_extra.T @ R_ref) - 1.0) / 2.0, -1.0, 1.0))))
+                   for R_ref in ((R_0, R_twin_0) if (include_jaw_symmetry and has_pi_sym) else (R_0,))]
+            _add_spec_nd(R_extra, ([round(float(v), 4) for v in ea], len(geo) == 2 and geo[1] < geo[0] - 1e-6, 0.0, 0.0,
+                                   round(min(geo), 3)))
+
+        cands_nd: list[dict[str, Any]] = []
+        for c_ang, flip, t_d, y_d, dev_d in specs_nd:
+            res_c = _check_ndof_pose_reachability(
+                ndof_ctx,
+                position_m=pos_in,
+                angles_deg=c_ang,
+                quaternion_xyzw=None,
+                pose_kind="grasp",
+                contact_region=contact_region,
+                contact_depth_m=contact_depth_m,
+                q_seed=seed_nd,
+                eff_rs=eff_rs,
+                base_pose_world=base_pose_world,
+                eff_table_z=float(table_z_m) if table_z_m is not None else None,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+                approach_tol_rad=approach_tol_rad,
+                roll_tol_rad=roll_tol_rad,
+            )
+            tr_ok = True
+            ex_ok = True
+            max_tr = res_c["joint_travel_from_seed_rad"]
+            rec_pr = joint_travel_preset or "standard"
+            if seed_nd is not None and res_c["joint_q_rad"] is not None:
+                q_g = np.asarray(res_c["joint_q_rad"], dtype=np.float64)
+                tr_ok, max_tv, _ = _check_joint_travel_admission(
+                    seed_nd,
+                    q_g,
+                    limits=ndof_ctx["limits"],
+                    joint_names=ndof_ctx["joint_names"],
+                    joint_travel_preset=joint_travel_preset,
                 )
-                tr_ok = True
-                ex_ok = True
-                max_tr = res_c["joint_travel_from_seed_rad"]
-                rec_pr = joint_travel_preset or "standard"
-                if seed_nd is not None and res_c["joint_q_rad"] is not None:
-                    q_g = np.asarray(res_c["joint_q_rad"], dtype=np.float64)
-                    tr_ok, max_tv, _ = _check_joint_travel_admission(
+                max_tr = round(float(max_tv), 5)
+                if not tr_ok:
+                    ex_ok, _, _ = _check_joint_travel_admission(
                         seed_nd,
                         q_g,
                         limits=ndof_ctx["limits"],
                         joint_names=ndof_ctx["joint_names"],
-                        joint_travel_preset=joint_travel_preset,
+                        joint_travel_preset="extended",
                     )
-                    max_tr = round(float(max_tv), 5)
-                    if not tr_ok:
-                        ex_ok, _, _ = _check_joint_travel_admission(
-                            seed_nd,
-                            q_g,
-                            limits=ndof_ctx["limits"],
-                            joint_names=ndof_ctx["joint_names"],
-                            joint_travel_preset="extended",
-                        )
-                        rec_pr = "extended" if ex_ok else "unconstrained"
-                cands_nd.append(
-                    dict(
-                        angles_deg=c_ang,
-                        is_jaw_symmetric_twin=bool(flip),
-                        approach_tilt_deg=round(float(t_d), 2),
-                        yaw_offset_deg=round(float(y_d), 2),
-                        orientation_deviation_deg=dev_d,
-                        reachable=bool(res_c["reachable"]),
-                        joint_travel_admissible=bool(tr_ok),
-                        extended_travel_admissible=bool(ex_ok),
-                        recommended_joint_travel_preset=rec_pr,
-                        joint_q_rad=res_c["joint_q_rad"],
-                        pos_err_m=res_c["pos_err_m"],
-                        rot_err_rad=res_c["rot_err_rad"],
-                        min_joint_margin_rad=res_c["min_joint_margin_rad"],
-                        self_clearance_m=res_c["self_clearance_m"],
-                        table_clearance_m=res_c["table_clearance_m"],
-                        max_joint_travel_rad=max_tr,
-                        reason=res_c["reason"],
-                    )
+                    rec_pr = "extended" if ex_ok else "unconstrained"
+            cands_nd.append(
+                dict(
+                    angles_deg=c_ang,
+                    achieved_angles_deg=res_c["achieved_angles_deg"],
+                    is_jaw_symmetric_twin=bool(flip),
+                    approach_tilt_deg=round(float(t_d), 2),
+                    yaw_offset_deg=round(float(y_d), 2),
+                    orientation_deviation_deg=dev_d,
+                    reachable=bool(res_c["reachable"]),
+                    joint_travel_admissible=bool(tr_ok),
+                    extended_travel_admissible=bool(ex_ok),
+                    recommended_joint_travel_preset=rec_pr,
+                    joint_q_rad=res_c["joint_q_rad"],
+                    pos_err_m=res_c["pos_err_m"],
+                    rot_err_rad=res_c["rot_err_rad"],
+                    approach_err_rad=res_c["approach_err_rad"],
+                    roll_err_rad=res_c["roll_err_rad"],
+                    min_joint_margin_rad=res_c["min_joint_margin_rad"],
+                    self_clearance_m=res_c["self_clearance_m"],
+                    table_clearance_m=res_c["table_clearance_m"],
+                    max_joint_travel_rad=max_tr,
+                    reason=res_c["reason"],
                 )
+            )
         feas_nd = [c for c in cands_nd if c["reachable"]]
         if feas_nd:
             feas_nd.sort(
@@ -1484,13 +1827,16 @@ def solve_reachable_pose(
             best_nd = feas_nd[0]
             return dict(
                 reachable=True,
-                selected_angles_deg=best_nd["angles_deg"],
+                selected_angles_deg=best_nd["achieved_angles_deg"],
+                requested_angles_deg=best_nd["angles_deg"],
                 is_jaw_symmetric_twin=best_nd["is_jaw_symmetric_twin"],
                 approach_tilt_deg=best_nd["approach_tilt_deg"],
                 yaw_offset_deg=best_nd["yaw_offset_deg"],
                 joint_q_rad=best_nd["joint_q_rad"],
                 pos_err_m=best_nd["pos_err_m"],
                 rot_err_rad=best_nd["rot_err_rad"],
+                approach_err_rad=best_nd["approach_err_rad"],
+                roll_err_rad=best_nd["roll_err_rad"],
                 min_joint_margin_rad=best_nd["min_joint_margin_rad"],
                 self_clearance_m=best_nd["self_clearance_m"],
                 table_clearance_m=best_nd["table_clearance_m"],
@@ -1505,12 +1851,15 @@ def solve_reachable_pose(
         return dict(
             reachable=False,
             selected_angles_deg=None,
+            requested_angles_deg=None,
             is_jaw_symmetric_twin=False,
             approach_tilt_deg=0.0,
             yaw_offset_deg=0.0,
             joint_q_rad=prim_nd["joint_q_rad"],
             pos_err_m=prim_nd["pos_err_m"],
             rot_err_rad=prim_nd["rot_err_rad"],
+            approach_err_rad=prim_nd["approach_err_rad"],
+            roll_err_rad=prim_nd["roll_err_rad"],
             min_joint_margin_rad=prim_nd["min_joint_margin_rad"],
             self_clearance_m=prim_nd["self_clearance_m"],
             table_clearance_m=prim_nd["table_clearance_m"],
@@ -1522,8 +1871,10 @@ def solve_reachable_pose(
             reason=prim_nd["reason"],
         )
 
+    if approach_tol_rad is not None or roll_tol_rad is not None:
+        raise ValueError("approach_tol_rad_and_roll_tol_rad_need_an_ndof_chain: the 6R check judges orientation with rot_tol_rad")
     if arm not in ARMS:
-        raise ValueError(f"invalid_arm: {arm!r}; expected 'left' or 'right'")
+        raise ValueError(f"invalid_arm: {arm!r}; expected one of {tuple(ARMS)}")
     chain = resolve_6r_chain_spec(arm, robot_model=robot_model, joint_limits_rad=joint_limits_rad)
     t_wb = (
         np.asarray(base_pose_world, dtype=np.float64)
@@ -1733,7 +2084,7 @@ def check_source_to_dest(
     contact_region: str = "pad_center",
     *,
     dest_contact_region: str | None = None,
-    arms: tuple[str, ...] | list[str] = ("left", "right"),
+    arms: tuple[str, ...] | list[str] | None = None,
     include_jaw_symmetry: bool = True,
     dest_include_jaw_symmetry: bool | None = None,
     approach_tilt_offsets_deg: tuple[float, ...] | list[float] = DEFAULT_APPROACH_TILT_OFFSETS_DEG,
@@ -1746,6 +2097,8 @@ def check_source_to_dest(
     pos_tol_m: float = 0.002,
     rot_tol_rad: float = 0.02,
     joint_travel_preset: str | None = "standard",
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
 ) -> dict[str, Any]:
     """双臂源点至目标点全链路单臂直达性与选臂核验（纯 6R 正逆运动学、$SO(3)$ 平行夹爪对称与关节行程准入）。
 
@@ -1761,7 +2114,7 @@ def check_source_to_dest(
         dest_angles_deg: 可选目标参考姿态角 `[pitch_deg, roll_deg, yaw_deg]`，单位 `deg`；默认 `None` 表示保持 `source_angles_deg`。
         contact_region: 源点接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
         dest_contact_region: 可选目标点接触截面名称；默认 `None` 表示沿用 `contact_region`。
-        arms: 待评估机械臂列表，子集取自 `('left', 'right')`，默认 `('left', 'right')`。
+        arms: 待评估机械臂列表，取自本机器人的臂名；默认 `None` 评估全部臂（ARX X5 为 `('left', 'right')`）。
         include_jaw_symmetry: 源点是否自动评估绕接近轴 `180 deg` 翻转的对称等价姿态，默认 `True`。
         dest_include_jaw_symmetry: 目标点是否评估平行夹爪对称等价姿态；默认 `None` 表示沿用 `include_jaw_symmetry`。
         approach_tilt_offsets_deg: 绕指间闭合轴的接近角倾角候选，单位 `deg`，默认 `(0.0, -20.0, 20.0, -35.0, 35.0, -50.0, 50.0, -65.0, 65.0)`。
@@ -1774,12 +2127,13 @@ def check_source_to_dest(
         pos_tol_m: 逆解收敛位置容差，单位 `m`（`> 0`），默认 `0.002 m`。
         rot_tol_rad: 逆解收敛姿态容差，单位 `rad`（`> 0`），默认 `0.02 rad`。
         joint_travel_preset: 关节行程准入预设（`'standard'` | `'extended'` | `'unconstrained'`），默认 `'standard'`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`，语义同 `check_pose_reachability`（仅 N 自由度链）。
 
     返回:
         字典 `{single_arm_candidates, recommended_arm, requires_handoff, source_reachable_arms, dest_reachable_arms, arms}`：
         - `single_arm_candidates`: 可单臂同时直达源点与目标点的机械臂列表（按姿态偏差 `deg`、关节行程 `rad` 与自碰净空 `m` 排序）；
-        - `recommended_arm`: 最优单臂直达机械臂（`'left'` | `'right'` | `None`）；
-        - `requires_handoff`: 布尔值，当无单臂可同时直达源与目标时为 `True`；
+        - `recommended_arm`: 最优单臂直达机械臂名称或 `None`；
+        - `requires_handoff`: 布尔值，当无单臂可同时直达源与目标时为 `True`（单臂机器人无从换手，恒为 `False`）；
         - `source_reachable_arms` / `dest_reachable_arms`: 分别可达源点与目标点的机械臂列表；
         - `arms`: 每条机械臂的详细诊断（含选定 `source_angles_deg`/`dest_angles_deg` `deg`、`source_to_dest_joint_travel_rad` `rad`、`recommended_joint_travel_preset`）。
 
@@ -1792,9 +2146,9 @@ def check_source_to_dest(
     dst_ang = _finite_vec(dest_angles_deg, 3, "dest_angles_deg") if dest_angles_deg is not None else src_ang.copy()
 
     req_arms: list[str] = []
-    for arm_name in arms:
+    for arm_name in (tuple(ARMS) if arms is None else arms):
         if arm_name not in ARMS:
-            raise ValueError(f"invalid_arm_in_arms: {arm_name!r}; expected subset of ('left', 'right')")
+            raise ValueError(f"invalid_arm_in_arms: {arm_name!r}; expected subset of {tuple(ARMS)}")
         if arm_name not in req_arms:
             req_arms.append(arm_name)
     if not req_arms:
@@ -1850,6 +2204,8 @@ def check_source_to_dest(
             pos_tol_m=pos_tol_m,
             rot_tol_rad=rot_tol_rad,
             joint_travel_preset=joint_travel_preset,
+            approach_tol_rad=approach_tol_rad,
+            roll_tol_rad=roll_tol_rad,
         )
         dst_seed = src_sol["joint_q_rad"] if src_sol["reachable"] else None
         dst_sol = solve_reachable_pose(
@@ -1868,6 +2224,8 @@ def check_source_to_dest(
             pos_tol_m=pos_tol_m,
             rot_tol_rad=rot_tol_rad,
             joint_travel_preset=joint_travel_preset,
+            approach_tol_rad=approach_tol_rad,
+            roll_tol_rad=roll_tol_rad,
         )
         src_ok = bool(src_sol["reachable"])
         dst_ok = bool(dst_sol["reachable"])
@@ -1882,9 +2240,9 @@ def check_source_to_dest(
         comb_preset = src_preset if preset_rank_map.get(src_preset, 0) >= preset_rank_map.get(dst_preset, 0) else dst_preset
         src_to_dst_travel = dst_sol["max_joint_travel_rad"] if both_ok else None
         min_sc = (
-            round(min(float(src_sol["self_clearance_m"] or 0.0), float(dst_sol["self_clearance_m"] or 0.0)), 5)
-            if both_ok
-            else None
+            round(min(float(src_sol["self_clearance_m"]), float(dst_sol["self_clearance_m"])), 5)
+            if both_ok and src_sol["self_clearance_m"] is not None and dst_sol["self_clearance_m"] is not None
+            else None  # not reachable, or no self-collision model for this chain
         )
         min_mg = (
             round(min(float(src_sol["min_joint_margin_rad"] or 0.0), float(dst_sol["min_joint_margin_rad"] or 0.0)), 5)
@@ -1924,7 +2282,7 @@ def check_source_to_dest(
     return dict(
         single_arm_candidates=single_arm_candidates,
         recommended_arm=single_arm_candidates[0] if single_arm_candidates else None,
-        requires_handoff=bool(len(single_arm_candidates) == 0),
+        requires_handoff=bool(len(single_arm_candidates) == 0 and len(tuple(ARMS)) > 1),
         source_reachable_arms=source_reachable_arms,
         dest_reachable_arms=dest_reachable_arms,
         arms=arm_reports,
@@ -1939,16 +2297,38 @@ def _extract_robot_state_dict(state_or_obs: Mapping[str, Any] | None) -> dict[st
     return dict(state_or_obs)
 
 
-def _extract_arm_target_pose(rs_dict: Mapping[str, Any], arm: str) -> dict[str, Any] | None:
+def _arm_joint_vector(entry: Mapping[str, Any], joint_names: tuple[str, ...], label: str) -> np.ndarray | None:
+    """The arm's ``q_rad`` (rad) in ``joint_names`` order: matched by name when the entry names every chain joint (it
+    may also list gripper joints), else taken as is when it has exactly one value per joint; None otherwise."""
+    q_raw = entry.get("q_rad")
+    if not isinstance(q_raw, (list, tuple)):
+        return None
+    names = entry.get("joint_names")
+    if isinstance(names, (list, tuple)) and len(names) == len(q_raw):
+        by_name = {str(n): v for n, v in zip(names, q_raw)}
+        if all(jn in by_name for jn in joint_names):
+            return _finite_vec([by_name[jn] for jn in joint_names], len(joint_names), label)
+    return _finite_vec(q_raw, len(joint_names), label) if len(q_raw) == len(joint_names) else None
+
+
+def _arm_limits_and_joint_names(arm: str, robot_model: Any, robot_state: Any) -> tuple[np.ndarray, tuple[str, ...]]:
+    """``(limits (dof, 2) rad, joint names)`` of ``arm``: its N-DoF chain, or the 6R chain on the ARX X5."""
+    ctx = _resolve_ndof_context(arm, robot_model, robot_state)
+    if ctx is not None:
+        return np.asarray(ctx["limits"], dtype=np.float64), tuple(str(n) for n in ctx["joint_names"])
+    chain = resolve_6r_chain_spec(arm, robot_model=robot_model)
+    return chain.joint_limits_rad, tuple(chain.joint_names)
+
+
+def _extract_arm_target_pose(rs_dict: Mapping[str, Any], arm: str, joint_names: tuple[str, ...] = JOINT_NAMES) -> dict[str, Any] | None:
     arms_map = rs_dict.get("arms") if isinstance(rs_dict.get("arms"), Mapping) else rs_dict
     if not isinstance(arms_map, Mapping):
         return None
     entry = arms_map.get(arm)
     if not isinstance(entry, Mapping):
         return None
-    saved_q: list[float] | None = None
-    if isinstance(entry.get("q_rad"), (list, tuple)) and len(entry["q_rad"]) == 6:
-        saved_q = [float(v) for v in _finite_vec(entry["q_rad"], 6, f"{arm}_q_rad")]
+    saved_vec = _arm_joint_vector(entry, joint_names, f"{arm}_q_rad")
+    saved_q: list[float] | None = [float(v) for v in saved_vec] if saved_vec is not None else None
     ee = entry.get("ee_pose") if isinstance(entry.get("ee_pose"), Mapping) else entry
     if "position_m" in ee and "quaternion_xyzw" in ee:
         pos = [round(float(v), 5) for v in _finite_vec(ee["position_m"], 3, f"{arm}_position_m")]
@@ -1971,14 +2351,15 @@ def plan_joint_safe_return(
     target_robot_state: Mapping[str, Any],
     current_robot_state: Mapping[str, Any] | None = None,
     *,
-    arms: tuple[str, ...] | list[str] = ("left", "right"),
+    arms: tuple[str, ...] | list[str] | None = None,
     stage_prefix: str = "return_home",
     intermediate_z_offset_m: float = 0.08,
     bimanual_min_clearance_m: float = 0.02,
     robot_model: Mapping[str, Any] | Serial6RChainSpec | None = None,
     table_z_m: float | None = None,
 ) -> dict[str, Any]:
-    """生成经 6R 逆运动学、关节行程缠绕准入与双臂胶囊净空核验的安全复位 `stages` 序列。
+    """生成经逆运动学、关节行程缠绕准入（ARX X5 另含双臂胶囊净空）核验的安全复位 `stages` 序列（适用任意自由度的臂，
+    按 `prefilter_stages` 的各机器人运动学链核验；单臂机器人无双臂串行化）。
 
     物理机制：
     1. 支持传入完整初始观测 `obs`、`obs['robot_state']` 或单/双臂实测位姿字典，直接生成标准 `move` 阶段；
@@ -1990,7 +2371,7 @@ def plan_joint_safe_return(
     参数:
         target_robot_state: 目标复位状态字典（可为初始观测 `obs_1`、`obs_1['robot_state']` 或 `{arm: {'position_m', 'quaternion_xyzw'}}`；位置单位 `m`）。
         current_robot_state: 可选当前实测状态字典（格式同上）；省略时自动从沙盒工作区 `_spatial_snapshot.json` 预载。
-        arms: 需要复位的机械臂列表，子集取自 `('left', 'right')`，默认 `('left', 'right')`。
+        arms: 需要复位的机械臂列表，取自本机器人的臂名；默认 `None` 复位全部臂（ARX X5 为 `('left', 'right')`）。
         stage_prefix: 生成阶段 `id` 的命名前缀，默认 `'return_home'`。
         intermediate_z_offset_m: 当单段直返受阻时自动插入的过渡路点相对起止点最高处的抬升量，单位 `m`（`>= 0`），默认 `0.08 m`。
         bimanual_min_clearance_m: 双臂同步回位允许的最小连杆胶囊净空，单位 `m`，默认 `0.02 m`。
@@ -2014,17 +2395,19 @@ def plan_joint_safe_return(
     cur_rs = _extract_robot_state_dict(current_robot_state) if current_robot_state is not None else _autoload_workspace_robot_state()
 
     req_arms: list[str] = []
-    for a in arms:
+    for a in (tuple(ARMS) if arms is None else arms):
         if a not in ARMS:
-            raise ValueError(f"invalid_arm_in_arms: {a!r}")
+            raise ValueError(f"invalid_arm_in_arms: {a!r}; expected subset of {tuple(ARMS)}")
         if a not in req_arms:
             req_arms.append(a)
     if not req_arms:
         raise ValueError("arms must be non-empty")
 
+    arm_chain = {a: _arm_limits_and_joint_names(a, robot_model, cur_rs if isinstance(cur_rs, Mapping) else tgt_rs)
+                 for a in req_arms}
     targets: dict[str, dict[str, Any]] = {}
     for a in req_arms:
-        tp = _extract_arm_target_pose(tgt_rs, a)
+        tp = _extract_arm_target_pose(tgt_rs, a, arm_chain[a][1])
         if tp is not None:
             targets[a] = tp
     if not targets:
@@ -2052,7 +2435,7 @@ def plan_joint_safe_return(
         return st
 
     def _make_arm_sequence(arm_name: str, preset: str | None = None, use_via: bool = False, deps: list[str] | None = None) -> list[dict[str, Any]]:
-        cur_pose = _extract_arm_target_pose(cur_rs, arm_name) if isinstance(cur_rs, Mapping) else None
+        cur_pose = _extract_arm_target_pose(cur_rs, arm_name, arm_chain[arm_name][1]) if isinstance(cur_rs, Mapping) else None
         tp = targets[arm_name]
         if use_via and cur_pose is not None and cur_pose["kind"] == "flange" and tp["kind"] == "flange":
             p0 = np.asarray(cur_pose["position_m"], dtype=np.float64)
@@ -2088,10 +2471,9 @@ def plan_joint_safe_return(
     rec_preset = "standard"
 
     for a in targets:
-        chain_a = resolve_6r_chain_spec(a, robot_model=robot_model)
+        limits_a, names_a = arm_chain[a]
         cur_arm_entry = ((cur_rs or {}).get("arms") or {}).get(a) if isinstance(cur_rs, Mapping) else None
-        cur_q_raw = cur_arm_entry.get("q_rad") if isinstance(cur_arm_entry, Mapping) else None
-        cur_q_vec = _finite_vec(cur_q_raw, 6, f"{a}_cur_q") if isinstance(cur_q_raw, (list, tuple)) and len(cur_q_raw) == 6 else None
+        cur_q_vec = _arm_joint_vector(cur_arm_entry, names_a, f"{a}_cur_q") if isinstance(cur_arm_entry, Mapping) else None
         saved_goal_q = np.asarray(targets[a]["saved_q_rad"], dtype=np.float64) if targets[a].get("saved_q_rad") is not None else None
 
         def _saved_branch_ok(preset_name: str | None) -> bool:
@@ -2100,8 +2482,8 @@ def plan_joint_safe_return(
             ok_br, _, _ = _check_joint_travel_admission(
                 cur_q_vec,
                 saved_goal_q,
-                limits=chain_a.joint_limits_rad,
-                joint_names=chain_a.joint_names,
+                limits=limits_a,
+                joint_names=names_a,
                 joint_travel_preset=preset_name,
             )
             return ok_br

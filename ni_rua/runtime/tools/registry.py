@@ -76,6 +76,10 @@ class ToolSpec:
     # request. Default False: the call runs in arrival order behind every
     # earlier call. This is scheduling only; it never changes what a tool does.
     parallel: bool | Callable[[dict], bool] = False
+    # A plugin spec built before the run's embodiment is known (the gateway configures plugins before the robot
+    # exists) may carry ``for_embodiment(profile) -> ToolSpec``: ``create_registry`` then registers the spec it returns
+    # for the runtime's EmbodimentProfile, so its definition and output schemas describe that robot.
+    for_embodiment: Callable | None = None
 
     @property
     def name(self):

@@ -1,9 +1,9 @@
 # `pose_skill`: Orientation Targets and Grasp Geometry for the Actor
 
-Controlled by `features.pose_skill` (default `false`). When enabled, it registers one read-only tool—`pose_plan`—for both actor and program callers and appends one guidance paragraph to the startup developer instructions.
+Controlled by `features.pose_skill` (default `false`). When enabled, it registers one read-only tool—`pose_plan`—for both actor and program callers and appends one guidance paragraph to the startup developer instructions. It exists on embodiments with one of two grasp conventions (`pose_skill.convention`): `grasp_angles` (ARX-X5, LIBERO Panda, RoboTwin; everything below) and `jaw_grasp_centre` (SO-101; see [Fixed-Jaw Grippers](#fixed-jaw-grippers-jaw_grasp_centre-so-101)). On any other robot the tool and its instructions are absent whatever the switch says.
 
 - **Implementation**: `ni_rua/perception/external/pose_skill.py`, wired via `ni_rua/runtime/tools/definitions.py` (catalog), `ni_rua/runtime/tools/builtins.py` & `handlers.py` (registration), and `ni_rua/apps/gateway/workbench.py` (developer instructions).
-- **Tests**: Grasp/posture geometry in `tests/test_object_table.py`; feature-gate & catalog checks in `tests/test_config.py` and `tests/test_tool_registry.py`.
+- **Tests**: Grasp/posture geometry and the handler in `tests/perception/external/test_pose_skill.py` (fixed-jaw convention: `JawGraspCentre`); feature-gate & catalog checks in `tests/core/config/test_config.py` and `tests/runtime/tools/test_tool_registry.py`.
 - **Companion features**: Designed to work alongside the attached object table (`features.object_table` and `features.object_table_observe`, both enabled by default; see [`docs/obs3d.md`](obs3d.md)).
 
 `pose_plan` is a purely read-only geometric helper: it computes grasp and release orientations from the object table and returns them as standard tool output. It never moves the robot, never modifies or rewrites action requests, and never chooses the grasp point for the model; what the actor passes to `robot_action` remains entirely under its own control.
@@ -213,6 +213,16 @@ lower close to the support before opening.
 ### Angle Convention
 
 Following `ni_rua/robot/model/roboprobe_pose.py`, `angles_deg = [pitch, roll, yaw]` defines `[0, 0, 0]` as a top-down approach whose jaws close along the world $+x$ axis, and `yaw` rotates that jaw closing line about world $+z$. Because an object's `yaw_deg` in `object_table` gives its principal horizontal axis in $[-90^\circ, 90^\circ)$ relative to world $+x$, closing perpendicular to the principal axis corresponds to $\text{yaw\_deg} \pm 90^\circ$.
+
+## Fixed-Jaw Grippers (`jaw_grasp_centre`, SO-101)
+
+The SO-101 gripper has one fixed and one moving jaw, and its `robot_action` move takes `grasp_centre_m` + `object_width_m` + `fixed_jaw_yaw_deg` (degrees about frame $+z$ from $+x$: the side of the grasp centre the fixed jaw stands on, straight-down approach; equal to `quaternion_xyzw` `[cos(yaw/2), sin(yaw/2), 0, 0]`). `pose_plan` speaks that convention there, with the same kinds and request fields:
+
+- **`grasp`**: `jaws` is `{fixed_jaw_yaw_deg, swapped_fixed_jaw_yaw_deg, object_width_m, closing_to_long_axis_deg}`. The two yaws close along the same line across the long axis with the jaws swapped. They are **not** equivalent (the arm may reach only one: `robot_action` `mode='reach'` answers both in one call), so both are returned, the one nearer the arm's measured yaw first. `object_width_m` is the row width (m) along that line. The opening check is `object_table.jaw_opening_check` against `gripper.jaw_grasp` (`ok` / `tight` / `beyond_parallel_range` / `too_wide`), reported with `max_gap_m`; the height is `grasp_centre_z_reference_m` (the grasp centre at `grasp_depth_m` 0, raised like the pad reference so the fingertips, `fingertip_beyond_reference_m` beyond the TCP origin plane, stay `2 mm` above the support).
+- **`place`**: `release_fixed_jaw_yaw_deg` and `swapped_fixed_jaw_yaw_deg` (both give the object the same end yaw; the long axis is symmetric). For `lying` $\leftrightarrow$ `upright` it returns `release_quaternion_xyzw` and `alternative_quaternion_xyzw` (a $\pm 90^\circ$ rotation about the jaw line from the straight-down release; no preference is implied) with `release_approach_axis` / `alternative_approach_axis` (frame unit vectors).
+- **Measured yaw**: the yaw of the arm's measured TCP orientation in the profile's tool-frame convention, which equals the `fixed_jaw_yaw_deg` of a straight-down TCP.
+
+The attached object table already gives every graspable SO-101 row `jaw_lines` (both `fixed_jaw_yaw_deg` of each face axis and `object_width_m` along it) and `grasp_centre_z_m` with zero extra turns, so `pose_plan` there mainly serves off-centre grasp points and posture transitions. On `grasp_angles` robots the outputs are unchanged.
 
 ## Offline Validation Against Ground Truth
 

@@ -3,7 +3,9 @@ that keep a test process off the state of the machine and account running the su
 import os
 from pathlib import Path
 import shutil
+import socket
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -49,3 +51,24 @@ def short_tmp_dir() -> str | None:
             except OSError:
                 continue
     return None
+
+
+def wait_for_unix_listener(path, timeout_s: float = 5.0) -> None:
+    """Return once the AF_UNIX stream server at ``path`` accepts connections; fail after ``timeout_s`` seconds.
+
+    ``bind()`` creates the socket file before ``listen()`` runs and a connect in between is refused (ECONNREFUSED),
+    so the file existing is not readiness. Polls every 10 ms with a probe connection that is closed at once without
+    sending anything.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(str(path))
+            return
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"no listener on {path} after {timeout_s:g} s: {error}") from error
+        finally:
+            probe.close()
+        time.sleep(0.01)

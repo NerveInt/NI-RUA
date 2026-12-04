@@ -484,14 +484,15 @@ X5_EVIDENCE_DIGESTS = {  # recaptured for Stage 0B (ni_rua/main d7b748a + Embodi
     'unmeasured_jaw/summary': '379b81d6be693e7f',
 }
 
-# OpenCV 4.13.0.92 + Pinocchio 4.1 digest pin on golden.RECORDING_HOST (Darwin arm64):
+# OpenCV 4.13.0.92 + Pinocchio 4.1 digest pin on golden.RECORDING_HOST (Darwin arm64); the */summary pins were
+# re-taken after the rename (detail_access names NiRuaClient), like those of X5_EVIDENCE_DIGESTS:
 # - JSON/JSON_TEXT items differ strictly by <= 2 ULP Pinocchio FK floats and/or OpenCV 4.13 JPEG overlay_ref SHA-256s;
 # - Overlay arrays/JPEGs differ strictly in OpenCV 4.x vs 5.0 LINE_AA / Hershey putText rasterization & JPEG encoding.
 X5_EVIDENCE_DIGESTS_OPENCV_413 = {
     **X5_EVIDENCE_DIGESTS,
     'automatic/artifact': '2142f68e3a9126ef',
     'automatic/images': ['6f52e444151b58fd'],
-    'automatic/summary': 'a3ada79cc5353f91',
+    'automatic/summary': 'afcf0ceed21193de',
     'contact/both/image': '3207b0a1ff7e489c',
     'contact/depth/image': 'c8380c5678aeee47',
     'contact/finger_middle/image': 'b9561fdba6c7c026',
@@ -500,19 +501,19 @@ X5_EVIDENCE_DIGESTS_OPENCV_413 = {
     'contact/target/image': '122b455da4cb30f0',
     'diagnostic/artifact': '534bb9d94f624599',
     'diagnostic/images': ['eb722a87017646f7', '0737a716f9275435'],
-    'diagnostic/summary': '51b1dfb5698da2e9',
+    'diagnostic/summary': '2ca721738b599a47',
     'endpoint/artifact': 'e539a3ddd9ed0958',
     'endpoint/images': ['34aac7b78ca0d4d7', 'ef72bc894cd36902'],
-    'endpoint/summary': 'ef843e01c734fe9c',
+    'endpoint/summary': '1863188321078673',
     'independent/artifact': '0b494b0c922dd2a6',
     'independent/images': ['15bbcb8df60c77c4', 'eef30eeb0bf37561', '7a130328d14bc897'],
-    'independent/summary': 'ffed9410bbdb2698',
+    'independent/summary': '063581651c044187',
     'pose_axis_overlay/image': 'fc39ce0fa00e706f',
     'routine/artifact': '6b2aded561c28a1d',
-    'routine/summary': '06b261a4b28cfc78',
+    'routine/summary': '9344e1f67d6fcee1',
     'single_arm/artifact': '842d3158db252e67',
     'single_arm/images': ['4f910c92c76e4f5c', 'eef30eeb0bf37561'],
-    'single_arm/summary': 'aa068b946e35f8e8',
+    'single_arm/summary': '5fc1e4b0c038199e',
     'trajectory_overlay/image': '5e38066dc407a149',
 }
 
@@ -1763,11 +1764,12 @@ class SO101PerceptionTests(unittest.TestCase):
         self.assertIn("default fixed", object_table.kind_sentence(self.profile))
         self.assertIn("so101_base m", scene3d.kind_sentence(self.profile))
 
-    def test_x5_only_perception_is_off_for_so101(self):
+    def test_pose_plan_and_held_perception_switches_on_so101(self):
         features = Config.from_dict({"features": {"pose_skill": True, "held_perception": True}}).features
         runtime = SimpleNamespace(config=SimpleNamespace(features=features), embodiment=self.profile)
-        self.assertFalse(pose_skill.enabled(runtime))
-        self.assertEqual(pose_skill.instructions(features, self.profile), "")
+        # pose_plan speaks the SO-101 grasp-centre convention (fixed_jaw_yaw_deg; test_pose_skill.JawGraspCentre)
+        self.assertTrue(pose_skill.enabled(runtime))
+        self.assertEqual(pose_skill.instructions(features, self.profile), pose_skill.INSTRUCTIONS_JAW_CENTRE)
         # held perception runs on the SO-101 with its own body (test_so101_held_perception); a profile without the
         # tag, or a robot without a body, stays off whatever the switch says
         self.assertTrue(held_perception.enabled(runtime) and object_table.held_perception_enabled(runtime))
@@ -1778,7 +1780,8 @@ class SO101PerceptionTests(unittest.TestCase):
         self.assertFalse(held_perception.enabled(off))
         self.assertFalse(object_table.held_perception_enabled(off))
         self.assertEqual(held_perception.instruction(features, untagged), "")
-        self.assertIsNone(pose_skill.measured_yaw(runtime, "right"))
+        self.assertIsNone(pose_skill.measured_yaw(runtime, "right"))    # this runtime has no robot state
+        self.assertIsNone(pose_skill.measured_yaw(runtime, "left"))     # an arm the SO-101 does not have
         x5 = SimpleNamespace(config=SimpleNamespace(features=features), embodiment=X5_ROBODOJO)
         self.assertTrue(pose_skill.enabled(x5) and held_perception.enabled(x5) and object_table.held_perception_enabled(x5))
         self.assertEqual(pose_skill.instructions(features, X5_ROBODOJO), pose_skill.INSTRUCTIONS)

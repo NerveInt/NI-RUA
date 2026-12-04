@@ -44,6 +44,7 @@ from ni_rua.robot.backends.robotwin.driver import (
 from ni_rua.robot.embodiments import robotwin_aloha_agilex as rw_emb
 from ni_rua.robot.ipc import SocketWorkerClient, UnifiedSimAdapter, serve_socket_pool
 from ni_rua.robot.model.robot_information import robot_information
+from support.paths import short_tmp_dir, wait_for_unix_listener
 
 NI_RUA_TEST_TIER = "fast"
 
@@ -347,7 +348,7 @@ class RoboTwinProgressAndReliabilityTests(unittest.TestCase):
         np.testing.assert_allclose(frames["head_camera"].T_world_camera[:3, 3], [0.0, -0.32, 1.38])
 
         # 3. seed-cache .pkl loading & 0..99 index -> SAPIEN seed mapping
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_sc_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_rw_sc_") as tmp_dir:
             asset_root = Path(tmp_dir) / "assets"
             sc_dir = asset_root / "seed-cache" / "demo_clean"
             sc_dir.mkdir(parents=True)
@@ -439,7 +440,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
         self.assertEqual(rc.embodiment.robot_model_id, "robotwin-aloha-agilex")
 
     def test_backend_loopback_with_mock_driver_and_injected_client(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_be_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_rw_be_") as tmp_dir:
             sock_path = Path(tmp_dir) / "rw.sock"
             run_dir = Path(tmp_dir) / "run"
 
@@ -469,9 +470,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 daemon=True,
             )
             server_thread.start()
-            deadline = time.monotonic() + 5.0
-            while not sock_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
+            wait_for_unix_listener(sock_path)
 
             try:
                 cfg = Config.from_dict(
@@ -563,7 +562,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 return self._manifest, self.read_snapshot()
 
         for obs_profile in ("rgb_proprio_calibrated_v1", "rgbd_proprio_calibrated_v1"):
-            with tempfile.TemporaryDirectory(dir="/dev/shm", prefix=f"ni_rua_rw_h_{obs_profile[:4]}_") as tmp_dir:
+            with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix=f"ni_rua_rw_h_{obs_profile[:4]}_") as tmp_dir:
                 sock_path = Path(tmp_dir) / "rw.sock"
                 run_dir = Path(tmp_dir) / "run"
                 store_dir = Path(tmp_dir) / "store"
@@ -584,9 +583,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                     daemon=True,
                 )
                 server_thread.start()
-                deadline = time.monotonic() + 5.0
-                while not sock_path.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
+                wait_for_unix_listener(sock_path)
 
                 store = Store(
                     store_dir,
@@ -795,8 +792,8 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
     def test_stdio_start_injects_nvgfx_shim_tbb_oidn_and_bundled_robotwin(self) -> None:
         from unittest.mock import patch
 
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_env_") as tmp_dir:
-            prefix = Path(tmp_dir) / "env_prefix"
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_rw_env_") as tmp_dir:
+            prefix = Path(tmp_dir).resolve() / "env_prefix"  # start() resolves the interpreter (macOS /tmp -> /private/tmp)
             fake_py = prefix / "bin" / "python"
             fake_py.parent.mkdir(parents=True)
             fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -872,7 +869,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 self._manifest = self._build_manifest()
                 return self._manifest, self.read_snapshot()
 
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_pm_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_rw_pm_") as tmp_dir:
             root = Path(tmp_dir)
             sock_path = root / "robotwin_pm.sock"
             driver = _StubRoboTwinDriver(render_profile="rt", planner="cpu_mplib")
@@ -892,9 +889,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 daemon=True,
             )
             server_thread.start()
-            deadline = time.monotonic() + 5.0
-            while not sock_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
+            wait_for_unix_listener(sock_path)
             try:
                 cfg = Config.from_dict(
                     {
@@ -1028,7 +1023,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 self._manifest = self._build_manifest()
                 return self._manifest, self.read_snapshot()
 
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_rw_wb_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_rw_wb_") as tmp_dir:
             root = Path(tmp_dir)
             sock_path = root / "robotwin_wb.sock"
             driver = _StubRoboTwinDriver(render_profile="rt", planner="cpu_mplib")
@@ -1048,9 +1043,7 @@ class RoboTwinBackendAndFactoryTests(unittest.TestCase):
                 daemon=True,
             )
             server_thread.start()
-            deadline = time.monotonic() + 5.0
-            while not sock_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
+            wait_for_unix_listener(sock_path)
             wb = None
             try:
                 cfg = Config.from_dict(

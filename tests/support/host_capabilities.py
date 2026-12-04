@@ -26,6 +26,12 @@ the documented fallback elsewhere) branches on ``expect(<probe>, "<what the test
 strict mode turns a missing capability into ``MissingHostCapability`` there too, so a capable host can never pass
 through the fallback branch.
 
+Platform classes: every probe declares the platforms (``platform.system()`` names) whose hosts can provide the
+capability, and ``require`` records each requirement on the test it gates (``REQUIREMENTS_ATTR``). Before running,
+``scripts/run_tests.py`` reads those records and reports how many selected tests run on every platform, how many
+only on Linux or only on macOS, and how many this host cannot run. The declaration only classifies; whether a test
+runs is still decided by the probe on the actual host.
+
 Report: ``PYTHONPATH=tests python -m support.host_capabilities`` prints every probe result for this host.
 """
 from __future__ import annotations
@@ -44,6 +50,11 @@ import textwrap
 import unittest
 
 REQUIRE_ENV = "NI_RUA_REQUIRE_SANDBOX_TESTS"
+LINUX, MACOS = "Linux", "Darwin"  # platform.system() names of the hosts the suite runs on
+ALL_PLATFORMS = (LINUX, MACOS)
+# Set by ``require`` on the gated test method or class: one ``(probe name, platforms, available on this host)``
+# tuple per required capability. Read by ``scripts/run_tests.py`` to classify the selected tests before they run.
+REQUIREMENTS_ATTR = "__ni_rua_host_requirements__"
 # Native architectures whose Linux syscall numbers the production isolation code hard-codes
 # (ni_rua/runtime/programs/isolation.py launch(), native_terminal_replay._isolate()).
 SUPPORTED_ARCHITECTURES = ("x86_64", "aarch64")
@@ -70,16 +81,23 @@ def required():
     return os.environ.get(REQUIRE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _probe(function):
-    """Cache a probe and turn an unexpected probe exception into an explicit "missing" result."""
-    @functools.wraps(function)
-    @functools.lru_cache(maxsize=None)
-    def wrapper():
-        try:
-            return function()
-        except Exception as error:  # A crashing probe must never break test discovery.
-            return Capability(function.__name__, False, f"probe error {type(error).__name__}: {error}")
-    return wrapper
+def _probe(function=None, *, platforms=ALL_PLATFORMS):
+    """Cache a probe and turn an unexpected probe exception into an explicit "missing" result.
+
+    ``platforms``: the ``platform.system()`` names whose hosts can provide the capability (``probe.platforms``);
+    it classifies the tests that require the probe and never replaces the probe itself.
+    """
+    def decorate(function):
+        @functools.wraps(function)
+        @functools.lru_cache(maxsize=None)
+        def wrapper():
+            try:
+                return function()
+            except Exception as error:  # A crashing probe must never break test discovery.
+                return Capability(function.__name__, False, f"probe error {type(error).__name__}: {error}")
+        wrapper.platforms = tuple(platforms)
+        return wrapper
+    return decorate if function is None else decorate(function)
 
 
 def _linux_architecture():
@@ -105,7 +123,7 @@ def _child(source, timeout):
     return result.returncode == 0, (output[-1] if output else f"probe child exit status {result.returncode}")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def linux_proc():
     """Linux procfs process identity: ``/proc/<pid>/stat`` start ticks and ``/proc/<pid>/cmdline``.
 
@@ -127,7 +145,7 @@ def linux_proc():
     return Capability("linux_proc", True, f"procfs start ticks {ticks}")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def linux_runtime_tools():
     """Linux runtime publication tools used by ``ni_rua/cortex/session/system_runtime.py``.
 
@@ -158,7 +176,7 @@ def landlock_abi():
     return abi if abi > 0 else 0
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def landlock():
     """Landlock filesystem restriction (``ni_rua.runtime.programs.isolation.restrict``).
 
@@ -176,7 +194,7 @@ def landlock():
     return Capability("landlock", True, f"Landlock ABI {abi}")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def seccomp():
     """seccomp-BPF syscall filters through libseccomp (``isolation.restrict_program_syscalls``).
 
@@ -202,7 +220,7 @@ def seccomp():
     return Capability("seccomp", ok, detail)
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def program_isolation():
     """Bounded actor programs with the sandbox on (``ProgramRunner`` + ``ni_rua/runtime/programs/isolation.py``).
 
@@ -226,7 +244,7 @@ def program_isolation():
     return Capability("program_isolation", True, f"Landlock ABI {abi}, seccomp, {library}")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def native_replay_sandbox():
     """Sandboxed native terminal replay (``ni_rua/cortex/session/native_terminal_replay.py`` ``_isolate``).
 
@@ -247,7 +265,7 @@ def native_replay_sandbox():
     return Capability("native_replay_sandbox", True, f"Landlock ABI {abi}, {library}")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def pidfd_syscall_fallback():
     """Linux pidfds through the raw-syscall fallback of ``ni_rua/cortex/session/pidfd.py``.
 
@@ -269,7 +287,7 @@ def pidfd_syscall_fallback():
     return Capability("pidfd_syscall_fallback", ok, detail)
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def address_space_limit():
     """Capping a process's address space with ``setrlimit(RLIMIT_AS)`` (the ``program_run`` 1 GiB memory limit).
 
@@ -289,7 +307,7 @@ def address_space_limit():
     return Capability("address_space_limit", ok, detail)
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def bubblewrap_namespaces():
     """Bubblewrap namespace sandbox for the native Codex actor (``CodexSandbox.prepare``).
 
@@ -338,7 +356,7 @@ def bubblewrap_namespaces():
     return Capability("bubblewrap_namespaces", True, f"{bwrap} via sudo -n (rootful fallback)")
 
 
-@_probe
+@_probe(platforms=(LINUX,))
 def bubblewrap_user_namespaces():
     """Bubblewrap with UNPRIVILEGED user namespaces only (the generic ``AgentSandbox`` path; no sudo fallback).
 
@@ -377,14 +395,22 @@ def require(capability, reason):
 
     ``reason`` says what the test exercises that needs the capability. Without the capability the decorated
     method or ``TestCase`` class is skipped (``unittest.skip``) with the reason and the probe detail; with
-    ``NI_RUA_REQUIRE_SANDBOX_TESTS=1`` it fails with ``MissingHostCapability`` instead.
+    ``NI_RUA_REQUIRE_SANDBOX_TESTS=1`` it fails with ``MissingHostCapability`` instead. Either way the requirement
+    is recorded on the decorated item (``REQUIREMENTS_ATTR``; stacked ``require`` decorators accumulate).
     """
     result = capability()
+    requirement = (result.name, tuple(getattr(capability, "platforms", ALL_PLATFORMS)), result.available)
+
+    def record(test):
+        setattr(test, REQUIREMENTS_ATTR, (*getattr(test, REQUIREMENTS_ATTR, ()), requirement))
+        return test
+
     if result.available:
-        return lambda test: test
+        return record
     message = f"requires host capability {result.name}: {reason} [probe: {result.detail}]"
     if not required():
-        return unittest.skip(message)
+        skip = unittest.skip(message)
+        return lambda test: record(skip(test))
     message += f" ({REQUIRE_ENV}=1 forbids skipping)"
 
     def fail(test):
@@ -392,12 +418,12 @@ def require(capability, reason):
             def setUpClass(cls):
                 raise MissingHostCapability(message)
             test.setUpClass = classmethod(setUpClass)
-            return test
+            return record(test)
 
         @functools.wraps(test)
         def failing(*args, **kwargs):
             raise MissingHostCapability(message)
-        return failing
+        return record(failing)
     return fail
 
 
@@ -419,4 +445,5 @@ def expect(capability, reason):
 if __name__ == "__main__":
     for probe in PROBES:
         outcome = probe()
-        print(f"{outcome.name:24} {'available' if outcome.available else 'missing  '}  {outcome.detail}")
+        platforms = "/".join("macOS" if name == MACOS else name for name in probe.platforms)
+        print(f"{outcome.name:26} {platforms:12} {'available' if outcome.available else 'missing  '}  {outcome.detail}")
