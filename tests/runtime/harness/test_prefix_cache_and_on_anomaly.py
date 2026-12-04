@@ -625,12 +625,12 @@ class OnAnomalyReceiptAndSinglePanelTests(unittest.TestCase):
         return harness, robot, store
 
     def test_default_configs_and_legacy_archive_compat(self) -> None:
-        """默认配置归正为 automatic + all，并与旧归档保持兼容。"""
+        """默认配置采用 automatic + on_anomaly 避免 25 MiB 图像剥离，并与旧归档保持兼容。"""
         cfg_cls = Config()
         cfg_file = Config.load(environ={})
         for cfg in (cfg_cls, cfg_file):
             self.assertEqual(cfg.features.action_trajectory_delivery, "automatic")
-            self.assertEqual(cfg.images.action_feedback_policy, "all")
+            self.assertEqual(cfg.images.action_feedback_policy, "on_anomaly")
             self.assertEqual(cfg.images.feedback_policy, "all")
 
         # 验证不含 action_feedback_policy 的旧归档恢复时保持原有 feedback_policy

@@ -208,7 +208,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(self.default_config.features.multiview_scene3d)
         self.assertFalse(config.features.held_perception)
         self.assertEqual(config.features.action_trajectory_delivery, 'automatic')
-        self.assertEqual(config.images.action_feedback_policy, 'all')
+        self.assertEqual(config.images.action_feedback_policy, 'on_anomaly')
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.multiview_scene3d)

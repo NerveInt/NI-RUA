@@ -891,6 +891,74 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, s
         return out
 
 
+_LAYERED_DESCRIPTIONS = {
+    "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears); read accepts only operation. Advisory only.",
+    "robot_capabilities": "Read frame/TCP conventions, supported action modes, limits, speed/gripper semantics and current budget without moving. Startup supplies capabilities; summary omits unchanged values, detail='full' repeats all.",
+    "robot_information": "Read static robot knowledge or latest published calibration without motion. default returns briefing/parameters/geometry reference; calibration rereads latest camera/base transforms; resources lists file IDs; resource + resource_id returns an actor-readable reference for client.artifact.",
+    "robot_action_status": "Read a saved action request and execution receipt without re-executing. summary keeps execution/partial/failure evidence; detail='full' returns exact stored evidence.",
+    "history_list_actions": "Read action history in request order without execution. Optional anchor ('events'|'failures'|'gripper_commands'|'all') returns compact blocks with observation IDs and measured_delta; without anchor, summary pages status index (start/limit) and detail='full' returns the complete list.",
+    "history_read_trace": "Read saved planned_trace, dispatched_trace, actual_trace or before_state without execution. summary windows long sequences (path/start/limit); detail='full' returns original evidence.",
+    "history_annotate_action": "Append an actor judgment note to a recorded action without altering measurements or execution status.",
+    "geometry_query": "Compute calibrated RGB/proprioception 3D geometry from saved observations (no motion/truth). Prefer triangulate across two calibrated views when matchable; use pixel_plane for known-plane intersections (verify via cross_camera_projections/target_camera_id); use batch (queries=[...]) for 1..32 queries; object_table/scene3d/reanchor_tracks query VGGT/SAM 3D when enabled.",
+    "program_run": "Start bounded Python (default 180s work time, 1 GiB RAM) or resume a job paused for action review (job_id, review_id, decision='approve'|'reject'). New physical actions pause for review unless allow_direct_actions=true at start. Use from ni_rua_client import NiRuaClient, ActionIncompleteError; client.action(..., require_completed=True) stops on non-completed receipts; client.call returns success/kind/data/contentItems (read r['data']['receipt'] for actions); client.artifact(ref) reads saved artifacts. Leave >=5s margin before inner action timeouts; stdout/stderr and supplementary images are forwarded separately (do not print base64).",
+    "program_status": "Read an existing Python job (process status, broker action facts, review state, stdout/stderr) without starting/resuming. awaiting_review requires program_run resume; detail='full' repeats logs and supplementary images.",
+    "vision_compare": "Track a BEFORE original-image textured patch (roi, optional reference_roi) against a saved AFTER frame on the same camera without motion. Returns target status, pixel displacement and match quality; lost/ambiguous means insufficient correspondence, not dropped/failed.",
+    "vision_review": "Request an optional helper-model visual assessment on saved RGB pair (evidence_mode='images' or 'operation' with phase/expected_result/action_ids). Fallible advisory only; consumes shared model budget.",
+    "robot_policy_step": "Delegate one local subgoal (prompt, prefix=1..50 steps) to the matched robot policy when enabled. Returns receipt and fresh feedback; review before continuing.",
+    "depth_query": "Query saved permitted RGB-D numerically when enabled (depth_points, region_geometry, grasp/place candidates, compare_regions, target handles). Returns compact numerical summaries, not point clouds.",
+}
+
+
+def _layered_robot_action_head(profile):
+    """Concise layered prose head for ``robot_action`` under ``layered_v2`` / ``layered_v3``."""
+    profile = _profile(profile)
+    arms_txt = "/".join(profile.arms)
+    pose_txt = (
+        f"grasp_position_m ({profile.frame_id} m) + angles_deg ([pitch,roll,yaw] from top-down) + optional contact_region/contact_depth_m, OR position_m + quaternion_xyzw of {profile.tcp_label}"
+        if "grasp_angles" in profile.pose_inputs
+        else f"position_m ({profile.frame_id} m) + quaternion_xyzw of {profile.tcp_label}"
+    )
+    return (
+        f"Unified bounded robot action (1..{profile.max_stages} stages; arm: {arms_txt}). "
+        "Modes: execute_if_clean (default; plans, checks blocking_risks, executes in one call if clean, else returns preview plan_id), "
+        "preview (0-step plan + trajectory overlay), preflight (0-step, 0-image plan), execute (run cached plan_id or inline stages), "
+        "direct (plan+execute), reach (independent IK check per move stage, no plan/motion), inspect (read saved plan_id/action_id/trajectory_ref). "
+        f"Move stages take {pose_txt}, optional arm speed and optional gripper_goal_normalized (+ gripper_motion to ramp during motion). "
+        "Gripper stage requires goal_normalized (0 closed, 1 open). Observe stage requires reason and pauses at checkpoint (resume via mode='execute' + plan_id, or continue via source_plan_id + start_from_stage_id + stage_overrides). "
+        "Optional plan_update updates task_plan inline; optional grip_guard_preset/tolerance_preset/stall_guard_preset tune contact guards. "
+        "Arrival or closed-jaw commands do not prove object contact or retention."
+    )
+
+
+def _layered_descriptions(profile, *, context_delivery="delta"):
+    profile = _profile(profile)
+    simulated = profile.clock == "simulated_steps"
+    hz = profile.control_hz
+    overview = profile.overview_camera or _camera_example(profile)
+    still = "without advancing simulation" if simulated else "without capturing a new frame"
+    out = dict(_LAYERED_DESCRIPTIONS)
+    out["robot_observe"] = (
+        f"Capture current permitted RGB, measured joint/EE/gripper state and budgets. "
+        f"image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' ({overview}), or 'all'. "
+        f"focus_3d projects target_m ({profile.frame_id} m) or object_id to native crops returning crop_xywh_px and full_uv = [crop_x + local_u, crop_y + local_v]; "
+        "manual camera_id + roi/scale is mutually exclusive with focus_3d."
+        + (" summary omits unchanged calibration; detail='full' repeats it." if context_delivery == "delta" else "")
+    )
+    out["history_view_observation"] = (
+        f"Read saved RGB and capture-time state/calibration {still}. "
+        f"Supports image_delivery, focus_3d (target_m in {profile.frame_id} m or object_id -> 1:1 crops), or manual camera_id + roi/scale. "
+        "Returns observation_is_current and current budget; detail='full' repeats saved metadata."
+    )
+    out["robot_contact_overlay"] = (
+        f"Draw measured robot contact references and optional caller targets on saved calibrated RGB ({still}; original pixels; geometry only, no contact proof)."
+    )
+    out["robot_wait"] = (
+        f"Hold arm joints and gripper commands for 1..50 steps at {_g(hz)} Hz ({'advances simulation' if simulated else 'real time'}). "
+        "Returns receipt, camera samples and final observation. Requires initial task_plan."
+    )
+    return out
+
+
 def _describe_public(item, vggt_height=False, object_table=False, scene3d=False, *, profile=None, tables=None, reanchor_tracks=None,
                      catalog_profile='full_v1', allow_shell=True, strip_schema_descriptions=True):
     from ...core.contracts import canonical
@@ -971,7 +1039,9 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
                 request.update(depth)
     if name in tables["examples"]:
         schema["examples"] = deepcopy(tables["examples"][name])
-        item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
+        from .catalog_guide import LAYERS
+        if catalog_profile not in LAYERS:
+            item["description"] += " Examples (replace IDs/pixels with actual saved evidence): " + " ; ".join(canonical(example) for example in schema["examples"])
     return _publish(item, catalog_profile, profile.robot_model_id, allow_shell=allow_shell,
                     strip_schema_descriptions=strip_schema_descriptions)
 
@@ -1003,13 +1073,17 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
     )
     profile = _profile(profile)
     tables = _tables(profile, context_delivery)
+    use_layered_heads = catalog_profile in ('layered_v2', 'layered_v3')
+    layered_descs = _layered_descriptions(profile, context_delivery=context_delivery) if use_layered_heads else None
     selected = []
     for original in TOOLS:
         name = original["name"]
         item = _profile_tool(deepcopy(original), profile)
         if name == "depth_query" and depth_promoted:
             item.pop("deferLoading", None)
-        if name in tables["descriptions"]:
+        if layered_descs is not None and name in layered_descs:
+            item["description"] = layered_descs[name]
+        elif name in tables["descriptions"]:
             item["description"] = tables["descriptions"][name]
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
@@ -1069,10 +1143,19 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
         selected.append(_describe_public(item, vggt_height, object_table, scene3d, profile=profile, tables=tables,
                                          reanchor_tracks=reanchor_tracks, catalog_profile=catalog_profile,
                                          allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
-    selected.append(_publish(deepcopy(robot_action_contract(profile, contract=contract).tool), catalog_profile,
+    robot_action_item = deepcopy(robot_action_contract(profile, contract=contract).tool)
+    if use_layered_heads:
+        robot_action_item["description"] = _layered_robot_action_head(profile)
+    selected.append(_publish(robot_action_item, catalog_profile,
                              profile.robot_model_id, allow_shell=allow_shell,
                              strip_schema_descriptions=strip_schema_descriptions))
-    selected.append(_describe_public(dict(type="function", name="operation_memory", description=MEMORY_DESCRIPTION,
+    op_mem_desc = (
+        "Read or record current-task or shared cross-task experience (request.kind='help'|'query'|'record'). "
+        "Verify shared lessons against the current scene; prior coordinates or success are not current evidence."
+        if use_layered_heads
+        else MEMORY_DESCRIPTION
+    )
+    selected.append(_describe_public(dict(type="function", name="operation_memory", description=op_mem_desc,
             inputSchema=dict(type="object", properties=dict(request=dict(type="object",
                 description="Required operation-memory request. kind selects help/query/record; scope selects current-task or shared experience. Read the operation_memory description for kind-specific fields and evidence requirements.")),
                 required=["request"], additionalProperties=False)), profile=profile, tables=tables,
