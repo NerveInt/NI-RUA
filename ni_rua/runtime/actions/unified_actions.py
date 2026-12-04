@@ -974,6 +974,60 @@ def ergonomic_plan_interaction_waypoints(
     return {"ok": True, "interaction_kind": interaction_kind, "stages": stages}
 
 
+def _coerce_finite_scalar(val) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        if math.isfinite(fval):
+            return fval
+    return None
+
+
+def _coerce_finite_vec3(val) -> list[float] | None:
+    if val is None or isinstance(val, (str, bytes, dict)):
+        return None
+    try:
+        items = list(val)
+    except TypeError:
+        return None
+    if len(items) != 3 or any(isinstance(v, bool) for v in items):
+        return None
+    try:
+        vec = [float(v) for v in items]
+    except (TypeError, ValueError):
+        return None
+    return vec if all(math.isfinite(v) for v in vec) else None
+
+
+def _extract_surface_geometry(surf_obj) -> tuple[float | None, list[float] | None, list[float] | None, list[float]]:
+    """Extract ``(z_m, origin_m, centroid_m, normal_world)`` from a ``SupportSurface3D``, dict, or surface-like object.
+
+    Canonical ``SupportSurface3D`` stores elevation in ``origin_m[2]`` (no ``z_m`` attribute); legacy
+    dicts or surface mocks may supply ``z_m`` and/or ``centroid_m``.
+    """
+    is_dict = isinstance(surf_obj, dict)
+    origin_raw = surf_obj.get("origin_m") if is_dict else getattr(surf_obj, "origin_m", None)
+    cen_raw = surf_obj.get("centroid_m") if is_dict else getattr(surf_obj, "centroid_m", None)
+    z_raw = surf_obj.get("z_m") if is_dict else getattr(surf_obj, "z_m", None)
+    norm_raw = surf_obj.get("normal_world") if is_dict else getattr(surf_obj, "normal_world", None)
+
+    origin_vec = _coerce_finite_vec3(origin_raw)
+    cen_vec = _coerce_finite_vec3(cen_raw)
+    z_val = _coerce_finite_scalar(z_raw)
+    if z_val is None:
+        if origin_vec is not None:
+            z_val = float(origin_vec[2])
+        elif cen_vec is not None:
+            z_val = float(cen_vec[2])
+        elif not is_dict and callable(getattr(surf_obj, "plane_z_at_xy", None)):
+            try:
+                z_val = _coerce_finite_scalar(surf_obj.plane_z_at_xy(0.0, 0.0))
+            except Exception:
+                z_val = None
+
+    norm_vec = _coerce_finite_vec3(norm_raw) or [0.0, 0.0, 1.0]
+    return z_val, origin_vec, cen_vec, norm_vec
+
+
 def _lookup_observation_affordances(harness, observation_id: str | None) -> tuple[dict[str, dict], dict[str, dict], list[dict]]:
     """Return (entities_by_id, surfaces_by_id, obstacle_rows) from cached observation_id without re-running VGGT."""
     entities: dict[str, dict] = {}
@@ -991,30 +1045,37 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
                 return
             if isinstance(sid, str) and _is_verified_surface_id(sid):
                 entry = dict(surf_obj)
-                entry.setdefault("id", sid)
-                entry.setdefault("surface_id", sid)
-                cen_val = entry.get("centroid_m") or entry.get("origin_m")
-                if cen_val is not None:
-                    entry.setdefault("centroid_m", list(cen_val))
-                    entry.setdefault("origin_m", list(cen_val))
-                    if "z_m" not in entry and len(cen_val) == 3:
-                        entry["z_m"] = float(cen_val[2])
+                entry["id"] = entry.get("id") or sid
+                entry["surface_id"] = entry.get("surface_id") or sid
+                z_val, origin_vec, cen_vec, norm_vec = _extract_surface_geometry(entry)
+                primary_vec = cen_vec or origin_vec or ([0.0, 0.0, z_val] if z_val is not None else None)
+                if primary_vec is not None:
+                    entry["centroid_m"] = list(cen_vec or primary_vec)
+                    entry["origin_m"] = list(origin_vec or primary_vec)
+                if z_val is not None:
+                    entry["z_m"] = z_val
+                if _coerce_finite_vec3(entry.get("normal_world")) is None:
+                    entry["normal_world"] = norm_vec
                 surfaces[sid] = entry
         else:
-            sid = getattr(surf_obj, "surface_id", getattr(surf_obj, "id", None))
+            sid = getattr(surf_obj, "surface_id", None) or getattr(surf_obj, "id", None)
             inliers = getattr(surf_obj, "inlier_count", None)
-            if inliers is not None and int(inliers) < 12:
+            min_inliers = getattr(surf_obj, "min_inliers", 12)
+            if inliers is not None and int(inliers) < int(min_inliers):
                 return
             if isinstance(sid, str) and _is_verified_surface_id(sid):
-                z_val = float(getattr(surf_obj, "z_m", 0.0))
-                cen_val = list(getattr(surf_obj, "centroid_m", getattr(surf_obj, "origin_m", (0.0, 0.0, z_val))))
+                z_val, origin_vec, cen_vec, norm_vec = _extract_surface_geometry(surf_obj)
+                if z_val is None:
+                    z_val = 0.0
+                cen_out = list(cen_vec or origin_vec or [0.0, 0.0, z_val])
+                origin_out = list(origin_vec or cen_vec or [0.0, 0.0, z_val])
                 surfaces[sid] = {
                     "id": sid,
                     "surface_id": sid,
                     "z_m": z_val,
-                    "centroid_m": cen_val,
-                    "origin_m": list(cen_val),
-                    "normal_world": list(getattr(surf_obj, "normal_world", (0.0, 0.0, 1.0))),
+                    "centroid_m": cen_out,
+                    "origin_m": origin_out,
+                    "normal_world": norm_vec,
                 }
 
     def _ingest_table_payload(ot: dict) -> None:
@@ -1138,19 +1199,29 @@ def _lookup_observation_affordances(harness, observation_id: str | None) -> tupl
             _ingest_table_payload(ot)
 
     rc = getattr(harness, "resolved_contract", None)
-    if rc is not None and "table" not in surfaces:
-        for ps in getattr(rc.scene, "prior_support_surfaces", ()) or ():
-            sid = getattr(ps, "surface_id", None)
+    scene = getattr(rc, "scene", None)
+    if scene is not None and "table" not in surfaces:
+        for ps in getattr(scene, "prior_support_surfaces", ()) or ():
+            sid = (
+                (ps.get("surface_id") or ps.get("id"))
+                if isinstance(ps, dict)
+                else (getattr(ps, "surface_id", None) or getattr(ps, "id", None))
+            )
             if sid == "table":
-                tz = float(ps.z_m)
+                tz, origin_vec, cen_vec, norm_vec = _extract_surface_geometry(ps)
+                if tz is None:
+                    continue
+                origin_out = list(origin_vec or cen_vec or [0.0, 0.0, tz])
+                cen_out = list(cen_vec or origin_vec or [0.0, 0.0, tz])
                 surfaces["table"] = {
                     "id": "table",
                     "surface_id": "table",
                     "z_m": tz,
-                    "centroid_m": [0.0, 0.0, tz],
-                    "origin_m": [0.0, 0.0, tz],
-                    "normal_world": [0.0, 0.0, 1.0],
+                    "centroid_m": cen_out,
+                    "origin_m": origin_out,
+                    "normal_world": norm_vec,
                 }
+                break
     return entities, surfaces, rows_out
 
 
@@ -1306,7 +1377,10 @@ def _resolve_target_ref_pose(
 
     if ref_id in surfaces:
         surf = surfaces[ref_id]
-        cen = np.asarray(surf.get("centroid_m") or (0.25, 0.0, float(surf.get("z_m", 0.0))), dtype=np.float64).reshape(3)
+        cen = np.asarray(
+            surf.get("centroid_m") or surf.get("origin_m") or (0.25, 0.0, float(surf.get("z_m", 0.0))),
+            dtype=np.float64,
+        ).reshape(3)
         n_world = np.asarray(surf.get("normal_world") or (0.0, 0.0, 1.0), dtype=np.float64).reshape(3)
         p_target = cen + offset
         solved = ergonomic_solve_grasp_pose(
