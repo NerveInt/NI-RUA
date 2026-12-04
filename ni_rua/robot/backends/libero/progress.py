@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...scoring import OutcomeDecompositionScorer, OutcomeScoreReport, TaskOutcomeSpec
+from ...scoring.contracts import not_applicable_process_telemetry
 from ...scoring.specs.libero import (
     MALFORMED_BDDL_NOTE,
     _eval_domain_predicate,
@@ -119,6 +120,12 @@ class LiberoProgressTracker:
             return []
         return self._scorer.current_clause_mask(env)
 
+    def sample_process_telemetry(self, env: Any, *, step: int) -> None:
+        """Forward a sparse actor-step sample to the observer-only shadow telemetry (never raises)."""
+        if env is None or not self._bddl_valid:
+            return
+        self._scorer.sample_process_telemetry(env, step=step)
+
     def evaluate(
         self,
         env: Any,
@@ -126,8 +133,13 @@ class LiberoProgressTracker:
         task_success: bool,
         workspace_bounds_ok: bool = True,
         sim_override: Any = None,
+        telemetry_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute canonical E-SPR ``subgoal_summary``, ``native_process_score``, and final clause mask."""
+        """Compute canonical E-SPR ``subgoal_summary``, ``native_process_score``, and final clause mask.
+
+        ``telemetry_context`` (terminal reason, settle flag, ...) only feeds the observer-only
+        ``process_telemetry`` sub-dict and never affects any scored field.
+        """
         success = bool(task_success)
         bounds_ok = bool(workspace_bounds_ok)
 
@@ -144,6 +156,7 @@ class LiberoProgressTracker:
                     "workspace_bounds_ok": bounds_ok,
                     "necessity_consistent": True,
                     "scoring_mode": "malformed_bddl_fallback",
+                    "process_telemetry": not_applicable_process_telemetry("malformed_bddl"),
                 },
                 "native_process_score": 100.0 if success else 0.0,
                 "final_clause_mask": [],
@@ -153,6 +166,7 @@ class LiberoProgressTracker:
             env,
             task_success=success,
             valid_episode=bounds_ok,
+            telemetry_context=telemetry_context,
         )
         return {
             "subgoal_summary": report.to_subgoal_summary(),

@@ -36,7 +36,9 @@ import numpy as np
 from ni_rua.robot.backends.libero.progress import LiberoProgressTracker
 from ni_rua.robot.scoring import (
     ARTICULATION_PROGRESS_ENV_VAR,
+    OutcomeClause,
     OutcomeDecompositionScorer,
+    TaskOutcomeSpec,
     verify_adversarial_push_invariance,
     verify_espr_cliff_bound,
     verify_necessity_invariant,
@@ -953,6 +955,262 @@ class LiberoOutcomeScoringInvariantsTests(unittest.TestCase):
         for export_name in specs_pkg.__all__:
             self.assertTrue(hasattr(specs_pkg, export_name), f"Missing lazy export: {export_name}")
 
+
+
+# ------------------------------------------------ 7. Observer-only shadow process telemetry
+class _ContactSim:
+    """Minimal MuJoCo-like sim exposing only what the telemetry probe reads (bodies, contacts, qvel, sites)."""
+
+    #            0       1        2                     3            4          5                  6               7
+    BODIES = ["world", "table", "akita_black_bowl_1_main", "bowl_rim", "plate_1_main", "gripper0_leftfinger",
+              "robot0_link7", "wooden_cabinet_1_main"]
+    PARENT = [0, 0, 0, 2, 0, 6, 0, 0]
+
+    def __init__(self) -> None:
+        names = list(self.BODIES)
+        self.model = SimpleNamespace(
+            nbody=len(names),
+            body_parentid=list(self.PARENT),
+            body_id2name=lambda bid: names[bid],
+            geom_bodyid=list(range(len(names))),  # geom i belongs to body i
+            get_joint_qvel_addr=lambda _j: (0, 6),
+        )
+        self.data = SimpleNamespace(
+            ncon=0,
+            contact=[],
+            qvel=np.zeros(6),
+            body_xpos=np.zeros((len(names), 3)),
+            body_xquat=np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(names), 1)),
+            get_site_xpos=lambda _n: np.array([0.0, 0.3, 1.0]),
+            get_site_xmat=lambda _n: np.eye(3),
+        )
+        self.data.body_xpos[2] = [0.0, 0.0, 0.90]
+        self.data.body_xpos[4] = [0.1, 0.0, 0.90]
+        self.forward_calls = 0
+
+    def set_contacts(self, *body_pairs: tuple[int, int]) -> None:
+        self.data.contact = [SimpleNamespace(geom1=a, geom2=b) for a, b in body_pairs]
+        self.data.ncon = len(self.data.contact)
+
+    def forward(self) -> None:
+        self.forward_calls += 1
+
+
+def _make_telemetry_env(goal: list[str], *, preds: dict[tuple[str, ...], bool] | None = None,
+                        initial_state: list[list[str]] | None = None):
+    sim = _ContactSim()
+    pv = dict(preds or {})
+    domain = SimpleNamespace(
+        sim=sim,
+        parsed_problem={"goal_state": [goal], "initial_state": list(initial_state or [])},
+        object_states_dict={},
+        object_sites_dict={
+            "wooden_cabinet_1_top_side": SimpleNamespace(parent_name="wooden_cabinet_1", size=[0.1, 0.1, 0.01]),
+            "main_table_stove_front_region": SimpleNamespace(parent_name="main_table", size=[0.1, 0.1, 0.01]),
+        },
+        objects_dict={
+            "akita_black_bowl_1": SimpleNamespace(joints=["bowl_joint"]),
+            "plate_1": SimpleNamespace(joints=["plate_joint"]),
+        },
+        obj_body_id={"akita_black_bowl_1": 2, "plate_1": 4, "wooden_cabinet_1": 7},
+        get_object=lambda _n: None,
+        _eval_predicate=lambda clause: bool(pv.get(tuple(t.lower() if i == 0 else t for i, t in enumerate(clause)), False)),
+    )
+    env = SimpleNamespace(env=domain, sim=sim)
+    return env, domain, sim, pv
+
+
+class LiberoProcessTelemetryTests(unittest.TestCase):
+    """Shadow ``process_telemetry`` is observer-only: recorded, never scored, never fatal."""
+
+    GOAL = ["On", "akita_black_bowl_1", "plate_1"]
+    ON_PLATE = ("on", "akita_black_bowl_1", "plate_1")
+
+    def _reset(self, goal=None, **kw):
+        env, dom, sim, pv = _make_telemetry_env(goal or self.GOAL, **kw)
+        sim.set_contacts((2, 1))  # bowl rests on table at reset
+        tracker = LiberoProgressTracker(task_name="tel")
+        tracker.on_reset(env, task_name="tel")
+        return env, dom, sim, pv, tracker
+
+    def test_reset_state_is_applicable_and_never_near_miss(self) -> None:
+        env, _d, _s, _p, tracker = self._reset(initial_state=[["On", "akita_black_bowl_1", "main_table_bowl_region"]])
+        summary = tracker.evaluate(env, task_success=False)["subgoal_summary"]
+        tel = summary["process_telemetry"]
+        self.assertEqual(tel["version"], "proc_tel.v1")
+        self.assertTrue(tel["applicable"])
+        self.assertEqual(tel["goal_entity"], "plate_1")
+        self.assertEqual(tel["init_support_entities"], ["table"])
+        self.assertFalse(tel["C_near_miss"])
+        self.assertEqual(tel["shadow_partial"], 0.0)
+        self.assertEqual(summary["scoring_mode"], "atomic_binary")
+        self.assertEqual(compute_reference_espr_partial(summary), 0.0)
+
+    def test_near_miss_requires_exclusive_static_unheld_goal_support(self) -> None:
+        env, _d, sim, _p, tracker = self._reset()
+        sim.set_contacts((2, 4), (3, 4))  # bowl body + child geom rest only on plate
+        tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+        self.assertTrue(tel["C_near_miss"])
+        self.assertEqual(tel["shadow_partial"], 0.025)
+        self.assertEqual(tel["obj_contacts"], ["plate_1"])
+        self.assertEqual(tel["robot_contact"], "none")
+
+        cases = {
+            "exclusive_support": ((2, 4), (2, 1)),  # also touches table
+            "no_robot_contact": ((2, 4), (5, 2)),  # gripper still touching
+            "goal_contact": ((2, 1),),
+        }
+        for cond, pairs in cases.items():
+            with self.subTest(cond=cond):
+                sim.set_contacts(*pairs)
+                tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+                self.assertFalse(tel["C_near_miss"])
+                self.assertFalse(tel["C_conditions"][cond])
+                self.assertEqual(tel["shadow_partial"], 0.0)
+        sim.set_contacts((2, 4), (6, 2))
+        tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+        self.assertEqual(tel["robot_contact"], "arm")
+        self.assertFalse(tel["C_near_miss"])
+
+        sim.set_contacts((2, 4))
+        sim.data.qvel[:3] = [0.05, 0.0, 0.0]  # still sliding at evaluation (no terminal settle)
+        tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+        self.assertFalse(tel["C_conditions"]["static"])
+        self.assertFalse(tel["C_near_miss"])
+
+    def test_official_goal_or_success_is_never_near_miss(self) -> None:
+        env, _d, sim, pv, tracker = self._reset()
+        sim.set_contacts((2, 4))
+        pv[self.ON_PLATE] = True
+        tel = tracker.evaluate(env, task_success=True)["subgoal_summary"]["process_telemetry"]
+        self.assertTrue(tel["official_goal"])
+        self.assertFalse(tel["C_near_miss"])
+        self.assertEqual(tel["shadow_partial"], 0.0)
+
+    def test_site_goal_keeps_official_height_band(self) -> None:
+        goal = ["On", "akita_black_bowl_1", "wooden_cabinet_1_top_side"]
+        env, _d, sim, _p, tracker = self._reset(goal=goal)
+        sim.set_contacts((2, 7))
+        sim.data.body_xpos[2] = [0.0, 0.3, 1.05]  # dz=0.05 inside (size_z-0.005, size_z+0.10)
+        self.assertTrue(tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]["C_near_miss"])
+        sim.data.body_xpos[2] = [0.0, 0.3, 0.80]  # inside an (open) drawer below the top surface
+        tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+        self.assertFalse(tel["C_conditions"]["z_band"])
+        self.assertFalse(tel["C_near_miss"])
+
+    def test_trajectory_samples_record_lift_and_near_miss_events(self) -> None:
+        env, _d, sim, _p, tracker = self._reset()
+        sim.set_contacts((2, 5))  # gripper only, lifted 5 cm
+        sim.data.body_xpos[2] = [0.0, 0.0, 0.95]
+        tracker.sample_process_telemetry(env, step=8)
+        sim.set_contacts((2, 4))  # released onto plate, off-centre
+        sim.data.body_xpos[2] = [0.12, 0.0, 0.91]
+        tracker.sample_process_telemetry(env, step=12)
+        sim.set_contacts((2, 4), (2, 1))  # nudged so it also touches the table
+        tracker.sample_process_telemetry(env, step=16)
+        tel = tracker.evaluate(env, task_success=False,
+                               telemetry_context={"terminal_reason": "native_step_limit", "settle_applied": False,
+                                                  "native_action_count": 1000})["subgoal_summary"]["process_telemetry"]
+        self.assertTrue(tel["D_ever_lifted"])
+        self.assertEqual(tel["D_first_lift_step"], 8)
+        self.assertAlmostEqual(tel["D_max_lift_m"], 0.05, places=5)
+        self.assertTrue(tel["C_ever_true"])
+        self.assertEqual(tel["C_first_true_step"], 12)
+        self.assertEqual(tel["C_true_steps_frac_after_first"], 0.5)
+        self.assertEqual(tel["B2_first_true_step"], 12)
+        self.assertEqual(tel["n_samples"], 3)
+        self.assertEqual(tel["terminal_reason"], "native_step_limit")
+        self.assertFalse(tel["settle_applied"])
+        self.assertFalse(tel["C_near_miss"])  # terminal state also touches the table
+
+    def test_out_of_scope_tasks_report_not_applicable(self) -> None:
+        cab, sites = _wooden_cabinet_fixture()
+        env_art, _dom, _sim, _p = _make_libero_domain(
+            goal_state=[["Open", "wooden_cabinet_1_top_region"]],
+            joint_qpos={"top_level": 0.0, "middle_level": 0.0, "bottom_level": 0.0},
+            objects={"wooden_cabinet_1": cab},
+            sites=sites,
+        )
+        env_multi, _dm, _sm, _pm = _make_libero_domain(
+            goal_state=[["On", "a_1", "b_1"], ["On", "c_1", "d_1"]],
+        )
+        env_table, *_ = _make_telemetry_env(["On", "plate_1", "main_table_stove_front_region"])
+        env_turnon, *_ = _make_telemetry_env(["Turnon", "plate_1"])
+        env_static_goal, *_ = _make_telemetry_env(["On", "akita_black_bowl_1", "akita_black_bowl_1"])
+        expected = {
+            "articulation": (env_art, "not_atomic_single_clause"),
+            "multi": (env_multi, "not_atomic_single_clause"),
+            "table_region_goal": (env_table, "goal_entity_unresolved"),
+            "unary_predicate": (env_turnon, "predicate:turnon"),
+            "degenerate_goal": (env_static_goal, "goal_entity_unresolved"),
+        }
+        for label, (env, reason) in expected.items():
+            with self.subTest(label=label):
+                tracker = LiberoProgressTracker(task_name=label)
+                tracker.on_reset(env, task_name=label)
+                tracker.sample_process_telemetry(env, step=4)
+                tel = tracker.evaluate(env, task_success=False)["subgoal_summary"]["process_telemetry"]
+                self.assertEqual(tel, {"version": "proc_tel.v1", "applicable": False, "reason": reason})
+
+        tracker = LiberoProgressTracker(task_name="bad")
+        env_bad, *_ = _make_libero_domain(goal_state=[])
+        tracker.on_reset(env_bad, task_name="bad")
+        tel = tracker.evaluate(env_bad, task_success=False)["subgoal_summary"]["process_telemetry"]
+        self.assertEqual(tel["reason"], "malformed_bddl")
+        self.assertFalse(tel["applicable"])
+
+    def test_telemetry_failures_never_change_scores(self) -> None:
+        env, _d, sim, _p, _t = self._reset()
+        sim.set_contacts((2, 4))
+        with patch.dict(os.environ, {"NI_RUA_PROCESS_TELEMETRY": "0"}):
+            off = LiberoProgressTracker(task_name="tel")
+            off.on_reset(env, task_name="tel")
+            off.sample_process_telemetry(env, step=4)
+            ev_off = off.evaluate(env, task_success=False)
+        self.assertEqual(ev_off["subgoal_summary"]["process_telemetry"],
+                         {"version": "proc_tel.v1", "applicable": False, "reason": "disabled"})
+        baseline = {k: v for k, v in ev_off["subgoal_summary"].items() if k != "process_telemetry"}
+
+        from ni_rua.robot.scoring.specs import libero_telemetry as lt
+
+        for hook in ("on_reset", "sample", "finalize"):
+            with self.subTest(hook=hook):
+                tracker = LiberoProgressTracker(task_name="tel")
+                with patch.object(lt.LiberoNearMissTelemetry, hook, side_effect=ZeroDivisionError("boom")):
+                    tracker.on_reset(env, task_name="tel")
+                    tracker.sample_process_telemetry(env, step=4)
+                    ev = tracker.evaluate(env, task_success=False)
+                tel = ev["subgoal_summary"]["process_telemetry"]
+                self.assertEqual(tel, {"version": "proc_tel.v1", "applicable": False, "error": "ZeroDivisionError"})
+                self.assertEqual({k: v for k, v in ev["subgoal_summary"].items() if k != "process_telemetry"}, baseline)
+                self.assertEqual(ev["native_process_score"], ev_off["native_process_score"])
+                self.assertEqual(ev["final_clause_mask"], ev_off["final_clause_mask"])
+
+        from ni_rua.robot.scoring.specs import libero as libero_specs
+
+        with patch.object(libero_specs, "build_libero_process_telemetry", side_effect=KeyError("x")):
+            spec = get_libero_task_outcome_spec(env, task_name="tel")
+        self.assertEqual(len(spec.goal_clauses), 1)
+        scorer = OutcomeDecompositionScorer(spec)
+        scorer.on_reset(env)
+        self.assertEqual(scorer.evaluate(env, task_success=False).process_telemetry["error"], "KeyError")
+
+    def test_probe_is_read_only_and_never_a_goal_clause(self) -> None:
+        env, _d, sim, _p, tracker = self._reset()
+        self.assertEqual([c.name for c in tracker.spec.goal_clauses], ["on:akita_black_bowl_1:plate_1"])
+        before_forward = sim.forward_calls
+        for k in range(1, 6):
+            tracker.sample_process_telemetry(env, step=4 * k)
+        self.assertEqual(sim.forward_calls, before_forward)
+        report = tracker.evaluate(env, task_success=False)["report"]
+        self.assertEqual(report.clause_bits, "0")
+        self.assertEqual(report.scoring_mode, "atomic_binary")
+
+    def test_specs_without_probe_emit_no_telemetry_key(self) -> None:
+        spec = TaskOutcomeSpec(task_name="robotwin_like", goal_clauses=(OutcomeClause("c", lambda _e: False),))
+        scorer = OutcomeDecompositionScorer(spec)
+        scorer.on_reset(object())
+        self.assertNotIn("process_telemetry", scorer.evaluate(object(), task_success=False).to_subgoal_summary())
 
 if __name__ == "__main__":
     unittest.main()

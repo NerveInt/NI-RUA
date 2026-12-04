@@ -24,13 +24,20 @@ Pure Python 3.10+ stdlib (Gate 0B compliant).
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 from typing import Any
 
-from .contracts import OutcomeScoreReport, TaskOutcomeSpec
+from .contracts import (
+    OutcomeScoreReport,
+    TaskOutcomeSpec,
+    not_applicable_process_telemetry,
+    process_telemetry_error,
+)
 
 ARTICULATION_PROGRESS_ENV_VAR = "NI_RUA_ARTICULATION_PROGRESS"
+PROCESS_TELEMETRY_ENV_VAR = "NI_RUA_PROCESS_TELEMETRY"
 _FALSE_TOKENS = frozenset({"0", "false", "off", "no", "disabled"})
 _TRUE_TOKENS = frozenset({"1", "true", "on", "yes", "enabled"})
 
@@ -48,6 +55,14 @@ def resolve_articulation_progress_enabled(explicit: bool | None = None) -> bool:
     if token in _TRUE_TOKENS:
         return True
     return True
+
+
+def resolve_process_telemetry_enabled() -> bool:
+    """Resolve observer-only shadow telemetry toggle from ``NI_RUA_PROCESS_TELEMETRY`` (default True)."""
+    raw = os.environ.get(PROCESS_TELEMETRY_ENV_VAR)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in _FALSE_TOKENS
 
 
 def _safe_check(fn: Any, env: Any) -> bool:
@@ -86,6 +101,8 @@ class OutcomeDecompositionScorer:
         self._init_guards: tuple[bool, ...] = tuple(False for _ in spec.maintenance_guards)
         self._init_art_ratio: float | None = 0.0 if spec.articulation_spec is not None else None
         self._reset_called: bool = False
+        self._telemetry_enabled: bool = resolve_process_telemetry_enabled()
+        self._telemetry_error: str | None = None
 
     @property
     def articulation_progress_enabled(self) -> bool:
@@ -106,6 +123,51 @@ class OutcomeDecompositionScorer:
         else:
             self._init_art_ratio = None
         self._reset_called = True
+        self._telemetry_error = None
+        probe = self.spec.process_telemetry
+        if probe is not None and self._telemetry_enabled:
+            try:
+                probe.on_reset(env)
+            except Exception as exc:  # observer-only telemetry must never affect scoring
+                self._telemetry_error = type(exc).__name__
+
+    def sample_process_telemetry(self, env: Any, *, step: int) -> None:
+        """Forward a sparse trajectory sample to the observer-only telemetry probe (never raises)."""
+        probe = self.spec.process_telemetry
+        if probe is None or not self._telemetry_enabled or self._telemetry_error is not None or env is None:
+            return
+        try:
+            probe.sample(env, step=int(step))
+        except Exception as exc:
+            self._telemetry_error = type(exc).__name__
+
+    def _finalize_process_telemetry(
+        self,
+        env: Any,
+        *,
+        task_success: bool,
+        scoring_mode: str,
+        context: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        probe = self.spec.process_telemetry
+        if probe is None:
+            return None
+        if not self._telemetry_enabled:
+            return not_applicable_process_telemetry("disabled")
+        if self._telemetry_error is not None:
+            return process_telemetry_error(self._telemetry_error)
+        try:
+            payload = probe.finalize(
+                env,
+                task_success=bool(task_success),
+                scoring_mode=str(scoring_mode),
+                context=dict(context) if context else None,
+            )
+        except Exception as exc:
+            return process_telemetry_error(exc)
+        if not isinstance(payload, dict):
+            return process_telemetry_error("InvalidPayload")
+        return payload
 
     def current_clause_mask(self, env: Any, *, task_success: bool = False) -> list[bool]:
         """Read current clause boolean mask for GiGPO anchor bitstrings (non-mutating)."""
@@ -123,8 +185,31 @@ class OutcomeDecompositionScorer:
         *,
         task_success: bool,
         valid_episode: bool = True,
+        telemetry_context: dict[str, Any] | None = None,
     ) -> OutcomeScoreReport:
-        """Evaluate terminal episode state and emit an unbiased ``OutcomeScoreReport``."""
+        """Evaluate terminal episode state and emit an unbiased ``OutcomeScoreReport``.
+
+        Observer-only shadow telemetry (if the spec carries a probe) is attached to the report AFTER
+        scoring, so every scored field is computed exactly as without telemetry.
+        """
+        report = self._evaluate_scores(env, task_success=task_success, valid_episode=valid_episode)
+        telemetry = self._finalize_process_telemetry(
+            env,
+            task_success=report.task_success,
+            scoring_mode=report.scoring_mode,
+            context=telemetry_context,
+        )
+        if telemetry is None:
+            return report
+        return dataclasses.replace(report, process_telemetry=telemetry)
+
+    def _evaluate_scores(
+        self,
+        env: Any,
+        *,
+        task_success: bool,
+        valid_episode: bool = True,
+    ) -> OutcomeScoreReport:
         success = bool(task_success)
         valid = bool(valid_episode)
 
@@ -323,5 +408,7 @@ class OutcomeDecompositionScorer:
 __all__ = [
     "ARTICULATION_PROGRESS_ENV_VAR",
     "OutcomeDecompositionScorer",
+    "PROCESS_TELEMETRY_ENV_VAR",
     "resolve_articulation_progress_enabled",
+    "resolve_process_telemetry_enabled",
 ]

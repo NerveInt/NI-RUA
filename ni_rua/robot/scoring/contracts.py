@@ -41,6 +41,64 @@ class ArticulationProgressSpec:
             raise ValueError(f"low_weight must be in (0.0, 1.0]: got {self.low_weight!r}")
 
 
+PROCESS_TELEMETRY_VERSION = "proc_tel.v1"
+
+
+class ProcessTelemetryProbe:
+    """Observer-only shadow process telemetry attached to a ``TaskOutcomeSpec`` (never part of any score).
+
+    A probe records per-episode diagnostics (e.g. near-miss / lift / departure events) for offline
+    analysis. It MUST NOT influence ``goal_clauses``, ``scoring_mode``, clause masks, rewards, or
+    the physics: implementations only read simulator state. ``OutcomeDecompositionScorer`` calls the
+    three hooks below inside exception guards, so a failing probe degrades to an
+    ``{"applicable": False, "error": <type>}`` payload instead of affecting the episode.
+    """
+
+    def on_reset(self, env: Any) -> None:
+        """Freeze reset-time reference state (called after official initial state settles)."""
+
+    def sample(self, env: Any, *, step: int) -> None:
+        """Record trajectory events at actor control step ``step`` (called sparsely by the backend)."""
+
+    def finalize(
+        self,
+        env: Any,
+        *,
+        task_success: bool,
+        scoring_mode: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return the JSON-native ``process_telemetry`` payload for the terminal state."""
+        return not_applicable_process_telemetry("no_probe")
+
+
+class NotApplicableProcessTelemetry(ProcessTelemetryProbe):
+    """Probe for tasks outside the telemetry scope; always reports ``applicable=False`` with a reason."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = str(reason)
+
+    def finalize(
+        self,
+        env: Any,
+        *,
+        task_success: bool,
+        scoring_mode: str,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return not_applicable_process_telemetry(self.reason)
+
+
+def not_applicable_process_telemetry(reason: str) -> dict[str, Any]:
+    return {"version": PROCESS_TELEMETRY_VERSION, "applicable": False, "reason": str(reason)}
+
+
+def process_telemetry_error(exc: BaseException | str) -> dict[str, Any]:
+    """Payload emitted when telemetry itself fails; scoring and the episode continue unchanged."""
+    err = exc if isinstance(exc, str) else type(exc).__name__
+    return {"version": PROCESS_TELEMETRY_VERSION, "applicable": False, "error": str(err)}
+
+
 @dataclass(frozen=True)
 class TaskOutcomeSpec:
     """Complete observer-only outcome decomposition specification for a single task."""
@@ -50,6 +108,8 @@ class TaskOutcomeSpec:
     maintenance_guards: tuple[MaintenanceGuard, ...] = ()
     articulation_spec: ArticulationProgressSpec | None = None
     notes: str = ""
+    # Observer-only shadow telemetry (never a goal clause, never scored); ``None`` emits nothing.
+    process_telemetry: ProcessTelemetryProbe | None = None
 
     @property
     def is_multi_goal(self) -> bool:
@@ -85,6 +145,7 @@ class OutcomeScoreReport:
     initial_articulation_ratio: float | None = None
     final_articulation_ratio: float | None = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    process_telemetry: dict[str, Any] | None = None
 
     @property
     def clause_bits(self) -> str:
@@ -105,13 +166,21 @@ class OutcomeScoreReport:
         }
         if self.delta_process_ratio is not None:
             summary["delta_process_ratio"] = float(self.delta_process_ratio)
+        if self.process_telemetry is not None:
+            # Observer-only shadow telemetry; reward consumers read only the fixed keys above.
+            summary["process_telemetry"] = dict(self.process_telemetry)
         return summary
 
 
 __all__ = [
     "ArticulationProgressSpec",
     "MaintenanceGuard",
+    "NotApplicableProcessTelemetry",
     "OutcomeClause",
     "OutcomeScoreReport",
+    "PROCESS_TELEMETRY_VERSION",
+    "ProcessTelemetryProbe",
     "TaskOutcomeSpec",
+    "not_applicable_process_telemetry",
+    "process_telemetry_error",
 ]

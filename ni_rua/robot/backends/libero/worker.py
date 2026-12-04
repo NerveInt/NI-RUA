@@ -120,6 +120,8 @@ LIBERO_SUITES: tuple[str, ...] = (
 PATH_OVERLAY_SAMPLES = 8
 DEPTH_CLIP_M: tuple[float, float] = (0.02, 5.0)
 MAX_OBSERVER_ANCHOR_TIMELINE_LEN = 256
+# Observer-only shadow process telemetry is sampled every N counted actor control steps.
+PROCESS_TELEMETRY_SAMPLE_EVERY_STEPS = 4
 ANCHOR_COARSE_ZONE_M = 0.25
 ANCHOR_SURFACE_XY_MARGIN_M = 0.025
 ANCHOR_SURFACE_NEAR_MIN_DZ_M = -0.03
@@ -1314,6 +1316,8 @@ class LiberoAdapter:
                 self.sim.forward()
                 self.control_step += 1
                 self.native_actions_dispatched += 1
+                if self.native_actions_dispatched % PROCESS_TELEMETRY_SAMPLE_EVERY_STEPS == 0:
+                    self._sample_process_telemetry()
                 snapshots.append(self.read_snapshot())
             elif representation == "joint_8d" and row.shape == (8,):
                 T_tgt = fk(self.model, row[:7], link=TCP_LINK)
@@ -2471,6 +2475,8 @@ class LiberoAdapter:
                     "native_action_count": self.native_actions_dispatched,
                     "native_step_limit": self.max_episode_steps,
                 }
+            if self.native_actions_dispatched % PROCESS_TELEMETRY_SAMPLE_EVERY_STEPS == 0:
+                self._sample_process_telemetry()
 
         after = self.read()
         if run is not None:
@@ -3648,6 +3654,16 @@ class LiberoAdapter:
             self._progress_tracker = tracker
         return tracker
 
+    def _sample_process_telemetry(self) -> None:
+        """Feed observer-only shadow telemetry (read-only; never alters physics, scores or the actor view)."""
+        tracker = getattr(self, "_progress_tracker", None)
+        if tracker is None or self.env is None:
+            return
+        try:
+            tracker.sample_process_telemetry(self.env, step=int(self.native_actions_dispatched))
+        except Exception:
+            pass
+
     def _eval_bddl_goal_clauses(self) -> list[bool]:
         """Safely evaluate decomposed observer-only BDDL outcome clauses, returning ``[]`` on unexpected structure."""
         try:
@@ -3873,6 +3889,11 @@ class LiberoAdapter:
             task_success=task_success,
             workspace_bounds_ok=workspace_bounds_ok,
             sim_override=getattr(self, "sim", None),
+            telemetry_context={
+                "terminal_reason": terminal.get("reason") if terminal["ended"] else "not_ended",
+                "settle_applied": bool(final_check and not terminal["ended"] and int(settle_steps) > 0),
+                "native_action_count": int(self.native_actions_dispatched),
+            },
         )
         subgoal_summary = progress_eval["subgoal_summary"]
         native_process_score = float(progress_eval["native_process_score"])

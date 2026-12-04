@@ -44,11 +44,18 @@ trajectory, reach, grasp, lift, or distance process guidance:
      ``push_the_plate``) receive clean binary 0/1 scoring (strictly ``0.0`` on failure),
      preserving maximum agent autonomy and zero trajectory bias.
 
+Observer-only shadow telemetry: every spec additionally carries a ``process_telemetry`` probe
+(``specs/libero_telemetry.py``). It is NOT a goal clause and does NOT participate in any score —
+it only records near-miss / lift / departure diagnostics for atomic single-clause ``On``/``In``
+tasks (``applicable=False`` with a reason for all other tasks) into ``subgoal_summary``'s
+``process_telemetry`` sub-dict, so the zero-process-guidance axioms above are unchanged.
+
 Pure Python 3.10+ stdlib (Gate 0B compliant).
 """
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 from typing import Any
 
@@ -57,6 +64,7 @@ from ..contracts import (
     OutcomeClause,
     TaskOutcomeSpec,
 )
+from .libero_telemetry import FailedProcessTelemetry, build_libero_process_telemetry
 
 MALFORMED_BDDL_NOTE = "malformed_or_unavailable_bddl"
 
@@ -456,7 +464,35 @@ def get_libero_task_outcome_spec(
     MUST be called at reset (after initial state is loaded) so closed-container
     prerequisites, empty-container-close loophole gates, and articulation origins
     are derived strictly from the reset configuration.
+
+    The returned spec also carries an observer-only ``process_telemetry`` probe (shadow
+    diagnostics only; never a goal clause and never scored).
     """
+    spec = _build_libero_task_outcome_spec(env, task_name=task_name, sim_override=sim_override)
+    if spec.notes == MALFORMED_BDDL_NOTE or not spec.goal_clauses:
+        return spec
+    domain = unwrap_libero_domain(env)
+    try:
+        parsed = getattr(domain, "parsed_problem", None) or {}
+        probe = build_libero_process_telemetry(
+            domain,
+            goal_clauses=extract_bddl_clauses(parsed.get("goal_state", [])) or [],
+            initial_clauses=extract_bddl_clauses(parsed.get("initial_state", [])) or [],
+            single_atomic=(len(spec.goal_clauses) == 1 and spec.articulation_spec is None),
+            eval_predicate=_eval_domain_predicate,
+            unwrap_domain=unwrap_libero_domain,
+        )
+    except Exception as exc:  # telemetry selection must never affect the scored spec
+        probe = FailedProcessTelemetry(type(exc).__name__)
+    return dataclasses.replace(spec, process_telemetry=probe)
+
+
+def _build_libero_task_outcome_spec(
+    env: Any,
+    *,
+    task_name: str = "",
+    sim_override: Any = None,
+) -> TaskOutcomeSpec:
     name = str(task_name or "unknown_libero_task")
     domain = unwrap_libero_domain(env)
     if domain is None:
