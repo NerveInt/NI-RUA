@@ -207,6 +207,9 @@ def fk_manifest(
 ) -> dict[str, np.ndarray]:
     """Evaluate forward kinematics for every link in a disclosed URDF manifest dictionary.
 
+    Each joint's parent-to-joint transform is ``T_parent_joint`` (4x4) or a URDF ``origin`` (``xyz_m``/``rpy_rad``), the
+    same forms ``chain_from_manifest`` reads, so FK and IK of one manifest always describe the same robot.
+
     Uses C++ ``Pinocchio`` when installed, with an exact pure-NumPy tree-walk fallback for isolated
     simulator workers without ``pinocchio``. Supports ``fixed``, ``revolute``, ``continuous``,
     ``prismatic``, and ``mimic`` joints. Returns ``{link_name: 4x4 T_world_link}`` with translations in ``m``.
@@ -239,7 +242,7 @@ def fk_manifest(
             child = str(joint["child"])
             if allow_partial and parent not in poses:
                 continue
-            origin = np.ascontiguousarray(rigid_transform(joint["T_parent_joint"]), dtype=np.float64)
+            origin = np.ascontiguousarray(rigid_transform(_extract_origin_4x4(joint)), dtype=np.float64)
             parent_pose = poses[parent]
             if kind == "fixed":
                 poses[child] = parent_pose @ origin
@@ -279,7 +282,7 @@ def fk_manifest(
         child = str(joint["child"])
         if allow_partial and parent not in reachable_links:
             continue
-        origin = np.ascontiguousarray(rigid_transform(joint["T_parent_joint"]), dtype=np.float64)
+        origin = np.ascontiguousarray(rigid_transform(_extract_origin_4x4(joint)), dtype=np.float64)
         if kind == "fixed":
             joint_specs.append((j_name, "fixed", parent, child, origin.tobytes(), None))
             reachable_links.add(child)

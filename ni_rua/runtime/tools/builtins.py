@@ -283,12 +283,12 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
     from ..actions.contract_builders import build_embodiment_spec_from_profile
     from ..actions.inspection import embodiment_of
     from ..actions.unified_actions import (
-        _current_arm_tcp_pose_matrix,
         _is_verified_surface_id,
         _resolve_obs_artifact_dict,
         ergonomic_plan_interaction_waypoints,
         ergonomic_solve_grasp_pose,
         ergonomic_solve_wrist_look_at,
+        wrist_look_at_inputs,
     )
 
     profile = embodiment_of(runtime)
@@ -408,16 +408,17 @@ def _execute_ergonomic_geometry_leaf(runtime, req: dict) -> dict:
                 supports_variable_stiffness=var_stiff,
             )
         elif kind == 'wrist_inspect_pose':
-            cur_pos = _current_arm_tcp_pose_matrix(runtime, arm, profile)[:3, 3]
-            value = ergonomic_solve_wrist_look_at(
+            look_inputs = wrist_look_at_inputs(runtime, arm=arm, profile=profile, emb_spec=emb_spec,
+                                               observation_id=obs_id, camera_id=req.get('camera_id'))
+            value = dict(camera_id=look_inputs['camera_id'], **ergonomic_solve_wrist_look_at(
                 embodiment_spec=emb_spec,
                 target_point_m=req['target_point_m'],
+                camera_mount=look_inputs['camera_mount'],
                 standoff_m=float(req.get('standoff_m', 0.18)),
-                seed_q_rad=seed_q,
-                T_world_base=t_world_base,
+                seed_q_rad=look_inputs['seed_q_rad'],
+                T_world_base=look_inputs['T_world_base'],
                 arm=arm,
-                current_tcp_pos_m=cur_pos,
-            )
+            ))
         else:
             raise ValueError(f'unsupported_ergonomic_geometry_kind:{kind}')
     except ToolInputError:
@@ -581,4 +582,7 @@ def create_registry(extra_specs=(), *, runtime=None):
             effects.get(name, 'read'), partial(unavailable, name), legacy_schema,
             api_version='1.1' if name == 'robot_action' else '1.0',
             output_schemas=output_schemas(name), parallel=parallel.get(name, False)))
+    if profile is not None:
+        extra_specs = [spec.for_embodiment(profile) if spec.for_embodiment is not None else spec
+                       for spec in extra_specs]
     return ToolRegistry([*specs, *extra_specs])

@@ -46,6 +46,7 @@ from ni_rua.runtime.harness import Harness
 from ni_rua.runtime.programs.runner import ProgramRunner, ProgramServices
 from ni_rua.runtime.tools.plugins import configured_tool_specs
 from ni_rua.runtime.tools.tool_search import TOOL_SEARCH_NAME
+from support.host_capabilities import require, seccomp
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -294,7 +295,10 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
                 all_tools = harness.tool_registry.catalog(harness, role="actor")
                 eager_names = [t["name"] for t in harness.eager_actor_tools()]
                 deferred = [t["name"] for t in all_tools if t.get("deferLoading")]
-                self.assertTrue(len(deferred) >= 5)
+                # layered_v3 defers no catalogue-cold tool; the deferred set is the tools whose definition defers
+                # loading and that LIBERO offers (vision_compare is loaded initially since 7ea0fdd).
+                self.assertEqual(set(deferred), {"robot_capabilities", "robot_information",
+                                                 "history_read_trace", "history_annotate_action"})
                 target_cold = deferred[0]
                 self.assertNotIn(target_cold, eager_names)
                 self.assertIsNotNone(harness.on_demand_tools_section())
@@ -376,7 +380,7 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_opencode_rl_confinement_permissions_and_seccomp_program_runner(self):
+    def test_opencode_rl_confinement_permissions(self):
         spec = opencode_config.model_spec("Qwen3.8-27B", context_limit_tokens=131072, output_limit_tokens=16384)
         with tempfile.TemporaryDirectory() as tmp:
             actor_dir = Path(tmp) / "actor"
@@ -400,7 +404,11 @@ class ToolSearchAndConfinementTests(unittest.TestCase):
             self.assertIn({"action": "subagent", "resource": "*", "effect": "deny"}, perms)
             self.assertIn({"action": "read", "resource": f"{actor_dir.resolve()}/*", "effect": "allow"}, perms)
 
-            # Verify standalone libseccomp confinement in Harness/ProgramRunner (sandbox_enabled=False, program_seccomp_enabled=True)
+    @require(seccomp, "program_seccomp_enabled confines bounded programs with libseccomp (Linux only; elsewhere "
+                      "the runner starts them unconfined)")
+    def test_program_seccomp_confinement_without_sandbox(self):
+        # standalone libseccomp confinement in Harness/ProgramRunner (sandbox_enabled=False, program_seccomp_enabled=True)
+        with tempfile.TemporaryDirectory() as tmp:
             cfg = Config.load(REPO_ROOT / "configs" / "libero.example.json", environ={})
             self.assertFalse(cfg.features.sandbox_enabled)
             self.assertTrue(cfg.features.program_seccomp_enabled)

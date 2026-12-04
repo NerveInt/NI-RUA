@@ -53,27 +53,30 @@ class CheckpointSliceUnitTests(unittest.TestCase):
         return cfg.features
 
     def test_slice_of_an_archive_older_than_the_reply_switches_restores_them_off_unless_overridden(self):
-        from ni_rua.core.config import FEATURE_ABSENT_VALUES as REPLY_DELIVERY_ABSENT
+        from ni_rua.core.config import FEATURE_ABSENT_VALUES as ABSENT, PERCEPTION_DEFAULT_ON_ABSENT
         from support.reply_defaults import DEFAULT_REPLY_FEATURES
-        self.assertEqual(set(REPLY_DELIVERY_ABSENT), set(DEFAULT_REPLY_FEATURES) - {"actor_payload_profile"})
-        recorded = {"sandbox_enabled": False}  # none of the reply keys, tool_catalog_profile or robot_urdf_delivery was recorded
+        self.assertEqual(set(ABSENT),
+                         set(DEFAULT_REPLY_FEATURES) - {"actor_payload_profile"} | set(PERCEPTION_DEFAULT_ON_ABSENT))
+        # none of the reply keys, perception switches, tool_catalog_profile or robot_urdf_delivery was recorded
+        recorded = {"sandbox_enabled": False}
         features = self.open_slice_runtime(recorded)
-        self.assertEqual({name: getattr(features, name) for name in REPLY_DELIVERY_ABSENT}, REPLY_DELIVERY_ABSENT)
+        self.assertEqual({name: getattr(features, name) for name in ABSENT}, ABSENT)
         self.assertEqual((features.tool_catalog_profile, features.robot_urdf_delivery), ("full_v1", "inline"))
         self.assertIs(features.sandbox_enabled, False)
         # a config override is applied after the restoration and can turn a switch back on
         features = self.open_slice_runtime(recorded, {"features": {"reply_same_as": True, "action_reply_profile": "summary_first"}})
-        self.assertEqual({name: getattr(features, name) for name in REPLY_DELIVERY_ABSENT},
-                         dict(REPLY_DELIVERY_ABSENT, reply_same_as=True, action_reply_profile="summary_first"))
+        self.assertEqual({name: getattr(features, name) for name in ABSENT},
+                         dict(ABSENT, reply_same_as=True, action_reply_profile="summary_first"))
         # an archive that recorded the keys keeps its values, including those that equal today's defaults
-        recorded_on = dict(DEFAULT_REPLY_FEATURES, reply_float32=False)
+        recorded_on = dict(DEFAULT_REPLY_FEATURES, **{name: True for name in PERCEPTION_DEFAULT_ON_ABSENT},
+                           reply_float32=False)
         features = self.open_slice_runtime(recorded_on)
-        self.assertEqual({name: getattr(features, name) for name in REPLY_DELIVERY_ABSENT},
-                         {name: recorded_on[name] for name in REPLY_DELIVERY_ABSENT})
+        self.assertEqual({name: getattr(features, name) for name in ABSENT},
+                         {name: recorded_on[name] for name in ABSENT})
         # one recorded key does not drag the missing ones to today's defaults
         features = self.open_slice_runtime({"reply_float32": True})
-        self.assertEqual({name: getattr(features, name) for name in REPLY_DELIVERY_ABSENT},
-                         dict(REPLY_DELIVERY_ABSENT, reply_float32=True))
+        self.assertEqual({name: getattr(features, name) for name in ABSENT},
+                         dict(ABSENT, reply_float32=True))
         # (b) an archive from after tool_catalog_profile existed but before robot_urdf_delivery keeps its profile and
         # restores the URDF inline; the reverse (file recorded, no profile) keeps file and restores full_v1
         features = self.open_slice_runtime({"tool_catalog_profile": "compact_v1"})

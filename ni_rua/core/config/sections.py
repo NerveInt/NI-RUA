@@ -131,9 +131,16 @@ CATALOGUE_DELIVERY_ABSENT = {
     "tool_catalog_profile": "full_v1",
     "robot_urdf_delivery": "inline",
 }
+# External-perception switches that commit 7ea0fdd turned on by default (obs3d_action_overlay is off again): an
+# archive or frozen runtime that lacks one of these keys ran with that feature off, whatever the current default.
+PERCEPTION_DEFAULT_ON_ABSENT = {
+    "persistent_object_tracking": False,
+    "obs3d_action_overlay": False,
+    "held_perception": False,
+}
 # Every feature value that a missing key restores as "the behaviour of the time" (resume, replay, turn_probe slices,
 # projection to a frozen runtime), never the current default.
-FEATURE_ABSENT_VALUES = {**REPLY_DELIVERY_ABSENT, **CATALOGUE_DELIVERY_ABSENT}
+FEATURE_ABSENT_VALUES = {**REPLY_DELIVERY_ABSENT, **CATALOGUE_DELIVERY_ABSENT, **PERCEPTION_DEFAULT_ON_ABSENT}
 
 _RETIRED_BLOAT_DEFAULTS = {
     'self_briefing': False,

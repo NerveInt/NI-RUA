@@ -69,7 +69,9 @@ class HarnessCase(unittest.TestCase):
         store = Store(Path(directory.name) / "store", IDENTITY)
         self.addCleanup(store.close)
         config = Config.from_dict({"backend": {"environment": "so101_real", "robot_model_id": "so101", "deployment": str(EXAMPLE)},
-                                   "features": {"observation_profile": PROFILE, "record_video": False}})
+                                   "features": {"observation_profile": PROFILE, "record_video": False},
+                                   # full trajectory feedback after a clean move (the default on_anomaly omits it)
+                                   "images": {"action_feedback_policy": "all"}})
         harness = Harness(store, InProcessBackend(adapter), observation_profile=PROFILE, config=config)
         harness.start()
         harness.task_planning.required = False

@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -54,6 +55,23 @@ from ni_rua.runtime.harness import Harness
 from ni_rua.runtime.tools.definitions import public_definitions
 from ni_rua.runtime.tools.registry import validator_for
 from contract_parity.test_ci_contract_gates import _make_pure_cpu_harness
+
+
+def _approach_axis_wrist_mount(contract, arm):
+    """Stand-in for ``wrist_look_at_inputs`` on fixture harnesses without a calibrated wrist camera: a camera at the TCP
+    looking along the tool approach axis (image x along the jaw closing axis). Tests of the real calibration path use
+    the golden harnesses (robot.so101 / X5)."""
+    tb = contract.embodiment.chain(arm).end_effector.tool_basis
+    z = np.asarray(tb.approach_axis_local, dtype=float)
+    z /= np.linalg.norm(z)
+    x = np.asarray(tb.closing_axis_local, dtype=float)
+    x -= (x @ z) * z
+    x /= np.linalg.norm(x)
+    mount = np.eye(4)
+    mount[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+    inputs = dict(camera_id="fixture_wrist", seed_q_rad=None, T_world_base=None,
+                  camera_mount=dict(link_name=tb.tcp_link, T_link_camera=mount.tolist()))
+    return mock.patch("ni_rua.runtime.actions.unified_actions.wrist_look_at_inputs", lambda _harness, **_: inputs)
 
 NI_RUA_TEST_TIER = "fast"
 
@@ -458,7 +476,8 @@ class CiErgonomicsGatesTests(unittest.TestCase):
                     ],
                 }
                 validator_for(built.tool["inputSchema"]).validate(req)
-                compiled = compile_request(harness, req)
+                with _approach_axis_wrist_mount(contract, arm):
+                    compiled = compile_request(harness, req)
                 stage_ids = [s["id"] for s in compiled["stages"]]
                 for expected_sub in ("g1/descend", "g1/close", "g1/lift", "p1/transit", "p1/lower", "p1/open", "p1/retract", "v1/move", "v1/observe"):
                     self.assertIn(expected_sub, stage_ids)
@@ -787,14 +806,16 @@ class CiErgonomicsGatesTests(unittest.TestCase):
                                     self.assertAlmostEqual(float(np.linalg.norm(np.asarray(wp) - pivot_arr)), r0, delta=2e-3)
 
                         # 4. wrist_inspect_pose
-                        r_wrist = harness.invoke(
-                            "geometry_query",
-                            {"request": {"kind": "wrist_inspect_pose", "arm": arm, "target_point_m": p_look, "standoff_m": 0.16}},
-                            {"tool_call_id": f"gq_wrist_{robot_id}"},
-                            role="actor",
-                        )
+                        with _approach_axis_wrist_mount(contract, arm):
+                            r_wrist = harness.invoke(
+                                "geometry_query",
+                                {"request": {"kind": "wrist_inspect_pose", "arm": arm, "target_point_m": p_look, "standoff_m": 0.16}},
+                                {"tool_call_id": f"gq_wrist_{robot_id}"},
+                                role="actor",
+                            )
                         self.assertTrue(r_wrist.success, r_wrist)
                         w_val = r_wrist.data["value"]
+                        self.assertEqual(w_val["camera_id"], "fixture_wrist")
                         self.assertIn("stages", w_val)
                         jsonschema.validate({"mode": "execute_if_clean", "stages": w_val["stages"]}, ra_schema)
                     finally:

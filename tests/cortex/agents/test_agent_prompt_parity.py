@@ -137,8 +137,14 @@ class PromptParity:
         from ni_rua.core.presentation import reply_budget, reply_compaction, reply_encoding
         from support.prompt_capture import published_tools
         registry = next(tool for tool in self.captured.tools if tool["name"] == "robot_action")["description"]
+        def without_fixed_notes(description):
+            # catalogue_with_reply_notes puts the notes just before the generated "Input field guide"
+            head, _, rest = description.partition(" Fixed reply notes")
+            guide = rest.find("\nInput field guide")
+            return head + (rest[guide:] if guide >= 0 else "")
+
         plan = reply_compaction.static_once_plan(
-            [dict(tool, description=tool["description"].replace(" Fixed reply notes", "\0").split("\0")[0])
+            [dict(tool, description=without_fixed_notes(tool["description"]))
              if tool["name"] == "robot_action" else tool for tool in self.captured.tools], None)
         self.assertLessEqual({"budget", "steps", "grasp_contact", "joint_travel", "trajectory"}, set(plan.segments))
         notes = (reply_budget.SUMMARY_FIRST_CATALOGUE_NOTE, reply_encoding.COMPACT_ENCODING_CATALOGUE_NOTE,

@@ -19,6 +19,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from ...core.embodiment import get_embodiment_spec
+from .motion_tolerance import LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG, LOOK_AT_MAX_STANDOFF_ERROR_M
 from ...core.pose_math import se3_inverse, so3_geodesic_angle_rad
 from ...core.specs.controller_spec import ControllerCapabilities, TaskComplianceSpec
 from ...core.specs.embodiment_spec import (
@@ -888,12 +889,15 @@ def wrist_look_at_objective_loss(
     loss_align = float(w_a) * (1.0 - cos_align)
     loss_rho = float(w_rho) * ((dist - float(standoff_m)) ** 2)
     loss_psi = float(w_psi) * (float(np.dot(x_c, u_ref)) ** 2)
-    # Image roll angle psi relative to u_ref projected onto image plane (selects upright 0 deg over +/-180 deg)
+    # Upright preference (0 deg over +/-180 deg image roll): -y_c . u_ref equals -y_c . u_img (y_c is orthogonal to
+    # z_c), so the term is smooth everywhere and fades with the image-plane projection of u_ref instead of normalising
+    # a vanishing vector when z_c is (anti)parallel to u_ref (which made the loss discontinuous there).
+    loss_psi += 0.5 * float(w_psi) * (1.0 + float(np.dot(y_c, u_ref)))
+    # Image roll angle psi relative to u_ref projected onto the image plane (reported only)
     u_img = u_ref - float(np.dot(u_ref, z_c)) * z_c
     u_img_norm = float(np.linalg.norm(u_img))
     if u_img_norm > 1e-6:
         u_img = u_img / u_img_norm
-        loss_psi += 0.5 * float(w_psi) * (1.0 - float(np.dot(-y_c, u_img)))
         roll_rad = math.atan2(float(np.dot(x_c, u_img)), float(np.dot(-y_c, u_img)))
     else:
         roll_rad = 0.0
@@ -958,6 +962,8 @@ def solve_wrist_look_at_pose(
 
     manifest = _load_manifest_for_spec(spec)
     cam_link = explicit_link or _resolve_default_camera_parent_link(spec, manifest, arm_id)
+    if cam_link not in {str(j["child"]) for j in manifest["joints"]} | {str(manifest["base_link"])}:
+        raise ValueError(f"camera_parent_link_not_in_robot_model:{cam_link}")
     T_wb = np.eye(4, dtype=np.float64) if T_world_base is None else np.asarray(T_world_base, dtype=np.float64)
     T_bw = se3_inverse(T_wb)
 
@@ -1035,8 +1041,8 @@ def solve_wrist_look_at_pose(
 
     T_tcp = best_poses[tb.tcp_link]
     T_wc = best_poses[cam_link] @ T_lc
-    # Optional Coal self-collision screen when available on host
-    collision_free = True
+    # Optional Coal self-collision screen of the seed -> solution sweep; None (unchecked) when it cannot run here.
+    collision_free: bool | None = None
     try:
         from ..model.universal_pinocchio import get_universal_pinocchio_model
 
@@ -1046,11 +1052,11 @@ def solve_wrist_look_at_pose(
         )
         collision_free = not bool(col_res.get("collision", False))
     except Exception:
-        collision_free = True
+        collision_free = None
 
-    align_ok = float(best_meta["optical_axis_error_deg"]) <= 3.0
-    standoff_ok = abs(float(best_meta["standoff_achieved_m"]) - rho) <= 0.06
-    converged = bool(align_ok and standoff_ok and collision_free)
+    align_ok = float(best_meta["optical_axis_error_deg"]) <= LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG
+    standoff_ok = abs(float(best_meta["standoff_achieved_m"]) - rho) <= LOOK_AT_MAX_STANDOFF_ERROR_M
+    converged = bool(align_ok and standoff_ok and collision_free is not False)
 
     margins = [
         min(float(best_q[i] - chain.joint_lower_rad[i]), float(chain.joint_upper_rad[i] - best_q[i]))
@@ -1082,6 +1088,8 @@ def solve_wrist_look_at_pose(
         "optical_axis_error_deg": round(float(best_meta["optical_axis_error_deg"]), 4),
         "standoff_requested_m": round(rho, 4),
         "standoff_achieved_m": round(float(best_meta["standoff_achieved_m"]), 4),
+        # The acceptance bounds behind ok/converged (deg, m), so a refused view states what it was measured against.
+        "tolerances": {"optical_axis_deg": LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG, "standoff_m": LOOK_AT_MAX_STANDOFF_ERROR_M},
         "image_roll_deg": round(float(best_meta["image_roll_deg"]), 3),
         "nadir_up_ref_used": bool(best_meta["nadir_up_ref_used"]),
         "objective_loss": round(float(best_loss), 6),

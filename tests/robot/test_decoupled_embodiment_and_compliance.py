@@ -84,6 +84,7 @@ from ni_rua.robot.motion.unified_planner import (
     nominal_bandwidth_rad_s,
     synthesize_se3_trajectory,
 )
+from support.paths import short_tmp_dir, wait_for_unix_listener
 
 NI_RUA_TEST_TIER = "fast"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -657,7 +658,7 @@ class CompliancePlannerAndTrackerTests(unittest.TestCase):
 
         # 3. SocketWorkerClient + serve_socket_pool round-trip
         self.assertIs(LiberoWorkerClient, SocketWorkerClient)
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="w2_1_sock_") as tmp:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="w2_1_sock_") as tmp:
             sock_path = Path(tmp) / "pool.sock"
 
             class _FakeAdapter:
@@ -686,9 +687,7 @@ class CompliancePlannerAndTrackerTests(unittest.TestCase):
                 daemon=True,
             )
             srv_thread.start()
-            deadline = time.monotonic() + 5.0
-            while not sock_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            wait_for_unix_listener(sock_path)
             hello = SocketWorkerClient.hello(sock_path)
             self.assertTrue(hello["ok"])
             client = SocketWorkerClient(sock_path)
@@ -723,7 +722,7 @@ class CompliancePlannerAndTrackerTests(unittest.TestCase):
         )
         self.assertEqual(rc_rd.embodiment.robot_model_id, "arx-x5")
 
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="w2_1_so101_") as tmp_so:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="w2_1_so101_") as tmp_so:
             dep_path = Path(tmp_so) / "so101.json"
             example_dep = REPO_ROOT / "configs" / "so101.example.json"
             dep_text = example_dep.read_text(encoding="utf-8")

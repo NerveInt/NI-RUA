@@ -270,5 +270,124 @@ class Handler(unittest.TestCase):
         self.assertEqual(data["jaws"]["angles_deg"], [0.0, 0.0, -50.0])
 
 
+SO101_TABLE = dict(columns=COLUMNS, table_z=0.0, rows=[
+    ["o1", [0.20, 0.05, 0.012], 0.024, 0.0, 0.120, 0.024, 40, 88, "table", "ok"],     # pen-like, lying
+    ["o2", [0.20, -0.05, 0.004], 0.008, 0.0, 0.060, 0.050, 0, None, "table", "ok"],   # thin, compact
+])
+
+
+def fixed_jaw_quaternion_xyzw(yaw_deg):
+    """robot_action's straight-down fixed_jaw_yaw_deg orientation: quaternion_xyzw [cos(yaw/2), sin(yaw/2), 0, 0]."""
+    half = math.radians(yaw_deg) / 2.0
+    return [math.cos(half), math.sin(half), 0.0, 0.0]
+
+
+class JawGraspCentre(unittest.TestCase):
+    """pose_plan on a fixed-jaw / moving-jaw gripper (SO-101, pose input ``jaw_grasp_centre``): fixed_jaw_yaw_deg
+    candidates (not equivalent), grasp-centre height, the jaw-gap opening check and release quaternions."""
+
+    def setUp(self):
+        from ni_rua.robot.model.embodiments import SO101_PROFILE
+        self.profile = SO101_PROFILE
+        self.jaw = SO101_PROFILE.gripper.jaw_grasp
+        self.fixed_local = -np.asarray(SO101_PROFILE.gripper.jaw_opening_axis_local, dtype=float)
+        self.approach_local = np.asarray(SO101_PROFILE.gripper.approach_axis_local, dtype=float)
+
+    def runtime(self, measured_fixed_jaw_yaw_deg):
+        config = Config().with_overrides({"features": {"pose_skill": True}})
+        state = {"arms": {"right": {"ee_pose": {"position_m": [0.2, 0.0, 0.1],
+                                                "quaternion_xyzw": fixed_jaw_quaternion_xyzw(measured_fixed_jaw_yaw_deg)}}}}
+        return SimpleNamespace(config=config, features=config.features, embodiment=self.profile,
+                               latest={"observation_id": "obs-1", "robot_state_ref": "artifact:state"},
+                               store=FakeStore(state), _obs3d_memo=("obs-1", {"object_table": (SO101_TABLE, None, {})}))
+
+    def fixed_jaw_axis(self, quaternion_xyzw):
+        from ni_rua.core.pose_math import quat_xyzw_to_matrix
+        return quat_xyzw_to_matrix(quaternion_xyzw) @ self.fixed_local
+
+    def test_switches_and_catalogue_follow_the_convention(self):
+        import dataclasses
+        features = Config.from_dict({"features": {"pose_skill": True}}).features
+        self.assertEqual(pose_skill.convention(self.profile), pose_skill.JAW_GRASP_CENTRE)
+        self.assertTrue(pose_skill.enabled(SimpleNamespace(config=SimpleNamespace(features=features),
+                                                           embodiment=self.profile)))
+        self.assertEqual(pose_skill.instructions(features, self.profile), pose_skill.INSTRUCTIONS_JAW_CENTRE)
+        self.assertEqual(pose_skill.instructions(Config().features, self.profile), "")
+        bare = dataclasses.replace(self.profile, pose_inputs=frozenset({"tcp_quaternion"}),
+                                   gripper=dataclasses.replace(self.profile.gripper, jaw_grasp=None))
+        self.assertIsNone(pose_skill.convention(bare))
+        self.assertFalse(pose_skill.enabled(SimpleNamespace(config=SimpleNamespace(features=features), embodiment=bare)))
+        self.assertEqual(pose_skill.instructions(features, bare), "")
+        off = {d["name"] for d in public_definitions(profile=self.profile)}
+        on = {d["name"]: d for d in public_definitions(profile=self.profile, pose_skill=True)}
+        self.assertEqual(set(on) - off, {"pose_plan"})
+        request = on["pose_plan"]["inputSchema"]["properties"]["request"]
+        self.assertEqual(request["properties"]["arm"]["enum"], list(self.profile.arms))
+
+    def test_grasp_returns_fixed_jaw_inputs_ordered_by_measured_yaw(self):
+        long_axis = np.array([math.cos(math.radians(40)), math.sin(math.radians(40)), 0.0])
+        for measured, first in ((60.0, 130.0), (-80.0, -50.0)):
+            rt = self.runtime(measured)
+            data = call(rt, dict(kind="grasp", object="o1", arm="right"))
+            self.assertEqual(data["measured_arm_yaw_deg"], measured)
+            jaws = data["jaws"]
+            self.assertEqual(set(jaws), {"fixed_jaw_yaw_deg", "swapped_fixed_jaw_yaw_deg", "object_width_m",
+                                         "closing_to_long_axis_deg"})
+            self.assertEqual(jaws["fixed_jaw_yaw_deg"], first)
+            self.assertAlmostEqual(abs(pose_skill.wrap180(jaws["swapped_fixed_jaw_yaw_deg"] - first)), 180.0)
+            self.assertEqual(jaws["object_width_m"], 0.024)
+            for yaw in (jaws["fixed_jaw_yaw_deg"], jaws["swapped_fixed_jaw_yaw_deg"]):
+                axis = self.fixed_jaw_axis(fixed_jaw_quaternion_xyzw(yaw))   # the side the fixed jaw stands on
+                np.testing.assert_allclose(axis, [math.cos(math.radians(yaw)), math.sin(math.radians(yaw)), 0.0],
+                                           atol=1e-9)
+                self.assertAlmostEqual(float(axis @ long_axis), 0.0, places=9)
+            self.assertEqual(data["max_gap_m"], self.jaw.max_gap_m)
+            self.assertNotIn("max_opening_m", data)
+            self.assertEqual(data["grasp_centre_z_reference_m"], 0.012)
+            self.assertNotIn("pad_z_reference_m", data)
+            self.assertEqual(pose_skill._grasp_memory(rt, create=False)["o1"]["gripper_yaw_deg"], first)
+            name, payload, _ = rt.store.events[-1]
+            self.assertEqual(name, pose_skill.EVENT_GRASP)
+            self.assertEqual(payload["grasp_centre_z_reference_m"], 0.012)
+        thin = call(self.runtime(0.0), dict(kind="grasp", object="o2", arm="right"))
+        self.assertAlmostEqual(thin["grasp_centre_z_reference_m"],
+                               round(self.profile.gripper.fingertip_beyond_reference_m + pose_skill.SUPPORT_CLEARANCE_M, 4))
+
+    def test_opening_check_is_the_jaw_gap_check(self):
+        from ni_rua.perception.external.object_table import jaw_opening_check
+        gaps = (self.jaw.tcp_plane_gap_m - 0.02, self.jaw.tcp_plane_gap_m - 0.005,
+                (self.jaw.tcp_plane_gap_m + self.jaw.max_gap_m) / 2.0, self.jaw.max_gap_m + 0.005)
+        for width, expected in zip(gaps, ("ok", "tight", "beyond_parallel_range", "too_wide")):
+            row = dict(centre_m=[0.2, 0.0, 0.03], length=width + 0.05, width=width, yaw_deg=0)
+            result = pose_skill.grasp_facts(row, profile=self.profile)
+            self.assertEqual(result["opening_check"], expected)
+            self.assertEqual(result["opening_check"], jaw_opening_check(width, self.jaw))
+
+    def test_place_converts_to_fixed_jaw_yaw_and_release_quaternions(self):
+        rt = self.runtime(60.0)
+        call(rt, dict(kind="grasp", object="o1", arm="right"))           # object yaw 40, fixed jaw 130
+        flat = call(rt, dict(kind="place", object="o1", arm="right", target_yaw_deg=0))
+        self.assertEqual(flat["release_fixed_jaw_yaw_deg"], 90.0)
+        self.assertEqual(flat["swapped_fixed_jaw_yaw_deg"], -90.0)
+        self.assertEqual(flat["rotation_from_current_deg"], 30.0)
+        self.assertNotIn("release_yaw_deg", flat)
+        up = call(rt, dict(kind="place", object="o1", arm="right", source_posture="lying", target_posture="upright"))
+        self.assertEqual(up["posture_transition"], "lying->upright")
+        self.assertNotIn("release_angles_deg", up)
+        long_axis = np.array([math.cos(math.radians(40)), math.sin(math.radians(40)), 0.0])
+        straight_down = self.fixed_jaw_axis(fixed_jaw_quaternion_xyzw(up["release_fixed_jaw_yaw_deg"]))
+        approaches = []
+        from ni_rua.core.pose_math import quat_xyzw_to_matrix
+        for name in ("release", "alternative"):
+            quaternion = up[name + "_quaternion_xyzw"]
+            approach = quat_xyzw_to_matrix(quaternion) @ self.approach_local
+            np.testing.assert_allclose(approach, up[name + "_approach_axis"], atol=1e-3)
+            # the approach turns onto the lying long axis, so the held long axis turns vertical
+            self.assertAlmostEqual(abs(float(approach @ long_axis)), 1.0, places=5)
+            np.testing.assert_allclose(self.fixed_jaw_axis(quaternion), straight_down, atol=1e-5)  # about the jaw line
+            approaches.append(approach)
+        np.testing.assert_allclose(approaches[0], -approaches[1], atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

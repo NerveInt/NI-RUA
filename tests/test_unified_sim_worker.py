@@ -7,13 +7,13 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from types import SimpleNamespace
 from typing import Any
 
 from ni_rua.robot.ipc import SocketWorkerClient, UnifiedSimAdapter, serve_socket_pool
 from ni_rua.robot.ipc import unified_worker as uw
+from support.paths import short_tmp_dir, wait_for_unix_listener
 
 NI_RUA_TEST_TIER = "fast"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -184,7 +184,7 @@ class UnifiedSimWorkerTests(unittest.TestCase):
         self.assertEqual(args.max_episodes_before_recycle, 30)
 
     def test_af_unix_socket_pool_loopback_and_recycle(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_uw_test_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_uw_test_") as tmp_dir:
             sock_path = Path(tmp_dir) / "worker.sock"
             run_dir = Path(tmp_dir) / "ep0"
             driver = _MockSimDriver()
@@ -210,10 +210,7 @@ class UnifiedSimWorkerTests(unittest.TestCase):
             )
             server_thread.start()
 
-            deadline = time.monotonic() + 5.0
-            while not sock_path.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(sock_path.exists(), "socket file was not created")
+            wait_for_unix_listener(sock_path)
 
             try:
                 hello = SocketWorkerClient.hello(sock_path)
@@ -300,7 +297,7 @@ class UnifiedSimWorkerTests(unittest.TestCase):
     def test_stdio_worker_subprocess_end_to_end(self) -> None:
         from ni_rua.robot.ipc import WorkerProcess
 
-        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="ni_rua_uw_stdio_") as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=short_tmp_dir(), prefix="ni_rua_uw_stdio_") as tmp_dir:
             run_dir = Path(tmp_dir) / "ep_stdio"
             wp = WorkerProcess(run_dir)
             env = os.environ.copy()

@@ -58,7 +58,7 @@ The backend contract still refuses such a field by name (`unsupported_capability
 
 Pose inputs: `tcp_quaternion` is `position_m` + `quaternion_xyzw` of `tcp_link`; `grasp_angles` adds
 `grasp_position_m` + `angles_deg` (and, with `gripper.contact_sections`, `contact_region` / `contact_depth_m`,
-`grasp_3d_review`, `pose_plan`, the `across_yaw_deg` hints). Profiles without `grasp_angles` get convention-free
+`grasp_3d_review`, `pose_plan` in angles_deg, the `across_yaw_deg` hints). Profiles without `grasp_angles` get convention-free
 perception facts instead (`tcp_z_m`, `jaw_line_yaw_deg` in the base frame).
 
 Two catalogue sentences also follow the profile rather than a tag (`robot_action_schema._build`): with `clock="real_time"` the tool description says that `execute` runs cached IK joint targets re-interpolated from the joints measured at execution (not "exact cached rows"), and the `normal` preset carries no vertical contact/load compliance note (that is the X5 batch executor's implicit vertical window); without any preview review (`motion_safety`, `grasp_3d_review`, `geometry_review`, `path_check`) `execute_if_clean` is described by what gates it, planning status and `downgrade_reasons` (`closed_jaw_before_grasp:<arm>` only with a measured `empty_close_aperture_m`). The reviews a profile runs, their clean conditions, scopes on a real-time robot and `downgrade_reasons` codes come from one list (`embodiments.preview_reviews`, `PREVIEW_REVIEW_CLEAN`, `PREVIEW_REVIEW_DOWNGRADES`), which the robot_action text and the SO-101 capability document (`unified_action.execute_if_clean`) both render. The X5 catalogue is unchanged.
@@ -70,8 +70,9 @@ straight-down shorthand for `quaternion_xyzw`). The backend contract converts th
 (SO-101: `so101.contract.grasp_centre_pose`; [SO-101 integration §4.9](so101-integration.md#49-grasp-centre-input-grasp_centre_m)).
 With the tag the schema publishes those fields, `mode=reach` accepts them, `robot_state` carries the measured
 `jaw_grasp` block, the object table emits `grasp_centre_z_m`, `jaw_lines` and an `opening_check` against the jaw-gap
-range instead of `tcp_z_m` / `jaw_line_yaw_deg`, and preview runs the fixed-jaw `grasp_3d_review`. A profile without
-the tag (ARX-X5) renders none of it. `profile_record` writes `gripper.jaw_grasp` only when it is set, so the X5
+range instead of `tcp_z_m` / `jaw_line_yaw_deg`, preview runs the fixed-jaw `grasp_3d_review`, and `pose_plan`
+(`features.pose_skill`) answers in `fixed_jaw_yaw_deg` ([pose_skill](../pose_skill.md#fixed-jaw-grippers-jaw_grasp_centre-so-101)).
+A profile without the tag (ARX-X5) renders none of it. `profile_record` writes `gripper.jaw_grasp` only when it is set, so the X5
 record and every older archive are unchanged and still restore.
 
 ## How a run gets its profile

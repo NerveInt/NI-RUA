@@ -143,6 +143,7 @@ def camera_fk(model, state, calibration, sample):
     base=sample.get("T_world_base",calibration.get("T_world_base",model.get("T_world_base")))
     if base is None: raise ValueError("missing_robot_base_transform")
     poses=fk({**model,"T_world_base":base},state)
+    if calibration["link_name"] not in poses: raise ValueError(f"camera_link_not_in_robot_model:{calibration['link_name']}")
     return poses[calibration["link_name"]] @ transform(calibration["T_link_camera"]),poses
 
 

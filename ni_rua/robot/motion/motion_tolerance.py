@@ -33,6 +33,11 @@ def orientation_is_free(orientation_tolerance_rad):
 DEFAULT_STALL_GUARD_PRESET = 'off'
 #: Largest accepted max_upward_dz_m (m): the vertical arrival window of the shared action language.
 MAX_UPWARD_DZ_M = 0.15
+# Acceptance of a wrist look-at solution (robot_action look_at stage, geometry_query wrist_inspect_pose): the calibrated
+# optical axis within this angle of the camera-to-target direction (deg) and the camera-to-target distance within this
+# much of the requested standoff (m).
+LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG = 3.0
+LOOK_AT_MAX_STANDOFF_ERROR_M = 0.06
 MAX_DOWNWARD_DZ_M = 0.15
 
 #: Split orientation bounds (rad): the TCP approach axis (local +Z) and the roll about it, each in (0, pi]; offered only

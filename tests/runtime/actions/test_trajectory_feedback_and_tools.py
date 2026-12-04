@@ -543,16 +543,20 @@ class ActionTrajectoryFeedbackTests(unittest.TestCase):
             self.assertNotIn('derived_motion', sample['arms']['left'])
 
     def test_default_without_config_uses_automatic_trajectory_delivery(self):
-        """未显式配置 action_trajectory_delivery 时默认采用黄金基线 automatic，正常回执也附带实测轨迹叠图。"""
-        harness_no_cfg = SimpleNamespace(
-            store=self.store,
-            identity=self.identity,
-            latest={'observation_id': 'terminal'},
-            observation_profile='rgb_proprio_calibrated_v1',
-            image_settings=image_settings(),
-        )
-        receipt = self.receipt(dict(actions=self.rows(2), completed_native_steps=2), measured_error=0.0)
-        result, images = build_action_trajectory_feedback(harness_no_cfg, self.action, receipt, {}, diagnostic=False)
+        """未显式配置 action_trajectory_delivery 时默认 automatic；默认图像策略 on_anomaly 下正常完成只回执行摘要、
+        不附图，显式 action_feedback_policy='all' 时附带实测轨迹叠图。"""
+        def feedback(settings):
+            harness_no_cfg = SimpleNamespace(store=self.store, identity=self.identity,
+                latest={'observation_id': 'terminal'}, observation_profile='rgb_proprio_calibrated_v1',
+                image_settings=settings)
+            receipt = self.receipt(dict(actions=self.rows(2), completed_native_steps=2), measured_error=0.0)
+            return build_action_trajectory_feedback(harness_no_cfg, self.action, receipt, {}, diagnostic=False)
+
+        result, images = feedback(image_settings({}))
+        self.assertTrue(result['available'], result)
+        self.assertEqual(result['delivery'], 'routine_execution_summary')
+        self.assertEqual(images, [])
+        result, images = feedback(image_settings({'action_feedback_policy': 'all'}))
         self.assertTrue(result['available'], result)
         self.assertEqual(result['delivery'], 'automatic_sampled_joints_and_image')
         self.assertEqual(len(images), 1)
@@ -637,10 +641,11 @@ class AutomaticTrajectoryDeliveryTests(unittest.TestCase):
     receipt = ActionTrajectoryFeedbackTests.receipt
     rows = staticmethod(ActionTrajectoryFeedbackTests.rows)
 
-    def test_default_retains_both_q_paths_but_one_measured_image_and_full_artifact(self):
+    def test_all_policy_retains_both_q_paths_but_one_measured_image_and_full_artifact(self):
         from ni_rua.core.config import Config
 
-        self.harness.config = Config()
+        self.harness.config = Config().with_overrides({'images': {'action_feedback_policy': 'all'}})
+        self.harness.image_settings = image_settings({'action_feedback_policy': 'all'})
         receipt = self.receipt(dict(actions=self.rows(2), completed_native_steps=2), measured_error=0.01)
         receipt.update(position_error_m=0.001, orientation_error_rad=0.02)
         original = deepcopy(receipt)

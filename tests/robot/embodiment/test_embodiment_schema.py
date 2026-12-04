@@ -520,8 +520,10 @@ class _So101NativePayload:
                 with self.subTest(tool=tool["name"]):
                     self.assertTrue(tool["description_identical"], tool)
         description = self.action["description"]
-        for fragment in ("gripper_frame_link", "so101_base", '"arm":"right"', "[0..0.1372m]",
-                         "Not available on this robot, so absent from this schema:"):
+        # The default (layered) catalogue opens with the concise generated head (profile TCP, frame, arm and the
+        # grasp-centre input of the fixed-jaw gripper) and states the SO-101 jaw range (m) in the aperture field lines.
+        for fragment in ("gripper_frame_link", "so101_base", '"arm":"right"', "grasp_centre_m (so101_base m)",
+                         "min_aperture_m: number 0..0.1372"):
             self.assertIn(fragment, description)
         for term in X5_TERMS:
             self.assertIsNone(re.search(term, description), term)

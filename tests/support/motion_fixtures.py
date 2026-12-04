@@ -880,7 +880,8 @@ class ActionTrajectoryFeedbackFixture:
             identity=self.identity,
             latest={"observation_id": "terminal"},
             observation_profile="rgb_proprio_calibrated_v1",
-            image_settings=image_settings(),
+            # The recorded X5 evidence corpus was captured with full action feedback (the default before on_anomaly).
+            image_settings=image_settings({"action_feedback_policy": "all"}),
             config=SimpleNamespace(features=SimpleNamespace(action_trajectory_delivery="diagnostic")),
         )
         if embodiment is not None:

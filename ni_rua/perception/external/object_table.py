@@ -2078,6 +2078,12 @@ def object_table_query(
                                      for index in item.get("indices") or [] if isinstance(index, int)],
                                 **({"filtered": item["filtered"]} if item.get("filtered") else {}))
                            for item in answer.get("labels") or []]
+    generic = answer.get("generic")
+    if isinstance(generic, dict) and isinstance(generic.get("phrase"), str):
+        # Class-agnostic discovery prompt: its score threshold, accepted instances and best candidate score (below the
+        # threshold too), so a near-empty table reads as low detector confidence rather than an empty scene.
+        value["generic"] = dict(phrase=generic["phrase"], threshold=_r(generic.get("threshold")),
+                                n_instances=generic.get("n_instances"), max_score=_r(generic.get("max_score")))
     if projected:
         value["projected_ids"] = projected
     if held_meta:

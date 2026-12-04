@@ -71,6 +71,70 @@ VIRTUAL_FIELD_SLOT: StateSlot = StateSlot("virtual_spatial_field", lambda: None,
 VIRTUAL_FIELD_ERROR_SLOT: StateSlot = StateSlot("virtual_field_last_error", lambda: None, scope="episode")
 LAST_OBS3D_DELTA_SLOT: StateSlot = StateSlot("last_obs3d_delta", lambda: None, scope="episode")
 SCENE3D_USE_EPOCH_SLOT: StateSlot = StateSlot("obs3d_scene3d_use_epoch", lambda: None, scope="episode")
+# Model-chosen noun phrases for the attached object table (robot_observe object_labels): set by the model, read by every
+# later attached table of the episode, echoed in each reply; a new episode or a resumed session starts empty.
+OBJECT_LABELS_SLOT: StateSlot[tuple] = StateSlot("obs3d_object_labels", tuple, scope="episode")
+MAX_OBJECT_LABELS = 16        # the service segments at most 16 caller phrases per request
+MAX_OBJECT_LABEL_CHARS = 80   # object_table_query sends at most 80 characters per phrase
+OBJECT_LABELS_SCHEMA = dict(type="array", maxItems=MAX_OBJECT_LABELS, uniqueItems=True,
+                            items=dict(type="string", minLength=1, maxLength=MAX_OBJECT_LABEL_CHARS))
+OBJECT_LABELS_DESCRIPTION = (
+    "Optional noun phrases that this and every later attached object_table of the episode (robot_observe, robot_action, "
+    "robot_wait) also segments by text, e.g. ['phone charger', 'power strip']. [] clears; omission keeps the current "
+    "list. Replies echo the effective object_labels; a new episode or resumed session starts with []. Views with "
+    "camera_id, focus_3d or image_delivery='none' attach no table."
+)
+OBJECT_LABELS_SENTENCE = (
+    "Attached tables report the class-agnostic prompt in `generic` (`phrase`, score `threshold`, accepted "
+    "`n_instances`, best candidate `max_score`): a `max_score` near or below `threshold` means low detector confidence "
+    "for that word, not an empty scene. robot_observe `object_labels` adds phrases segmented by text; `labels` gives "
+    "per phrase `status` (ok, no_match, filtered) and matched `ids`, and a phrase can match another object of its "
+    "class, so check the ids on the overlay image."
+)
+
+
+def normalize_object_labels(value) -> tuple[str, ...]:
+    """Validated robot_observe ``object_labels``: list of unique, stripped, non-empty phrases within the service limits."""
+    if not isinstance(value, list) or len(value) > MAX_OBJECT_LABELS:
+        raise ValueError("invalid_object_labels")
+    labels = []
+    for item in value:
+        text = item.strip() if isinstance(item, str) else ""
+        if not text or len(text) > MAX_OBJECT_LABEL_CHARS:
+            raise ValueError("invalid_object_labels")
+        if text in labels:
+            raise ValueError("duplicate_object_labels")
+        labels.append(text)
+    return tuple(labels)
+
+
+def object_labels(runtime) -> tuple[str, ...]:
+    """Noun phrases the model set for attached object tables in this episode (empty when none)."""
+    value = slot_peek(runtime, OBJECT_LABELS_SLOT, ())
+    return value if isinstance(value, tuple) else ()
+
+
+def set_object_labels(runtime, value, correlation=None) -> tuple[str, ...]:
+    """Apply robot_observe ``object_labels``; requires ``features.object_table_observe``. Returns the effective list."""
+    if not flags(runtime)[0]:
+        raise ValueError("object_labels_requires_object_table_observe")
+    labels = normalize_object_labels(value)
+    previous = object_labels(runtime)
+    slot_set(runtime, OBJECT_LABELS_SLOT, labels)
+    if labels != previous:
+        try:
+            runtime.store.event("geometry.object_labels_set", {"object_labels": list(labels), "previous": list(previous)},
+                                correlation or {}, world_kind="internal")
+        except Exception:
+            pass
+    return labels
+
+
+def _entry_object_labels(entry) -> tuple[str, ...]:
+    """Labels a memoised object_table entry was computed with (() for entries without labels)."""
+    result = entry[2] if isinstance(entry, tuple) and len(entry) == 3 else None
+    labels = result.get("object_labels") if isinstance(result, dict) else None
+    return tuple(labels) if isinstance(labels, (list, tuple)) else ()
 
 _OBJECT_TABLE_NOTE = ("{camera} camera, VGGT monocular-depth estimates in {frame_id} m (not measurements); "
                       "{id_scope}{overlay}; low:<flags> = implausible depth")
@@ -295,6 +359,7 @@ def developer_instructions(features, profile=None) -> str:
             )
         else:
             parts.append(_object_table_observe_text(profile, persistent_tracking=persistent_tracking))
+        parts.append(OBJECT_LABELS_SENTENCE)
     if getattr(features, "object_table", False):
         wrist = list(profile.wrist_cameras.values())
         reanchor_clause = (
@@ -503,6 +568,9 @@ def _object_table(runtime, observation_id, timeout_s, max_objects, *, camera_id=
     from .object_table import object_table_query
     cam_id = camera_id or camera_of(runtime)
     request = {"kind": "object_table", "observation_id": observation_id, "camera_id": cam_id}
+    labels = object_labels(runtime)
+    if labels:
+        request["labels"] = list(labels)
     if targets:
         request["target_camera_ids"] = list(targets)
     slack_s = _obs3d_http_slack_s(runtime, timeout_s)
@@ -514,6 +582,8 @@ def _object_table(runtime, observation_id, timeout_s, max_objects, *, camera_id=
         slack_s=slack_s,
         on_before_send=on_before_send,
     )
+    if isinstance(result, dict):
+        result["object_labels"] = list(labels)   # memo reuse key: a table is reused only for the same labels
     value = result.get("value") if result.get("status") == "conditional" else None
     if not isinstance(value, dict):
         return "unavailable: " + short_reason(result.get("reason")), None, result
@@ -555,6 +625,10 @@ def attached_table_view(value):
         shown["robot_mask_degraded"] = value["robot_mask_degraded"]
     if value.get("cross_view"):   # profile tag cross_view_attach (SO-101)
         shown["cross_view"] = value["cross_view"]
+    if value.get("labels"):   # per object_labels phrase: status (ok / no_match / filtered) and matched ids
+        shown["labels"] = value["labels"]
+    if isinstance(value.get("generic"), dict):   # the class-agnostic prompt's threshold, accepted count and best score
+        shown["generic"] = value["generic"]
     return shown
 
 
@@ -977,7 +1051,8 @@ def attachments(
         raw_objs = None
         if object_table_on:
             t0 = _monotonic()
-            reused = "object_table" in memo
+            current_labels = object_labels(runtime)
+            reused = "object_table" in memo and _entry_object_labels(memo["object_table"]) == current_labels
             if reused:
                 ot_dispatched.set()
                 table, overlay, result = memo["object_table"]
@@ -1011,6 +1086,7 @@ def attachments(
                     _sync_virtual_field(runtime, bundle, table, raw_objects=raw_objs)
             ot_result = result
             shown["object_table"] = table
+            shown["object_labels"] = list(current_labels)
             if isinstance(table, dict) and before_observation_id and before_observation_id != observation_id:
                 try:
                     ep_ledger = episode_state_of(runtime, create_fallback=False)
@@ -1173,6 +1249,7 @@ def attachments(
             "reply": reply,
             "overlay_ref": ot_diag.get("overlay_ref"),
             "table": table if isinstance(table, dict) else None,
+            "object_labels": shown.get("object_labels"),
             "scene3d": cloud if isinstance(cloud, dict) else None,
             "delta": shown.get("object_state_delta"),
             "backend": res_diag.get("backend"),

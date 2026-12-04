@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -818,6 +819,88 @@ class Step3ErgonomicSolversTests(unittest.TestCase):
         )
         self.assertTrue(res_so101["ok"], res_so101)
         self.assertLessEqual(res_so101["optical_axis_error_deg"], 3.0)
+
+    def test_wrist_look_at_objective_is_continuous_where_the_optical_axis_meets_the_roll_reference(self) -> None:
+        # Nadir view (target straight below) with z_c antiparallel to the roll reference x_base: u_ref has no
+        # image-plane component there, so the upright-roll term must fade continuously instead of jumping with
+        # 1e-4 rad rotations (a jump stalls the finite-difference L-BFGS-B look-at solve at its seed).
+        target = np.array([0.24, 0.0, 0.0])
+        base = np.eye(4)
+        base[:3, :3] = np.column_stack([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])  # z_c = -x_base
+        base[:3, 3] = target + np.array([0.0, 0.0, 0.16])
+        loss0, meta0 = wrist_look_at_objective_loss(base, target, standoff_m=0.16)
+        self.assertTrue(meta0["nadir_up_ref_used"])
+
+        def rotated(axis, angle_rad):
+            k = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+            skew = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+            rot = np.eye(3) + math.sin(angle_rad) * skew + (1.0 - math.cos(angle_rad)) * skew @ skew
+            out = base.copy()
+            out[:3, :3] = rot @ base[:3, :3]
+            return out
+
+        # The smooth terms move by at most ~(w_a + 2.5 w_psi) * angle ~ 1e-4 here; a roll-term jump is ~0.1 at any angle.
+        for axis in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.3, -0.7, 0.2]):
+            for angle in (1e-5, -1e-5):
+                loss, _ = wrist_look_at_objective_loss(rotated(axis, angle), target, standoff_m=0.16)
+                self.assertLess(abs(loss - loss0), 1e-3, (axis, angle, loss, loss0))
+
+    def test_look_at_aims_the_calibrated_so101_wrist_camera_and_fails_typed_without_one(self) -> None:
+        # The SO-101 wrist camera sits ~7 cm off gripper_link with its optical axis far from any link axis: aiming the
+        # link (an identity mount) leaves the real camera >100 deg off target. Both look-at entry points must aim
+        # FK(q) @ T_link_camera of the formal calibration, and refuse when they cannot.
+        from ni_rua.core.tool_errors import ToolInputError
+        from ni_rua.robot.model.kinematics import fk_manifest
+        from ni_rua.robot.motion.motion_tolerance import LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG, LOOK_AT_MAX_STANDOFF_ERROR_M
+        from ni_rua.runtime.actions.unified_actions import compile_request
+        from support.embodiment_golden import compile_harness
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        harness = compile_harness("so101", root)
+        self.addCleanup(harness.robot.close)
+        self.addCleanup(harness.store.close)
+        latest = harness.latest
+        obs_id = latest["observation_id"]
+        calibration = harness.geometry.camera(harness.identity, obs_id, "wrist")["calibration"]
+        model = harness.geometry.store.resolve_json(latest["robot_model_ref"])
+        joints = list(so101_spec().chain("right").arm_joint_names)
+        T_link_camera = np.asarray(calibration["T_link_camera"], dtype=float)
+        target = np.array([0.24, 0.0, 0.02])
+
+        def camera_axis_error_deg(q_rad):
+            poses = fk_manifest(model, dict(zip(joints, q_rad)), require_source_kind=False)
+            camera = poses[calibration["link_name"]] @ T_link_camera
+            ray = (target - camera[:3, 3]) / np.linalg.norm(target - camera[:3, 3])
+            return math.degrees(math.acos(float(np.clip(camera[:3, 2] @ ray, -1.0, 1.0))))
+
+        def inspect(**request):
+            return harness.invoke("geometry_query", {"request": dict(
+                kind="wrist_inspect_pose", arm="right", target_point_m=target.tolist(), standoff_m=0.16, **request)},
+                {"tool_call_id": "gq_look"}, role="actor")
+
+        value = inspect().data["value"]
+        self.assertTrue(value["ok"], value)
+        self.assertEqual((value["camera_id"], value["camera_parent_link"]), ("wrist", calibration["link_name"]))
+        self.assertLessEqual(camera_axis_error_deg(value["q_rad"]), LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG)
+        self.assertAlmostEqual(camera_axis_error_deg(value["q_rad"]), value["optical_axis_error_deg"], delta=0.05)
+        self.assertEqual(value["tolerances"], {"optical_axis_deg": LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG,
+                                               "standoff_m": LOOK_AT_MAX_STANDOFF_ERROR_M})
+
+        def look_at(position_m):
+            return compile_request(harness, {"observation_id": obs_id, "stages": [
+                {"id": "v1", "kind": "look_at", "arm": "right", "position_m": position_m, "standoff_m": 0.16}]})
+
+        stages = {stage["id"]: stage for stage in look_at(target.tolist())["stages"]}
+        self.assertEqual(set(stages), {"v1/move", "v1/observe"})
+        waypoint = stages["v1/move"]["action"]["path"]["waypoints"][0]["right"]
+        np.testing.assert_allclose(waypoint["position_m"], value["position_m"], atol=2e-3)  # same seed, same solve
+        with self.assertRaisesRegex(ValueError, "^look_at_unsolved:v1:camera=wrist,.*,standoff_requested_m=0.160,"
+                                                f".*,max_optical_axis_error_deg={LOOK_AT_MAX_OPTICAL_AXIS_ERROR_DEG:g},"
+                                                f"max_standoff_error_m={LOOK_AT_MAX_STANDOFF_ERROR_M:g}$"):
+            look_at([1.5, 0.0, 0.02])  # beyond SO-101 reach: no pose is emitted
+        with self.assertRaises(ToolInputError) as refused:
+            inspect(camera_id="fixed")  # the fixed scene camera has no link mount on the arm
+        self.assertEqual(refused.exception.code, "wrist_look_at_camera_has_no_link_mount:fixed")
 
     def test_4dof_submanifold_and_compliance_presets_and_orthogonal_residual(self) -> None:
         # 1. Construct a synthetic 4-DoF chain (like Metaworld sawyer-xyz: 4 joints) on Panda's URDF

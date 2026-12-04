@@ -78,8 +78,8 @@ API = [
     "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
     "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
     "solve_reachable_pose(arm,position_m,angles_deg)->selected_angles_deg; check_source_to_dest(source_pos_m,source_angles_deg,dest_pos_m,dest_angles_deg=None)->recommended_arm,requires_handoff; plan_joint_safe_return(target_robot_state)->valid,stages",
-    "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg)",
-    "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg)",
+    "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis,arm=None) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg); arm: +reachability, reachable_roll_about_target_axis_deg",
+    "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4,arm=None) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg; arm: +reachability per waypoint)",
     "kwargs: min_conf=0.1 (surface_extrema/cavity_profile/fit_surface_plane=0.05; 0-1), robot=False, xyz=False",
 ]
 
@@ -102,6 +102,13 @@ def workspace_modules(runtime):
     cfg = getattr(runtime, "config", runtime)
     features = getattr(cfg, "features", cfg)
     return (WORKSPACE_MODULE,) if enabled(runtime) or bool(getattr(features, "scene3d_observe", False)) else ()
+
+
+def _facts_place_every_joint(kinematics) -> bool:
+    """Whether a ``physical.json`` ``kinematics`` block gives every joint its parent-to-joint transform
+    (``origin`` or ``T_parent_joint``), i.e. is a complete kinematic model rather than a joint list."""
+    joints = kinematics.get("joints")
+    return bool(joints) and all(isinstance(j, dict) and ("origin" in j or "T_parent_joint" in j) for j in joints)
 
 
 def _ik_staging(profile=None, *, contract=None):
@@ -127,6 +134,10 @@ def _ik_staging(profile=None, *, contract=None):
         if isinstance(raw_facts, dict) and isinstance(raw_facts.get("kinematics"), dict):
             kin_facts = dict(raw_facts["kinematics"])
     except Exception:
+        kin_facts = None
+    if kin_facts is not None and not _facts_place_every_joint(kin_facts):
+        # e.g. so101/physical.json lists joint axes and limits but no origins: a chain built from it would put every
+        # joint at its parent's origin, so the sandbox IK would solve a different robot. Use the URDF bundle instead.
         kin_facts = None
 
     spec = extract_embodiment_spec(eff_contract or eff_target)

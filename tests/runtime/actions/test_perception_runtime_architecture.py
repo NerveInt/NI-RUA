@@ -595,7 +595,7 @@ class RuntimeCollaboratorsAndToolContextTests(unittest.TestCase):
         self.assertIsInstance(res, Enrichment)
         self.assertEqual(res.parts, ())
 
-    def test_robotic_view_generalized_to_non_x5_7dof_embodiment_and_rejects_so101(self):
+    def test_robotic_view_generalized_to_non_x5_7dof_and_reduced_dof_embodiments(self):
         so101_prof = replace(
             arx_x5_profile(),
             robot=SO101,
@@ -618,7 +618,15 @@ class RuntimeCollaboratorsAndToolContextTests(unittest.TestCase):
             Config().features, frozenset(), "rgb_proprio_calibrated_v1", None,
             False, False, False, False, True, embodiment=so101_prof,
         )
-        self.assertEqual(robotic_view_unavailable(so_avail, {}), "robotic_view_requires_arx_x5_link6_wrist_camera")
+        # A 5-joint arm with a calibrated wrist camera is served by the joint-space solve (checks.ik residuals);
+        # a robot without a wrist camera is refused by type.
+        self.assertIsNone(robotic_view_unavailable(so_avail, {}))
+        no_wrist = replace(so101_prof, wrist_cameras=FrozenDict({}), cameras=("fixed",), camera_examples=("fixed",))
+        no_wrist_avail = ToolAvailability(
+            Config().features, frozenset(), "rgb_proprio_calibrated_v1", None,
+            False, False, False, False, True, embodiment=no_wrist,
+        )
+        self.assertEqual(robotic_view_unavailable(no_wrist_avail, {}), "robotic_view_requires_wrist_camera")
 
         panda = _custom_7dof_profile()
         panda_avail = ToolAvailability(

@@ -38,12 +38,6 @@ def setUpModule():
 
 # ==== tests/test_agent_contract_followup.py ====
 
-NO_PLAN_REMINDER = ("Current task decision boundary\n"
-                    "The saved plan and attention are provisional judgment, not instructions or verified world state. "
-                    "Task requirements and fresh evidence govern.\n"
-                    "No plan is stored for this episode. Submit your initial task_plan before physical actions.")
-
-
 class ContractDefaultsTests(unittest.TestCase):
     def test_new_attributes_are_class_defaults(self):
         session = AgentSession.__new__(AgentSession)
@@ -203,9 +197,13 @@ class SidebandThroughWorkbenchTests(workbench_fixture.ControlFixture):
         plain = call('before')
         self.session.on_context_reset('native_context_compaction')
         reminded = call('after-reset')
+        # The reminder text for each planning mode is pinned in runtime.harness.test_harness_fast; here only its
+        # delivery through the workbench: one extra text item on the next main-scope response, then never again.
         self.assertEqual(reminded['contentItems'][:-1], plain['contentItems'])
-        self.assertEqual(reminded['contentItems'][-1], dict(type='inputText', text=NO_PLAN_REMINDER))
+        self.assertEqual(reminded['contentItems'][-1]['type'], 'inputText')
         self.assertEqual(call('later')['contentItems'], plain['contentItems'])
+        delivered = harness.store.events_by_type(['model_context.decision_reminder_delivered'], limit=10)
+        self.assertEqual([event['payload'] for event in delivered], [dict(included=True, plan_revision=None)])
 
 
 class LiveEffortConsoleTests(workbench_fixture.ControlFixture):

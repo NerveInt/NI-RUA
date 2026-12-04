@@ -468,6 +468,8 @@ def parameter_descriptions(profile=None):
     result["robot_observe"]["camera_id"] = camera + " Optional unless manual roi is supplied or scale differs from 1; omit with image_delivery='none'/'all', or use focus_3d.cameras for 3D multi-view crops."
     result["robot_observe"]["image_delivery"] = img_deliv_help
     result["robot_observe"]["focus_3d"] = focus_help
+    from ...perception.external.obs3d import OBJECT_LABELS_DESCRIPTION
+    result["robot_observe"]["object_labels"] = OBJECT_LABELS_DESCRIPTION   # published only with object_table_observe
     overlay = result["robot_contact_overlay"]
     overlay["camera_id"] = camera
     if _contact_sections(profile):
@@ -891,6 +893,8 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, s
         return out
 
 
+# The layered geometry_query head names the VGGT/SAM request kinds; _describe_public keeps only the enabled ones.
+_LAYERED_VGGT_KINDS = " object_table/scene3d/reanchor_tracks query VGGT/SAM 3D when enabled."
 _LAYERED_DESCRIPTIONS = {
     "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears); read accepts only operation. Advisory only.",
     "robot_capabilities": "Read frame/TCP conventions, supported action modes, limits, speed/gripper semantics and current budget without moving. Startup supplies capabilities; summary omits unchanged values, detail='full' repeats all.",
@@ -899,7 +903,7 @@ _LAYERED_DESCRIPTIONS = {
     "history_list_actions": "Read action history in request order without execution. Optional anchor ('events'|'failures'|'gripper_commands'|'all') returns compact blocks with observation IDs and measured_delta; without anchor, summary pages status index (start/limit) and detail='full' returns the complete list.",
     "history_read_trace": "Read saved planned_trace, dispatched_trace, actual_trace or before_state without execution. summary windows long sequences (path/start/limit); detail='full' returns original evidence.",
     "history_annotate_action": "Append an actor judgment note to a recorded action without altering measurements or execution status.",
-    "geometry_query": "Compute calibrated RGB/proprioception 3D geometry from saved observations (no motion/truth). Prefer triangulate across two calibrated views when matchable; use pixel_plane for known-plane intersections (verify via cross_camera_projections/target_camera_id); use batch (queries=[...]) for 1..32 queries; object_table/scene3d/reanchor_tracks query VGGT/SAM 3D when enabled.",
+    "geometry_query": "Compute calibrated RGB/proprioception 3D geometry from saved observations (no motion/truth). Prefer triangulate across two calibrated views when matchable; use pixel_plane for known-plane intersections (verify via cross_camera_projections/target_camera_id); use batch (queries=[...]) for 1..32 queries;" + _LAYERED_VGGT_KINDS,
     "program_run": "Start bounded Python (default 180s work time, 1 GiB RAM) or resume a job paused for action review (job_id, review_id, decision='approve'|'reject'). New physical actions pause for review unless allow_direct_actions=true at start. Use from ni_rua_client import NiRuaClient, ActionIncompleteError; client.action(..., require_completed=True) stops on non-completed receipts; client.call returns success/kind/data/contentItems (read r['data']['receipt'] for actions); client.artifact(ref) reads saved artifacts. Leave >=5s margin before inner action timeouts; stdout/stderr and supplementary images are forwarded separately (do not print base64).",
     "program_status": "Read an existing Python job (process status, broker action facts, review state, stdout/stderr) without starting/resuming. awaiting_review requires program_run resume; detail='full' repeats logs and supplementary images.",
     "vision_compare": "Track a BEFORE original-image textured patch (roi, optional reference_roi) against a saved AFTER frame on the same camera without motion. Returns target status, pixel displacement and match quality; lost/ambiguous means insufficient correspondence, not dropped/failed.",
@@ -918,6 +922,10 @@ def _layered_robot_action_head(profile):
         if "grasp_angles" in profile.pose_inputs
         else f"position_m ({profile.frame_id} m) + quaternion_xyzw of {profile.tcp_label}"
     )
+    if "jaw_grasp_centre" in profile.pose_inputs and getattr(profile.gripper, "jaw_grasp", None) is not None:
+        # the same alternative the robot_action schema offers a fixed-jaw gripper (robot_action_schema jaw_grasp)
+        pose_txt += (f", OR grasp_centre_m ({profile.frame_id} m) + object_width_m (m) + quaternion_xyzw or "
+                     "fixed_jaw_yaw_deg (deg)")
     return (
         f"Unified bounded robot action (1..{profile.max_stages} stages; arm: {arms_txt}). "
         "Modes: execute_if_clean (default; plans, checks blocking_risks, executes in one call if clean, else returns preview plan_id), "
@@ -967,6 +975,11 @@ def _describe_public(item, vggt_height=False, object_table=False, scene3d=False,
     if reanchor_tracks is None:
         reanchor_tracks = bool(object_table)
     name, schema = item["name"], item["inputSchema"]
+    if name == "geometry_query" and isinstance(item.get("description"), str) and _LAYERED_VGGT_KINDS in item["description"]:
+        kinds = [kind for kind, on in (("object_table", object_table), ("scene3d", scene3d),
+                                       ("reanchor_tracks", reanchor_tracks)) if on]
+        item["description"] = item["description"].replace(
+            _LAYERED_VGGT_KINDS, f" {'/'.join(kinds)} query VGGT/SAM 3D." if kinds else "")
     schemas = schema.get("oneOf", [schema])
     for branch in schemas:
         for field, field_schema in branch.get("properties", {}).items():
@@ -1088,6 +1101,9 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
         if name == "robot_observe" and any(observe3d[:2]):
             from ...perception.external.obs3d import catalogue_sentence
             item["description"] += catalogue_sentence(*observe3d, profile=profile)
+        if name == "robot_observe" and observe3d[0]:   # features.object_table_observe: model-named attached-table labels
+            from ...perception.external.obs3d import OBJECT_LABELS_SCHEMA
+            item["inputSchema"]["properties"]["object_labels"] = deepcopy(OBJECT_LABELS_SCHEMA)
         if name == "task_plan":
             item["inputSchema"] = dict(type="object", additionalProperties=False,
                 properties=dict(operation=dict(type="string", enum=["submit", "update", "read"]),
