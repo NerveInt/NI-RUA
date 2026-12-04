@@ -20,6 +20,11 @@ Enforces the 4 Outcome-Scoring Axioms:
    - Atomic single-goal tasks: ``total_clauses=1, initial_unsatisfied_count=1,
      newly_satisfied_count=(1 if task_success else 0)`` -> strictly 0.0 on failure.
 
+Observer-only shadow telemetry: if ``spec.process_telemetry`` carries a probe, its payload is
+attached to the report AFTER all scored fields are computed (``subgoal_summary["process_telemetry"]``,
+``version="proc_tel.v1"``). It never changes scores, clause masks or ``scoring_mode``; probe failures
+degrade to ``{"applicable": False, "error": <type>}``. ``NI_RUA_PROCESS_TELEMETRY=0`` disables it.
+
 Pure Python 3.10+ stdlib (Gate 0B compliant).
 """
 from __future__ import annotations
