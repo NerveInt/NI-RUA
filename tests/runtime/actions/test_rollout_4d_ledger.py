@@ -799,7 +799,9 @@ class P2Rollout4DLedgerTests(unittest.TestCase):
                     "sandbox_enabled": expect(program_isolation, "program_run runs under the Landlock + seccomp sandbox"),
                     # the presented reply before any reply shaping: this test applies the shaping functions itself
                     **LEGACY_REPLY_FEATURES,
-                }
+                },
+                # full trajectory feedback after a clean action (the default on_anomaly omits the sampled paths)
+                "images": {"action_feedback_policy": "all"},
             }
         )
         harness = Harness(store, robot, config=config)
@@ -1064,7 +1066,9 @@ print(json.dumps({{"has_co_motion": "left" in pt["co_motion"], "slip": pt["co_mo
             "external_perception": True, "vggt_endpoint": server.url, "vggt_support_z_m": TABLE_Z,
             "held_perception": False, "motion_review": False, "task_scheduling": False,
             "sandbox_enabled": expect(program_isolation, "program_run runs under the Landlock + seccomp sandbox"),
-            **LEGACY_REPLY_FEATURES}})
+            **LEGACY_REPLY_FEATURES},
+            # full trajectory feedback after a clean action (the default on_anomaly omits the sampled paths)
+            "images": {"action_feedback_policy": "all"}})
         harness = Harness(store, robot, config=config)
         harness.thread_id = "thread-" + name
         harness.start()

@@ -1007,7 +1007,9 @@ class SO101Harness(unittest.TestCase):
         self.addCleanup(store.close)
         config = Config.from_dict({'backend': {'environment': 'so101_real', 'robot_model_id': 'so101',
                                                'deployment': str(EXAMPLE)},
-                                   'features': {'observation_profile': PROFILE, 'action_trajectory_delivery': delivery}})
+                                   'features': {'observation_profile': PROFILE, 'action_trajectory_delivery': delivery},
+                                   # full trajectory feedback after a clean move (the default on_anomaly omits it)
+                                   'images': {'action_feedback_policy': 'all'}})
         harness = Harness(store, ProfiledBackend(adapter), observation_profile=PROFILE, config=config)
         harness.home_check = HomePoseCheck(store, harness.embodiment)
         harness.start()
