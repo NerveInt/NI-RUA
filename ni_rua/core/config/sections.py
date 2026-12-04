@@ -424,7 +424,7 @@ class FeaturesConfig(Section):
     multiview_scene3d: bool = option(False, cli=True, queue_case=True)
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
     obs3d_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
-    obs3d_action_overlay: bool = option(False, cli=True, queue_case=True)
+    obs3d_action_overlay: bool = option(True, cli=True, queue_case=True)
     obs3d_min_above_m: float = option(
         0.002, minimum=0.0, maximum=0.05, cli=True, queue_case=True,
         cli_help='Minimum height above support plane (m) before sigma_fit_m noise scaling in VGGT object_table',
@@ -687,9 +687,9 @@ class ImagesConfig(Section):
         cli_help='Automatic action camera delivery; explicit observations retain all requested views',
     )
     action_feedback_policy: str = option(
-        'on_anomaly', choices=('on_anomaly', 'none', 'focus_roi', 'head_only', 'adaptive', 'all'),
+        'adaptive', choices=('on_anomaly', 'none', 'focus_roi', 'head_only', 'adaptive', 'all'),
         cli='action_image_feedback_policy', queue_case=True,
-        cli_help='Action/wait camera image delivery policy (default on_anomaly: omit routine action images when clean with valid obs3d, attach automatically on anomalies/stops/slips)',
+        cli_help='Action/wait camera image delivery policy (default adaptive: omit unchanged camera views vs last model delivery; all delivers every view; on_anomaly omits routine images on clean completion)',
     )
     transport_format: str = option('webp', choices=('webp', 'jpeg'))
     webp_quality: int = option(85, minimum=1, maximum=100)

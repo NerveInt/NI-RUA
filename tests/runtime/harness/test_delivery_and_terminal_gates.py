@@ -148,6 +148,7 @@ class ImageFeedbackDeliveryTests(unittest.TestCase):
         self.assertEqual(Config().images.feedback_policy,'all')
         self.h.observation_content(self.first,{})
         self.h.image_settings['feedback_policy']='all'
+        self.h.image_settings['action_feedback_policy']='all'
         content=self.deliver(self.h.observe())
         self.assertEqual(self.count(content),3)
         self.assertNotIn('image_feedback',json.loads(content[0]['text']))
@@ -336,6 +337,7 @@ class OptionalImageBookkeepingTests(unittest.TestCase):
 
     def test_all_policy_does_not_depend_on_adaptive_baseline_bookkeeping(self):
         self.h.image_settings["feedback_policy"] = "all"
+        self.h.image_settings["action_feedback_policy"] = "all"
         with patch("ni_rua.perception.view_selection.baseline_record", side_effect=RuntimeError("unused")) as record:
             reply = self.move()
         record.assert_not_called()

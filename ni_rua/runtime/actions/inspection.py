@@ -43,11 +43,12 @@ def _trajectory_image(harness, data, camera_id, native_steps=None, *, require_cu
         if 'batch_geometry_review' in data:
             from ...robot.motion.batch_geometry import annotate_overlay
             rendered, metadata = annotate_overlay(camera, rendered, metadata, data)
-        encoded, _ = encode_image(Image.fromarray(cv2.cvtColor(rendered, cv2.COLOR_BGR2RGB)), harness.image_settings, storage=True)
+        rgb_image = Image.fromarray(cv2.cvtColor(rendered, cv2.COLOR_BGR2RGB))
+        encoded, _ = encode_image(rgb_image, harness.image_settings, storage=True)
         reference = harness.store.put_artifact(encoded, 'trajectory_overlay', 'image/jpeg')
         metadata.update(status='available', overlay_ref=reference, candidate_label=data['label'], current=current)
         reject_privileged(metadata, harness.observation_profile)
-        url, _ = image_url(encoded, harness.image_settings)
+        url, _ = image_url(rgb_image, harness.image_settings)
         return metadata, [dict(type='inputImage', imageUrl=url)]
     except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, OSError, cv2.error) as error:
         return dict(status='unavailable', reason=str(error), candidate_label=data['label']), []
@@ -193,8 +194,8 @@ def contact_overlay(harness, args, correlation, *, structured=False):
             raise ValueError('contact_overlay_rgb_unavailable')
         overlay, metadata = render_contact_overlay(camera, raw, arms=args.get('arms', list(profile.arms)),
             selections=args.get('selections'), targets=args.get('targets'), profile=profile)
-        encoded, _ = encode_image(Image.fromarray(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)),
-                                  harness.image_settings, storage=True)
+        rgb_image = Image.fromarray(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB))
+        encoded, _ = encode_image(rgb_image, harness.image_settings, storage=True)
         reference = harness.store.put_artifact(encoded, 'contact_overlay', 'image/jpeg')
         metadata.update(overlay_ref=reference, observation_id=args['observation_id'], camera_id=args['camera_id'],
                         current=bool(harness.latest and harness.latest['observation_id'] == args['observation_id']))
@@ -202,6 +203,6 @@ def contact_overlay(harness, args, correlation, *, structured=False):
         metadata['observation_state'] = saved_observation_state(harness.store, args['observation_id'])
         reject_privileged(metadata, harness.observation_profile)
         harness.store.event('grasp.contact_overlay', metadata, correlation, world_kind='internal')
-    url, _ = image_url(encoded, harness.image_settings)
+    url, _ = image_url(rgb_image, harness.image_settings)
     content = [StructuredText(metadata, projection='contact_overlay'), dict(type='inputImage', imageUrl=url)]
     return content if structured else wire_content(content)

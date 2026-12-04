@@ -1752,7 +1752,7 @@ def object_table_query(
     #<n>`` in held-row notes). False for a table the model never receives (the cross-view check's target-camera
     table): held rows are still computed, but the table is not kept and takes no number."""
     from ...robot.model.geometry import GeometryTools
-    from ...core.storage.images import encode_image
+    from ...core.storage.images import encode_storage_and_transport
     from PIL import Image
     features = runtime.config.features
     profile = embodiment_of(runtime)
@@ -2016,11 +2016,11 @@ def object_table_query(
     projected = {}
     if include_overlay:
         source = render_source(tools.image(camera), objects)
-        encoded, _ = encode_image(Image.fromarray(cv2.cvtColor(source, cv2.COLOR_BGR2RGB)), tools.image_settings, storage=True)
+        encoded, _ = encode_storage_and_transport(Image.fromarray(cv2.cvtColor(source, cv2.COLOR_BGR2RGB)), tools.image_settings)
         overlays.append((camera_id, encoded, camera["frame"]["rgb_ref"]))
         for target_id, target in targets:
             drawn, shown = render_target(tools.image(target), target, objects)
-            encoded, _ = encode_image(Image.fromarray(cv2.cvtColor(drawn, cv2.COLOR_BGR2RGB)), tools.image_settings, storage=True)
+            encoded, _ = encode_storage_and_transport(Image.fromarray(cv2.cvtColor(drawn, cv2.COLOR_BGR2RGB)), tools.image_settings)
             overlays.append((target_id, encoded, target["frame"]["rgb_ref"]))
             projected[target_id] = shown
     requested = []
