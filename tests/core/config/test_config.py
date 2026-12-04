@@ -207,9 +207,9 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(self.default_config.features.persistent_object_tracking)
         self.assertFalse(self.default_config.features.multiview_scene3d)
         self.assertTrue(config.features.held_perception)
-        self.assertFalse(config.features.obs3d_action_overlay)
+        self.assertTrue(config.features.obs3d_action_overlay)
         self.assertEqual(config.features.action_trajectory_delivery, 'automatic')
-        self.assertEqual(config.images.action_feedback_policy, 'on_anomaly')
+        self.assertEqual(config.images.action_feedback_policy, 'adaptive')
         self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
         self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.multiview_scene3d)
@@ -1082,7 +1082,6 @@ DEFAULT_FALSE_EXPERIMENTAL_FLAGS = (
     "robotic_view",
     "stereo_guide",
     "pose_skill",
-    "obs3d_action_overlay",
 )
 # Default-on perception switches: an archive that lacks the key ran with the switch off.
 DEFAULT_ON_ABSENT_OFF_FLAGS = tuple(name for name in PERCEPTION_DEFAULT_ON_ABSENT if name not in DEFAULT_FALSE_EXPERIMENTAL_FLAGS)

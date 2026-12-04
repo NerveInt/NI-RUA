@@ -79,7 +79,7 @@
     "multiview_scene3d": false,
     "obs3d_timeout_s": 60.0,
     "obs3d_max_objects": 20,
-    "obs3d_action_overlay": false,
+    "obs3d_action_overlay": true,
     "obs3d_min_above_m": 0.002,
     "obs3d_min_relief_m": 0.002,
     "obs3d_relief_sigma_multiplier": 1.75,
@@ -132,7 +132,7 @@
   },
   "images": {
     "feedback_policy": "all",
-    "action_feedback_policy": "on_anomaly",
+    "action_feedback_policy": "adaptive",
     "transport_format": "webp",
     "webp_quality": 85,
     "webp_method": 4,

@@ -753,12 +753,17 @@ class ObservationPipeline:
                     else None
                 )
             )
+            track_adaptive_baselines = (
+                h.image_settings.get("feedback_policy", "all") == "adaptive"
+                or h.image_settings.get("action_feedback_policy") == "adaptive"
+                or action_policy == "adaptive"
+            )
             if (
                 is_model
                 and epoch is not None
                 and effective_roi is None
                 and scale == 1
-                and h.image_settings.get("feedback_policy", "all") == "adaptive"
+                and track_adaptive_baselines
             ):
                 from ..perception.view_selection import baseline_record
 

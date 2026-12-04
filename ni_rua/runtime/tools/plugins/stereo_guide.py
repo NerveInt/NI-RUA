@@ -232,13 +232,13 @@ def read_stereo_guide(harness, arguments, correlation):
         else:
             cv2.line(images[1], tuple(np.rint(endpoints[0]).astype(int)),
                      tuple(np.rint(endpoints[1]).astype(int)), (255, 255, 0), 1, cv2.LINE_AA)
-        overlays = [encode_image(Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)),
-                                 harness.image_settings, storage=True)[0] for image in images]
+        rgb_images = [Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)) for image in images]
+        overlays = [encode_image(rgb, harness.image_settings, storage=True)[0] for rgb in rgb_images]
         _require_current(harness, identifier)
         refs = [harness.store.put_artifact(encoded, 'geometry_overlay', 'image/jpeg', 'actor') for encoded in overlays]
         result = dict(status='guided', observation_id=identifier,
             source_camera_id=camera_ids[0], target_camera_id=camera_ids[1],
             source_pixel=list(arguments['source_pixel']), target_line=line, target_endpoints=endpoints,
             source_overlay_ref=refs[0], target_overlay_ref=refs[1])
-        content = tuple(dict(type='inputImage', imageUrl=image_url(encoded, harness.image_settings)[0]) for encoded in overlays)
+        content = tuple(dict(type='inputImage', imageUrl=image_url(rgb, harness.image_settings)[0]) for rgb in rgb_images)
         return ToolOutput(result, extra_content=content, kind='stereo_guide', projection='owner_record').response()

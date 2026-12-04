@@ -543,8 +543,8 @@ class ActionTrajectoryFeedbackTests(unittest.TestCase):
             self.assertNotIn('derived_motion', sample['arms']['left'])
 
     def test_default_without_config_uses_automatic_trajectory_delivery(self):
-        """未显式配置 action_trajectory_delivery 时默认 automatic；默认图像策略 on_anomaly 下正常完成只回执行摘要、
-        不附图，显式 action_feedback_policy='all' 时附带实测轨迹叠图。"""
+        """未显式配置 action_trajectory_delivery 时默认 automatic；默认图像策略 adaptive 下正常完成附带实测轨迹叠图，
+        显式 action_feedback_policy='on_anomaly' 时只回执行摘要、不附图。"""
         def feedback(settings):
             harness_no_cfg = SimpleNamespace(store=self.store, identity=self.identity,
                 latest={'observation_id': 'terminal'}, observation_profile='rgb_proprio_calibrated_v1',
@@ -553,6 +553,10 @@ class ActionTrajectoryFeedbackTests(unittest.TestCase):
             return build_action_trajectory_feedback(harness_no_cfg, self.action, receipt, {}, diagnostic=False)
 
         result, images = feedback(image_settings({}))
+        self.assertTrue(result['available'], result)
+        self.assertEqual(result['delivery'], 'automatic_sampled_joints_and_image')
+        self.assertEqual(len(images), 1)
+        result, images = feedback(image_settings({'action_feedback_policy': 'on_anomaly'}))
         self.assertTrue(result['available'], result)
         self.assertEqual(result['delivery'], 'routine_execution_summary')
         self.assertEqual(images, [])

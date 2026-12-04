@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import base64
+import copy
+import io
 import json
+import math
 import os
 from pathlib import Path
+import pickle
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+from PIL import Image
 
 from ni_rua.core.config import Config
 from ni_rua.core.contracts import canonical
 from ni_rua.core.presentation.feedback_delivery import ACTION_IMAGE_POLICIES
+from ni_rua.core.storage.images import (
+    TransportReadyBytes,
+    encode_image,
+    encode_storage_and_transport,
+    image_url,
+)
+from ni_rua.perception.external.object_table import render_source
 from ni_rua.core.presentation.reply_budget import (
     OPENCODE_TOOL_OUTPUT_TEXT_BUDGET_BYTES,
     fit_reply_report,
@@ -220,26 +236,225 @@ class OpenCodeReplyBudgetTests(unittest.TestCase):
 
 
 class ImagePolicyAndOverlayDefaultsTests(unittest.TestCase):
-    def test_ni_rua_json_and_config_defaults_stop_25mib_stripping(self) -> None:
+    def test_ni_rua_json_and_config_defaults_use_adaptive_overlay_and_high_quality_webp(self) -> None:
         raw_prod = json.loads((REPO_ROOT / "configs" / "ni-rua.json").read_text(encoding="utf-8"))
         raw_example = json.loads((REPO_ROOT / "configs" / "ni-rua.example.json").read_text(encoding="utf-8"))
+        raw_libero = json.loads((REPO_ROOT / "configs" / "libero.example.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(raw_prod["images"]["action_feedback_policy"], "on_anomaly")
-        self.assertIs(raw_prod["features"]["obs3d_action_overlay"], False)
-        self.assertEqual(raw_example["images"]["action_feedback_policy"], "on_anomaly")
-        self.assertIs(raw_example["features"]["obs3d_action_overlay"], False)
+        self.assertEqual(raw_prod["images"]["action_feedback_policy"], "adaptive")
+        self.assertIs(raw_prod["features"]["obs3d_action_overlay"], True)
+        self.assertEqual(raw_example["images"]["action_feedback_policy"], "adaptive")
+        self.assertIs(raw_example["features"]["obs3d_action_overlay"], True)
+        self.assertEqual(raw_example["images"]["transport_format"], "webp")
+        self.assertEqual(raw_example["images"]["webp_quality"], 85)
+        self.assertEqual(raw_libero["images"]["action_feedback_policy"], "adaptive")
 
         cfg_default = Config()
         cfg_loaded = Config.load(environ={})
         for cfg in (cfg_default, cfg_loaded):
-            self.assertEqual(cfg.images.action_feedback_policy, "on_anomaly")
-            self.assertFalse(cfg.features.obs3d_action_overlay)
+            self.assertEqual(cfg.images.action_feedback_policy, "adaptive")
+            self.assertEqual(cfg.images.feedback_policy, "all")
+            self.assertTrue(cfg.features.obs3d_action_overlay)
+            self.assertEqual(cfg.images.transport_format, "webp")
+            self.assertEqual(cfg.images.webp_quality, 85)
+            self.assertGreaterEqual(cfg.images.webp_quality, 80)
             self.assertIn(cfg.images.action_feedback_policy, ACTION_IMAGE_POLICIES)
 
         # Explicit overrides remain supported for every valid policy choice.
         for policy in ACTION_IMAGE_POLICIES:
             overridden = Config.from_dict({"images": {"action_feedback_policy": policy}})
             self.assertEqual(overridden.images.action_feedback_policy, policy)
+
+
+def _psnr_db(a: np.ndarray, b: np.ndarray) -> float:
+    diff = a.astype(np.float64) - b.astype(np.float64)
+    mse = float(np.mean(diff * diff))
+    return 99.0 if mse == 0.0 else 10.0 * math.log10((255.0 * 255.0) / mse)
+
+
+def _ssim_rgb(a: np.ndarray, b: np.ndarray) -> float:
+    c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
+    af, bf = a.astype(np.float64), b.astype(np.float64)
+    vals = []
+    for ch in range(3):
+        x, y = af[:, :, ch], bf[:, :, ch]
+        mu1 = cv2.GaussianBlur(x, (11, 11), 1.5)
+        mu2 = cv2.GaussianBlur(y, (11, 11), 1.5)
+        s1 = cv2.GaussianBlur(x * x, (11, 11), 1.5) - mu1 * mu1
+        s2 = cv2.GaussianBlur(y * y, (11, 11), 1.5) - mu2 * mu2
+        s12 = cv2.GaussianBlur(x * y, (11, 11), 1.5) - mu1 * mu2
+        vals.append(float(np.mean(((2 * mu1 * mu2 + c1) * (2 * s12 + c2)) / ((mu1 * mu1 + mu2 * mu2 + c1) * (s1 + s2 + c2)))))
+    return float(np.mean(vals))
+
+
+class ImageTransportCompressionAndAdaptiveTests(unittest.TestCase):
+    OPENCODE_OAE_CAP_BYTES = 25 * 1024 * 1024  # 26,214,400 base64 URI bytes
+
+    def test_adaptive_action_policy_records_baselines_and_omits_unchanged_views(self) -> None:
+        from support.motion_fixtures import setup_dual_arm_harness
+
+        setup_dual_arm_harness(self)
+        paths = {}
+        for cam in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
+            p = self.robot.path.parent / f"{cam}.png"
+            Image.new("RGB", (160, 120), (70, 70, 70)).save(p)
+            paths[cam] = p
+        orig_observe = self.robot.observe
+
+        def observe_with_paths():
+            raw = orig_observe()
+            raw["cameras"] = [dict(camera_id=k, png_path=str(v), width=160, height=120) for k, v in paths.items()]
+            return raw
+
+        self.robot.observe = observe_with_paths
+        harness = self.h
+        harness.geometry.camera = Mock(return_value={})
+        self.assertEqual(harness.image_settings["feedback_policy"], "all")
+        self.assertEqual(harness.image_settings["action_feedback_policy"], "adaptive")
+
+        # Initial explicit observation delivers all 3 views as WebP and seeds adaptive baselines.
+        first = harness.observe()
+        first_content = harness.observation_content(first, {})
+        first_imgs = [item for item in first_content if item["type"] == "inputImage"]
+        self.assertEqual(len(first_imgs), 3)
+        self.assertTrue(all(item["imageUrl"].startswith("data:image/webp;base64,") for item in first_imgs))
+        self.assertEqual(set(harness._last_delivered_views), set(paths))
+
+        action = dict(path=dict(waypoints=[{"left": {}}]), gripper_events=[])
+        clean_receipt = dict(status="completed", reason=None)
+
+        # Unchanged frames after a clean completed action are omitted under action_feedback_policy="adaptive".
+        second = harness.observe()
+        second_content = harness.observation_content(
+            second, {}, feedback_action=action, feedback_receipt=clean_receipt
+        )
+        self.assertEqual(sum(item["type"] == "inputImage" for item in second_content), 0)
+        second_meta = json.loads(second_content[0]["text"])["image_feedback"]
+        self.assertEqual(second_meta["policy"], "adaptive")
+        self.assertEqual(second_meta["omitted_camera_ids"], list(paths))
+
+        # Only the camera with a material RGB change is delivered; unchanged cameras remain omitted.
+        Image.new("RGB", (160, 120), (140, 70, 70)).save(paths["cam_left_wrist"])
+        third = harness.observe()
+        third_content = harness.observation_content(
+            third, {}, feedback_action=action, feedback_receipt=clean_receipt
+        )
+        third_imgs = [item for item in third_content if item["type"] == "inputImage"]
+        self.assertEqual(len(third_imgs), 1)
+        self.assertTrue(third_imgs[0]["imageUrl"].startswith("data:image/webp;base64,"))
+        third_meta = json.loads(third_content[0]["text"])["image_feedback"]
+        self.assertEqual(third_meta["included_camera_ids"], ["cam_left_wrist"])
+        self.assertEqual(third_meta["omitted_camera_ids"], ["cam_head", "cam_right_wrist"])
+
+        # Non-completed / failed action receipt forces full views.
+        fourth = harness.observe()
+        fourth_content = harness.observation_content(
+            fourth, {}, feedback_action=action, feedback_receipt=dict(status="failed", reason="tracking_error")
+        )
+        self.assertEqual(sum(item["type"] == "inputImage" for item in fourth_content), 3)
+
+        # Explicit robot_observe (feedback_action=None) remains full because feedback_policy="all".
+        fifth = harness.observe()
+        fifth_content = harness.observation_content(fifth, {})
+        self.assertEqual(sum(item["type"] == "inputImage" for item in fifth_content), 3)
+
+    def test_camera_and_overlay_transport_uses_high_quality_single_pass_webp_within_25mib_cap(self) -> None:
+        settings = Config().images.to_dict()
+        self.assertEqual(settings["transport_format"], "webp")
+        self.assertEqual(settings["webp_quality"], 85)
+
+        photo_path = REPO_ROOT / "services" / "vggt_height" / "testdata" / "organize_table_head.jpg"
+        base_img = Image.open(photo_path).convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        base_rgb = np.asarray(base_img)
+
+        # Build a realistic obs3d + trajectory-style overlay at native 512x512 resolution.
+        bgr = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2BGR)
+        objects = []
+        for idx in range(12):
+            cx = int(512 * (0.15 + 0.7 * ((idx % 4) / 3.0)))
+            cy = int(512 * (0.25 + 0.55 * ((idx // 4) / 2.0)))
+            pts = [[cx + int(24 * math.cos(a)), cy + int(24 * math.sin(a))] for a in np.linspace(0, 2 * math.pi, 16, endpoint=False)]
+            objects.append({"id": f"o{idx + 1}", "contour_px": pts, "label_px": [cx, cy], "flags": ["occluded"] if idx % 3 == 0 else []})
+        drawn_bgr = render_source(bgr.copy(), objects)
+        cv2.rectangle(drawn_bgr, (0, 0), (511, 56), (18, 18, 18), -1)
+        cv2.putText(drawn_bgr, "MEASURED | boundary +0/+15/+30 | completed", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.49, (255, 255, 255), 1, cv2.LINE_AA)
+        overlay_img = Image.fromarray(cv2.cvtColor(drawn_bgr, cv2.COLOR_BGR2RGB))
+        overlay_rgb = np.asarray(overlay_img)
+
+        # Compare against raw PNG baseline.
+        png_buf = io.BytesIO()
+        overlay_img.save(png_buf, format="PNG")
+        png_uri_len = len("data:image/png;base64,") + len(base64.b64encode(png_buf.getvalue()))
+
+        # 1) Camera view (archived JPEG95 -> transport WebP q=85)
+        cam_jpg, _ = encode_image(base_img, settings, storage=True)
+        cam_url, cam_meta = image_url(cam_jpg, settings)
+        self.assertTrue(cam_url.startswith("data:image/webp;base64,"))
+        self.assertEqual((cam_meta["width"], cam_meta["height"]), (512, 512))
+        self.assertLess(len(cam_url), 48 * 1024)
+        self.assertGreaterEqual(self.OPENCODE_OAE_CAP_BYTES // len(cam_url), 550)
+        cam_dec = np.asarray(Image.open(io.BytesIO(base64.b64decode(cam_url.split(",", 1)[1]))).convert("RGB"))
+        self.assertGreaterEqual(_psnr_db(base_rgb, cam_dec), 38.0)
+        self.assertGreaterEqual(_ssim_rgb(base_rgb, cam_dec), 0.95)
+
+        # 2) Overlay via encode_storage_and_transport (obs3d path) + direct PIL image_url (trajectory/contact path)
+        wrapped, storage_meta = encode_storage_and_transport(overlay_img, settings)
+        self.assertIsInstance(wrapped, TransportReadyBytes)
+        self.assertIsInstance(wrapped, bytes)
+        self.assertTrue(wrapped.startswith(b"\xff\xd8\xff"))
+        self.assertEqual(storage_meta["mime_type"], "image/jpeg")
+
+        ov_url, ov_meta = image_url(wrapped, settings)
+        direct_url, direct_meta = image_url(overlay_img, settings)
+        self.assertEqual(ov_url, direct_url)
+        self.assertTrue(ov_url.startswith("data:image/webp;base64,"))
+        self.assertEqual((ov_meta["width"], ov_meta["height"]), (512, 512))
+        self.assertLess(len(ov_url), 60 * 1024)
+        self.assertLess(len(ov_url) * 6, png_uri_len)
+        self.assertGreaterEqual(self.OPENCODE_OAE_CAP_BYTES // len(ov_url), 430)
+
+        # Single-pass RGB->WebP strictly improves PSNR & SSIM vs legacy double-encoded JPEG-4:2:0->WebP.
+        legacy_url, _ = image_url(bytes(wrapped), settings)
+        ov_dec = np.asarray(Image.open(io.BytesIO(base64.b64decode(ov_url.split(",", 1)[1]))).convert("RGB"))
+        legacy_dec = np.asarray(Image.open(io.BytesIO(base64.b64decode(legacy_url.split(",", 1)[1]))).convert("RGB"))
+        self.assertGreater(_psnr_db(overlay_rgb, ov_dec), _psnr_db(overlay_rgb, legacy_dec) + 0.8)
+        self.assertGreater(_ssim_rgb(overlay_rgb, ov_dec), _ssim_rgb(overlay_rgb, legacy_dec) + 0.005)
+        self.assertGreaterEqual(_psnr_db(overlay_rgb, ov_dec), 31.0)
+        self.assertGreaterEqual(_ssim_rgb(overlay_rgb, ov_dec), 0.935)
+
+        # Different codec settings bypass cached TransportReadyBytes and re-encode honestly.
+        jpeg_url, jpeg_meta = image_url(wrapped, {**settings, "transport_format": "jpeg"})
+        self.assertTrue(jpeg_url.startswith("data:image/jpeg;base64,"))
+        self.assertEqual(jpeg_meta["format"], "jpeg")
+
+        # TransportReadyBytes supports copy, deepcopy, and pickle across all protocols cleanly.
+        for restored in (
+            copy.copy(wrapped),
+            copy.deepcopy(wrapped),
+            *(pickle.loads(pickle.dumps(wrapped, protocol=proto)) for proto in range(pickle.HIGHEST_PROTOCOL + 1)),
+        ):
+            self.assertIsInstance(restored, TransportReadyBytes)
+            self.assertEqual(bytes(restored), bytes(wrapped))
+            restored_url, restored_meta = image_url(restored, settings)
+            self.assertEqual(restored_url, ov_url)
+            self.assertEqual(restored_meta, ov_meta)
+
+        # Partial/None settings (including explicit None codec values) safely default to high-quality WebP.
+        for partial in (
+            None,
+            {},
+            {"action_feedback_policy": "adaptive"},
+            {**settings, "transport_format": None},
+            {**settings, "webp_quality": None},
+            {**settings, "webp_method": None},
+            {**settings, "storage_jpeg_quality": None},
+        ):
+            fallback_url, fallback_meta = image_url(overlay_img, partial)
+            self.assertTrue(fallback_url.startswith("data:image/webp;base64,"))
+            self.assertEqual((fallback_meta["format"], fallback_meta["quality"]), ("webp", 85))
+            enc_bytes, enc_meta = encode_image(overlay_img, partial, storage=True)
+            self.assertTrue(enc_bytes.startswith(b"\xff\xd8\xff"))
+            self.assertEqual(enc_meta["format"], "jpeg")
 
 
 class Turn0PromptPruningTests(unittest.TestCase):

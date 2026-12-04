@@ -52,7 +52,7 @@
     "reply_compact_encoding": true
   },
   "images": {
-    "action_feedback_policy": "all"
+    "action_feedback_policy": "adaptive"
   },
   "agent": {
     "backend": "opencode",
