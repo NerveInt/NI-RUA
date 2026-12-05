@@ -853,7 +853,8 @@ class Harness:
             self.store.event("action.accepted", {"task_plan_id": task_plan["plan_id"] if task_plan else None}, correlation)
 
         use_rollout_tracker = (
-            self.embodiment.clock == "simulated_steps" and "grasp_angles" in self.embodiment.pose_inputs
+            (self.embodiment.clock == "simulated_steps" and "grasp_angles" in self.embodiment.pose_inputs)
+            or callable(getattr(self, "visual_rollout_tracker_factory", None))
         )
         wait_observations = []
         if use_rollout_tracker:
@@ -861,6 +862,7 @@ class Harness:
             rollout_tracker = ProcessRolloutTracker(action=action, runtime=self)
         else:
             rollout_tracker = None
+        self._active_rollout_tracker = rollout_tracker
 
         from .progress_archiver import AsyncProgressArchiver
 
@@ -1093,6 +1095,7 @@ class Harness:
                         self.failed_paths.clear()
             finally:
                 self.active_action = None
+                self._active_rollout_tracker = None
                 self.active_context = None
                 self._in_flight_actions.discard(action_id)
                 pending_late = self._pending_late_replies.pop(action_id, None)

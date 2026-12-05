@@ -41,6 +41,19 @@ except ImportError:  # 允许在无 PyTorch 的纯 CPU 单测环境中导入与�
     torch = None
 
 try:
+    from .multiplex_tracker import (
+        MultiplexSessionPool,
+        MultiplexTrackerManager,
+        MultiplexWeightError,
+        NativeMultiplexEngine,
+        PRIORITY_INIT,
+        PRIORITY_PROGRESS,
+        PRIORITY_TERMINAL,
+        PriorityWorkQueue,
+        load_multiplex_bundle,
+        resolve_priority_rank,
+        verify_multiplex_load_stats,
+    )
     from .video_session_manager import (
         DEFAULT_LOW_RES_LOGITS_HW,
         MAX_GPU_HOT_SESSIONS,
@@ -51,6 +64,19 @@ try:
         mask_iou,
     )
 except ImportError:
+    from multiplex_tracker import (  # type: ignore[no-redef]
+        MultiplexSessionPool,
+        MultiplexTrackerManager,
+        MultiplexWeightError,
+        NativeMultiplexEngine,
+        PRIORITY_INIT,
+        PRIORITY_PROGRESS,
+        PRIORITY_TERMINAL,
+        PriorityWorkQueue,
+        load_multiplex_bundle,
+        resolve_priority_rank,
+        verify_multiplex_load_stats,
+    )
     from video_session_manager import (  # type: ignore[no-redef]
         DEFAULT_LOW_RES_LOGITS_HW,
         MAX_GPU_HOT_SESSIONS,
@@ -62,8 +88,10 @@ except ImportError:
     )
 
 VERSION = "sam31-text-v1"
+STREAM_VERSION = "sam31-multiplex-v1"
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 CUDA_FATAL_ERROR: str | None = None
+LOAD_FATAL_ERROR: str | None = None
 
 
 def build_arg_parser():
@@ -79,6 +107,8 @@ def build_arg_parser():
 args = build_arg_parser().parse_args([])
 MODEL = None
 PROC = None
+MULTIPLEX_ENGINE: NativeMultiplexEngine | None = None
+MULTIPLEX_MANAGER: MultiplexTrackerManager | None = None
 LOAD = {}
 LOAD_S = 0.0
 
@@ -90,6 +120,7 @@ SESSION_MANAGER = VideoSessionManager(
     max_gpu_hot_sessions=MAX_GPU_HOT_SESSIONS,
 )
 LOCK = threading.Lock()
+WORK_QUEUE = PriorityWorkQueue(max_pending=256, worker_lock=LOCK)
 STATS = dict(requests=0, images=0, errors=0, total_s=[], peak_mb=0.0, started=time.strftime("%F %T %Z"))
 
 
@@ -153,57 +184,41 @@ def _decode_mask_b64(b64_str: str | None, H: int, W: int) -> np.ndarray | None:
 
 
 def load_runtime_model(parsed_args):
-    """加载 SAM 3.1 图像接地与交互分割模型权重。"""
-    global MODEL, PROC, LOAD, LOAD_S
-    import sam3  # noqa: E402
+    """加载 SAM 3.1 原生 Multiplex 视频追踪与检测模型，严格校验非 RoPE 缺失键 == 0（严禁静默降级单图模型）。"""
+    global MODEL, PROC, MULTIPLEX_ENGINE, MULTIPLEX_MANAGER, LOAD, LOAD_S, LOAD_FATAL_ERROR
     from sam3.model.sam3_image_processor import Sam3Processor  # noqa: E402
-    from sam3.model_builder import build_sam3_image_model  # noqa: E402
 
     t0 = time.time()
-    bpe = os.path.join(os.path.dirname(sam3.__file__), "assets", "bpe_simple_vocab_16e6.txt.gz")
-    model = build_sam3_image_model(
-        bpe_path=bpe,
-        device="cuda",
-        eval_mode=True,
-        checkpoint_path=None,
-        load_from_HF=False,
-        enable_inst_interactivity=True,
+    try:
+        bundle = load_multiplex_bundle(
+            parsed_args.ckpt,
+            device="cuda" if _cuda_ready() else "cpu",
+            use_fa3=False,
+            use_rope_real=False,
+        )
+    except Exception as exc:
+        LOAD_FATAL_ERROR = f"{type(exc).__name__}: {exc}"[:300]
+        LOAD = dict(
+            ckpt=os.path.basename(parsed_args.ckpt),
+            multiplex_enabled=False,
+            error=LOAD_FATAL_ERROR,
+        )
+        raise
+
+    LOAD_FATAL_ERROR = None
+    LOAD = dict(bundle["load_stats"])
+    MODEL = bundle["detector"]
+    PROC = Sam3Processor(MODEL, confidence_threshold=0.0, device=bundle["device"])
+    MULTIPLEX_ENGINE = NativeMultiplexEngine(
+        detector=bundle["detector"],
+        tracker=bundle["tracker"],
+        device=bundle["device"],
     )
-    ck = torch.load(parsed_args.ckpt, map_location="cpu", weights_only=True)
-    if "model" in ck and isinstance(ck["model"], dict):
-        ck = ck["model"]
-    sd = {}
-    for k, v in ck.items():
-        if k.startswith("detector."):
-            k2 = k.replace("detector.", "", 1)
-            sd[k2] = v
-            if k2.startswith("backbone.vision_backbone.interactive_convs."):
-                sd[k2.replace("backbone.vision_backbone.interactive_convs.", "backbone.vision_backbone.sam2_convs.", 1)] = v
-        elif k == "tracker.model.interactivity_no_mem_embed":
-            sd["inst_interactive_predictor.model.no_mem_embed"] = v
-        elif k.startswith("tracker.model.interactive_sam_prompt_encoder."):
-            sd[k.replace("tracker.model.interactive_sam_prompt_encoder.", "inst_interactive_predictor.model.sam_prompt_encoder.", 1)] = v
-        elif k.startswith("tracker.model.interactive_sam_mask_decoder."):
-            sd[k.replace("tracker.model.interactive_sam_mask_decoder.", "inst_interactive_predictor.model.sam_mask_decoder.", 1)] = v
-        elif k.startswith("tracker."):
-            sd[k.replace("tracker.", "inst_interactive_predictor.model.", 1)] = v
-    res = model.load_state_dict(sd, strict=False)
-    LOAD = dict(
-        ckpt=os.path.basename(parsed_args.ckpt),
-        n_ckpt_keys=len(ck),
-        n_loaded_keys=len(sd),
-        missing=len(res.missing_keys),
-        unexpected=len(res.unexpected_keys),
-        missing_non_rope=len([k for k in res.missing_keys if "freqs_cis" not in k]),
-        missing_sample=[k for k in res.missing_keys if "freqs_cis" not in k][:8],
-        unexpected_sample=list(res.unexpected_keys)[:8],
-    )
-    del ck, sd
-    MODEL = model.cuda().eval()
-    PROC = Sam3Processor(MODEL, confidence_threshold=0.0)
-    torch.cuda.synchronize()
+    MULTIPLEX_MANAGER = MultiplexTrackerManager(MULTIPLEX_ENGINE)
+    _sync_cuda()
     LOAD_S = time.time() - t0
-    log("loaded", json.dumps(LOAD), f"{LOAD_S:.1f}s", f"{torch.cuda.memory_allocated() / 2**20:.0f} MB")
+    alloc_mb = torch.cuda.memory_allocated() / 2**20 if _cuda_ready() else 0.0
+    log("loaded_multiplex", json.dumps(LOAD), f"{LOAD_S:.1f}s", f"{alloc_mb:.0f} MB")
 
 
 def _clone_bb(bb):
@@ -287,7 +302,50 @@ def _max_score(scores):
     return round(float(np.max(scores)), 4) if len(scores) else None
 
 
+def _ensure_weights_healthy() -> None:
+    """检查启动权重硬门禁，若存在加载错误或非 RoPE 缺失键非零则显式抛 503 异常。"""
+    if LOAD_FATAL_ERROR:
+        raise MultiplexWeightError(LOAD_FATAL_ERROR)
+    if LOAD and LOAD.get("multiplex_enabled") and int(LOAD.get("missing_non_rope", 0)) != 0:
+        verify_multiplex_load_stats(LOAD)
+
+
+def _predict_points_multiplex(points, trihead, H: int, W: int):
+    """在原生 Multiplex 引擎上执行点提示交互分割及低分通用词兜底。"""
+    pts_out = []
+    obj_masks, obj_scores = None, None
+    for u, v in points:
+        pmasks_bool, pious_f = MULTIPLEX_ENGINE.predict_points_interactive(
+            trihead,
+            np.array([[u, v]], dtype=np.float32),
+            np.array([1], dtype=np.int32),
+            H=H,
+            W=W,
+            multimask_output=True,
+        )
+        m_list = [
+            dict(iou=float(pious_f[k]), area=int(pmasks_bool[k].sum()), mask_b64=_encode_mask_b64(pmasks_bool[k]))
+            for k in range(len(pmasks_bool))
+        ]
+        ui, vi = min(max(int(u), 0), W - 1), min(max(int(v), 0), H - 1)
+        if len(pious_f) == 0 or float(pious_f.max()) < 0.70:
+            if obj_masks is None and trihead.get("sam3") is not None:
+                det = MULTIPLEX_ENGINE.detect_phrase(trihead, "object", H=H, W=W)
+                osc = np.asarray(det["scores"], dtype=np.float32).reshape(-1)
+                keep = [int(i) for i in np.argsort(-osc) if osc[i] >= 0.4][:20]
+                obj_masks = det["masks_bool"][keep] if keep else np.zeros((0, H, W), bool)
+                obj_scores = osc[keep] if keep else np.zeros((0,), np.float32)
+            for om, osc_val in zip(obj_masks or (), obj_scores or ()):
+                if om[vi, ui]:
+                    m_list.append(
+                        dict(iou=float(max(osc_val, 0.75)), area=int(om.sum()), mask_b64=_encode_mask_b64(om))
+                    )
+        pts_out.append(dict(point=[u, v], masks=m_list))
+    return pts_out
+
+
 def segment(req):
+    _ensure_weights_healthy()
     if not isinstance(req, dict):
         raise ValueError("request_must_be_object")
     if not isinstance(req.get("image_b64"), str) or not req["image_b64"]:
@@ -303,32 +361,82 @@ def segment(req):
         raise ValueError("invalid_segment_params") from exc
     _reset_peak_mem()
     with _inference_ctx(), _autocast_ctx():
-        key, hit, img, bb, t_img = _get_image_and_backbone(data)
-        W, H = img.size
-        out = []
-        t = time.time()
-        for p in phrases:
-            state = dict(original_height=H, original_width=W, backbone_out=_clone_bb(bb))
-            state = PROC.set_text_prompt(prompt=p, state=state)
-            sc = _to_numpy(state["scores"], np.float32).reshape(-1)
-            order = [int(i) for i in np.argsort(-sc) if sc[i] >= thr][:cap]
-            masks = _to_numpy(state["masks"][:, 0], bool) if len(sc) else np.zeros((0, H, W), bool)
-            boxes = _to_numpy(state["boxes"], np.float32)
-            inst = []
-            for i in order:
-                m = masks[i].astype(bool)
-                inst.append(
+        if MULTIPLEX_ENGINE is not None:
+            key = hashlib.sha256(data).hexdigest()
+            t0 = time.time()
+            hit = key in CACHE
+            if hit:
+                CACHE.move_to_end(key)
+                img, trihead = CACHE[key]
+            else:
+                img = Image.open(io.BytesIO(data)).convert("RGB")
+                trihead = MULTIPLEX_ENGINE.extract_trihead(
+                    img, need_sam3=True, need_interactive=bool(points), need_propagation=False
+                )
+                CACHE[key] = (img, trihead)
+                while len(CACHE) > args.cache:
+                    CACHE.popitem(last=False)
+                STATS["images"] += 1
+                _sync_cuda()
+            t_img = time.time() - t0
+            W, H = img.size
+            out = []
+            t = time.time()
+            for p in phrases:
+                det = MULTIPLEX_ENGINE.detect_phrase(trihead, p, H=H, W=W)
+                sc = np.asarray(det["scores"], dtype=np.float32).reshape(-1)
+                order = [int(i) for i in np.argsort(-sc) if sc[i] >= thr][:cap]
+                masks = det["masks_bool"]
+                boxes = det["boxes_xyxy"]
+                inst = [
                     dict(
                         score=float(sc[i]),
                         box_xyxy=[float(x) for x in boxes[i]],
-                        area=int(m.sum()),
-                        mask_b64=_encode_mask_b64(m),
+                        area=int(masks[i].sum()),
+                        mask_b64=_encode_mask_b64(masks[i]),
+                    )
+                    for i in order
+                ]
+                out.append(
+                    dict(
+                        phrase=p,
+                        instances=inst,
+                        n_scored=int(len(sc)),
+                        n_above_0_3=int((sc >= 0.3).sum()),
+                        max_score=_max_score(sc),
                     )
                 )
-            out.append(dict(phrase=p, instances=inst, n_scored=int(len(sc)), n_above_0_3=int((sc >= 0.3).sum()),
-                            max_score=_max_score(sc)))
-        pts_out = _predict_points(points, bb, H, W)
-        t_txt = time.time() - t
+            if points and trihead.get("interactive") is None:
+                trihead = MULTIPLEX_ENGINE.extract_trihead(img, need_sam3=True, need_interactive=True, need_propagation=False)
+            pts_out = _predict_points_multiplex(points, trihead, H, W) if points else []
+            t_txt = time.time() - t
+        else:
+            key, hit, img, bb, t_img = _get_image_and_backbone(data)
+            W, H = img.size
+            out = []
+            t = time.time()
+            for p in phrases:
+                state = dict(original_height=H, original_width=W, backbone_out=_clone_bb(bb))
+                state = PROC.set_text_prompt(prompt=p, state=state)
+                sc = _to_numpy(state["scores"], np.float32).reshape(-1)
+                order = [int(i) for i in np.argsort(-sc) if sc[i] >= thr][:cap]
+                masks = _to_numpy(state["masks"][:, 0], bool) if len(sc) else np.zeros((0, H, W), bool)
+                boxes = _to_numpy(state["boxes"], np.float32)
+                inst = []
+                for i in order:
+                    m = masks[i].astype(bool)
+                    inst.append(
+                        dict(
+                            score=float(sc[i]),
+                            box_xyxy=[float(x) for x in boxes[i]],
+                            area=int(m.sum()),
+                            mask_b64=_encode_mask_b64(m),
+                        )
+                    )
+                out.append(dict(phrase=p, instances=inst, n_scored=int(len(sc)), n_above_0_3=int((sc >= 0.3).sum()),
+                                max_score=_max_score(sc)))
+            pts_out = _predict_points(points, bb, H, W)
+            t_txt = time.time() - t
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
     total = time.time() - t_all
@@ -382,8 +490,189 @@ def _align_mask_input(mask_input, expected_hw: tuple[int, int]) -> np.ndarray | 
     return np.asarray(arr2d, dtype=np.float32)[None, :, :]
 
 
+def _format_multiplex_instances(instances: list[dict], *, include_masks: bool = True) -> list[dict]:
+    out = []
+    for inst in instances:
+        row = dict(
+            track_id=inst["track_id"],
+            track_num=inst["track_num"],
+            track_conf=inst["track_conf"],
+            object_score_logit=inst.get("object_score_logit", 0.0),
+            track_status=inst["track_status"],
+            score=inst["score"],
+            box_xyxy=inst["box_xyxy"],
+            centroid_uv=inst.get("centroid_uv"),
+            area=inst["area"],
+            labels=inst["labels"],
+        )
+        if include_masks and inst.get("mask") is not None:
+            row["mask_b64"] = _encode_mask_b64(inst["mask"])
+        out.append(row)
+    return out
+
+
+def stream_init(req):
+    """原生 SAM 3.1 Multiplex Turn-0 流式初始化端点 (`POST /stream_init`)。"""
+    _ensure_weights_healthy()
+    if MULTIPLEX_MANAGER is None:
+        raise MultiplexWeightError("multiplex_tracker_not_loaded")
+    if not isinstance(req, dict):
+        raise ValueError("request_must_be_object")
+    session_id = str(req.get("session_id") or "").strip()
+    if not session_id:
+        raise ValueError("missing_session_id")
+    if not isinstance(req.get("image_b64"), str) or not req["image_b64"]:
+        raise ValueError("missing_image_b64")
+
+    t_all = time.time()
+    data = base64.b64decode(req["image_b64"])
+    key = hashlib.sha256(data).hexdigest()
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    W, H = img.size
+    camera_id = str(req.get("camera_id") or "").strip() or None
+    raw_phrases = req.get("phrases") if "phrases" in req else ["object"]
+    phrases = [str(p).strip()[:120] for p in (raw_phrases or []) if str(p).strip()][:32]
+    generic_set = {str(p).strip() for p in (req.get("generic_phrases") or ["object"]) if str(p).strip()}
+    ignore_mask = _decode_mask_b64(req.get("ignore_mask_b64"), H, W)
+    init_masks = None
+    if req.get("init_masks"):
+        init_masks = []
+        for item in req["init_masks"]:
+            m = _decode_mask_b64(item.get("mask_b64"), H, W)
+            if m is not None:
+                init_masks.append(
+                    dict(
+                        mask=m,
+                        track_id=item.get("track_id"),
+                        score=float(item.get("score", 1.0)),
+                        labels=list(item.get("labels") or []),
+                    )
+                )
+
+    _reset_peak_mem()
+    with _inference_ctx(), _autocast_ctx():
+        res = MULTIPLEX_MANAGER.stream_init(
+            session_id=session_id,
+            camera_id=camera_id,
+            img_pil=img,
+            image_sha256=key,
+            phrases=phrases,
+            generic_phrases=generic_set,
+            init_masks=init_masks,
+            threshold=float(req.get("threshold", 0.4)),
+            max_per_phrase=int(req.get("max_per_phrase", 20)),
+            dedup_iou=float(req.get("dedup_iou", 0.5)),
+            min_area=int(req.get("min_area", 12)),
+            max_area_frac=float(req.get("max_area_frac", 0.55)),
+            ignore_mask=ignore_mask,
+            ignore_frac=float(req.get("ignore_frac", 0.5)),
+            min_next_track_num=int(req["min_next_track_num"]) if req.get("min_next_track_num") is not None else None,
+        )
+        _sync_cuda()
+
+    peak = _peak_mem_mb()
+    STATS["peak_mb"] = max(STATS["peak_mb"], peak)
+    total = time.time() - t_all
+    STATS["total_s"].append(total)
+    return dict(
+        status="ok",
+        version=VERSION,
+        stream_version=STREAM_VERSION,
+        session_id=session_id,
+        camera_id=camera_id,
+        image_sha256=key,
+        image_size=[W, H],
+        frame_idx=res["frame_idx"],
+        detect_reason=res["detect_reason"],
+        ran_detection=res["ran_detection"],
+        instances=_format_multiplex_instances(res["instances"], include_masks=bool(req.get("return_masks", True))),
+        phrases=res["phrases"],
+        tracking=dict(
+            session_id=session_id,
+            persistent_ids=True,
+            multiplex_native=True,
+            active_tracks=res["active_tracks"],
+            next_track_num=res["next_track_num"],
+        ),
+        timing=dict(**res["timing"], total_s=total),
+        gpu_peak_allocated_mb=peak,
+    )
+
+
+def stream_step(req):
+    """原生 SAM 3.1 Multiplex 纯视频传播端点 (`POST /stream_step`，零文本检测，1–16 目标 O(1))。"""
+    _ensure_weights_healthy()
+    if MULTIPLEX_MANAGER is None:
+        raise MultiplexWeightError("multiplex_tracker_not_loaded")
+    if not isinstance(req, dict):
+        raise ValueError("request_must_be_object")
+    session_id = str(req.get("session_id") or "").strip()
+    if not session_id:
+        raise ValueError("missing_session_id")
+    if not isinstance(req.get("image_b64"), str) or not req["image_b64"]:
+        raise ValueError("missing_image_b64")
+
+    t_all = time.time()
+    data = base64.b64decode(req["image_b64"])
+    key = hashlib.sha256(data).hexdigest()
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    W, H = img.size
+    camera_id = str(req.get("camera_id") or "").strip() or None
+
+    _reset_peak_mem()
+    with _inference_ctx(), _autocast_ctx():
+        res = MULTIPLEX_MANAGER.stream_step(
+            session_id=session_id,
+            camera_id=camera_id,
+            img_pil=img,
+            image_sha256=key,
+            min_area=int(req.get("min_area", 1)),
+            include_occluded=bool(req.get("include_occluded", True)),
+        )
+        _sync_cuda()
+
+    peak = _peak_mem_mb()
+    STATS["peak_mb"] = max(STATS["peak_mb"], peak)
+    total = time.time() - t_all
+    STATS["total_s"].append(total)
+    return dict(
+        status="ok",
+        version=VERSION,
+        stream_version=STREAM_VERSION,
+        session_id=session_id,
+        camera_id=camera_id,
+        image_sha256=key,
+        image_size=[W, H],
+        frame_idx=res["frame_idx"],
+        detect_reason=res["detect_reason"],
+        ran_detection=False,
+        instances=_format_multiplex_instances(res["instances"], include_masks=bool(req.get("return_masks", False))),
+        tracking=dict(
+            session_id=session_id,
+            persistent_ids=True,
+            multiplex_native=True,
+            active_tracks=res["active_tracks"],
+            next_track_num=res["next_track_num"],
+        ),
+        timing=dict(**res["timing"], total_s=total),
+        gpu_peak_allocated_mb=peak,
+    )
+
+
+def stream_add_or_reanchor(req):
+    """原生 SAM 3.1 Multiplex 增量增物与重锚定端点 (`POST /stream_add_or_reanchor`)。"""
+    _ensure_weights_healthy()
+    if MULTIPLEX_MANAGER is None:
+        raise MultiplexWeightError("multiplex_tracker_not_loaded")
+    merged_req = dict(req or {})
+    if "force_detect" not in merged_req and not merged_req.get("reanchor") and not merged_req.get("uncovered_regions"):
+        merged_req["force_detect"] = True
+    return track(merged_req)
+
+
 def track(req):
-    """按 `session_id` 执行跨帧持久身份分割跟踪与显式重锚定。"""
+    """按 `session_id` 执行跨帧持久身份分割跟踪与显式重锚定（优先原生 Multiplex，无降级）。"""
+    _ensure_weights_healthy()
     if not isinstance(req, dict):
         raise ValueError("request_must_be_object")
     session_id = str(req.get("session_id") or "").strip()
@@ -412,6 +701,84 @@ def track(req):
         max_area_frac = float(req.get("max_area_frac", 0.55))
     except TypeError as exc:
         raise ValueError("invalid_track_params") from exc
+
+    # 原生 SAM 3.1 Multiplex 路径（混合 4 事件检测边界，95% 帧纯走 track_step）
+    if MULTIPLEX_MANAGER is not None:
+        key = hashlib.sha256(data).hexdigest()
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        W, H = img.size
+        camera_id = str(req.get("camera_id") or "").strip() or None
+        ignore_mask = _decode_mask_b64(req.get("ignore_mask_b64"), H, W)
+        ignore_frac = float(req.get("ignore_frac", 0.5))
+        _reset_peak_mem()
+        with _inference_ctx(), _autocast_ctx():
+            res = MULTIPLEX_MANAGER.track_hybrid(
+                session_id=session_id,
+                camera_id=camera_id,
+                img_pil=img,
+                image_sha256=key,
+                phrases=phrases,
+                generic_phrases=generic_set,
+                reanchor=reanchor,
+                uncovered_regions=req.get("uncovered_regions"),
+                force_detect=bool(req.get("force_detect", False)),
+                threshold=thr,
+                max_per_phrase=cap,
+                dedup_iou=dedup_iou,
+                min_area=min_area,
+                max_area_frac=max_area_frac,
+                ignore_mask=ignore_mask,
+                ignore_frac=ignore_frac,
+                min_next_track_num=int(req["min_next_track_num"]) if req.get("min_next_track_num") is not None else None,
+            )
+            pts_out = []
+            if points and MULTIPLEX_ENGINE is not None:
+                tri_p = MULTIPLEX_ENGINE.extract_trihead(img, need_sam3=True, need_interactive=True, need_propagation=False)
+                pts_out = _predict_points_multiplex(points, tri_p, H, W)
+            _sync_cuda()
+
+        peak = _peak_mem_mb()
+        STATS["peak_mb"] = max(STATS["peak_mb"], peak)
+        total = time.time() - t_all
+        STATS["total_s"].append(total)
+        confs = [inst["track_conf"] for inst in res["instances"]]
+        low_conf_ids = [inst["track_id"] for inst in res["instances"] if inst["track_conf"] < 0.55]
+        return dict(
+            status="ok",
+            version=VERSION,
+            stream_version=STREAM_VERSION,
+            session_id=session_id,
+            camera_id=camera_id,
+            image_sha256=key,
+            cache_hit=False,
+            image_size=[W, H],
+            threshold=thr,
+            frame_idx=res["frame_idx"],
+            detect_reason=res["detect_reason"],
+            ran_detection=res["ran_detection"],
+            instances=_format_multiplex_instances(res["instances"], include_masks=bool(req.get("return_masks", True))),
+            phrases=res["phrases"],
+            points=pts_out,
+            tracking=dict(
+                session_id=session_id,
+                persistent_ids=True,
+                multiplex_native=True,
+                detect_reason=res["detect_reason"],
+                ran_detection=res["ran_detection"],
+                min_track_conf=round(min(confs), 4) if confs else None,
+                low_conf_ids=low_conf_ids,
+                active_tracks=res["active_tracks"],
+                next_track_num=res["next_track_num"],
+                keyframes_kept=res["frame_idx"] + 1,
+            ),
+            timing=dict(
+                image_s=res["timing"]["image_s"],
+                text_s=res["timing"]["detect_s"],
+                track_s=res["timing"]["track_s"],
+                total_s=total,
+            ),
+            gpu_peak_allocated_mb=peak,
+        )
 
     _reset_peak_mem()
     with _inference_ctx(), _autocast_ctx():
@@ -563,13 +930,15 @@ def track(req):
 
 
 def session_close(req):
-    """关闭指定 `session_id` 的跨帧跟踪会话并立即释放显存/内存引用。"""
+    """关闭指定 `session_id` 的跨帧跟踪会话并立即释放显存/内存引用（锁无关即时返回）。"""
     session_id = str((req or {}).get("session_id") or "").strip()
     if not session_id:
         raise ValueError("missing_session_id")
-    closed = SESSION_MANAGER.close_session(session_id)
-    st = SESSION_MANAGER.stats()
-    return dict(status="ok", session_id=session_id, closed=bool(closed), **st)
+    camera_id = str((req or {}).get("camera_id") or "").strip() or None
+    closed_legacy = SESSION_MANAGER.close_session(session_id)
+    closed_mpx = MULTIPLEX_MANAGER.pool.close_session(session_id, camera_id=camera_id) if MULTIPLEX_MANAGER is not None else False
+    st = MULTIPLEX_MANAGER.pool.stats() if MULTIPLEX_MANAGER is not None else SESSION_MANAGER.stats()
+    return dict(status="ok", session_id=session_id, closed=bool(closed_legacy or closed_mpx), **st)
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -588,12 +957,16 @@ def _is_sticky_cuda_error(exc: BaseException) -> bool:
 
 
 def _classify_and_recover_exception(exc: BaseException) -> tuple[int, dict]:
-    """区分客户端入参错误(422)、GPU 显存溢出/粘滞异常(503)与内部服务异常(500)，并在 OOM 时清理缓存恢复。"""
+    """区分客户端入参错误(422)、权重硬门禁/GPU OOM/粘滞异常(503)与内部服务异常(500)，并在 OOM 时清理缓存恢复。"""
     global CUDA_FATAL_ERROR
     msg = f"{type(exc).__name__}: {exc}"[:500]
+    if isinstance(exc, MultiplexWeightError):
+        return 503, dict(status="error", reason="multiplex_weight_error", error=msg)
     if _is_cuda_oom(exc):
         CACHE.clear()
         SESSION_MANAGER.offload_all_gpu_sessions()
+        if MULTIPLEX_MANAGER is not None:
+            MULTIPLEX_MANAGER.pool.offload_all_gpu_sessions()
         gc.collect()
         if _cuda_ready():
             torch.cuda.empty_cache()
@@ -610,10 +983,18 @@ def _classify_and_recover_exception(exc: BaseException) -> tuple[int, dict]:
 
 def health():
     tv = STATS["total_s"][-200:]
-    sess_stats = SESSION_MANAGER.stats()
+    sess_stats = MULTIPLEX_MANAGER.pool.stats() if MULTIPLEX_MANAGER is not None else SESSION_MANAGER.stats()
+    weight_bad = bool(LOAD_FATAL_ERROR) or bool(
+        LOAD and LOAD.get("multiplex_enabled") and int(LOAD.get("missing_non_rope", 0)) != 0
+    )
+    unhealthy_err = CUDA_FATAL_ERROR or LOAD_FATAL_ERROR or (
+        f"missing_non_rope={LOAD.get('missing_non_rope')}" if weight_bad else None
+    )
     out = dict(
-        status="error" if CUDA_FATAL_ERROR else "ok",
+        status="error" if unhealthy_err else "ok",
         version=VERSION,
+        stream_version=STREAM_VERSION,
+        multiplex_enabled=bool(MULTIPLEX_MANAGER is not None),
         load=LOAD,
         load_s=LOAD_S,
         pid=os.getpid(),
@@ -629,10 +1010,13 @@ def health():
         cached_images=len(CACHE),
         active_sessions=sess_stats["active_sessions"],
         gpu_hot_sessions=sess_stats["gpu_hot_sessions"],
+        cpu_cold_sessions=sess_stats.get("cpu_cold_sessions", 0),
+        sessions_gpu_mb=sess_stats.get("sessions_gpu_mb", 0.0),
+        queue_depth=WORK_QUEUE.depth(),
         started=STATS["started"],
     )
-    if CUDA_FATAL_ERROR:
-        out["error"] = CUDA_FATAL_ERROR
+    if unhealthy_err:
+        out["error"] = unhealthy_err
     return out
 
 
@@ -657,10 +1041,22 @@ class H(BaseHTTPRequestHandler):
         self._send(404, dict(status="error", error="not_found"))
 
     def do_POST(self):
+        default_prio = PRIORITY_INIT
         if self.path.startswith("/segment"):
             fn = segment
+            default_prio = PRIORITY_INIT
         elif self.path.startswith("/track"):
             fn = track
+            default_prio = PRIORITY_TERMINAL
+        elif self.path.startswith("/stream_init"):
+            fn = stream_init
+            default_prio = PRIORITY_INIT
+        elif self.path.startswith("/stream_step"):
+            fn = stream_step
+            default_prio = PRIORITY_PROGRESS
+        elif self.path.startswith("/stream_add_or_reanchor"):
+            fn = stream_add_or_reanchor
+            default_prio = PRIORITY_INIT
         elif self.path.startswith("/session_close"):
             fn = session_close
         else:
@@ -679,7 +1075,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, dict(status="error", error="invalid_json"))
         if not isinstance(req, dict):
             return self._send(400, dict(status="error", error="invalid_json"))
-        # /session_close 仅走线程安全的 SESSION_MANAGER._lock 字典清理，绕过 GPU 推理互斥锁即时返回
+        # /session_close 仅走线程安全字典清理，绕过 GPU 队列与互斥锁即时返回
         if fn is session_close:
             code = 200
             try:
@@ -690,15 +1086,33 @@ class H(BaseHTTPRequestHandler):
                 code, r = _classify_and_recover_exception(e)
             STATS["requests"] += 1
             return self._send(code, r)
-        code = 200
-        with LOCK:
+
+        prio = resolve_priority_rank(req.get("priority"), default=default_prio)
+        coalesce_key = None
+        if prio == PRIORITY_PROGRESS and req.get("session_id"):
+            coalesce_key = MultiplexSessionPool.make_key(str(req["session_id"]), req.get("camera_id"))
+        timeout_s = float(req.get("timeout_s", 60.0))
+
+        def _exec_one():
             try:
-                r = fn(req)
+                res = fn(req)
+                return 200, res
             except Exception as e:  # reported to the caller, never crashes the server
                 STATS["errors"] += 1
                 log("error", traceback.format_exc()[-800:])
-                code, r = _classify_and_recover_exception(e)
-            STATS["requests"] += 1
+                return _classify_and_recover_exception(e)
+            finally:
+                STATS["requests"] += 1
+
+        try:
+            out = WORK_QUEUE.submit(_exec_one, priority=prio, coalesce_key=coalesce_key, timeout_s=timeout_s)
+            if isinstance(out, tuple) and len(out) == 2:
+                code, r = out
+            else:
+                code, r = 200, out
+        except Exception as e:
+            STATS["errors"] += 1
+            code, r = _classify_and_recover_exception(e)
         self._send(code, r)
 
 

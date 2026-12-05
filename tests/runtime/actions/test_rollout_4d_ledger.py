@@ -1683,6 +1683,242 @@ print(json.dumps({{"has_co_motion": "left" in pt["co_motion"], "slip": pt["co_mo
         self.assertEqual(by_stage["grasp_both"]["measured_aperture_end_m"], 0.0211)
 
 
+class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
+    """验证 P1-2：5Hz Latest-Frame-Wins 旁路队列、时钟配对、L1 客观物理抽象、L2 <300 tokens 与只读 visual_guard。"""
+
+    @staticmethod
+    def _camera_mats():
+        K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        # 俯视相机位于 (0.4, 0.0, 1.76)，向下看桌面 z=0.76（距离 1.0m，1m 对应 500px）
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        T[:3, 3] = np.array([0.40, 0.0, 1.76], dtype=np.float64)
+        return K, T
+
+    def test_l0_latest_frame_wins_queue_and_strict_clock_pairing(self) -> None:
+        from ni_rua.perception.rollout_tracker import (
+            LatestFrameQueue,
+            ProprioSample,
+            VisualFramePacket,
+            pair_frame_with_proprio,
+        )
+
+        # Latest-Frame-Wins (maxsize=2)：推入 4 个普通帧，最旧 2 帧被丢弃；必达帧永不丢弃
+        q = LatestFrameQueue(maxsize=2)
+        for i in range(4):
+            q.push(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0 + i * 0.2, executed_step=i))
+        self.assertEqual(q.frames_dropped, 2)
+        q.push(VisualFramePacket(camera_id="cam_head", monotonic_s=2.0, executed_step=99, must_deliver=True))
+        got = []
+        while not q.is_empty():
+            pkt = q.pop(timeout_s=0.01)
+            if pkt is not None:
+                got.append(pkt.executed_step)
+        self.assertEqual(got, [2, 3, 99])
+
+        # 严格单调时钟与步号配对：步差过大或时间戳逆跳必须标 unknown
+        props = [
+            ProprioSample(monotonic_s=10.0, executed_step=10, sim_step=100, arms={"left": {"tcp_position_m": [0.4, 0.0, 0.8]}}),
+            ProprioSample(monotonic_s=10.2, executed_step=15, sim_step=105, arms={"left": {"tcp_position_m": [0.42, 0.0, 0.8]}}),
+        ]
+        m_ok, st_ok, _ = pair_frame_with_proprio(
+            VisualFramePacket(camera_id="cam_head", monotonic_s=10.01, executed_step=10, sim_step=100),
+            props,
+            prev_monotonic_s=9.8,
+            prev_step=95,
+        )
+        self.assertIsNotNone(m_ok)
+        self.assertEqual(st_ok, "matched")
+
+        # 时钟逆跳 -> unknown
+        m_rev, st_rev, _ = pair_frame_with_proprio(
+            VisualFramePacket(camera_id="cam_head", monotonic_s=9.5, executed_step=15, sim_step=105),
+            props,
+            prev_monotonic_s=10.01,
+            prev_step=100,
+        )
+        self.assertIsNone(m_rev)
+        self.assertEqual(st_rev, "unknown")
+
+        # 步差超出容差 -> unknown
+        m_far, st_far, _ = pair_frame_with_proprio(
+            VisualFramePacket(camera_id="cam_head", monotonic_s=12.0, executed_step=50, sim_step=200),
+            props,
+        )
+        self.assertIsNone(m_far)
+        self.assertEqual(st_far, "unknown")
+
+    def test_l1_co_motion_occlusion_collateral_l2_token_budget_and_visual_guard(self) -> None:
+        from ni_rua.perception.rollout_tracker import (
+            ProprioSample,
+            VisualFramePacket,
+            VisualRolloutTracker,
+            estimate_json_tokens,
+            project_world_point,
+        )
+
+        K, T = self._camera_mats()
+        tracker = VisualRolloutTracker(
+            camera_id="cam_head",
+            held_track_by_arm={"left": "o3"},
+            async_worker=False,
+        )
+        self.addCleanup(tracker.close)
+
+        # 构造 6 帧 5Hz 搬运：帧 0-1 共动正常；帧 2 手臂完全遮挡 o3（FK 胶囊投影覆盖）；帧 3-5 o3 漂移脱离末端；o7 被刮动
+        for i in range(6):
+            t_s = 100.0 + i * 0.2
+            step = i * 5
+            ee_world = [0.40 + i * 0.02, 0.0, 0.76]  # 每步右移 10px
+            ee_u, ee_v, _ = project_world_point(ee_world, K, T)
+
+            if i <= 1:
+                o3_u, o3_v, o3_logit, o3_area = ee_u, ee_v, 5.2, 400
+                segs = []
+            elif i == 2:
+                # 机械臂连杆正压在 o3 上方 -> 应归因为 occluded_by_arm 而非掉落，且豁免 guard
+                o3_u, o3_v, o3_logit, o3_area = ee_u, ee_v, -2.5, 40
+                segs = [[ee_world[0] - 0.05, ee_world[1], ee_world[2] + 0.08, ee_world[0] + 0.05, ee_world[1], ee_world[2] + 0.08]]
+            else:
+                # 真实脱离：o3 停在原地，EE 继续移动产生 30/40/50px 漂移
+                o3_u, o3_v, o3_logit, o3_area = 320.0, 240.0, 4.1, 400
+                segs = []
+
+            o7_u = 180.0 if i < 3 else 212.0  # o7 在第 3 帧起位移 32px 且长宽比突变
+            o7_box = [o7_u - 10, 190.0, o7_u + 10, 210.0] if i < 3 else [o7_u - 20, 195.0, o7_u + 20, 205.0]
+            tracks = [
+                dict(track_id="o3", centroid_uv=[o3_u, o3_v], box_xyxy=[o3_u - 10, o3_v - 10, o3_u + 10, o3_v + 10], area=o3_area, object_score_logit=o3_logit),
+                dict(track_id="o7", centroid_uv=[o7_u, 200.0], box_xyxy=o7_box, area=400 if i < 3 else 260, object_score_logit=4.8),
+            ]
+            # 添加 12 个静止桌面物体验证 stationary_other_count 压缩与 <300 tokens 硬预算
+            for k in range(10, 22):
+                tracks.append(
+                    dict(track_id=f"o{k}", centroid_uv=[50.0 + k * 5, 100.0], box_xyxy=[45.0 + k * 5, 95.0, 55.0 + k * 5, 105.0], area=100, object_score_logit=4.0)
+                )
+
+            tracker.record_proprio(
+                ProprioSample(
+                    monotonic_s=t_s,
+                    executed_step=step,
+                    sim_step=step,
+                    stage_id="transport" if i < 4 else "retract",
+                    arms={"left": {"tcp_position_m": ee_world, "aperture_m": 0.02, "link_segments_m": segs}},
+                )
+            )
+            tracker.submit_frame(
+                VisualFramePacket(
+                    camera_id="cam_head",
+                    monotonic_s=t_s,
+                    executed_step=step,
+                    sim_step=step,
+                    stage_id="transport" if i < 4 else "retract",
+                    observation_id=f"obs-{i:04d}",
+                    image_size_wh=(640, 480),
+                    K=K,
+                    T_world_camera=T,
+                    precomputed_tracks=tracks,
+                )
+            )
+
+        # 1) 只读 evaluate_visual_guard：默认 off 绝不触发
+        g_off = tracker.evaluate_visual_guard({"mode": "off", "target_id": "o3"})
+        self.assertFalse(g_off["triggered"])
+        self.assertEqual(g_off["coverage_status"], "not_applicable")
+
+        # 2) 显式开启 co_motion_loss：帧 2 遮挡严格豁免，帧 3-4 连续 2 帧超 24px 触发早停
+        g_on = tracker.evaluate_visual_guard(
+            {
+                "mode": "co_motion_loss",
+                "target_id": "o3",
+                "max_ee_drift_px": 24.0,
+                "min_obj_logit": -1.0,
+                "consecutive_frames": 2,
+                "ignore_when_arm_overlap_gte": 0.75,
+                "min_coverage_hz": 2.0,
+            }
+        )
+        self.assertTrue(g_on["triggered"])
+        self.assertEqual(g_on["coverage_status"], "ok")
+        self.assertEqual(g_on["occluded_exempt_frames"], 1)
+        self.assertEqual(g_on["onset_step"], 20)
+        self.assertEqual(g_on["onset_obs_id"], "obs-0004")
+
+        # 3) 低覆盖率诚实回报 insufficient_coverage
+        g_low_cov = tracker.evaluate_visual_guard(
+            {"mode": "co_motion_loss", "target_id": "o3", "min_coverage_hz": 20.0}
+        )
+        self.assertEqual(g_low_cov["coverage_status"], "insufficient_coverage")
+
+        # 4) L2 摘要严格 <300 tokens，无裁判字段，含精确客观测量
+        vt = tracker.finalize()
+        self.assertLess(estimate_json_tokens(vt), 300)
+        self.assertEqual(vt["camera_id"], "cam_head")
+        self.assertEqual(vt["frames_evaluated"], 6)
+        self.assertEqual(vt["clock_sync_status"], "matched")
+        self.assertEqual(vt["stationary_other_count"], 12)
+        self.assertEqual(vt["held_co_motion"]["left"]["occluded_frames"], 1)
+        self.assertGreaterEqual(vt["held_co_motion"]["left"]["peak_ee_drift_px"], 45.0)
+        self.assertEqual(len(vt["collateral_motion"]), 1)
+        self.assertEqual(vt["collateral_motion"][0]["track_id"], "o7")
+        self.assertLessEqual(len(vt.get("event_keyframes") or []), 4)
+        # 严禁写入裁判性结论键
+        for forbidden in ("slipped", "failed", "drop_detected", "verdict"):
+            self.assertNotIn(forbidden, vt)
+            self.assertNotIn(forbidden, vt["held_co_motion"]["left"])
+
+    def test_process_rollout_tracker_and_compact_summary_preserve_visual_tracks(self) -> None:
+        from ni_rua.perception.rollout_tracker import VisualRolloutTracker
+        from ni_rua.runtime.actions.compact_trajectory_summary import build_compact_trajectory_summary
+        from ni_rua.runtime.actions.rollout_tracker import ProcessRolloutTracker
+
+        K, T = self._camera_mats()
+
+        def _fake_step(pkt):
+            return [
+                dict(track_id="o1", centroid_uv=[320.0, 240.0], box_xyxy=[310.0, 230.0, 330.0, 250.0], area=400, object_score_logit=5.0)
+            ]
+
+        vt_inst = VisualRolloutTracker(
+            camera_id="cam_head",
+            held_track_by_arm={"left": "o1"},
+            track_step_fn=_fake_step,
+            async_worker=True,
+            queue_maxsize=4,
+        )
+        self.addCleanup(vt_inst.close)
+
+        prt = ProcessRolloutTracker(action={"type": "BatchAction", "stages": []}, visual_tracker=vt_inst)
+        for idx in range(3):
+            bundle = dict(
+                observation_id=f"obs-p-{idx}",
+                sim_step=idx * 5,
+                monotonic_s=50.0 + idx * 0.2,
+                robot_state={"sim_step": idx * 5, "arms": {"left": {"tcp_position_m": [0.40, 0.0, 0.76], "aperture_m": 0.02}}},
+                cameras={"cam_head": {"K": K.tolist(), "T_world_camera": T.tolist(), "width": 640, "height": 480, "image_bytes": b"rgb"}},
+            )
+            prt.record_progress_observation({"executed_steps": idx * 5, "sim_step": idx * 5, "stage_id": "lift"}, bundle)
+        vt_inst.flush(timeout_s=1.0)
+
+        before_state = {"sim_step": 0, "arms": {"left": {"tcp_position_m": [0.40, 0.0, 0.76], "aperture_m": 0.02}}}
+        pt = prt.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
+        self.assertIsNotNone(pt)
+        self.assertIn("visual_tracks", pt)
+        self.assertEqual(pt["visual_tracks"]["frames_evaluated"], 3)
+
+        # 验证 compact_trajectory_summary 重建 process_trajectory 时原样保留 visual_tracks
+        sample_0 = dict(
+            native_step=0,
+            sim_step=0,
+            arms=dict(left=dict(tcp_position_m=[0.40, 0.0, 0.76], aperture_m=0.02)),
+        )
+        summary = build_compact_trajectory_summary(
+            dict(measured=dict(frame_id="base_link", executed_native_steps=0, samples=[sample_0]), planned=dict(frame_id="base_link", samples=[sample_0])),
+            {"type": "BatchAction", "stages": []},
+            {"status": "completed", "process_trajectory": pt},
+        )
+        self.assertIn("visual_tracks", summary["process_trajectory"])
+        self.assertEqual(summary["process_trajectory"]["visual_tracks"]["frames_evaluated"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

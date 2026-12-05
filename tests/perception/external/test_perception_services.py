@@ -1610,5 +1610,325 @@ class TestEndToEndServicesHTTP(unittest.TestCase):
                 conn.close()
 
 
+class _FakeDeviceTensor:
+    """纯 CPU 单测用轻量张量桩，完整模拟设备迁移与显存占用统计。"""
+
+    def __init__(self, shape: tuple[int, ...], device_type: str = "cuda", elem_size: int = 2) -> None:
+        self.shape = tuple(shape)
+        self.ndim = len(self.shape)
+        self._elem_size = int(elem_size)
+        self.device = type("_Dev", (), {"type": device_type})()
+
+    def numel(self) -> int:
+        n = 1
+        for d in self.shape:
+            n *= int(d)
+        return n
+
+    def element_size(self) -> int:
+        return self._elem_size
+
+    def detach(self) -> _FakeDeviceTensor:
+        return self
+
+    def clone(self) -> _FakeDeviceTensor:
+        return _FakeDeviceTensor(self.shape, self.device.type, self._elem_size)
+
+    def expand(self, *sizes: int) -> _FakeDeviceTensor:
+        resolved = tuple(self.shape[i] if s == -1 else int(s) for i, s in enumerate(sizes))
+        return _FakeDeviceTensor(resolved, self.device.type, self._elem_size)
+
+    def to(self, device: Any = None, **_kwargs: Any) -> _FakeDeviceTensor:
+        dev_str = str(device) if device is not None else self.device.type
+        dev_type = "cuda" if dev_str.startswith("cuda") else "cpu"
+        return _FakeDeviceTensor(self.shape, dev_type, self._elem_size)
+
+    def __getitem__(self, _idx: Any) -> _FakeDeviceTensor:
+        return _FakeDeviceTensor((1,) + self.shape[1:], self.device.type, self._elem_size)
+
+
+class _FakeMultiplexEngine:
+    """在纯 CPU 环境中确定性模拟原生 SAM 3.1 Multiplex TriHead + `track_step` + 动态增物。"""
+
+    def __init__(self) -> None:
+        self.device = "cuda"
+        self.detect_calls: list[str] = []
+        self.propagate_calls = 0
+
+    def extract_trihead(self, img_pil: Image.Image, *, need_sam3: bool, need_interactive: bool, need_propagation: bool) -> dict[str, Any]:
+        return dict(rgb=np.asarray(img_pil.convert("RGB"), dtype=np.uint8), need_sam3=need_sam3)
+
+    def detect_phrase(self, trihead: dict[str, Any], phrase: str, *, H: int, W: int) -> dict[str, Any]:
+        self.detect_calls.append(phrase)
+        rgb = trihead["rgb"]
+        r, g, b = rgb[..., 0].astype(int), rgb[..., 1].astype(int), rgb[..., 2].astype(int)
+        specs = [
+            ("box", (r > 180) & (g < 80) & (b < 80), 0.92),
+            ("peg", (b > 180) & (r < 80) & (g < 120), 0.88),
+            ("cup", (g > 180) & (r < 80) & (b < 80), 0.90),
+        ]
+        masks, boxes, scores = [], [], []
+        for name, m, sc in specs:
+            if int(m.sum()) >= 12 and phrase in ("object", name):
+                ys, xs = np.nonzero(m)
+                masks.append(m)
+                boxes.append([float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())])
+                scores.append(sc)
+        return dict(
+            scores=np.asarray(scores, dtype=np.float32),
+            boxes_xyxy=np.asarray(boxes, dtype=np.float32) if boxes else np.zeros((0, 4), dtype=np.float32),
+            masks_bool=np.stack(masks, axis=0) if masks else np.zeros((0, H, W), dtype=bool),
+        )
+
+    def predict_points_interactive(self, trihead: dict[str, Any], points_xy: np.ndarray, _labels: np.ndarray, *, H: int, W: int, multimask_output: bool = True):
+        u, v = int(points_xy[0, 0]), int(points_xy[0, 1])
+        m = np.zeros((H, W), dtype=bool)
+        m[max(0, v - 6) : min(H, v + 6), max(0, u - 6) : min(W, u + 6)] = True
+        return m[None, :, :], np.array([0.91], dtype=np.float64)
+
+    def init_session_masks(self, session: Any, _trihead: dict[str, Any], masks_bool: list[np.ndarray], track_nums: list[int], *, H: int, W: int):
+        session.reset_tracking_state(reset_track_counter=False)
+        session.frame_idx = 0
+        session.image_hw = (H, W)
+        session.initialized = True
+        session.is_on_gpu = True
+        session.device = "cuda"
+        for idx, tid in enumerate(track_nums):
+            session.reserve_track_num(tid)
+            session.track_num_to_idx[tid] = idx
+            session.idx_to_track_num[idx] = tid
+        raw_out = dict(
+            maskmem_features=_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2),
+            maskmem_pos_enc=[_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2)],
+            obj_ptr=_FakeDeviceTensor((1, 16, 256), "cuda", 2),
+            image_features=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+            image_pos_enc=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+            object_score_logits=_FakeDeviceTensor((len(masks_bool), 1), "cuda", 4),
+            conditioning_objects=set(range(len(masks_bool))),
+            pred_masks_high_res=_FakeDeviceTensor((len(masks_bool), 1, 1008, 1008), "cuda", 4),
+        )
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        pruned, session.maskmem_pos_enc_cache = mt.prune_stage_output_for_memory(raw_out)
+        session.output_dict["cond_frame_outputs"][0] = pruned
+        session._stored_masks = [m.copy() for m in masks_bool]
+        return np.stack(masks_bool, axis=0), np.full((len(masks_bool),), 5.0, dtype=np.float32)
+
+    def propagate_step(
+        self,
+        session: Any,
+        _trihead: dict[str, Any],
+        *,
+        H: int,
+        W: int,
+        new_masks: list[np.ndarray] | None = None,
+        new_track_nums: list[int] | None = None,
+        recondition_masks: list[np.ndarray] | None = None,
+        recondition_track_nums: list[int] | None = None,
+    ):
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        self.propagate_calls += 1
+        session.frame_idx += 1
+        stored = list(getattr(session, "_stored_masks", []))
+        if recondition_masks and recondition_track_nums:
+            for rm, tid in zip(recondition_masks, recondition_track_nums):
+                if tid in session.track_num_to_idx:
+                    stored[session.track_num_to_idx[tid]] = rm.copy()
+        if new_masks and new_track_nums:
+            start = len(stored)
+            for off, (nm, tid) in enumerate(zip(new_masks, new_track_nums)):
+                session.reserve_track_num(tid)
+                session.track_num_to_idx[tid] = start + off
+                session.idx_to_track_num[start + off] = tid
+                stored.append(nm.copy())
+        session._stored_masks = stored
+        raw_out = dict(
+            maskmem_features=_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2),
+            maskmem_pos_enc=[_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2)],
+            obj_ptr=_FakeDeviceTensor((1, 16, 256), "cuda", 2),
+            image_features=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+            image_pos_enc=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+            object_score_logits=_FakeDeviceTensor((len(stored), 1), "cuda", 4),
+            conditioning_objects=set(),
+            pred_masks_high_res=_FakeDeviceTensor((len(stored), 1, 1008, 1008), "cuda", 4),
+        )
+        pruned, session.maskmem_pos_enc_cache = mt.prune_stage_output_for_memory(
+            raw_out, maskmem_pos_enc_cache=session.maskmem_pos_enc_cache
+        )
+        bucket = "cond_frame_outputs" if (new_masks or recondition_masks) else "non_cond_frame_outputs"
+        session.output_dict[bucket][session.frame_idx] = pruned
+        mt.trim_output_dict_window(session.output_dict)
+        return np.stack(stored, axis=0), np.full((len(stored),), 4.5, dtype=np.float32)
+
+
+class TestSam31NativeMultiplexContracts(unittest.TestCase):
+    """验证 P1-1 原生 SAM 3.1 Multiplex 门禁、106MB 裁剪、热冷池 LRU、混合检测边界与三级优先级队列。"""
+
+    def test_startup_weight_hard_gate_and_health_503(self) -> None:
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        mt.verify_multiplex_load_stats(dict(missing_non_rope=0, n_loaded_keys=1623, unexpected=0))
+        with self.assertRaises(mt.MultiplexWeightError):
+            mt.verify_multiplex_load_stats(dict(missing_non_rope=12, n_loaded_keys=1600, missing_sample=["tracker.x"]))
+
+        orig_err = sam31_svc.LOAD_FATAL_ERROR
+        orig_load = dict(sam31_svc.LOAD)
+        try:
+            sam31_svc.LOAD_FATAL_ERROR = "missing_non_rope=12"
+            h = sam31_svc.health()
+            self.assertEqual(h["status"], "error")
+            code, body = sam31_svc._classify_and_recover_exception(mt.MultiplexWeightError("incomplete"))
+            self.assertEqual(code, 503)
+            self.assertEqual(body["reason"], "multiplex_weight_error")
+        finally:
+            sam31_svc.LOAD_FATAL_ERROR = orig_err
+            sam31_svc.LOAD = orig_load
+
+    def test_memory_pruning_window_and_60_concurrency_hot_cold_pool(self) -> None:
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        # 裁剪掉 pred_masks_high_res 与 pred_masks，仅留记忆注意力必需张量，滑窗最多 4 cond + 6 non_cond
+        pool = mt.MultiplexSessionPool(max_sessions=80, max_gpu_hot_sessions=4, gpu_device="cuda")
+        for idx in range(64):
+            st = pool.acquire_hot(f"ep_{idx}", "cam_head", promote_to_gpu=True)
+            st.initialized = True
+            for f in range(10):
+                raw = dict(
+                    maskmem_features=_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2),
+                    maskmem_pos_enc=[_FakeDeviceTensor((1, 256, 72, 72), "cuda", 2)],
+                    obj_ptr=_FakeDeviceTensor((1, 16, 256), "cuda", 2),
+                    image_features=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+                    image_pos_enc=_FakeDeviceTensor((5184, 1, 256), "cuda", 2),
+                    object_score_logits=_FakeDeviceTensor((16, 1), "cuda", 4),
+                    conditioning_objects={0},
+                    pred_masks_high_res=_FakeDeviceTensor((16, 1, 1008, 1008), "cuda", 4),
+                    pred_masks=_FakeDeviceTensor((16, 1, 256, 256), "cuda", 4),
+                )
+                pruned, st.maskmem_pos_enc_cache = mt.prune_stage_output_for_memory(
+                    raw, maskmem_pos_enc_cache=st.maskmem_pos_enc_cache
+                )
+                self.assertNotIn("pred_masks_high_res", pruned)
+                self.assertNotIn("pred_masks", pruned)
+                key = "cond_frame_outputs" if f == 0 else "non_cond_frame_outputs"
+                st.output_dict[key][f] = pruned
+                mt.trim_output_dict_window(st.output_dict)
+            self.assertEqual(len(st.output_dict["cond_frame_outputs"]), 1)
+            self.assertEqual(len(st.output_dict["non_cond_frame_outputs"]), mt.MAX_NON_COND_MEMORY_FRAMES)
+
+        stats = pool.stats()
+        self.assertEqual(stats["active_sessions"], 64)
+        self.assertEqual(stats["gpu_hot_sessions"], 4)
+        self.assertEqual(stats["cpu_cold_sessions"], 60)
+        self.assertGreaterEqual(stats["swap_out_count"], 60)
+
+        # 冷会话换入 GPU 并级联关闭
+        cold_reheated = pool.acquire_hot("ep_0", "cam_head", promote_to_gpu=True)
+        self.assertTrue(cold_reheated.is_on_gpu)
+        self.assertGreaterEqual(pool.swap_in_count, 1)
+        self.assertTrue(pool.close_session("ep_0"))
+        self.assertIsNone(pool.get("ep_0", "cam_head"))
+
+    def test_hybrid_detection_boundary_and_priority_queue_coalescing(self) -> None:
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        engine = _FakeMultiplexEngine()
+        pool = mt.MultiplexSessionPool(max_sessions=16, max_gpu_hot_sessions=4, gpu_device="cuda")
+        mgr = mt.MultiplexTrackerManager(engine, pool)
+
+        H, W = 64, 80
+        img1 = np.full((H, W, 3), 170, dtype=np.uint8)
+        img1[10:28, 10:28] = (230, 30, 30)  # box
+        img1[10:28, 45:60] = (30, 50, 230)  # peg
+        im1 = Image.fromarray(img1)
+
+        # 1) Turn-0 初始化触发检测
+        r0 = mgr.track_hybrid(
+            session_id="ep_hyb",
+            camera_id="cam_head",
+            img_pil=im1,
+            image_sha256="s0",
+            phrases=["box", "object"],
+            generic_phrases={"object"},
+        )
+        self.assertTrue(r0["ran_detection"])
+        self.assertEqual(r0["detect_reason"], "turn0_init")
+        self.assertEqual([x["track_id"] for x in r0["instances"]], ["o1", "o2"])
+        det_calls_after_init = len(engine.detect_calls)
+
+        # 2) 后续帧短语不变 -> 纯走 track_step（零文本检测）
+        r1 = mgr.track_hybrid(
+            session_id="ep_hyb",
+            camera_id="cam_head",
+            img_pil=im1,
+            image_sha256="s1",
+            phrases=["box", "object"],
+            generic_phrases={"object"},
+        )
+        self.assertFalse(r1["ran_detection"])
+        self.assertEqual(r1["detect_reason"], "pure_track_step")
+        self.assertEqual(len(engine.detect_calls), det_calls_after_init)
+
+        # 3) 新增 object_labels ("cup") 且画面出现绿色杯子 -> 触发 labels_changed 动态增物 o3，保留 o1/o2
+        img2 = img1.copy()
+        img2[36:54, 24:42] = (30, 220, 40)  # cup
+        r2 = mgr.track_hybrid(
+            session_id="ep_hyb",
+            camera_id="cam_head",
+            img_pil=Image.fromarray(img2),
+            image_sha256="s2",
+            phrases=["box", "cup", "object"],
+            generic_phrases={"object"},
+        )
+        self.assertTrue(r2["ran_detection"])
+        self.assertEqual(r2["detect_reason"], "labels_changed")
+        self.assertEqual([x["track_id"] for x in r2["instances"]], ["o1", "o2", "o3"])
+
+        # 4) 三级优先级调度（terminal > init > progress）与同会话 progress 丢旧保新
+        q = mt.PriorityWorkQueue(max_pending=16)
+        self.addCleanup(q.close)
+        gate = threading.Event()
+        started = threading.Event()
+        order: list[str] = []
+        results: dict[str, Any] = {}
+
+        def _blocker():
+            started.set()
+            gate.wait(timeout=2.0)
+            order.append("blocker")
+            return "blocker"
+
+        t_blk = threading.Thread(target=lambda: results.setdefault("blk", q.submit(_blocker, priority=mt.PRIORITY_INIT)))
+        t_blk.start()
+        self.assertTrue(started.wait(timeout=1.0))
+
+        t_p1 = threading.Thread(
+            target=lambda: results.setdefault(
+                "p1", q.submit(lambda: (order.append("p1"), "p1")[1], priority=mt.PRIORITY_PROGRESS, coalesce_key="sA")
+            )
+        )
+        t_p2 = threading.Thread(
+            target=lambda: results.setdefault(
+                "p2", q.submit(lambda: (order.append("p2"), "p2")[1], priority=mt.PRIORITY_PROGRESS, coalesce_key="sA")
+            )
+        )
+        t_init = threading.Thread(
+            target=lambda: results.setdefault("init", q.submit(lambda: (order.append("init"), "init")[1], priority=mt.PRIORITY_INIT))
+        )
+        t_term = threading.Thread(
+            target=lambda: results.setdefault("term", q.submit(lambda: (order.append("term"), "term")[1], priority=mt.PRIORITY_TERMINAL))
+        )
+        for th in (t_p1, t_p2, t_init, t_term):
+            th.start()
+            time.sleep(0.01)
+        gate.set()
+        for th in (t_blk, t_p1, t_p2, t_init, t_term):
+            th.join(timeout=2.0)
+
+        # p1 被 p2 丢旧保新跳过；执行顺序严格为 blocker -> term -> init -> p2
+        self.assertTrue(isinstance(results["p1"], dict) and results["p1"].get("skipped"))
+        self.assertEqual(order, ["blocker", "term", "init", "p2"])
+
+
 if __name__ == "__main__":
     unittest.main()

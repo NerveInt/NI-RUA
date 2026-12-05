@@ -898,14 +898,27 @@ def build_process_trajectory(
 
 
 class ProcessRolloutTracker:
-    """在单次物理动作执行期间轻量记录过程观测帧，并在终态产出 4D 过程轨迹诊断摘要。"""
+    """在单次物理动作执行期间轻量记录过程观测帧，并在终态产出 4D 过程轨迹诊断摘要（可选挂载 L0→L1→L2 视觉追踪器）。"""
 
-    def __init__(self, action: dict | None = None, *, runtime: Any = None, store: Any = None, profile: Any = None) -> None:
+    def __init__(
+        self,
+        action: dict | None = None,
+        *,
+        runtime: Any = None,
+        store: Any = None,
+        profile: Any = None,
+        visual_tracker: Any = None,
+    ) -> None:
         self.action = action if isinstance(action, dict) else {}
         self.runtime = runtime
         self.profile = profile if profile is not None else embodiment_of(runtime)
         self.store = store if store is not None else (getattr(runtime, "store", None) if runtime is not None else None)
         self.progress_observations: list[dict[str, Any]] = []
+        self.visual_tracker = visual_tracker
+        if self.visual_tracker is None and self.runtime is not None:
+            factory = getattr(self.runtime, "visual_rollout_tracker_factory", None)
+            if callable(factory):
+                self.visual_tracker = factory(action=self.action, runtime=self.runtime)
         if self.runtime is not None:
             from ...perception.external.wrist_progress_cache import ensure_wrist_progress_cache, make_artifact_json_resolver
             cache = ensure_wrist_progress_cache(self.runtime)
@@ -914,8 +927,15 @@ class ProcessRolloutTracker:
                 resolve_json=make_artifact_json_resolver(self.runtime, self.store),
             )
 
+    def evaluate_visual_guard(self, guard_spec: Any) -> dict[str, Any]:
+        """只读代理查询挂接的 L1 视觉护栏评估接口（供 D1-A 调用，未挂接时诚实返回未触发/未覆盖）。"""
+        if self.visual_tracker is not None:
+            return self.visual_tracker.evaluate_visual_guard(guard_spec)
+        from ...perception.rollout_tracker import evaluate_visual_guard_from_l1
+        return evaluate_visual_guard_from_l1(guard_spec, samples=[], l1={})
+
     def record_progress_observation(self, progress_value: dict, bundle: dict) -> None:
-        """记录已通过 publish_observation 正式注册的过程观测帧摘要，并同步更新准静态腕部视角缓存。"""
+        """记录已通过 publish_observation 正式注册的过程观测帧摘要，并同步更新准静态腕部视角缓存与 L0 视觉旁路。"""
         obs_id = bundle.get("observation_id") if isinstance(bundle, dict) else None
         if not isinstance(obs_id, str) or not obs_id:
             return
@@ -930,6 +950,28 @@ class ProcessRolloutTracker:
                 stage_id=progress_value.get("stage_id") if isinstance(progress_value, dict) else None,
             )
         )
+        if self.visual_tracker is not None:
+            from ...perception.rollout_tracker import (
+                extract_camera_packet_from_bundle,
+                proprio_sample_from_robot_state,
+            )
+            prop = proprio_sample_from_robot_state(
+                bundle.get("robot_state"),
+                executed_step=max(0, exec_steps),
+                sim_step=bundle.get("sim_step", progress_value.get("sim_step") if isinstance(progress_value, dict) else None),
+                stage_id=progress_value.get("stage_id") if isinstance(progress_value, dict) else None,
+            )
+            if prop is not None:
+                self.visual_tracker.record_proprio(prop)
+            pkt = extract_camera_packet_from_bundle(
+                progress_value,
+                bundle,
+                camera_id=getattr(self.visual_tracker, "camera_id", None),
+                store=self.store,
+                must_deliver=False,
+            )
+            if pkt is not None:
+                self.visual_tracker.submit_frame(pkt)
         if self.runtime is not None:
             from ...perception.external.wrist_progress_cache import ensure_wrist_progress_cache, make_artifact_json_resolver
             ensure_wrist_progress_cache(self.runtime).ingest_progress_bundle(
@@ -985,7 +1027,7 @@ class ProcessRolloutTracker:
         elif isinstance(receipt, dict) and isinstance(receipt.get("result_observation_id"), str):
             published_obs.append((last_step, receipt["result_observation_id"]))
 
-        return build_process_trajectory(
+        pt = build_process_trajectory(
             measured_samples,
             action=self.action,
             receipt=receipt,
@@ -996,3 +1038,19 @@ class ProcessRolloutTracker:
             terminal_observation=terminal_observation,
             profile=self.profile,
         )
+        if self.visual_tracker is not None:
+            from ...perception.rollout_tracker import proprio_sample_from_robot_state
+            for s in measured_samples:
+                prop = proprio_sample_from_robot_state(
+                    {"arms": s.get("arms") or {}, "sim_step": s.get("sim_step")},
+                    executed_step=s.get("native_step"),
+                    sim_step=s.get("sim_step"),
+                )
+                if prop is not None:
+                    self.visual_tracker.record_proprio(prop)
+            vt = self.visual_tracker.finalize()
+            if isinstance(vt, dict) and vt.get("frames_evaluated", 0) > 0:
+                if pt is None:
+                    pt = dict(co_motion={}, in_place_motion={}, event_keyframes=[])
+                pt["visual_tracks"] = vt
+        return pt

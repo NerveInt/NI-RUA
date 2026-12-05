@@ -337,5 +337,7 @@ def build_compact_trajectory_summary(paths, action, receipt, *, profile=None):
                     and arm_key in process_traj.get("co_motion", {})
                 ):
                     process_traj["co_motion"][arm_key]["fingertip_flow_px"] = prev_co["fingertip_flow_px"]
+        if isinstance(existing_pt, dict) and isinstance(existing_pt.get("visual_tracks"), dict):
+            process_traj["visual_tracks"] = existing_pt["visual_tracks"]
         result["process_trajectory"] = process_traj
     return result
