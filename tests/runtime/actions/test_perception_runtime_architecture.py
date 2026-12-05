@@ -1400,6 +1400,63 @@ class PostMeasureContractTests(unittest.TestCase):
             ("unavailable", "observation_not_found"),
         ])
 
+    def test_focus_view_full_frame_and_explicit_roi_modes(self):
+        from ni_rua.runtime.actions.post_measure import run_post_measure, validate_post_measure
+        from ni_rua.runtime.tools.builtins import create_registry
+
+        harness, robot, obs_id, _, _ = self._build_calibrated_harness()
+        exec_before = robot.executions
+
+        # 双入口 Schema 校验：仅 camera_id 整图 / camera_id + roi + scale 均合法
+        reg = create_registry()
+        sample_specs = [
+            {"kind": "focus_view", "camera_id": "cam_left_wrist"},
+            {"kind": "focus_view", "camera_id": "cam_head", "roi": [10, 20, 60, 40], "scale": 2},
+        ]
+        validate_post_measure(sample_specs)
+        for role in ("actor", "program"):
+            reg.validate(
+                "robot_action",
+                {
+                    "mode": "preflight",
+                    "observation_id": obs_id,
+                    "post_measure": sample_specs,
+                    "stages": [{"id": "c", "kind": "observe", "reason": "check"}],
+                },
+                role=role,
+            )
+
+        # 非法组合拒绝：缺 track 且缺 camera_id / track 与 roi 互斥 / roi 缺 camera_id
+        for bad in (
+            [{"kind": "focus_view"}],
+            [{"kind": "focus_view", "track": "o3", "camera_id": "cam_head", "roi": [0, 0, 20, 20]}],
+            [{"kind": "focus_view", "roi": [0, 0, 20, 20]}],
+        ):
+            with self.assertRaises(ValueError):
+                validate_post_measure(bad)
+
+        # 运行时执行：整图 + 显式 ROI + 越界 ROI 返回 unavailable
+        results, extra_content = run_post_measure(
+            harness,
+            [
+                *sample_specs,
+                {"kind": "focus_view", "camera_id": "cam_head", "roi": [600, 450, 100, 100]},
+            ],
+            obs_id,
+            {"tool_call_id": "tc-pm-4"},
+        )
+        self.assertEqual(robot.executions, exec_before)
+        self.assertEqual(len(extra_content), 2)
+        self.assertEqual((results[0]["status"], results[0]["roi_source"]), ("ok", "full_frame"))
+        self.assertEqual(results[0]["camera_id"], "cam_left_wrist")
+        self.assertEqual(results[0]["crop_xywh_px"][:2], [0, 0])
+        self.assertNotIn("track", results[0])
+        self.assertEqual((results[1]["status"], results[1]["roi_source"]), ("ok", "explicit_roi"))
+        self.assertEqual(results[1]["crop_xywh_px"], [10, 20, 60, 40])
+        self.assertEqual(results[1]["output_size_px"], [120, 80])
+        self.assertEqual((results[2]["status"], results[2]["reason"]), ("unavailable", "roi_out_of_bounds"))
+        self._assert_no_hash_or_storage_keys(results)
+
 
 if __name__ == "__main__":
     unittest.main()

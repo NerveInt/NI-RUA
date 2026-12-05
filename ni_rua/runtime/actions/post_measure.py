@@ -77,6 +77,7 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
     raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
     wrist = tuple(raw_wrist.values()) if isinstance(raw_wrist, dict) else tuple(raw_wrist)
     example_cams = [overview, wrist[0]] if wrist else [overview]
+    example_cam = wrist[0] if wrist else overview
     return {
         "type": "array",
         "minItems": 1,
@@ -85,32 +86,43 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
             f"Optional 1..{MAX_POST_MEASURE_ITEMS} read-only measurements executed on the action's terminal observation "
             "in the same reply (avoids a follow-up history_view_observation or geometry_query round trip). "
             "Each item is one of: "
-            f"(1) {{kind:'focus_view', track:'o3', camera_id?:'{overview}', scale?:1..4}} — lossless ROI crop around tracked object (px); "
+            f"(1) {{kind:'focus_view', camera_id?:'{example_cam}', track?:'o3', roi?:[x,y,w,h], scale?:1..4}} — "
+            f"camera_id only attaches the full terminal camera frame (e.g. '{example_cam}'); camera_id+roi crops/zooms explicit pixels (px); track crops around tracked object; "
             f"(2) {{kind:'track_geometry', track:'o3', cameras?:{example_cams}}} — per-camera 2D centroid/axis (px) + triangulated 3D (m) and reprojection error (px); "
             f"(3) {{kind:'geometry_query', request:{{kind:'camera_pose'|'pixel_plane'|'triangulate'|..., ...}}}} — runs geometry_query bound to the terminal observation_id. "
             "Failures return status='unavailable' + reason without altering or replaying the physical receipt. "
-            f"Example: [{{'kind':'focus_view','track':'o3','camera_id':'{overview}','scale':2}},{{'kind':'track_geometry','track':'o3'}}]."
+            f"Example: [{{'kind':'focus_view','camera_id':'{example_cam}'}},{{'kind':'focus_view','track':'o3','scale':2}}]."
         ),
         "items": {
             "oneOf": [
                 {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["kind", "track"],
+                    "required": ["kind"],
+                    "anyOf": [{"required": ["track"]}, {"required": ["camera_id"]}],
+                    "dependentRequired": {"roi": ["camera_id"]},
+                    "allOf": [{"not": {"required": ["track", "roi"]}}],
                     "properties": {
                         "kind": {
                             "const": "focus_view",
-                            "description": "Lossless ROI crop around tracked object on the terminal observation frame (attaches crop image).",
+                            "description": "Attach a full terminal camera frame (camera_id only), an explicit pixel ROI crop (camera_id + roi), or a tracked-object ROI crop (track) in the same reply.",
                         },
                         "track": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "Tracked object short_id/row id in terminal object_table (required, e.g. 'o3').",
+                            "description": "Optional tracked object short_id/row id in terminal object_table (e.g. 'o3'); mutually exclusive with roi.",
                         },
                         "camera_id": {
                             "type": "string",
                             "minLength": 1,
-                            "description": f"Source camera ID (default: table primary or '{overview}'; {cam_hint}).",
+                            "description": f"Source camera ID (required when track is omitted or roi is set; alone returns full frame; default with track: table primary or '{overview}'; {cam_hint}).",
+                        },
+                        "roi": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "Optional explicit pixel crop [x, y, width, height] in sensor px (x>=0, y>=0, width>=1, height>=1 inside image); requires camera_id and mutually exclusive with track.",
                         },
                         "scale": {
                             "type": "integer",
@@ -191,15 +203,33 @@ def validate_post_measure(specs: Any, profile: Any = None) -> None:
             raise ValueError(f"{prefix}:invalid_kind:{kind!r}")
 
         if kind == "focus_view":
-            extra = set(item) - {"kind", "track", "camera_id", "scale"}
+            extra = set(item) - {"kind", "track", "camera_id", "roi", "scale"}
             if extra:
                 raise ValueError(f"{prefix}:unknown_fields:{sorted(extra)}")
             track = item.get("track")
-            if not isinstance(track, str) or not track.strip():
-                raise ValueError(f"{prefix}:invalid_track")
             camera_id = item.get("camera_id")
+            roi = item.get("roi")
+            if track is None and camera_id is None:
+                raise ValueError(f"{prefix}:requires_track_or_camera_id")
+            if track is not None and (not isinstance(track, str) or not track.strip()):
+                raise ValueError(f"{prefix}:invalid_track")
             if camera_id is not None and (not isinstance(camera_id, str) or not camera_id.strip()):
                 raise ValueError(f"{prefix}:invalid_camera_id")
+            if roi is not None:
+                if track is not None:
+                    raise ValueError(f"{prefix}:track_and_roi_mutually_exclusive")
+                if camera_id is None:
+                    raise ValueError(f"{prefix}:roi_requires_camera_id")
+                if (
+                    not isinstance(roi, list)
+                    or len(roi) != 4
+                    or any(type(v) is not int for v in roi)
+                    or roi[0] < 0
+                    or roi[1] < 0
+                    or roi[2] < 1
+                    or roi[3] < 1
+                ):
+                    raise ValueError(f"{prefix}:invalid_roi")
             scale = item.get("scale", 1)
             if scale is not None and (type(scale) is not int or not MIN_FOCUS_SCALE <= scale <= MAX_FOCUS_SCALE):
                 raise ValueError(f"{prefix}:invalid_scale")
@@ -409,7 +439,9 @@ def _run_focus_view(
     observation_id: str,
     correlation: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    track = spec["track"].strip()
+    raw_track = spec.get("track")
+    track = raw_track.strip() if isinstance(raw_track, str) and raw_track.strip() else None
+    roi = spec.get("roi")
     scale = int(spec.get("scale") or 1)
     bundle_cams = {
         cam["camera_id"]: cam
@@ -420,6 +452,60 @@ def _run_focus_view(
     req_camera_id = spec.get("camera_id")
     if req_camera_id is not None and req_camera_id not in bundle_cams:
         return _unavailable(index, "focus_view", "unknown_camera", track=track, camera_id=req_camera_id), []
+
+    # 模式 1/2：无 track 时按 camera_id 直接附带完整相机帧或显式像素 ROI 放大裁剪
+    if track is None:
+        if req_camera_id is None:
+            return _unavailable(index, "focus_view", "camera_id_required"), []
+        camera_id = req_camera_id
+        cam_entry = bundle_cams[camera_id]
+        img_w = int(cam_entry.get("width") or 0)
+        img_h = int(cam_entry.get("height") or 0)
+        if img_w <= 0 or img_h <= 0:
+            return _unavailable(index, "focus_view", "camera_unavailable", camera_id=camera_id), []
+        if roi is not None:
+            if (
+                not isinstance(roi, list)
+                or len(roi) != 4
+                or any(type(v) is not int for v in roi)
+                or roi[0] < 0
+                or roi[1] < 0
+                or roi[2] < 1
+                or roi[3] < 1
+                or roi[0] + roi[2] > img_w
+                or roi[1] + roi[3] > img_h
+            ):
+                return _unavailable(index, "focus_view", "roi_out_of_bounds", camera_id=camera_id), []
+            crop_xywh = [int(v) for v in roi]
+            roi_source = "explicit_roi"
+        else:
+            crop_xywh = [0, 0, img_w, img_h]
+            roi_source = "full_frame"
+        image_part, _ = _deliver_extra_crop(
+            harness,
+            bundle,
+            cam_entry,
+            crop_xywh,
+            correlation,
+            display_scale=scale,
+            enhance_contrast="none",
+        )
+        x, y, w, h = crop_xywh
+        return (
+            {
+                "index": index,
+                "kind": "focus_view",
+                "status": "ok",
+                "observation_id": observation_id,
+                "camera_id": camera_id,
+                "crop_xywh_px": [x, y, w, h],
+                "display_scale": scale,
+                "output_size_px": [w * scale, h * scale],
+                "full_uv_offset_px": [x, y],
+                "roi_source": roi_source,
+            },
+            [image_part],
+        )
 
     record = _resolve_track_record(harness, bundle, observation_id, track)
     if record is None:

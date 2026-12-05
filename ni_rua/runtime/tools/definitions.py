@@ -933,6 +933,9 @@ def _layered_robot_action_head(profile):
         # the same alternative the robot_action schema offers a fixed-jaw gripper (robot_action_schema jaw_grasp)
         pose_txt += (f", OR grasp_centre_m ({profile.frame_id} m) + object_width_m (m) + quaternion_xyzw or "
                      "fixed_jaw_yaw_deg (deg)")
+    raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
+    wrist_list = tuple(raw_wrist.values()) if isinstance(raw_wrist, dict) else tuple(raw_wrist)
+    example_cam = wrist_list[0] if wrist_list else (profile.overview_camera or _camera_example(profile))
     return (
         f"Unified bounded robot action (1..{profile.max_stages} stages; arm: {arms_txt}). "
         "Modes: execute_if_clean (default; plans, checks blocking_risks, executes in one call if clean, else returns preview plan_id), "
@@ -942,7 +945,7 @@ def _layered_robot_action_head(profile):
         "Gripper stage requires goal_normalized (0 closed, 1 open). Observe stage requires reason and pauses at checkpoint (resume via mode='execute' + plan_id, or continue via source_plan_id + start_from_stage_id + stage_overrides). "
         "Optional plan_update submits/updates task_plan inline (prefer plan_update={'ledger_ops':[{'id':'L1','status':'supported','note':'...'}]} over standalone task_plan calls); "
         "optional stage_defaults shares arm/speed/tolerance/guard knobs; optional move pose_alternatives (<=8) tries declared poses strictly in order; "
-        "optional post_measure ([{'kind':'focus_view'|'track_geometry'|'geometry_query',...}]) runs deterministic ROI crop or 2D/3D geometry on the terminal observation in the same reply; "
+        f"optional post_measure ([{{'kind':'focus_view','camera_id':'{example_cam}'}}|{{'kind':'focus_view','camera_id':'{example_cam}','roi':[x,y,w,h],'scale':2}}|{{'kind':'focus_view','track':'o3'}}|{{'kind':'track_geometry'|'geometry_query',...}}]) attaches terminal full camera frames, ROI crops, or 2D/3D geometry in the same reply; "
         "optional grip_guard_preset/tolerance_preset/stall_guard_preset tune contact guards. "
         "Arrival or closed-jaw commands do not prove object contact or retention."
     )
@@ -962,10 +965,13 @@ def _layered_descriptions(profile, *, context_delivery="delta"):
         "manual camera_id + roi/scale is mutually exclusive with focus_3d."
         + (" summary omits unchanged calibration; detail='full' repeats it." if context_delivery == "delta" else "")
     )
+    raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
+    wrist_list = tuple(raw_wrist.values()) if isinstance(raw_wrist, dict) else tuple(raw_wrist)
+    example_cam = wrist_list[0] if wrist_list else overview
     out["history_view_observation"] = (
         f"Read saved RGB and capture-time state/calibration {still}. "
         f"Supports image_delivery, focus_3d (target_m in {profile.frame_id} m or object_id -> 1:1 crops), or manual camera_id + roi/scale. "
-        "For post-action ROI inspection of a tracked object, prefer robot_action(..., post_measure=[{'kind':'focus_view','track':'o3'}]) in the same turn. "
+        f"For post-action full camera frames or ROI crops, prefer robot_action(..., post_measure=[{{'kind':'focus_view','camera_id':'{example_cam}'}}]) (or with roi/track) in the same turn. "
         "Returns observation_is_current and current budget; detail='full' repeats saved metadata."
     )
     out["robot_contact_overlay"] = (
