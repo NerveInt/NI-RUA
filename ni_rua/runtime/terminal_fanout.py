@@ -234,8 +234,7 @@ def run_action_feedback_concurrently(
     can_overlap = (
         bundle is not None
         and not correlation.get("program_id")
-        and bool(getattr(getattr(harness, "config", None), "features", None)
-                 and harness.config.features.trajectory_preview)
+        and bool(getattr(getattr(getattr(harness, "config", None), "features", None), "trajectory_preview", False))
         and (
             "process_trajectory" in receipt
             or resolve_action_image_policy(harness, action) != "on_anomaly"
