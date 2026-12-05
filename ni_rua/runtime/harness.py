@@ -546,6 +546,8 @@ class Harness:
         self.internal_runtime_tripped = None
         self._admitted_action_calls = set()
         self._terminal_fanout_depth = 0
+        from .programs.loop_gate import ProgramLoopGate
+        self.program_loop_gate = ProgramLoopGate(store=self.store)
         self.host_truncation_limit = None
         self._wire_late_reply_hook()
         # Lost worker acknowledgements are never automatically retried on recovery.
@@ -739,6 +741,7 @@ class Harness:
                 self.consecutive_tool_internal_errors.clear()
                 self.internal_runtime_tripped = None
                 self._admitted_action_calls.clear()
+                self.program_loop_gate.reset_episode()
             self._notify_perception_session_close(previous.get("episode_id"))
             self.store.set_state("runtime","identity",dict(self.identity))
             self.store.set_state("runtime","reset",dict(**self.identity,status="starting"))
@@ -767,7 +770,18 @@ class Harness:
         original_speed = {key: action[key] for key in SPEED_INPUT_FIELDS if key in action}
         action = resolve_action_speed(action, self.config.features.default_motion_speed_scale, profile=self.embodiment)
         action_id = action.get("action_id")
+        program_id = (correlation or {}).get("program_id")
         if not action_id:
+            if program_id:
+                self.program_loop_gate.check_idempotency_and_anchor(
+                    program_id,
+                    action_id=action_id,
+                    observation_id=action.get("based_on_observation_id"),
+                    tool_call_id=(correlation or {}).get("tool_call_id"),
+                    require_action_id=True,
+                    require_observation_id=False,
+                    correlation=correlation,
+                )
             raise ValueError("missing_action_id")
         correlation = {**(correlation or {}), "action_id": action_id, "observation_id": action.get("based_on_observation_id")}
         with self.lock:
@@ -776,12 +790,58 @@ class Harness:
             except KeyError:
                 old = None
             if old is not None:
+                if program_id:
+                    self.program_loop_gate.check_idempotency_and_anchor(
+                        program_id,
+                        action_id=action_id,
+                        observation_id=None,
+                        tool_call_id=correlation.get("tool_call_id"),
+                        require_action_id=True,
+                        require_observation_id=False,
+                        allow_idempotent_replay=True,
+                        correlation=correlation,
+                    )
                 if digest(resolve_action_speed(old, self.config.features.default_motion_speed_scale,
                                                 profile=self.embodiment)) != digest(action):
                     raise ValueError("action_id_content_conflict")
                 if correlation.get("tool_call_id"):
                     self._admitted_action_calls.add((correlation.get("program_id"), correlation["tool_call_id"]))
                 return self.action(action_id)
+            if program_id:
+                self.program_loop_gate.check_write_allowed(
+                    program_id,
+                    tool=correlation.get("tool"),
+                    call_id=correlation.get("tool_call_id"),
+                    action_id=action_id,
+                    correlation=correlation,
+                )
+                self.program_loop_gate.check_idempotency_and_anchor(
+                    program_id,
+                    action_id=action_id,
+                    observation_id=None,
+                    tool_call_id=correlation.get("tool_call_id"),
+                    require_action_id=True,
+                    require_observation_id=False,
+                    correlation=correlation,
+                )
+                latest_obs = self.latest if isinstance(self.latest, dict) else None
+                from .programs.loop_gate import ProgramGateError
+                try:
+                    self.program_loop_gate.check_idempotency_and_anchor(
+                        program_id,
+                        action_id=action_id,
+                        observation_id=action.get("based_on_observation_id"),
+                        tool_call_id=correlation.get("tool_call_id"),
+                        expected_terminal_observation_id=latest_obs.get("observation_id") if latest_obs else None,
+                        expected_world_kind=latest_obs.get("world_kind", "observed") if latest_obs else None,
+                        require_action_id=False,
+                        require_observation_id=True,
+                        correlation=correlation,
+                    )
+                except ProgramGateError as gate_err:
+                    # 非终态/中间帧/预测帧锚点直接阻断抛出；普通 stale_observation 交由下方统一生成 rejected 回执（零动作执行）
+                    if gate_err.code != "stale_observation":
+                        raise
             if correlation.get("tool_call_id"):
                 self._admitted_action_calls.add((correlation.get("program_id"), correlation["tool_call_id"]))
             self.store.save("action_request", action_id, action)
@@ -850,6 +910,10 @@ class Harness:
             self.action_count += 1
             self.states[action_id] = dict(status="accepted")
             task_plan = self.task_planning.current(self.identity)
+            if program_id:
+                self.program_loop_gate.record_action_accepted(
+                    program_id, action_id, tool_call_id=correlation.get("tool_call_id")
+                )
             self.store.event("action.accepted", {"task_plan_id": task_plan["plan_id"] if task_plan else None}, correlation)
 
         # 未显式覆写工厂时，若已开启 external_perception + persistent_object_tracking 自动接入默认视觉旁路工厂
@@ -1034,6 +1098,7 @@ class Harness:
             from .terminal_fanout import drain_terminal_obs3d_fanout
             drain_terminal_obs3d_fanout(self, timeout_s=2.0)
             self.latest = None
+            self.program_loop_gate.invalidate_terminal_observation()
             if self.home_check is not None:
                 self.home_check.invalidate_current("post_execution_publication_failed"
                     if acknowledged_receipt is not None else "worker_acknowledgement_or_capture_failed")
@@ -1074,6 +1139,28 @@ class Harness:
                     continuous=settled_continuous,
                     terminal_observation_id=receipt.get("result_observation_id"),
                 )
+                if program_id:
+                    cp_reason = receipt.get("checkpoint_reason")
+                    if cp_reason is None and isinstance(receipt.get("checkpoint_reasons"), dict) and receipt["checkpoint_reasons"]:
+                        cp_reason = next(iter(receipt["checkpoint_reasons"].values()))
+                    self.program_loop_gate.record_action_outcome(
+                        program_id,
+                        action_id=action_id,
+                        status=status,
+                        reason=receipt.get("reason"),
+                        physics_advanced=receipt.get("physics_advanced"),
+                        checkpoint_reason=cp_reason,
+                        checkpoint_reason_code=(
+                            receipt.get("checkpoint_reason_code")
+                            or (cp_reason if isinstance(cp_reason, str) else None)
+                        ),
+                        failed_stage_id=receipt.get("failed_stage_id"),
+                        pending_stage_ids=list(receipt.get("pending_stage_ids") or []),
+                        tool=correlation.get("tool"),
+                        call_id=correlation.get("tool_call_id"),
+                        admitted=True,
+                        correlation=correlation,
+                    )
                 event_type = "action.status_unknown" if status in ("unknown", "status_unknown") else "action." + status
                 try:
                     self.store.save("action_receipt", action_id, receipt)
@@ -1999,7 +2086,8 @@ class Harness:
             resolved_contract=getattr(self, "resolved_contract", None),
             shared_runtime=getattr(self, "shared_program_runtime", None),
             current_identity=lambda: deepcopy(self.identity) if isinstance(self.identity, dict) else None,
-            action_admitted=self._action_admitted_for_call)
+            action_admitted=self._action_admitted_for_call,
+            loop_gate=self.program_loop_gate)
 
     def policy_step(self, args, correlation):
         if "dual_arm_progression" in args:

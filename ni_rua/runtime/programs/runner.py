@@ -148,6 +148,7 @@ class ProgramServices:
     shared_runtime: object = None
     current_identity: Callable[[], dict | None] | None = None
     action_admitted: Callable[[str, str | None], bool] | None = None
+    loop_gate: object = None
 
 
 class _BlindContinuationBlocked(Exception):
@@ -872,6 +873,7 @@ class ProgramRunner:
     def broker(self, connection, entry):
         # Buffered reads avoid one syscall per byte for multi-megabyte geometry
         # artifacts; buffered writes plus flush deliver complete framed replies.
+        from .loop_gate import ProgramGateError, ProgramPhysicalWriteLockedError
         entry.setdefault('latched_incomplete', None)
         try:
             with connection, connection.makefile("rwb") as pipe:
@@ -888,7 +890,7 @@ class ProgramRunner:
                             "incomplete_action_latched": deepcopy(entry.get("latched_incomplete")),
                             "physical_action": bool(entry.get("_last_call_physical")),
                         }
-                    except _BlindContinuationBlocked as blocked:
+                    except (_BlindContinuationBlocked, ProgramPhysicalWriteLockedError, ProgramGateError) as blocked:
                         result = {"ok": False, "error": blocked.payload}
                     except Exception as error:
                         result = {"ok": False, "error": str(error)}
@@ -1027,6 +1029,11 @@ class ProgramRunner:
                 # presentation policy. Project a copy without changing the
                 # archived result or dispatching the operation again.
                 return presentation.present(previous['result'])
+            from .loop_gate import (
+                ProgramGateError,
+                ProgramPhysicalWriteLockedError,
+                attach_deterministic_action_data,
+            )
             from .program_review import action_evidence, observation_grounds_current_world
             self._validate_tool(value.get('tool'))
             if not isinstance(value.get('arguments'),dict): raise ValueError('program_arguments_require_object')
@@ -1034,9 +1041,46 @@ class ProgramRunner:
             arguments = value['arguments']
             is_physical = self._is_physical_action_call(tool, arguments)
             entry['_last_call_physical'] = bool(is_physical)
+            loop_gate = getattr(self.services, 'loop_gate', None)
+            gate_corr = {**(entry.get('correlation') or {}), 'program_id': entry.get('job_id'), 'tool_call_id': identifier}
+            if is_physical and loop_gate is not None:
+                try:
+                    # 门禁 1：Harness 侧不可绕过的非 completed 即时锁写检查
+                    loop_gate.check_write_allowed(
+                        entry['job_id'],
+                        tool=tool,
+                        call_id=identifier,
+                        action_id=arguments.get('action_id'),
+                        correlation=gate_corr,
+                    )
+                    # 门禁 2：预检显式传入的幂等 action_id 与终态观测锚点（包括 mode='execute' 带 observation_id 场景）
+                    if 'action_id' in arguments or 'observation_id' in arguments:
+                        obs_meta = self.services.observation() or {}
+                        loop_gate.check_idempotency_and_anchor(
+                            entry['job_id'],
+                            action_id=arguments.get('action_id'),
+                            observation_id=arguments.get('observation_id'),
+                            tool_call_id=identifier,
+                            expected_terminal_observation_id=obs_meta.get('observation_id'),
+                            require_action_id='action_id' in arguments,
+                            require_observation_id='observation_id' in arguments,
+                            correlation=gate_corr,
+                        )
+                except (ProgramPhysicalWriteLockedError, ProgramGateError) as gate_err:
+                    entry.setdefault('call_errors', []).append(dict(
+                        call_id=identifier,
+                        tool=tool,
+                        reason=gate_err.code,
+                        **(
+                            {'incomplete_action': deepcopy(gate_err.payload['incomplete_action'])}
+                            if isinstance(gate_err.payload.get('incomplete_action'), dict)
+                            else {}
+                        ),
+                    ))
+                    raise
             allow_after_failure = bool(value.get('allow_after_failure'))
             inc_policy = entry.get('on_incomplete_action') or (entry.get('job') or {}).get('on_incomplete_action', 'block')
-            if is_physical:
+            if is_physical and loop_gate is None:
                 if allow_after_failure:
                     entry['latched_incomplete'] = None
                     entry['_latched_incomplete_meta'] = None
@@ -1109,27 +1153,45 @@ class ProgramRunner:
                         req_obj = raw_data.get('request') if isinstance(raw_data.get('request'), dict) else {}
                         phys_adv = rcpt.get('physics_advanced') if 'physics_advanced' in rcpt else raw_data.get('physics_advanced')
                         act_status = rcpt.get('status') if 'status' in rcpt else raw_data.get('status')
+                        act_id = rcpt.get('action_id') or raw_data.get('action_id') or req_obj.get('action_id')
+                        cp_reason = rcpt.get('checkpoint_reason')
+                        if cp_reason is None:
+                            cp_reason = raw_data.get('checkpoint_reason')
+                        if cp_reason is None and isinstance(rcpt.get('checkpoint_reasons'), dict) and rcpt['checkpoint_reasons']:
+                            cp_reason = next(iter(rcpt['checkpoint_reasons'].values()))
+                        cp_code = rcpt.get('checkpoint_reason_code')
+                        if cp_code is None:
+                            cp_code = raw_data.get('checkpoint_reason_code')
+                        if cp_code is None and isinstance(rcpt.get('checkpoint_reason'), str):
+                            cp_code = rcpt['checkpoint_reason']
+                        pending_ids = list(
+                            (rcpt.get('pending_stage_ids') if 'pending_stage_ids' in rcpt else raw_data.get('pending_stage_ids')) or []
+                        )
+                        if loop_gate is not None:
+                            loop_gate.record_action_outcome(
+                                entry['job_id'],
+                                action_id=act_id,
+                                status=act_status,
+                                reason=rcpt.get('reason') if 'reason' in rcpt else raw_data.get('reason'),
+                                physics_advanced=phys_adv,
+                                checkpoint_reason=cp_reason,
+                                checkpoint_reason_code=cp_code,
+                                failed_stage_id=rcpt.get('failed_stage_id') if 'failed_stage_id' in rcpt else raw_data.get('failed_stage_id'),
+                                pending_stage_ids=pending_ids,
+                                tool=tool,
+                                call_id=identifier,
+                                admitted=(phys_adv is not False and act_status != 'rejected'),
+                                correlation=correlation,
+                            )
                         if phys_adv is not False and act_status not in ('completed', 'rejected'):
-                            cp_reason = rcpt.get('checkpoint_reason')
-                            if cp_reason is None:
-                                cp_reason = raw_data.get('checkpoint_reason')
-                            if cp_reason is None and isinstance(rcpt.get('checkpoint_reasons'), dict) and rcpt['checkpoint_reasons']:
-                                cp_reason = next(iter(rcpt['checkpoint_reasons'].values()))
-                            cp_code = rcpt.get('checkpoint_reason_code')
-                            if cp_code is None:
-                                cp_code = raw_data.get('checkpoint_reason_code')
-                            if cp_code is None and isinstance(rcpt.get('checkpoint_reason'), str):
-                                cp_code = rcpt['checkpoint_reason']
                             raw_incomplete = {
-                                'action_id': rcpt.get('action_id') or raw_data.get('action_id') or req_obj.get('action_id'),
+                                'action_id': act_id,
                                 'status': act_status,
                                 'reason': rcpt.get('reason') if 'reason' in rcpt else raw_data.get('reason'),
                                 'checkpoint_reason': cp_reason,
                                 'checkpoint_reason_code': cp_code,
                                 'failed_stage_id': rcpt.get('failed_stage_id') if 'failed_stage_id' in rcpt else raw_data.get('failed_stage_id'),
-                                'pending_stage_ids': list(
-                                    (rcpt.get('pending_stage_ids') if 'pending_stage_ids' in rcpt else raw_data.get('pending_stage_ids')) or []
-                                ),
+                                'pending_stage_ids': pending_ids,
                             }
                             entry['latched_incomplete'] = presentation.present(raw_incomplete)
                             raw_res_obs = rcpt.get('result_observation_id')
@@ -1169,6 +1231,9 @@ class ProgramRunner:
                     snapshot_updated = True
                 if snapshot_updated and entry.get('workspace') is not None and (entry['workspace'] / 'scene3d_helpers.py').is_file():
                     self._write_spatial_snapshot(entry['workspace'], presentation, observation_id=entry.get('final_observation_id'))
+                if raw_kind == 'action':
+                    obs_profile = (self.services.observation() or {}).get('observation_profile')
+                    raw = attach_deterministic_action_data(self.store, raw, observation_profile=obs_profile)
                 result = presentation.present_program_response(raw)
                 # Action/current-observation replies already have a final-frame path.
                 # Keep other visual replies (including previews and historical crops).
@@ -1191,6 +1256,20 @@ class ProgramRunner:
                 self.store.event('program.call_completed',{'tool':value['tool'],'operation_id':operation},correlation)
                 return result
             except Exception as error:
+                if isinstance(error, (ProgramPhysicalWriteLockedError, ProgramGateError)):
+                    entry.setdefault('call_errors', []).append(dict(
+                        call_id=identifier,
+                        tool=value.get('tool'),
+                        reason=error.code,
+                    ))
+                    record.update(status='completed', action_dispatch_attempted=False, result=dict(error.payload))
+                    self.store.set_state('program_call', identifier, record)
+                    self.store.event(
+                        'program.call_failed',
+                        {'tool': value['tool'], 'operation_id': operation, 'reason': error.code},
+                        correlation,
+                    )
+                    raise
                 from ...core.tool_errors import error_payload
                 from ...core.tool_output import ToolResponse, StructuredText
                 from ..harness import _internal_error_payload, _wrap_internal_runtime_error, is_internal_runtime_error_compat
@@ -1232,6 +1311,22 @@ class ProgramRunner:
                                 result_observation_id=None,
                                 stop_confirmed=False,
                             )
+                            if loop_gate is not None:
+                                loop_gate.record_action_outcome(
+                                    entry['job_id'],
+                                    action_id=evidence.get('action_id'),
+                                    status=evidence.get('status', 'unknown'),
+                                    reason=evidence.get('reason') or str(error),
+                                    physics_advanced=evidence.get('physics_advanced'),
+                                    checkpoint_reason=evidence.get('checkpoint_reason'),
+                                    checkpoint_reason_code=evidence.get('checkpoint_reason_code'),
+                                    failed_stage_id=evidence.get('failed_stage_id'),
+                                    pending_stage_ids=list(evidence.get('pending_stage_ids') or []),
+                                    tool=value.get('tool'),
+                                    call_id=identifier,
+                                    admitted=True,
+                                    correlation=correlation,
+                                )
                     else:
                         record['action_dispatch_attempted'] = False
                 self.store.set_state('program_call',identifier,record)
@@ -1425,6 +1520,9 @@ class ProgramRunner:
                     pass
             active = self.services.cancel_action(entry['job_id'])
             stopped = stopped and not active and not (broker and broker.is_alive())
+            loop_gate = getattr(self.services, 'loop_gate', None)
+            if loop_gate is not None:
+                loop_gate.archive_program_metrics(entry['job_id'], correlation=entry.get('correlation'))
             self._publish(entry, status='failed' if stopped else 'unknown', reason=str(error),
                           stop_confirmed=bool(stopped), finished_at=utc_now())
             with self.lock:
@@ -1580,6 +1678,9 @@ class ProgramRunner:
                 final_status='unknown'
                 job.update(stop_confirmed=False,reason='program_broker_operation_stop_unconfirmed')
             job.pop('pending_review', None)
+            loop_gate = getattr(self.services, 'loop_gate', None)
+            if loop_gate is not None:
+                loop_gate.archive_program_metrics(identifier, correlation=correlation)
             self._publish(entry, status=final_status)
             self.store.event('program.'+final_status,deepcopy(job),correlation)
             with self.lock:

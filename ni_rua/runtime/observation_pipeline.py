@@ -341,6 +341,13 @@ class ObservationPipeline:
             )
             if same_episode:
                 h.episode_state.observation_published(observation_id, make_current=effective_make_current)
+                loop_gate = getattr(h, "program_loop_gate", None)
+                if loop_gate is not None:
+                    loop_gate.register_observation(
+                        observation_id,
+                        make_current=effective_make_current,
+                        world_kind=bundle.get("world_kind", "observed"),
+                    )
             if effective_make_current:
                 h.latest = bundle
                 if h.spatial_stream is not None:

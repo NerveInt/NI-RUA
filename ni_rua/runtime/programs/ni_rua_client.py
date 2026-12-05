@@ -96,6 +96,8 @@ class ProgramBrokerError(RuntimeError):
             self.payload = dict(error)
             self.code = error.get("code")
             self.incomplete_action = error.get("incomplete_action")
+            self.trigger_action_id = error.get("trigger_action_id")
+            self.trigger_status = error.get("trigger_status")
             msg = error.get("message") or error.get("code") or json.dumps(error)
             if self.code and not str(msg).startswith(str(self.code)):
                 msg = f"{self.code}: {msg}"
@@ -104,6 +106,8 @@ class ProgramBrokerError(RuntimeError):
             self.payload = None
             self.code = None
             self.incomplete_action = None
+            self.trigger_action_id = None
+            self.trigger_status = None
             super().__init__(error)
 
 
@@ -121,6 +125,33 @@ class NiRuaClient:
         """显式确认已知悉上一次未完成物理动作，允许下一次物理动作继续发起。"""
         self._failure_acknowledged=True
         self._unacknowledged_failed_action=None
+
+    @staticmethod
+    def read_outcome(response):
+        """从动作响应的纯数据字段提取确定性终态、观测锚点、物体表、3D 差分与视觉轨迹（不解析展示文本）。"""
+        if not isinstance(response, dict):
+            return {"kind": None, "status": "unknown", "action_id": None, "observation_id": None,
+                    "result_observation_id": None, "object_table": None, "object_state_delta": None, "visual_tracks": None}
+        data = response.get("data") if isinstance(response.get("data"), dict) else {}
+        receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else {}
+        status = data.get("status") or receipt.get("status") or "unknown"
+        res_obs = data.get("result_observation_id") or receipt.get("result_observation_id")
+        obs_id = data.get("observation_id") or data.get("current_observation_id") or res_obs
+        visual_tracks = data.get("visual_tracks")
+        if visual_tracks is None:
+            proc_traj = receipt.get("process_trajectory") if isinstance(receipt.get("process_trajectory"), dict) else data.get("process_trajectory")
+            if isinstance(proc_traj, dict):
+                visual_tracks = proc_traj.get("visual_tracks")
+        return {
+            "kind": response.get("kind"),
+            "status": status,
+            "action_id": data.get("action_id") or receipt.get("action_id"),
+            "observation_id": obs_id,
+            "result_observation_id": res_obs,
+            "object_table": data.get("object_table"),
+            "object_state_delta": data.get("object_state_delta"),
+            "visual_tracks": visual_tracks,
+        }
 
     @staticmethod
     def ensure_completed(response):

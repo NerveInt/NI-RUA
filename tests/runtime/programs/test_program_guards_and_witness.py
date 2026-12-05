@@ -772,8 +772,12 @@ class ExplicitResumeAndProgramGuardTests(unittest.TestCase):
             "    client.action([stage], observation_id=next_obs, mode='direct')\n"
             "except RuntimeError as exc:\n"
             "    blocked = {'code': getattr(exc, 'code', None), 'cp': (getattr(exc, 'incomplete_action', None) or {}).get('checkpoint_reason')}\n"
-            "second = client.action([stage], observation_id=next_obs, mode='direct', allow_after_failure=True)\n"
-            "print(json.dumps({'blocked': blocked, 'second_status': second['data']['receipt']['status']}))\n"
+            "bypass_blocked = None\n"
+            "try:\n"
+            "    client.action([stage], observation_id=next_obs, mode='direct', allow_after_failure=True)\n"
+            "except RuntimeError as exc:\n"
+            "    bypass_blocked = getattr(exc, 'code', None)\n"
+            "print(json.dumps({'blocked': blocked, 'bypass_blocked': bypass_blocked}))\n"
         )
         with patch('ni_rua.runtime.actions.inspection._trajectory_image', return_value=(dict(status='unavailable'), [])):
             job = runner.run(
@@ -782,9 +786,10 @@ class ExplicitResumeAndProgramGuardTests(unittest.TestCase):
             )
         self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
         payload = json.loads(job['stdout_text'].strip())
-        self.assertEqual(payload['blocked'], {'code': 'program_blind_continuation_blocked', 'cp': 'carry_slip_detected'})
-        self.assertEqual(payload['second_status'], 'completed')
-        self.assertEqual(self.robot.execute.call_count, 2)
+        # P2/D1-B Harness 侧硬门禁：stopped 后立即锁写，allow_after_failure 亦不可绕过
+        self.assertEqual(payload['blocked'], {'code': 'program_physical_write_locked', 'cp': 'carry_slip_detected'})
+        self.assertEqual(payload['bypass_blocked'], 'program_physical_write_locked')
+        self.assertEqual(self.robot.execute.call_count, 1)
 
     def test_program_run_schema_on_incomplete_action_and_client_acknowledge_failure_on_custom_physical_plugin(self):
         from ni_rua.core.tool_output import ToolOutput, ToolResponse
@@ -842,17 +847,15 @@ class ExplicitResumeAndProgramGuardTests(unittest.TestCase):
             "client = NiRuaClient()\n"
             "r1 = client.call('custom_push', {'force_n': 1.0})\n"
             "client.acknowledge_failure()\n"
-            "# Read-only call must NOT consume _failure_acknowledged\n"
-            "obs_ro = client.call('robot_observe', {'observation_id': " + repr(self.h.latest['observation_id']) + "})\n"
-            "# Custom physical plugin MUST consume _failure_acknowledged (succeeding on call #2, which also stops incomplete)\n"
-            "r2 = client.call('custom_push', {'force_n': 2.0})\n"
-            "# Call #3 without re-acknowledging MUST now be blocked by broker!\n"
-            "blocked_third = None\n"
+            "# 锁写后只读观测仍可用\n"
+            "obs_ro = client.call('robot_observe', {})\n"
+            "# Harness 侧硬门禁：即使调用 acknowledge_failure，非 completed 后自定义物理插件也必须被锁写拒绝\n"
+            "blocked_second = None\n"
             "try:\n"
-            "    client.call('custom_push', {'force_n': 3.0})\n"
+            "    client.call('custom_push', {'force_n': 2.0})\n"
             "except RuntimeError as exc:\n"
-            "    blocked_third = getattr(exc, 'code', None)\n"
-            "print(json.dumps({'r2_kind': r2.get('kind'), 'blocked_third': blocked_third}))\n"
+            "    blocked_second = {'code': getattr(exc, 'code', None), 'trigger_status': getattr(exc, 'trigger_status', None), 'trigger_action_id': getattr(exc, 'trigger_action_id', None)}\n"
+            "print(json.dumps({'r1_kind': r1.get('kind'), 'obs_kind': obs_ro.get('kind'), 'blocked_second': blocked_second}))\n"
         )
         job = runner.run(
             dict(source=source, allow_direct_actions=True, on_incomplete_action='block'),
@@ -860,8 +863,429 @@ class ExplicitResumeAndProgramGuardTests(unittest.TestCase):
         )
         self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
         out = json.loads(job['stdout_text'].strip())
-        self.assertEqual(out, {'r2_kind': 'action', 'blocked_third': 'program_blind_continuation_blocked'})
-        self.assertEqual(call_n['n'], 2)
+        self.assertEqual(out['r1_kind'], 'action')
+        self.assertEqual(out['obs_kind'], 'observation')
+        self.assertEqual(
+            out['blocked_second'],
+            {'code': 'program_physical_write_locked', 'trigger_status': 'stopped', 'trigger_action_id': 'custom-1'},
+        )
+        self.assertEqual(call_n['n'], 1)
+
+    def _minimal_preview_side_effect(self):
+        seq = {'n': 0}
+
+        def preview_side_effect(action):
+            seq['n'] += 1
+            stage_ids = [s['id'] for s in action['stages']]
+            full = dict(
+                schema_version='candidate-trajectory-v1',
+                source_kind='candidate_command_trajectory_not_measurement',
+                frame_id='env_origin',
+                tcp_config_id='arx-x5-link6-v1',
+                joint_names={'left': [], 'right': []},
+                samples=[dict(native_step=0, arms={arm: dict(q_rad=[0.] * 6, jaw_goal_normalized=1., phase='initial')
+                                                   for arm in ('left', 'right')})],
+                geometry=dict(status='unknown'),
+                inter_arm_proximity=dict(status='unknown'),
+                execution_binding='exact_cached_rows; no replanning or resampling',
+            )
+            return dict(
+                status='planned',
+                plan_id=f'native-loop-{seq["n"]}',
+                planned_native_steps=2,
+                trajectory_data=full,
+                trajectory_evidence=dict(available=True),
+                stage_costs={sid: dict(nominal_native_steps=2) for sid in stage_ids},
+            )
+
+        return preview_side_effect
+
+    def test_program_loop_gate_four_state_replay_hard_locks_physical_writes(self):
+        """四态回放回归测试（stopped/failed/unknown/cancelled）：非 completed 后程序内后续物理写入 100% 拦截且 accepted 严格为 0。"""
+        from ni_rua.runtime.programs.loop_gate import ProgramPhysicalWriteLockedError
+        from ni_rua.runtime.programs.program_result import program_result
+
+        for terminal_status in ('stopped', 'failed', 'unknown', 'cancelled'):
+            with self.subTest(terminal_status=terminal_status):
+                # 每子用例独立 Harness/Store/Runner，严格 LIFO 清理
+                from support.motion_fixtures import setup_dual_arm_harness
+                setup_dual_arm_harness(self)
+                self.robot.preview_batch = Mock(side_effect=self._minimal_preview_side_effect())
+
+                def make_exec(status_mode):
+                    def _exec(action, progress_callback=None, cancel_flag=None):
+                        if status_mode == 'unknown':
+                            raise RuntimeError('simulated_worker_ack_lost')
+                        return dict(
+                            status=status_mode,
+                            reason=f'sim_{status_mode}',
+                            executed_native_steps=1,
+                            completed_native_steps=0 if status_mode == 'failed' else 1,
+                            batch_status='awaiting_observation' if status_mode == 'stopped' else status_mode,
+                            batch_cursor=1,
+                            failed_stage_id='step' if status_mode == 'failed' else None,
+                            completed_stage_ids=[],
+                            pending_stage_ids=['step'],
+                            stage_results={'step': dict(status=status_mode, completed_steps=1)},
+                            terminal_observation=self.robot.observe(),
+                        )
+                    return _exec
+
+                self.robot.execute = Mock(side_effect=make_exec(terminal_status))
+                runner = self.h.programs = ProgramRunner(self.h.program_services())
+                self.addCleanup(runner.close)
+                obs_id = self.h.latest['observation_id']
+                first_aid = f'act-{terminal_status}-1'
+                stage = dict(id='step', kind='move', arm='left', grasp_position_m=[.2, -.1, .8], angles_deg=[0, 0, 0])
+
+                # 故意构造不守规矩的程序：开启 on_incomplete_action='allow' 并在非 completed 后尝试全部绕过手段
+                source = (
+                    "import json\n"
+                    "from ni_rua_client import NiRuaClient, ProgramBrokerError\n"
+                    "c = NiRuaClient()\n"
+                    f"obs0 = {obs_id!r}\n"
+                    f"stage = {stage!r}\n"
+                    f"r1 = c.action([stage], observation_id=obs0, action_id={first_aid!r}, mode='direct')\n"
+                    "out1 = c.read_outcome(r1)\n"
+                    "next_obs = out1['observation_id'] or obs0\n"
+                    "blocks = []\n"
+                    "# 尝试 1：直接续发下一物理动作\n"
+                    "try:\n"
+                    f"    c.action([stage], observation_id=next_obs, action_id='act-{terminal_status}-2', mode='direct')\n"
+                    "except ProgramBrokerError as exc:\n"
+                    "    blocks.append({'try': 1, 'code': exc.code, 'trigger_status': exc.trigger_status, 'trigger_action_id': exc.trigger_action_id})\n"
+                    "# 尝试 2：传 allow_after_failure=True\n"
+                    "try:\n"
+                    f"    c.action([stage], observation_id=next_obs, action_id='act-{terminal_status}-3', mode='direct', allow_after_failure=True)\n"
+                    "except ProgramBrokerError as exc:\n"
+                    "    blocks.append({'try': 2, 'code': exc.code, 'trigger_status': exc.trigger_status, 'trigger_action_id': exc.trigger_action_id})\n"
+                    "# 尝试 3：acknowledge_failure + robot_observe 后再发物理动作（含 robot_wait）\n"
+                    "c.acknowledge_failure()\n"
+                    "obs_after_ro = c.observe()\n"
+                    "ro_obs_id = (obs_after_ro.get('data') or {}).get('observation_id') or next_obs\n"
+                    "try:\n"
+                    f"    c.call('robot_wait', {{'observation_id': ro_obs_id, 'native_steps': 1, 'action_id': 'wait-{terminal_status}-4'}})\n"
+                    "except ProgramBrokerError as exc:\n"
+                    "    blocks.append({'try': 3, 'code': exc.code, 'trigger_status': exc.trigger_status, 'trigger_action_id': exc.trigger_action_id})\n"
+                    "# 锁写后只读 preview 仍应放行\n"
+                    "prev = c.call('robot_action', {'mode': 'preview', 'observation_id': ro_obs_id, 'stages': [stage]})\n"
+                    "print(json.dumps({'first_status': out1['status'], 'blocks': blocks, 'preview_kind': prev.get('kind')}))\n"
+                )
+                with patch('ni_rua.runtime.actions.inspection._trajectory_image', return_value=(dict(status='unavailable'), [])):
+                    job = runner.run(
+                        dict(source=source, allow_direct_actions=True, on_incomplete_action='allow'),
+                        dict(thread_id='thread', turn_id='turn', tool_call_id=f'prog-4state-{terminal_status}'),
+                    )
+                self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
+                out = json.loads(job['stdout_text'].strip())
+                self.assertEqual(out['first_status'], terminal_status)
+                self.assertEqual(len(out['blocks']), 3)
+                for item in out['blocks']:
+                    self.assertEqual(item['code'], 'program_physical_write_locked')
+                    self.assertEqual(item['trigger_status'], terminal_status)
+                    self.assertEqual(item['trigger_action_id'], first_aid)
+                # unknown 状态因 self.latest=None，preview 报缺少当前观测属预期；其余三态 preview 返回 plan
+                if terminal_status != 'unknown':
+                    self.assertEqual(out['preview_kind'], 'plan')
+
+                # 物理执行器调用次数严格为 1，非 completed 后 accepted 严格为 0
+                self.assertEqual(self.robot.execute.call_count, 1)
+                accepted_evts = [
+                    e for e in self.store.events_by_type(('action.accepted',))
+                    if (e.get('correlation') or {}).get('program_id') == job['job_id']
+                ]
+                self.assertEqual(len(accepted_evts), 1)
+
+                # 直接调用 Harness.execute（模拟 ToolContext.execute 插件）同样被 Harness 硬门禁锁死
+                direct_action = dict(
+                    schema_version='0.1',
+                    **self.h.identity,
+                    world_kind='observed',
+                    action_id=f'direct-after-{terminal_status}',
+                    based_on_observation_id=(self.h.latest or {}).get('observation_id') or obs_id,
+                    frame_id='env_origin',
+                    tcp_config_id='arx-x5-link6-v1',
+                    mode='absolute',
+                    limits_profile='simulation-slow-v1',
+                    timeout_s=10,
+                    path=dict(
+                        kind='backend_free',
+                        orientation='backend_free',
+                        blend_radius_m=0,
+                        position_tolerance_m=0.005,
+                        waypoints=[dict(left=dict(position_m=[0.2, -0.1, 0.8], quaternion_xyzw=[0, 0, 0, 1]))],
+                    ),
+                    gripper_events=[],
+                )
+                with self.assertRaises(ProgramPhysicalWriteLockedError) as ctx:
+                    self.h.execute(direct_action, correlation={'program_id': job['job_id'], 'tool_call_id': 'direct-bypass'})
+                self.assertEqual(ctx.exception.code, 'program_physical_write_locked')
+                self.assertEqual(ctx.exception.payload['trigger_status'], terminal_status)
+                self.assertEqual(ctx.exception.payload['trigger_action_id'], first_aid)
+                self.assertEqual(self.robot.execute.call_count, 1)
+
+                # 校验观察者归档 program_loop_metrics，并确认不泄露至 Actor 展示载荷
+                metrics = self.store.read_state('program_loop_metrics', job['job_id'])
+                self.assertIsInstance(metrics, dict)
+                self.assertEqual(metrics['actions_accepted'], 1)
+                self.assertEqual(metrics['actions_completed'], 0)
+                self.assertEqual(metrics['actions_non_completed'], 1)
+                self.assertTrue(metrics['write_locked'])
+                self.assertEqual(metrics['lock_trigger_status'], terminal_status)
+                self.assertEqual(metrics['lock_trigger_action_id'], first_aid)
+                self.assertGreaterEqual(metrics['write_lock_blocks'], 3)
+                self.assertEqual(metrics['accepted_after_non_completed'], 0)
+                metric_evts = [
+                    e for e in self.store.events_by_type(('observer.program_loop_metrics',))
+                    if (e.get('payload') or {}).get('program_id') == job['job_id']
+                ]
+                self.assertEqual(len(metric_evts), 1)
+                self.assertEqual(metric_evts[0]['world_kind'], 'internal')
+                actor_res = program_result(self.store, job)
+                self.assertNotIn('program_loop_metrics', actor_res)
+
+    def test_program_loop_gate_enforces_idempotency_and_terminal_observation_anchor(self):
+        """门禁 2 回归测试：拒绝重复 action_id、缺失 action_id、过期锚点、5Hz 中间帧及预测帧锚点。"""
+        from ni_rua.runtime.programs.loop_gate import ProgramGateError
+
+        self.robot.preview_batch = Mock(side_effect=self._minimal_preview_side_effect())
+        progress_obs_ids = []
+
+        def exec_with_progress(action, progress_callback=None, cancel_flag=None):
+            if callable(progress_callback):
+                progress_callback(dict(phase='progress', executed_steps=1, observation=self.robot.observe()))
+            return dict(
+                status='completed',
+                reason=None,
+                executed_native_steps=2,
+                completed_native_steps=2,
+                batch_status='completed',
+                batch_cursor=2,
+                completed_stage_ids=['step'],
+                pending_stage_ids=[],
+                stage_results={'step': dict(status='completed', completed_steps=2)},
+                terminal_observation=self.robot.observe(),
+            )
+
+        self.robot.execute = Mock(side_effect=exec_with_progress)
+        runner = self.h.programs = ProgramRunner(self.h.program_services())
+        self.addCleanup(runner.close)
+        obs0 = self.h.latest['observation_id']
+
+        # 预先写入一条非观测（predicted）记录以验证预测帧拒绝
+        pred_obs_id = 'obs-predicted-synthetic'
+        self.store.save('observation', pred_obs_id, dict(observation_id=pred_obs_id, world_kind='predicted'))
+
+        # 先执行 1 步拿到 5Hz 中间帧与新终态帧
+        orig_publish = self.h.publish_observation
+
+        def spy_publish(raw, correlation=None, last_action_id=None, make_current=True, **kw):
+            bundle = orig_publish(raw, correlation, last_action_id, make_current=make_current, **kw)
+            if not make_current:
+                progress_obs_ids.append(bundle['observation_id'])
+            return bundle
+
+        stage = dict(id='step', kind='move', arm='left', grasp_position_m=[.2, -.1, .8], angles_deg=[0, 0, 0])
+        # 两段测试脚本：在单次 program_run 中先完成 step-1，拿到 5Hz 中间帧后逐项验证门禁 2
+        with patch.object(self.h, 'publish_observation', side_effect=spy_publish):
+            source = (
+                "import json\n"
+                "from ni_rua_client import NiRuaClient, ProgramBrokerError\n"
+                "c = NiRuaClient()\n"
+                f"obs0 = {obs0!r}\n"
+                f"pred_obs = {pred_obs_id!r}\n"
+                f"stage = {stage!r}\n"
+                "r1 = c.action([stage], observation_id=obs0, action_id='uniq-step-1', mode='direct', require_completed=True)\n"
+                "obs1 = c.read_outcome(r1)['observation_id']\n"
+                "errors = {}\n"
+                "# 1) 重复 action_id（不同 operation_id）必须被拒绝\n"
+                "try:\n"
+                "    c.action([stage], observation_id=obs1, action_id='uniq-step-1', mode='direct')\n"
+                "except ProgramBrokerError as exc:\n"
+                "    errors['dup_action_id'] = exc.code\n"
+                "# 2) 过期观测锚点 obs0 必须被拒绝\n"
+                "try:\n"
+                "    c.action([stage], observation_id=obs0, action_id='uniq-step-stale', mode='direct')\n"
+                "except ProgramBrokerError as exc:\n"
+                "    errors['stale_obs'] = exc.code\n"
+                "# 3) 预测帧锚点必须被拒绝\n"
+                "try:\n"
+                "    c.action([stage], observation_id=pred_obs, action_id='uniq-step-pred', mode='direct')\n"
+                "except ProgramBrokerError as exc:\n"
+                "    errors['pred_obs'] = exc.code\n"
+                "# 4) 合法唯一 action_id + 最新正式终态锚点 obs1 放行\n"
+                "r2 = c.action([stage], observation_id=obs1, action_id='uniq-step-2', mode='direct', require_completed=True)\n"
+                "print(json.dumps({'errors': errors, 'r2_status': c.read_outcome(r2)['status']}))\n"
+            )
+            with patch('ni_rua.runtime.actions.inspection._trajectory_image', return_value=(dict(status='unavailable'), [])):
+                job = runner.run(
+                    dict(source=source, allow_direct_actions=True),
+                    dict(thread_id='thread', turn_id='turn', tool_call_id='prog-gate2'),
+                )
+        self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
+        out = json.loads(job['stdout_text'].strip())
+        self.assertEqual(out['errors'], {
+            'dup_action_id': 'program_duplicate_action_id',
+            'stale_obs': 'stale_observation',
+            'pred_obs': 'program_non_terminal_observation_anchor',
+        })
+        self.assertEqual(out['r2_status'], 'completed')
+        self.assertEqual(self.robot.execute.call_count, 2)
+        self.assertTrue(progress_obs_ids, '应已记录 5Hz 过程帧 ID')
+
+        # 5) 使用 5Hz 中间帧作为锚点（含 Harness.execute 入口与 program_run 内调用）必须拒绝
+        mid_obs_id = progress_obs_ids[0]
+        mid_action = dict(
+            schema_version='0.1',
+            **self.h.identity,
+            world_kind='observed',
+            action_id='uniq-mid-anchor',
+            based_on_observation_id=mid_obs_id,
+            frame_id='env_origin',
+            tcp_config_id='arx-x5-link6-v1',
+            mode='absolute',
+            limits_profile='simulation-slow-v1',
+            timeout_s=10,
+            path=dict(
+                kind='backend_free',
+                orientation='backend_free',
+                blend_radius_m=0,
+                position_tolerance_m=0.005,
+                waypoints=[dict(left=dict(position_m=[0.2, -0.1, 0.8], quaternion_xyzw=[0, 0, 0, 1]))],
+            ),
+            gripper_events=[],
+        )
+        with self.assertRaises(ProgramGateError) as mid_ctx:
+            self.h.execute(mid_action, correlation={'program_id': job['job_id'], 'tool_call_id': 'mid-call'})
+        self.assertEqual(mid_ctx.exception.code, 'program_non_terminal_observation_anchor')
+
+        # 6) 缺失 action_id 必须拒绝
+        missing_aid_action = {k: v for k, v in mid_action.items() if k != 'action_id'}
+        missing_aid_action['based_on_observation_id'] = self.h.latest['observation_id']
+        with self.assertRaises(ProgramGateError) as aid_ctx:
+            self.h.execute(missing_aid_action, correlation={'program_id': job['job_id'], 'tool_call_id': 'missing-aid'})
+        self.assertEqual(aid_ctx.exception.code, 'program_action_id_required')
+
+        # 校验审计计数
+        metrics = self.h.program_loop_gate.metrics(job['job_id'])
+        self.assertEqual(metrics['actions_accepted'], 2)
+        self.assertEqual(metrics['actions_completed'], 2)
+        self.assertGreaterEqual(metrics['idempotency_blocks'], 2)
+        self.assertGreaterEqual(metrics['anchor_blocks'], 3)
+        self.assertEqual(metrics['accepted_after_non_completed'], 0)
+
+    def test_program_loop_multi_step_completed_and_deterministic_numeric_return(self):
+        """门禁 3 回归测试：单次 program_run 内连续多步 completed 循环读取纯数据 object_table / 3D 差分 / visual_tracks。"""
+        from ni_rua.runtime.programs.program_result import program_result
+
+        self.robot.preview_batch = Mock(side_effect=self._minimal_preview_side_effect())
+        step_counter = {'n': 0}
+
+        def exec_multi(action, progress_callback=None, cancel_flag=None):
+            step_counter['n'] += 1
+            idx = step_counter['n']
+            return dict(
+                status='completed',
+                reason=None,
+                executed_native_steps=2,
+                completed_native_steps=2,
+                batch_status='completed',
+                batch_cursor=2,
+                completed_stage_ids=['step'],
+                pending_stage_ids=[],
+                stage_results={'step': dict(status='completed', completed_steps=2)},
+                process_trajectory={
+                    'available': True,
+                    'visual_tracks': {
+                        'camera_id': 'cam_head',
+                        'frames_evaluated': 6 + idx,
+                        'effective_hz': 5.0,
+                        'clock_sync_status': 'matched',
+                        'held_co_motion': {'left': {'track_id': 'o3', 'peak_ee_drift_px': round(1.5 * idx, 2)}},
+                    },
+                },
+                terminal_observation=self.robot.observe(),
+            )
+
+        self.robot.execute = Mock(side_effect=exec_multi)
+
+        # 每次发布正式终态观测时写入对应结构化感知记录（模拟 obs3d 持久化输出）
+        orig_publish = self.h.publish_observation
+
+        def publish_with_perception(raw, correlation=None, last_action_id=None, make_current=True, **kw):
+            bundle = orig_publish(raw, correlation, last_action_id, make_current=make_current, **kw)
+            if make_current:
+                obs_id = bundle['observation_id']
+                idx = step_counter['n']
+                self.store.set_state('perception', obs_id, {
+                    'observation_id': obs_id,
+                    'table': {
+                        'columns': ['id', 'centre_m', 'top_z'],
+                        'rows': [['o3', [round(0.10 + 0.05 * idx, 3), -0.20, 0.80], 0.85]],
+                    },
+                    'delta': {
+                        'moved': [{'id': 'o3', 'displacement_m': round(0.05 * idx, 3)}],
+                        'appeared': [],
+                        'vacated': [],
+                    },
+                })
+            return bundle
+
+        runner = self.h.programs = ProgramRunner(self.h.program_services())
+        self.addCleanup(runner.close)
+        obs0 = self.h.latest['observation_id']
+        stage = dict(id='step', kind='move', arm='left', grasp_position_m=[.2, -.1, .8], angles_deg=[0, 0, 0])
+
+        source = (
+            "import json\n"
+            "from ni_rua_client import NiRuaClient\n"
+            "c = NiRuaClient()\n"
+            f"obs = {obs0!r}\n"
+            f"stage = {stage!r}\n"
+            "trace = []\n"
+            "for i in range(1, 4):\n"
+            "    r = c.action([stage], observation_id=obs, action_id=f'pick-place-{i}', mode='direct', require_completed=True)\n"
+            "    out = c.read_outcome(r)\n"
+            "    assert r['kind'] == 'action' and r['data']['status'] == 'completed'\n"
+            "    assert out['object_table'] == r['data']['object_table']\n"
+            "    assert out['object_state_delta'] == r['data']['object_state_delta']\n"
+            "    assert out['visual_tracks'] == r['data']['visual_tracks']\n"
+            "    obs = out['observation_id']\n"
+            "    trace.append({\n"
+            "        'step': i,\n"
+            "        'action_id': out['action_id'],\n"
+            "        'status': out['status'],\n"
+            "        'x': out['object_table']['rows'][0][1][0],\n"
+            "        'disp_m': out['object_state_delta']['moved'][0]['displacement_m'],\n"
+            "        'drift_px': out['visual_tracks']['held_co_motion']['left']['peak_ee_drift_px'],\n"
+            "    })\n"
+            "print(json.dumps(trace))\n"
+        )
+        with (
+            patch.object(self.h, 'publish_observation', side_effect=publish_with_perception),
+            patch('ni_rua.runtime.actions.inspection._trajectory_image', return_value=(dict(status='unavailable'), [])),
+        ):
+            job = runner.run(
+                dict(source=source, allow_direct_actions=True),
+                dict(thread_id='thread', turn_id='turn', tool_call_id='prog-3step-loop'),
+            )
+        self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
+        trace = json.loads(job['stdout_text'].strip())
+        self.assertEqual(trace, [
+            {'step': 1, 'action_id': 'pick-place-1', 'status': 'completed', 'x': 0.15, 'disp_m': 0.05, 'drift_px': 1.5},
+            {'step': 2, 'action_id': 'pick-place-2', 'status': 'completed', 'x': 0.2, 'disp_m': 0.1, 'drift_px': 3.0},
+            {'step': 3, 'action_id': 'pick-place-3', 'status': 'completed', 'x': 0.25, 'disp_m': 0.15, 'drift_px': 4.5},
+        ])
+        self.assertEqual(self.robot.execute.call_count, 3)
+
+        metrics = self.store.read_state('program_loop_metrics', job['job_id'])
+        self.assertEqual(metrics['actions_accepted'], 3)
+        self.assertEqual(metrics['actions_completed'], 3)
+        self.assertEqual(metrics['actions_non_completed'], 0)
+        self.assertEqual(metrics['gate_blocks_total'], 0)
+        self.assertFalse(metrics['write_locked'])
+        self.assertEqual(metrics['accepted_after_non_completed'], 0)
+        self.assertNotIn('program_loop_metrics', program_result(self.store, job))
 
 
 

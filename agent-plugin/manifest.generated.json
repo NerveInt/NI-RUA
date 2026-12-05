@@ -3037,7 +3037,7 @@
     },
     {
       "name": "program_run",
-      "description": "Start bounded Python (default 180s work time, 1 GiB RAM) or resume a job paused for action review (job_id, review_id, decision='approve'|'reject'). New physical actions pause for review unless allow_direct_actions=true at start. Use from ni_rua_client import NiRuaClient, ActionIncompleteError; client.action(..., require_completed=True) stops on non-completed receipts; client.call returns success/kind/data/contentItems (read r['data']['receipt'] for actions); client.artifact(ref) reads saved artifacts. Leave >=5s margin before inner action timeouts; stdout/stderr and supplementary images are forwarded separately (do not print base64).",
+      "description": "Start bounded Python (default 180s work time, 1 GiB RAM) or resume a job paused for action review (job_id, review_id, decision='approve'|'reject'). New physical actions pause for review unless allow_direct_actions=true at start. Harness loop gates: any non-completed physical action immediately locks further physical writes (program_physical_write_locked); each nested physical action needs a unique idempotent action_id and latest official terminal_observation_id. Use from ni_rua_client import NiRuaClient, ActionIncompleteError; client.action(..., action_id=..., observation_id=..., require_completed=True) stops on non-completed receipts; for kind='action' read r['data'] (status, observation_id, receipt, visual_tracks and any attached 3D scene/delta fields) or NiRuaClient.read_outcome(r); client.artifact(ref) reads saved artifacts. Leave >=5s margin before inner action timeouts; stdout/stderr and supplementary images are forwarded separately (do not print base64).",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -3098,6 +3098,11 @@
           {
             "operation": "start",
             "source": "from ni_rua_client import NiRuaClient\nprint(NiRuaClient().call('robot_observe', {})['data']['observation_id'])"
+          },
+          {
+            "operation": "start",
+            "allow_direct_actions": true,
+            "source": "from ni_rua_client import NiRuaClient\nc=NiRuaClient(); obs='obs_1'\nfor i, stages in enumerate(batches):\n    r=c.action(stages, observation_id=obs, action_id=f'loop-{i}', require_completed=True)\n    out=c.read_outcome(r); obs=out['observation_id']"
           },
           {
             "operation": "resume",
