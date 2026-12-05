@@ -3241,15 +3241,7 @@
                   "uniqueItems": true
                 },
                 "kind": {
-                  "type": "string",
-                  "enum": [
-                    "move",
-                    "gripper",
-                    "observe",
-                    "grasp_at",
-                    "place_at",
-                    "look_at"
-                  ]
+                  "type": "string"
                 },
                 "position_m": {
                   "type": "array",
@@ -3314,19 +3306,7 @@
                   "maximum": 1
                 },
                 "gripper_motion": {
-                  "type": "object",
-                  "properties": {
-                    "start_fraction": {
-                      "type": "number",
-                      "minimum": 0,
-                      "exclusiveMaximum": 1
-                    },
-                    "end_fraction": {
-                      "type": "number",
-                      "exclusiveMinimum": 0,
-                      "maximum": 1
-                    }
-                  }
+                  "type": "object"
                 },
                 "checkpoint_after_gripper": {
                   "type": "boolean"
@@ -3389,6 +3369,10 @@
                 },
                 "preserve_held_yaw": {
                   "type": "boolean"
+                },
+                "pose_alternatives": {
+                  "type": "array",
+                  "maxItems": 8
                 },
                 "reason": {
                   "type": "string"
@@ -3705,6 +3689,164 @@
                       },
                       "preserve_held_yaw": {
                         "type": "boolean"
+                      },
+                      "pose_alternatives": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "minProperties": 1,
+                          "properties": {
+                            "position_offset_m": {
+                              "type": "array",
+                              "items": {
+                                "type": "number",
+                                "minimum": -0.5,
+                                "maximum": 0.5
+                              },
+                              "minItems": 3,
+                              "maxItems": 3
+                            },
+                            "yaw_offset_deg": {
+                              "type": "number",
+                              "minimum": -180,
+                              "maximum": 180
+                            },
+                            "pitch_offset_deg": {
+                              "type": "number",
+                              "minimum": -180,
+                              "maximum": 180
+                            },
+                            "roll_offset_deg": {
+                              "type": "number",
+                              "minimum": -90,
+                              "maximum": 90
+                            },
+                            "position_m": {
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              },
+                              "minItems": 3,
+                              "maxItems": 3
+                            },
+                            "quaternion_xyzw": {
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              },
+                              "minItems": 4,
+                              "maxItems": 4
+                            },
+                            "grasp_centre_m": {
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              },
+                              "minItems": 3,
+                              "maxItems": 3
+                            },
+                            "fixed_jaw_yaw_deg": {
+                              "type": "number",
+                              "minimum": -180,
+                              "maximum": 180
+                            },
+                            "grasp_depth_m": {
+                              "type": "number",
+                              "minimum": -0.0053,
+                              "maximum": 0.0611
+                            },
+                            "fixed_jaw_clearance_m": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 0.1101
+                            }
+                          },
+                          "allOf": [
+                            {
+                              "not": {
+                                "required": [
+                                  "position_offset_m",
+                                  "position_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "quaternion_xyzw",
+                                  "yaw_offset_deg"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "quaternion_xyzw",
+                                  "pitch_offset_deg"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "quaternion_xyzw",
+                                  "roll_offset_deg"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "position_offset_m",
+                                  "grasp_centre_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "grasp_centre_m",
+                                  "position_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "fixed_jaw_yaw_deg",
+                                  "quaternion_xyzw"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "fixed_jaw_yaw_deg",
+                                  "yaw_offset_deg"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "fixed_jaw_yaw_deg",
+                                  "pitch_offset_deg"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "fixed_jaw_yaw_deg",
+                                  "roll_offset_deg"
+                                ]
+                              }
+                            }
+                          ]
+                        }
                       },
                       "reason": {
                         "type": "string"
@@ -4742,10 +4884,30 @@
                       }
                     ]
                   }
+                },
+                {
+                  "if": {
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "then": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "move",
+                          "gripper",
+                          "observe",
+                          "grasp_at",
+                          "place_at",
+                          "look_at"
+                        ]
+                      }
+                    }
+                  }
                 }
               ]
             },
-            "minItems": 1,
             "maxItems": 32
           },
           "checkpoint_after_gripper": {
@@ -4841,6 +5003,16 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 50
+          },
+          "stage_defaults": {
+            "type": "object"
+          },
+          "post_measure": {
+            "type": "array",
+            "maxItems": 4
+          },
+          "reachability_probe": {
+            "type": "object"
           }
         },
         "examples": [
@@ -5099,7 +5271,7 @@
     },
     {
       "name": "robot_observe",
-      "description": "Capture current permitted RGB, measured joint/EE/gripper state and budgets. image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' (fixed), or 'all'. focus_3d projects target_m (so101_base m) or object_id to native crops returning crop_xywh_px and full_uv = [crop_x + local_u, crop_y + local_v]; manual camera_id + roi/scale is mutually exclusive with focus_3d. summary omits unchanged calibration; detail='full' repeats it. Fixed-camera observations here and in robot_action / robot_wait replies also carry the frame's VGGT-estimated object table (ids o1..oN: centre, top/bottom z, footprint, tilt, support, quality) plus a point-cloud artifact handle for scene3d_helpers; robot_observe adds an id overlay image.",
+      "description": "Capture current permitted RGB, measured joint/EE/gripper state and budgets. image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' (fixed), or 'all'. focus_3d projects target_m (so101_base m) or object_id to native crops returning crop_xywh_px and full_uv = [crop_x + local_u, crop_y + local_v]; manual camera_id + roi/scale is mutually exclusive with focus_3d. summary omits unchanged calibration; detail='full' repeats it. Fixed-camera observations here and in robot_action / robot_wait replies also carry the frame's VGGT-estimated object table (ids o1..oN: centre, top/bottom z, footprint, tilt, support, quality) plus a point-cloud artifact handle for scene3d_helpers, with an id overlay image.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5505,7 +5677,7 @@
     },
     {
       "name": "task_plan",
-      "description": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears); read accepts only operation. Advisory only.",
+      "description": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears) or ledger_ops=[{id,status,note?}] to edit existing rows' status/basis by id; read accepts only operation. Advisory only.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5607,6 +5779,42 @@
               ]
             }
           },
+          "ledger_ops": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80,
+                  "pattern": "\\S"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "supported",
+                    "contradicted",
+                    "unknown"
+                  ]
+                },
+                "note": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 800,
+                  "pattern": "\\S"
+                }
+              },
+              "required": [
+                "id",
+                "status"
+              ]
+            }
+          },
           "observation_id": {
             "type": "string"
           }
@@ -5626,6 +5834,16 @@
                 "concern": "The object may have shifted in the gripper.",
                 "check": "Use visible object-to-finger alignment; if it shifted, adjust the placement approach.",
                 "when": "From the normal transfer action's final observation, before placement."
+              }
+            ]
+          },
+          {
+            "operation": "update",
+            "ledger_ops": [
+              {
+                "id": "retention",
+                "status": "supported",
+                "note": "RGB shows the object moving with the fingers after the lift."
               }
             ]
           },

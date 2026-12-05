@@ -58,6 +58,13 @@ _COMPILE_TIME_STAGE_FIELDS: frozenset[str] = frozenset({
     "release_clearance_m",
     "standoff_m",
     "camera_id",
+    "pose_alternatives",
+})
+
+_COMPILE_TIME_BATCH_FIELDS: frozenset[str] = frozenset({
+    "stage_defaults",
+    "post_measure",
+    "reachability_probe",
 })
 
 # Baseline stage & batch fields implemented by every unified_actions / batch_motion backend.
@@ -111,6 +118,7 @@ _BASE_BATCH_FIELDS: frozenset[str] = frozenset({
     "position_tolerance_m",
     "orientation_tolerance_rad",
     "timeout_s",
+    *_COMPILE_TIME_BATCH_FIELDS,
 })
 
 _BASE_RECEIPT_FIELDS: frozenset[str] = frozenset({
@@ -646,7 +654,7 @@ def _derive_scene_manifest(
 
 def _augment_compile_time_backend_fields(cand: BackendExecutionSpec) -> BackendExecutionSpec:
     extra_stage = set(_COMPILE_TIME_STAGE_FIELDS)
-    extra_batch: set[str] = set()
+    extra_batch: set[str] = set(_COMPILE_TIME_BATCH_FIELDS)
     if "compliance" in cand.implemented_stage_fields:
         extra_stage.add("compliance_preset")
         extra_batch.add("compliance_preset")

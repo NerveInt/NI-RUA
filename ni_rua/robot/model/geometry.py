@@ -749,7 +749,14 @@ class GeometryTools:
             result["camera_pose_source"]=first["pose_source"]
             result["camera_pose_diagnostics"]=first["pose_diagnostics"]
             if kind in ("fk", "camera_pose"):
-                value = {"T_world_camera": first["T"].tolist(), "source_kind": first["pose_source"]}
+                value = {
+                    "T_world_camera": first["T"].tolist(),
+                    "K": first["K"].tolist(),
+                    "width": int(first["width"]),
+                    "height": int(first["height"]),
+                    "D": first["D"].reshape(-1).tolist(),
+                    "source_kind": first["pose_source"],
+                }
                 if kind == "fk" and "link_name" not in first["calibration"]:
                     if "T_world_camera" not in first["calibration"]: raise ValueError("missing_robot_link_calibration")
                     value.update(fk_path="fixed_camera_calibration",translation_residual_m=0.0,rotation_residual_rad=0.0)

@@ -74,6 +74,7 @@ API = [
     "top_z(region,q=98) -> pct z (m) above table; region=(lo,hi)|{center:[x,y],radius:r}|{polygon:[[x,y],...]} (+z_min,z_max)",
     "nearest(p,k=5) -> xyz,dist,conf,uv; cluster_at_pixel(u,v,radius=0.015) -> n,centroid,min,max,top_z,bottom_z,seed",
     "surface_extrema(region,radius=0.04,min_conf=0.05) -> floor_z,rim_z,lowest_point_m,highest_point_m; triangulate_rays(u1,v1,K1,T1,u2,v2,K2,T2) -> point_m,skew_gap_m",
+    "camera(observation_id,camera_id) -> Camera(K,width,height,T_world_camera,T_camera_world,position_m; .project(pts)->px, .pixel_ray(u,v)->(o,d), .backproject(u,v,depth_m)->world_m)",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
     "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",

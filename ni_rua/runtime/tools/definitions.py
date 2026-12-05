@@ -5,7 +5,7 @@ examples, gripper, clock wording, timeouts, robot_action) from the run's ``Embod
 5.2); ``profile=None`` is the default robot ARX-X5, whose rendering is the historical catalogue."""
 from copy import deepcopy
 
-from ...cortex.context.task_planning import ATTENTION_SCHEMA, EVIDENCE_LEDGER_SCHEMA, PLAN_SCHEMA
+from ...cortex.context.task_planning import ATTENTION_SCHEMA, EVIDENCE_LEDGER_SCHEMA, LEDGER_OPS_SCHEMA, PLAN_SCHEMA
 from ...cortex.context.operation_verification import TOOL_PROPERTIES, TOOL_REQUIRED
 from ...core.tool_output import DETAIL_SCHEMA
 from ...perception.focus_3d import (
@@ -134,7 +134,7 @@ _PROGRAM_VISUAL_HELP = (
 )
 
 _DESCRIPTIONS = {
-    "task_plan": "Save or read this episode's brief ordinary-language task plan, dynamic attention list and short evidence ledger. Submit plan before the first physical action, including a wait, and always include ledger explicitly (use [] when no material prerequisite is unresolved). Suggested plan headings: Task understanding; Approach + completion. Keep only currently relevant concerns, evidence/adjustments and check times in attention. When a material task-result prerequisite is unresolved and a later decision depends on it, keep only one to three short ledger rows. The ledger has at most 3 task prerequisites or expected events with status=pending|supported|contradicted|unknown, a short permitted evidence basis and the next distinguishing check. After contradicted evidence, change the contact, route or target mechanism, or state that no distinguishing next step is supported. It is an advisory decision boundary: completed motion, preview success and closed gripper do not prove an object result, and pending rows do not block useful actions. Add, replace or remove rows as evidence changes, without updating after every motion. Prefer normal task-progress actions' final observations; add a probe only when missing evidence affects the next decision. Plans, attention and ledger are advisory and do not execute or constrain later actions. update accepts plan, attention, ledger or any combination; omitted fields are retained and [] clears a list; when a ledger value changes, include the replacement ledger. Repeating the same field values at the same observation returns status=unchanged without a new revision; the same values at a newer observation record a new judgment source. submit/update return a plan ID and acknowledgement; read returns the current plan, attention, ledger and field-source observation IDs, and accepts only operation.",
+    "task_plan": "Save or read this episode's brief ordinary-language task plan, dynamic attention list and short evidence ledger. Submit plan before the first physical action, including a wait, and always include ledger explicitly (use [] when no material prerequisite is unresolved). Suggested plan headings: Task understanding; Approach + completion. Keep only currently relevant concerns, evidence/adjustments and check times in attention. When a material task-result prerequisite is unresolved and a later decision depends on it, keep only one to three short ledger rows. The ledger has at most 3 task prerequisites or expected events with status=pending|supported|contradicted|unknown, a short permitted evidence basis and the next distinguishing check. After contradicted evidence, change the contact, route or target mechanism, or state that no distinguishing next step is supported. It is an advisory decision boundary: completed motion, preview success and closed gripper do not prove an object result, and pending rows do not block useful actions. Add, replace or remove rows as evidence changes, without updating after every motion. Prefer normal task-progress actions' final observations; add a probe only when missing evidence affects the next decision. Plans, attention and ledger are advisory and do not execute or constrain later actions. update accepts plan, attention, ledger or any combination; omitted fields are retained and [] clears a list; when a row's expected or next_check changes, include the replacement ledger; to change only existing rows' status and basis, send ledger_ops=[{id,status,note?}] (note replaces basis; unknown ids are rejected). Repeating the same field values at the same observation returns status=unchanged without a new revision; the same values at a newer observation record a new judgment source. submit/update return a plan ID and acknowledgement; read returns the current plan, attention, ledger and field-source observation IDs, and accepts only operation.",
     "robot_capabilities": "Read coordinate/TCP conventions, supported action modes, native limits, speed/gripper semantics and current budget without moving. Startup supplies capabilities; later summary reads may report unchanged static values. full repeats the complete capability record.",
     "robot_information": "Read static robot knowledge or the latest published calibration without motion. default returns briefing, original URDF, supplemental physical parameters and native geometry reference; named sections return their detailed records. calibration does not capture a new frame. resources lists file IDs; resource returns an actor-readable file reference for client.artifact. geometry_image returns an illustrative image, not a measured scene. Unknown robots/resources return unavailable.",
     "robot_action_status": "Read a saved action request and execution receipt without executing it again. summary keeps execution/partial/failure evidence and a full-result lookup; full reads original stored evidence. Inspect receipt.status and result_observation_id; tool dispatch success does not establish physical or task success.",
@@ -163,6 +163,7 @@ _PARAMETER_DESCRIPTIONS = {
         "plan": "Required on submit, optional on update: nonempty ordinary prose up to 16000 characters. Suggested short headings: Task understanding (task, scene, assumptions); Approach + completion (rough order and visible completion evidence). Omission on update preserves it. Omit on read; not an executable stage list.",
         "attention": "Optional array of at most three concern/check/when entries; keep only currently relevant questions or choices, evidence and adjustments, and check times. Each text is nonempty and at most 1600 characters; excess is rejected, never truncated. Replace the list to reselect concerns; omission on update preserves it, [] explicitly clears it. Omit on read.",
         "ledger": "Required on initial submit, including [] when no material prerequisite is unresolved; optional replacement array on update with at most 3 short evidence-boundary entries. When a material task-result prerequisite is unresolved and a later decision depends on it, prefer one to three rows. Each entry requires a unique id, expected visible/measured event, status=pending|supported|contradicted|unknown, short permitted RGB/measured/typed-receipt basis (use unknown when absent), and next_check. Keep pending until the expected event is established; do not claim hidden object truth. After contradicted evidence, change the contact, route or target mechanism, or state that no distinguishing next step is supported. Omission on update preserves it; [] clears it. Pending entries are advisory and do not block actions. Omit on read.",
+        "ledger_ops": LEDGER_OPS_SCHEMA["description"],
     },
     "robot_observe": {
         "roi": _ROI_HELP + " Optional manual pixel crop; requires camera_id and positive width/height, and is mutually exclusive with focus_3d and image_delivery='none'/'all'.",
@@ -338,6 +339,8 @@ _PUBLIC_EXAMPLES = {
         dict(operation="update", attention=[dict(concern="The object may have shifted in the gripper.",
             check="Use visible object-to-finger alignment; if it shifted, adjust the placement approach.",
             when="From the normal transfer action's final observation, before placement.")]),
+        dict(operation="update", ledger_ops=[dict(id="retention", status="supported",
+            note="RGB shows the object moving with the fingers after the lift.")]),
         dict(operation="update", attention=[]), dict(operation="read")],
     "robot_observe": [
         {},
@@ -896,7 +899,7 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, s
 # The layered geometry_query head names the VGGT/SAM request kinds; _describe_public keeps only the enabled ones.
 _LAYERED_VGGT_KINDS = " object_table/scene3d/reanchor_tracks query VGGT/SAM 3D when enabled."
 _LAYERED_DESCRIPTIONS = {
-    "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears); read accepts only operation. Advisory only.",
+    "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears) or ledger_ops=[{id,status,note?}] to edit existing rows' status/basis by id; read accepts only operation. Advisory only.",
     "robot_capabilities": "Read frame/TCP conventions, supported action modes, limits, speed/gripper semantics and current budget without moving. Startup supplies capabilities; summary omits unchanged values, detail='full' repeats all.",
     "robot_information": "Read static robot knowledge or latest published calibration without motion. default returns briefing/parameters/geometry reference; calibration rereads latest camera/base transforms; resources lists file IDs; resource + resource_id returns an actor-readable reference for client.artifact.",
     "robot_action_status": "Read a saved action request and execution receipt without re-executing. summary keeps execution/partial/failure evidence; detail='full' returns exact stored evidence.",
@@ -1108,15 +1111,16 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
             item["inputSchema"] = dict(type="object", additionalProperties=False,
                 properties=dict(operation=dict(type="string", enum=["submit", "update", "read"]),
                     plan=deepcopy(PLAN_SCHEMA), attention=deepcopy(ATTENTION_SCHEMA),
-                    ledger=deepcopy(EVIDENCE_LEDGER_SCHEMA),
-                    observation_id=dict(type="string")), required=[], allOf=[{
+                    ledger=deepcopy(EVIDENCE_LEDGER_SCHEMA), ledger_ops=deepcopy(LEDGER_OPS_SCHEMA),
+                    observation_id=dict(type="string")), required=[], allOf=[
+                    {"not": {"required": ["ledger", "ledger_ops"]}}, {
                         "if": {"properties": {"operation": {"const": "read"}}, "required": ["operation"]},
                         "then": {"maxProperties": 1},
                         "else": {
                             "if": {"properties": {"operation": {"const": "update"}}, "required": ["operation"]},
                             "then": {"anyOf": [{"required": ["plan"]}, {"required": ["attention"]},
-                                                  {"required": ["ledger"]}]},
-                            "else": {"required": ["plan", "ledger"]}}}])
+                                                  {"required": ["ledger"]}, {"required": ["ledger_ops"]}]},
+                            "else": {"required": ["plan", "ledger"], "not": {"required": ["ledger_ops"]}}}}])
         if name == "program_run":
             item["inputSchema"] = dict(type="object", additionalProperties=False,
                 properties=dict(operation=dict(type="string", enum=["start", "resume"]),

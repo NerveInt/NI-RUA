@@ -86,6 +86,24 @@ EVIDENCE_LEDGER_SCHEMA = dict(type="array", maxItems=3, items=dict(type="object"
         next_check=dict(type="string", minLength=1, maxLength=800, pattern=r"\S",
                         description="What the next useful action or observation should distinguish.")),
     required=["id", "expected", "status", "basis", "next_check"]))
+# 增量 ledger 修改：按 id 原地改已存条目的 status，可选 note 覆写该条目的 basis（basis 即支撑状态判断的证据事实，
+# 状态变化时证据必然随之变化，故 note 不另起字段）；expected/next_check 保持不变。
+LEDGER_OPS_SCHEMA = dict(type="array", minItems=1, maxItems=3,
+    description=("Optional on update only: incremental edits to existing ledger rows, applied in place by id. "
+        "Each op sets that row's status (pending|supported|contradicted|unknown) and, when note is given, replaces "
+        "its basis with note; expected and next_check stay unchanged and unlisted rows are kept. Every id must name "
+        "an existing row (unknown ids are rejected, no row is created) and appear at most once. Cannot be combined "
+        "with a full ledger replacement or used on submit. Example: "
+        '{"operation":"update","ledger_ops":[{"id":"L2","status":"supported","note":"o3 is inside the tray in obs_7"}]}.'),
+    items=dict(type="object", additionalProperties=False,
+        properties=dict(
+            id=dict(type="string", minLength=1, maxLength=80, pattern=r"\S",
+                    description="id of an existing ledger row in the current saved plan."),
+            status=dict(type="string", enum=list(EVIDENCE_LEDGER_STATUSES),
+                        description="New evidence state of that row."),
+            note=dict(type="string", minLength=1, maxLength=800, pattern=r"\S",
+                      description="Optional short permitted RGB, measured-state or typed-receipt fact; replaces the row's basis. Omission keeps the old basis.")),
+        required=["id", "status"]))
 ATTENTION_SCHEMA = dict(type="array", maxItems=3, items=dict(type="object", additionalProperties=False,
     properties={name: dict(type="string", minLength=1, maxLength=1600, pattern=r"\S", description=description)
         for name, description in {
@@ -108,7 +126,8 @@ unresolved and a later decision depends on it, keep one to three short ledger
 rows for the expected event, current permitted basis and next distinguishing check.
 Every initial task_plan submission must include ledger explicitly: use ledger: [] when
 no material prerequisite is unresolved. On updates, omit ledger only when it is unchanged;
-include the replacement ledger whenever an entry's expected, status, basis or next_check changes.
+include the replacement ledger whenever an entry's expected or next_check changes, or use
+ledger_ops [{id, status, note?}] to change only existing rows' status and basis in place.
 Select relevant experience without filling every row or inventing geometry.
 Keep unresolved concerns that still affect the task. Revise or remove them when
 evidence resolves them, a stated reinterpretation corrects the earlier judgment,
@@ -141,6 +160,25 @@ def _validate_evidence_ledger(value):
     identifiers = [entry["id"] for entry in value]
     if len(identifiers) != len(set(identifiers)):
         raise ValueError("invalid_task_plan_ledger: ids must be unique")
+
+
+def _apply_ledger_ops(ledger, ops):
+    """把 ledger_ops 应用到已存 ledger 的副本上，返回新的完整 ledger；未知或重复 id 直接报错。"""
+    if not Draft202012Validator(LEDGER_OPS_SCHEMA).is_valid(ops):
+        raise ValueError("invalid_task_plan_ledger_ops: provide 1 to 3 entries with id, status and optional note")
+    identifiers = [op["id"] for op in ops]
+    if len(identifiers) != len(set(identifiers)):
+        raise ValueError("invalid_task_plan_ledger_ops: ids must be unique")
+    result = deepcopy(ledger)
+    rows = {entry["id"]: entry for entry in result}
+    unknown = [identifier for identifier in identifiers if identifier not in rows]
+    if unknown:
+        raise ValueError(f"task_plan_ledger_ops_unknown_id: {unknown} not in saved ledger ids {list(rows)}")
+    for op in ops:
+        rows[op["id"]]["status"] = op["status"]
+        if "note" in op:
+            rows[op["id"]]["basis"] = op["note"]
+    return result
 
 
 def _ledger_projection(value):
@@ -233,8 +271,12 @@ class TaskPlanning:
             return dict(required=self.required, plan=record, tool_choices="advisory")
         if isinstance(args.get("plan"), dict) and "attention" in args:
             raise ValueError("task_plan_attention_requires_freeform_plan")
-        if operation not in {"submit", "update"} or set(args) - {"operation", "plan", "attention", "ledger", "observation_id"}:
+        if operation not in {"submit", "update"} or set(args) - {"operation", "plan", "attention", "ledger", "ledger_ops", "observation_id"}:
             raise ValueError("task_plan_requires_submit_update_or_read")
+        if "ledger_ops" in args and operation != "update":
+            raise ValueError("task_plan_ledger_ops_requires_update: submit a full ledger first")
+        if {"ledger", "ledger_ops"} <= set(args):
+            raise ValueError("task_plan_ledger_and_ledger_ops_exclusive: send either a full ledger or ledger_ops")
         if operation == "submit" and "plan" not in args:
             raise ValueError("task_plan_submit_requires_plan")
         if "plan" in args and (not isinstance(args["plan"], str)
@@ -242,7 +284,7 @@ class TaskPlanning:
             raise ValueError("invalid_task_plan: provide nonempty ordinary-language plan (up to 16000 characters)")
         if operation == "submit" and "ledger" not in args:
             raise ValueError("task_plan_submit_requires_ledger: include ledger (use [] when no material prerequisite is unresolved)")
-        if operation == "update" and not {"plan", "attention", "ledger"}.intersection(args):
+        if operation == "update" and not {"plan", "attention", "ledger", "ledger_ops"}.intersection(args):
             raise ValueError("task_plan_update_requires_plan_attention_or_ledger")
         if "attention" in args and not Draft202012Validator(ATTENTION_SCHEMA).is_valid(args["attention"]):
             raise ValueError("invalid_task_plan_attention: provide concern, check and when as nonempty text (up to 1600 characters each)")
@@ -255,9 +297,14 @@ class TaskPlanning:
         previous = self.current(identity)
         if operation == "update" and previous is None:
             raise ValueError("task_plan_not_submitted")
-        if (operation == "update" and ({"attention", "ledger"} & set(args))
+        if (operation == "update" and ({"attention", "ledger", "ledger_ops"} & set(args))
                 and (previous.get("version") != PLANNING_VERSION or not isinstance(previous.get("plan"), str))):
             raise ValueError("task_plan_attention_requires_existing_freeform_plan")
+        if "ledger_ops" in args:
+            # 增量修改折算为完整 ledger，此后与全量替换共用去重、溯源与保存路径。
+            ops = args["ledger_ops"]
+            args = {key: value for key, value in args.items() if key != "ledger_ops"}
+            args["ledger"] = _apply_ledger_ops(previous.get("ledger", []), ops)
         # A model may repeat the same update while retrying a tool call. Avoid
         # manufacturing a new revision and another context snapshot when the
         # submitted fields and their observation sources are unchanged. The

@@ -81,6 +81,8 @@ RECEIPT = _object('Owner action receipt. Only status is guaranteed; an unrecorde
         'Factual diagnostic hint when planning fails, e.g. noting feasible_approach_tilt_angles_deg (deg) '
         'or allow_approach_tilt=true on open-jaw grasp path_infeasible.',
     ),
+    effective_pose_index=_value(O, 'Map of stage_id -> adopted pose index (0=primary, 1..8=pose_alternatives index, null=all rejected) when pose_alternatives was declared.'),
+    pose_alternatives_report=_value(O, 'Per-stage pose_alternatives selection and rejected-candidate diagnostics keyed by stage_id.'),
     waypoint_results=_value(A, 'Per-waypoint endpoint verification.'),
     motion_safety_checks=_value(A, 'Joint-travel admission checks performed before dispatch.'),
     endpoint_residual_m=_value(O, 'Measured endpoint residual: dx_m/dy_m/dz_m/position_error_m in metres, orientation_error_rad in radians, plus approach_error_rad/roll_error_rad in radians when the stage used split approach/roll bounds.'),
@@ -127,7 +129,10 @@ UNIFIED_ACTION = _object('robot_action execute/direct result: original action ev
     settling=_value(O, 'Bounded settling requested by the plan, after a completed batch.'),
     postprocess=_value(O, 'Settling postprocess failure; the receipt remains authoritative.'),
     current_observation_id=_value([S, NULL], 'Current observation after settling.'),
-    result_observation_is_current=_value(B, 'Whether receipt.result_observation_id is the current observation.')),
+    result_observation_is_current=_value(B, 'Whether receipt.result_observation_id is the current observation.'),
+    effective_pose_index=_value(O, 'Map of stage_id -> adopted pose index (0=primary, 1..8=pose_alternatives index, null=all rejected) when pose_alternatives was declared.'),
+    pose_alternatives_report=_value(O, 'Per-stage pose_alternatives selection and rejected-candidate diagnostics keyed by stage_id.'),
+    post_measure_results=_value(A, 'Deterministic post-execution measurements executed on the terminal observation (focus_view, track_geometry, geometry_query); failures are typed unavailable without modifying the action receipt.')),
     required=['receipt', 'request', 'plan_id', 'action_id'])
 
 PLAN = _object('robot_action preview/inspect plan summary. A failed preview carries no plan_id; inspect returns the updated summary.', dict(
@@ -158,6 +163,8 @@ PLAN = _object('robot_action preview/inspect plan summary. A failed preview carr
         'Factual diagnostic hint when planning fails, e.g. noting feasible_approach_tilt_angles_deg (deg) '
         'or allow_approach_tilt=true on open-jaw grasp path_infeasible.',
     ),
+    effective_pose_index=_value(O, 'Map of stage_id -> adopted pose index (0=primary, 1..8=pose_alternatives index, null=all rejected) when pose_alternatives was declared.'),
+    pose_alternatives_report=_value(O, 'Per-stage pose_alternatives selection and rejected-candidate diagnostics keyed by stage_id.'),
     motion_safety_checks=_value(A, 'Joint-travel admission checks of a rejected preview.'),
     motion_safety=_value(O, 'Admission summary of a planned preview; details_ref holds the checks.'),
     trajectory_ref=_value(S, 'Artifact of the candidate trajectory.'),

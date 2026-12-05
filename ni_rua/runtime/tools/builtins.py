@@ -577,11 +577,13 @@ def create_registry(extra_specs=(), *, runtime=None):
         if name == 'task_plan':
             # These trusted adapters already provide their historical field diagnostics.
             legacy_schema = {'type': 'object'}
+        from ..actions.stage_defaults import prepare_stage_defaults_for_validation
         tool_handler = _dispatch_geometry_query if name == 'geometry_query' else getattr(handlers, name)
         specs.append(ToolSpec(definition, tool_handler, frozenset(roles),
             effects.get(name, 'read'), partial(unavailable, name), legacy_schema,
             api_version='1.1' if name == 'robot_action' else '1.0',
-            output_schemas=output_schemas(name), parallel=parallel.get(name, False)))
+            output_schemas=output_schemas(name), parallel=parallel.get(name, False),
+            normalize_for_validation=prepare_stage_defaults_for_validation if name == 'robot_action' else None))
     if profile is not None:
         extra_specs = [spec.for_embodiment(profile) if spec.for_embodiment is not None else spec
                        for spec in extra_specs]

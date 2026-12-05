@@ -45,6 +45,9 @@ from ...robot.model.embodiments import (
 from ...robot.motion.batch_contract import IMAGE_DELIVERY_MODES
 from ...robot.motion.motion_tolerance import MAX_DOWNWARD_DZ_M, MAX_UPWARD_DZ_M
 from .contract_builders import build_resolved_run_contract
+from .pose_alternatives import pose_alternatives_schema, reachability_probe_schema
+from .post_measure import post_measure_schema
+from .stage_defaults import stage_defaults_schema
 
 
 _NUMBER = {'type': 'number'}
@@ -506,6 +509,15 @@ def _build(profile, contract):
             'align_held_center_to_m': _POSE,
             'preserve_held_yaw': {'type': 'boolean'},
         })
+    move['pose_alternatives'] = pose_alternatives_schema(
+        profile,
+        frame=frame,
+        grasp_angles=grasp_angles,
+        sections=sections,
+        cs=cs,
+        jaw_grasp=jaw_grasp,
+        has_jaw_symmetry=has_jaw_symmetry,
+    )
     move['reason'] = {'type': 'string'}
     req_arm = ['arm'] if multi else []
     sugar_excl = ({'required': ['target_ref']}, {'required': ['align_held_center_to_m']}) if has_sugar else ()
@@ -827,6 +839,7 @@ def _build(profile, contract):
                 'camera_id': 'look_at: optional wrist camera ID to aim at target (defaults to the arm\'s wrist camera).',
             } if has_wrist_cam else {}),
         } if has_sugar else {}),
+        'pose_alternatives': move['pose_alternatives']['description'],
         'reason': 'Required nonblank checkpoint note on observe; optional rationale note on move/gripper/template stages.'}
     if jaw_grasp is not None:
         approach_axis = _axis(gripper.approach_axis_local)
@@ -941,13 +954,16 @@ def _build(profile, contract):
     })
     min_items_omit = frozenset({
         'angles_deg', 'grasp_position_m', 'position_m', 'quaternion_xyzw', 'grasp_centre_m', 'align_held_center_to_m',
+        'pose_alternatives',
     })
-    nested_props_omit = frozenset({'target_ref', 'compliance'})
+    nested_props_omit = frozenset({'target_ref', 'compliance', 'gripper_motion'})
+    nested_items_omit = frozenset({'pose_alternatives'})
     stage_flat_props = {
         field: {k: deepcopy(v) for k, v in value.items()
                 if not (k == 'enum' and field in enum_omit)
                 and not (k == 'minItems' and field in min_items_omit)
                 and not (k == 'properties' and field in nested_props_omit)
+                and not (k == 'items' and field in nested_items_omit)
                 and not (k == 'pattern' and field == 'reason')
                 and k not in {'minLength', 'required', 'additionalProperties'}}
         for schema in stage_schemas.values()
@@ -960,23 +976,32 @@ def _build(profile, contract):
         + ' expand to primitive stages'
         if has_sugar else ''
     )
+    stage_kind_desc = (
+        ('move requires arm and one complete pose pair (or target_ref / align_held_center_to_m)' if (grasp_angles and has_sugar)
+         else 'move requires arm and one complete pose pair' if grasp_angles
+         else 'move requires arm and one complete pose (position_m + quaternion_xyzw, '
+              'grasp_centre_m + object_width_m with quaternion_xyzw or fixed_jaw_yaw_deg'
+              + (', or target_ref / align_held_center_to_m)' if has_sugar else ')')
+         if jaw_grasp is not None
+         else 'move requires arm, position_m and quaternion_xyzw'
+              + (' (or target_ref / align_held_center_to_m)' if has_sugar else ''))
+        + '; gripper requires arm and goal_normalized; observe requires reason'
+        + sugar_kinds_desc
+        + '. joint/home/reset are not supported kinds.'
+    )
+    stage_kind_enum_branch = {
+        'if': {'required': ['kind']},
+        'then': {'properties': {'kind': {'enum': list(stage_schemas), 'description': stage_kind_desc}}},
+    }
     stage = dict(type='object', required=['kind'],
         properties={**stage_flat_props,
-            'kind': {'type': 'string', 'enum': list(stage_schemas),
-                'description': ('move requires arm and one complete pose pair (or target_ref / align_held_center_to_m)' if (grasp_angles and has_sugar)
-                                else 'move requires arm and one complete pose pair' if grasp_angles
-                                else 'move requires arm and one complete pose (position_m + quaternion_xyzw, '
-                                     'grasp_centre_m + object_width_m with quaternion_xyzw or fixed_jaw_yaw_deg'
-                                     + (', or target_ref / align_held_center_to_m)' if has_sugar else ')')
-                                if jaw_grasp is not None
-                                else 'move requires arm, position_m and quaternion_xyzw'
-                                     + (' (or target_ref / align_held_center_to_m)' if has_sugar else ''))
-                               + '; gripper requires arm and goal_normalized; observe requires reason'
-                               + sugar_kinds_desc
-                               + '. joint/home/reset are not supported kinds.'},
+            'kind': {'type': 'string', 'description': stage_kind_desc},
             **carry_flat_props},
-        allOf=[{'if': {'properties': {'kind': {'const': kind}}, 'required': ['kind']},
-            'then': schema} for kind, schema in stage_schemas.items()])
+        allOf=[
+            *({'if': {'properties': {'kind': {'const': kind}}, 'required': ['kind']},
+               'then': schema} for kind, schema in stage_schemas.items()),
+            stage_kind_enum_branch,
+        ])
 
     # ---- tool description ----
     checks = _review_checks(profile)
@@ -1061,7 +1086,8 @@ def _build(profile, contract):
            'reachable there), tolerances, reached (position_m, quaternion_xyzw, approach_axis) and, when ok, q_rad and '
            'joint_travel_rad (rad); a failure of the whole query (e.g. ik_service_unreachable) is a tool error naming '
            'its reason. ' if reach else '')
-        + 'Optional plan_update submits or updates task_plan inline in the same call without a separate task_plan round trip. '
+        + 'Optional plan_update submits or updates task_plan inline in the same call without a separate task_plan round trip (supports incremental ledger_ops). '
+        + 'Optional stage_defaults shares repeated arm/speed/guard/tolerance knobs across stages; optional move pose_alternatives tries up to 8 model-declared poses strictly in order; optional post_measure runs deterministic focus_view/track_geometry/geometry_query on the terminal observation in the same reply. '
         + ('stages are ordered per arm; IDs are unique and depends_on adds cross-arm completion dependencies. ' if multi
            else 'stages run in list order on the one arm; IDs are unique. ')
         + (f'move uses grasp_position_m in {frame} metres and angles_deg=[pitch,roll,yaw] world rotations from the top-down '
@@ -1144,7 +1170,7 @@ def _build(profile, contract):
         'expected_cursor': {'type':'integer','minimum':0},
         'expected_revision': {'type':'integer','minimum':0},
         'trajectory_ref': {'type':'string'}, 'path_kind': {'type':'string'},
-        'stages': {'type': 'array', 'items': stage, 'minItems': 1, 'maxItems': profile.max_stages,
+        'stages': {'type': 'array', 'items': stage, 'maxItems': profile.max_stages,
             'description': (f'1..{profile.max_stages} stages total, at most {profile.stages_per_arm} per arm, on one shared execution timeline. Include both arms here for simultaneous motion. List order applies within each arm, not across arms; a global observe creates a barrier between preceding and following stages. A move with an after-arrival jaw goal expands into a motion and a jaw stage and consumes two stage slots.'
                             if multi else f'1..{profile.max_stages} stages total, at most {profile.stages_per_arm} per arm, run in list order. A move with an after-arrival jaw goal expands into a motion and a jaw stage and consumes two stage slots.')
                            + (' mode=reach accepts move stages only, each with only id, kind, arm, position_m, '
@@ -1198,7 +1224,13 @@ def _build(profile, contract):
         'max_samples': {'type': 'integer', 'minimum': 1, 'maximum': INSPECT_STEP_LIMIT},
         'carry_slip_guard': {'type': 'boolean'},
         'carry_slip_scope': {'type': 'string', 'minLength': 1},
-        'slip_consecutive_steps': {'type': 'integer', 'minimum': 1, 'maximum': 50}}
+        'slip_consecutive_steps': {'type': 'integer', 'minimum': 1, 'maximum': 50},
+        'stage_defaults': {'type': 'object'},
+        'post_measure': {'type': 'array', 'maxItems': 4},
+        'reachability_probe': {'type': 'object'}}
+    full_stage_defaults_schema = stage_defaults_schema(stage_schemas, stage_field_help, arms)
+    full_post_measure_schema = post_measure_schema(profile)
+    full_reachability_probe_schema = reachability_probe_schema(frame)
 
     overview = profile.overview_camera
     overview_label = overview if overview is not None else 'the overview camera'
@@ -1237,7 +1269,12 @@ def _build(profile, contract):
             '"on_anomaly" attaches images only on stop/pause, slip_detected=true, or unavailable 3D; "none" suppresses images.'
         ),
         'auto_execute_if_clean': f'Preview/preflight/execute_if_clean only: optional boolean (default false). When true, automatically executes the planned batch in the same call if {auto_when}; otherwise returns the preview plan_id for inspection.',
-        'plan_update': 'Optional inline task_plan payload {plan?, attention?, ledger?}: atomically submits (if no task_plan exists yet) or updates task_plan in the same call without a separate task_plan round trip.',
+        'plan_update': (
+            'Optional inline task_plan payload {plan?, attention?, ledger?, ledger_ops?}: atomically submits (if no '
+            'task_plan exists yet) or updates task_plan in the same call; on update, ledger_ops=[{id, status, note?}] '
+            'edits existing ledger rows in place (note replaces basis; mutually exclusive with full ledger; unknown '
+            'ids are rejected).'
+        ),
         'observation_id': (
             ('Required for preview/preflight/execute_if_clean/direct: actual current observation ID grounding the complete batch.'
              if 'execute_if_clean' in supports else
@@ -1341,32 +1378,38 @@ def _build(profile, contract):
         'detail': 'Inspect: summary (default) or full including selected geometry. Accepted but has no effect on preview/direct.',
         'native_steps': f'Inspect only: 1..{INSPECT_STEP_LIMIT} distinct existing {step} IDs; mutually exclusive with pagination. Default (no selector) selects only the first, middle and last.',
         'start_native_step': f'Inspect pagination: existing {step} ID to start from, default 0. Follow returned next_native_step when present.',
-        'max_samples': f'Inspect pagination: 1..{INSPECT_STEP_LIMIT} samples per page, default {INSPECT_STEP_LIMIT}. Mutually exclusive with native_steps.'}
+        'max_samples': f'Inspect pagination: 1..{INSPECT_STEP_LIMIT} samples per page, default {INSPECT_STEP_LIMIT}. Mutually exclusive with native_steps.',
+        'stage_defaults': full_stage_defaults_schema['description'],
+        'post_measure': full_post_measure_schema['description'],
+        'reachability_probe': full_reachability_probe_schema['description']}
     for field, text in action_field_help.items():
         if field in properties:
             properties[field]['description'] = text
-    all_of = [
-        {'if': {'required': ['image_delivery']}, 'then': {'properties': {
-            'image_delivery': {'type': 'string', 'enum': list(IMAGE_DELIVERY_MODES),
-                               'description': action_field_help['image_delivery']}}}},
-        {'if': {'required': ['detail']}, 'then': {'properties': {
-            'detail': {'type': 'string', 'enum': ['summary', 'full'],
-                       'description': action_field_help['detail']}}}},
-        {'if': {'required': ['native_steps']}, 'then': {'properties': {
-            'native_steps': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 1, 'maxItems': INSPECT_STEP_LIMIT,
-                             'description': action_field_help['native_steps']}}}},
-        {'if': {'required': ['carry_slip_scope']}, 'then': {'properties': {
-            'carry_slip_scope': {'type': 'string', 'enum': ['next_move', 'until_release'],
-                                 'description': action_field_help['carry_slip_scope']}}}},
-    ]
+    batch_detail_props = {
+        'stages': {'minItems': 1, 'description': properties['stages']['description']},
+        'image_delivery': {'type': 'string', 'enum': list(IMAGE_DELIVERY_MODES),
+                           'description': action_field_help['image_delivery']},
+        'detail': {'type': 'string', 'enum': ['summary', 'full'],
+                   'description': action_field_help['detail']},
+        'native_steps': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 1, 'maxItems': INSPECT_STEP_LIMIT,
+                         'description': action_field_help['native_steps']},
+        'carry_slip_scope': {'type': 'string', 'enum': ['next_move', 'until_release'],
+                             'description': action_field_help['carry_slip_scope']},
+        'stage_defaults': full_stage_defaults_schema,
+        'post_measure': full_post_measure_schema,
+        'reachability_probe': full_reachability_probe_schema,
+    }
     if has_compliance:
-        all_of.append({'if': {'required': ['compliance']}, 'then': {'properties': {
-            'compliance': dict(type='object', additionalProperties=False,
-                               description=action_field_help['compliance'], properties=deepcopy(compliance_props))}}})
+        batch_detail_props['compliance'] = dict(
+            type='object', additionalProperties=False,
+            description=action_field_help['compliance'], properties=deepcopy(compliance_props),
+        )
     if has_batch_compliance_preset:
-        all_of.append({'if': {'required': ['compliance_preset']}, 'then': {'properties': {
-            'compliance_preset': {'type': 'string', 'enum': list(SCHEMA_COMPLIANCE_PRESETS),
-                                  'description': action_field_help['compliance_preset']}}}})
+        batch_detail_props['compliance_preset'] = {
+            'type': 'string', 'enum': list(SCHEMA_COMPLIANCE_PRESETS),
+            'description': action_field_help['compliance_preset'],
+        }
+    all_of = []
     held_objects_props = {arm: deepcopy(_BOX) for arm in arms} if proxies else {}
     proxy_held_object = (
         dict(_BOX, properties=dict(_BOX['properties'], arm={'type': 'string', 'enum': list(arms)}))
@@ -1412,13 +1455,13 @@ def _build(profile, contract):
                                      description=action_field_help['held_objects'], properties=held_objects_props)}}},
             {'if': {'required': ['held_object']}, 'then': {'properties': {
                 'held_object': dict(proxy_held_object, description=action_field_help['held_object'])}}},
-            {'if': {'required': ['initial_contact']}, 'then': {'properties': {
-                'initial_contact': dict(type='object', description=action_field_help['initial_contact'],
-                                        properties=initial_contact_props)}}},
-            {'if': {'required': ['placement_contact']}, 'then': {'properties': {
-                'placement_contact': dict(type='object', description=action_field_help['placement_contact'],
-                                          properties=placement_contact_props)}}},
         ])
+        batch_detail_props['initial_contact'] = dict(
+            type='object', description=action_field_help['initial_contact'], properties=initial_contact_props,
+        )
+        batch_detail_props['placement_contact'] = dict(
+            type='object', description=action_field_help['placement_contact'], properties=placement_contact_props,
+        )
     if 'settle' in properties:
         settle_props = {
             'camera_id': {'type': 'string', 'description': f'RGB camera ID, default {overview}.' if overview is not None else 'RGB camera ID, required.'},
@@ -1428,8 +1471,10 @@ def _build(profile, contract):
             'stable_samples': {'type': 'integer', 'minimum': 2, 'maximum': 5, 'description': 'Required consecutive quiet comparisons, default 3, range 2..5.'},
             'max_motion_px': {'type': 'number', 'minimum': 0, 'maximum': 5, 'description': 'Maximum tracked-feature motion in pixels for a quiet sample, default 0.5, range 0..5; not proof of physical stability.'},
         }
-        all_of.append({'if': {'required': ['settle']}, 'then': {'properties': {
-            'settle': dict(type='object', description=action_field_help['settle'], properties=settle_props)}}})
+        batch_detail_props['settle'] = dict(
+            type='object', description=action_field_help['settle'], properties=settle_props,
+        )
+    all_of.insert(0, {'if': {'type': 'object'}, 'then': {'properties': batch_detail_props}})
     tool = dict(type='function', name='robot_action', description=description,
                 inputSchema=dict(type='object', additionalProperties=False, properties=properties, allOf=all_of))
     preflight_example = (

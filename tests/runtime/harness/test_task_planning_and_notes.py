@@ -620,6 +620,52 @@ class TaskPlanningCheck(unittest.TestCase):
         self.assertEqual(self.harness.task_planning.decision_context(self.identity)["ledger"], [])
         self.assertEqual(payload(self.dispatch("task_plan", dict(operation="read")))["ledger"], [])
 
+    def test_ledger_ops_edit_existing_rows_in_place_and_reject_invalid_requests(self):
+        rows = [ledger_entry(id="L1"), ledger_entry(id="L2", expected="o3 rests inside the tray.")]
+        self.dispatch("task_plan", dict(plan="Transfer o3 into the tray.", attention=[attention()], ledger=rows))
+        owner = self.harness.task_planning
+        self.harness.observe()
+        ops = [dict(id="L2", status="supported", note="o3 is inside the tray in obs_7")]
+        self.assertEqual(payload(self.dispatch("task_plan", dict(operation="update", ledger_ops=ops)))["status"], "saved")
+        record = owner.current(self.identity)
+        self.assertEqual(record["ledger"], [rows[0], dict(rows[1], status="supported", basis="o3 is inside the tray in obs_7")])
+        self.assertEqual(record["attention"], [attention()])
+        self.assertEqual(record["ledger_observation_id"], self.harness.latest["observation_id"])
+        # 同观测重复相同增量与全量写法同样去重；省略 note 保留原 basis。
+        self.assertEqual(payload(self.dispatch("task_plan", dict(operation="update", ledger_ops=ops)))["status"], "unchanged")
+        self.dispatch("task_plan", dict(operation="update", ledger_ops=[dict(id="L1", status="contradicted")]))
+        self.assertEqual(owner.current(self.identity)["ledger"][0], dict(rows[0], status="contradicted"))
+
+        before, records = owner.current(self.identity), self.store.records("task_plan")
+        observation = self.harness.latest
+        cases = {
+            "task_plan_ledger_ops_unknown_id": dict(operation="update", ledger_ops=[dict(id="L9", status="supported")]),
+            "task_plan_ledger_ops_requires_update": dict(operation="submit", plan="New plan.", ledger=[],
+                                                         ledger_ops=[dict(id="L1", status="supported")]),
+            "task_plan_ledger_and_ledger_ops_exclusive": dict(operation="update", ledger=[],
+                                                              ledger_ops=[dict(id="L1", status="supported")]),
+            "invalid_task_plan_ledger_ops": dict(operation="update", ledger_ops=[dict(id="L1", status="done")]),
+        }
+        cases["invalid_task_plan_ledger_ops: ids"] = dict(operation="update", ledger_ops=[
+            dict(id="L1", status="supported"), dict(id="L1", status="unknown")])
+        for code, arguments in cases.items():
+            with self.subTest(code=code):
+                with self.assertRaisesRegex(ValueError, code):
+                    owner.call(arguments, self.identity, observation, {})
+                with self.assertRaises(ValueError):
+                    self.dispatch("task_plan", arguments)
+                self.assertEqual((owner.current(self.identity), self.store.records("task_plan")), (before, records))
+
+    def test_robot_action_plan_update_forwards_ledger_ops_unchanged(self):
+        from ni_rua.runtime.actions.unified_actions import _apply_plan_update
+        self.dispatch("task_plan", dict(plan="Transfer o3 into the tray.", ledger=[ledger_entry(id="L2")]))
+        self.harness.observe()
+        receipt = _apply_plan_update(self.harness, dict(ledger_ops=[dict(id="L2", status="supported", note="o3 in tray")]),
+                                     {}, {})
+        self.assertEqual(receipt["status"], "saved")
+        self.assertEqual(self.harness.task_planning.current(self.identity)["ledger"],
+                         [ledger_entry(id="L2", status="supported", basis="o3 in tray")])
+
     def test_invalid_attention_updates_leave_all_saved_planning_state_unchanged(self):
         long_valid = attention(check="证" * 1600)
         self.dispatch("task_plan", dict(plan="Inspect the first transfer.", attention=[long_valid], ledger=[]))

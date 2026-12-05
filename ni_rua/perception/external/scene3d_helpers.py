@@ -32,6 +32,7 @@ API = (  # 与 ni_rua/perception/external/scene3d.py API 逐字符一致（由 t
     "top_z(region,q=98) -> pct z (m) above table; region=(lo,hi)|{center:[x,y],radius:r}|{polygon:[[x,y],...]} (+z_min,z_max)",
     "nearest(p,k=5) -> xyz,dist,conf,uv; cluster_at_pixel(u,v,radius=0.015) -> n,centroid,min,max,top_z,bottom_z,seed",
     "surface_extrema(region,radius=0.04,min_conf=0.05) -> floor_z,rim_z,lowest_point_m,highest_point_m; triangulate_rays(u1,v1,K1,T1,u2,v2,K2,T2) -> point_m,skew_gap_m",
+    "camera(observation_id,camera_id) -> Camera(K,width,height,T_world_camera,T_camera_world,position_m; .project(pts)->px, .pixel_ray(u,v)->(o,d), .backproject(u,v,depth_m)->world_m)",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
     "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
     "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
@@ -623,7 +624,12 @@ def surface_extrema(*args, region=None, radius=0.04, cloud=None, min_conf=0.05, 
 
 
 def _unpack_camera_calib(K_or_cam, T_val, D_val, dist_kw):
-    """提取单目相机 `K (3, 3)`、`T_world_camera (4, 4)` 与 OpenCV 畸变向量 `D`（支持传入相机标定字典）。"""
+    """提取单目相机 `K (3, 3)`、`T_world_camera (4, 4)` 与 OpenCV 畸变向量 `D`（支持传入 `Camera` 句柄或标定字典）。"""
+    if isinstance(K_or_cam, Camera):
+        eff_D = D_val if D_val is not None else dist_kw
+        D_arr = K_or_cam.D if eff_D is None else _nonzero_distortion(eff_D)
+        T_arr = K_or_cam.T_world_camera if T_val is None else np.asarray(T_val, dtype=np.float64).reshape(4, 4)
+        return K_or_cam.K, T_arr, D_arr
     eff_D = D_val if D_val is not None else dist_kw
     eff_T = T_val
     if isinstance(K_or_cam, dict):
@@ -686,30 +692,292 @@ def _unpack_camera_calib(K_or_cam, T_val, D_val, dist_kw):
     return K_arr, T_arr, D_arr
 
 
-def _camera_unit_ray_world(u, v, K_arr: np.ndarray, T_arr: np.ndarray, D_arr: np.ndarray | None) -> np.ndarray:
-    """求原始图像像素 `(u, v)`（单位 `px`）经镜头去畸变后的世界系单位视线方向向量。"""
+def _nonzero_distortion(eff_D) -> np.ndarray | None:
+    if eff_D is None:
+        return None
+    d_flat = np.asarray(eff_D, dtype=np.float64).reshape(-1)
+    return d_flat if (d_flat.size > 0 and np.any(np.abs(d_flat) > 0.0)) else None
+
+
+def _undistort_pixel_normalized(u, v, K_arr: np.ndarray, D_arr: np.ndarray | None) -> np.ndarray:
+    """求原始图像像素 `(u, v)`（单位 `px`）经去畸变后的归一化相机平面坐标 `[x_n, y_n, 1.0]`（OpenCV 相机系 `+X` 右、`+Y` 下、`+Z` 前）。"""
     u_f, v_f = float(u), float(v)
     if D_arr is not None:
         try:
             import cv2
         except ImportError as exc:
-            raise RuntimeError("cv2 is required for non-zero lens distortion D in triangulate_rays") from exc
+            raise RuntimeError("cv2 is required for non-zero lens distortion D") from exc
         xy_n = cv2.undistortPoints(
             np.array([[[u_f, v_f]]], dtype=np.float64),
             K_arr,
             D_arr,
         ).reshape(2)
-        d_cam = np.array([float(xy_n[0]), float(xy_n[1]), 1.0], dtype=np.float64)
-    elif K_arr[0, 1] == 0.0 and K_arr[2, 0] == 0.0 and K_arr[2, 1] == 0.0 and K_arr[2, 2] == 1.0:
-        d_cam = np.array(
+        return np.array([float(xy_n[0]), float(xy_n[1]), 1.0], dtype=np.float64)
+    if K_arr[0, 1] == 0.0 and K_arr[2, 0] == 0.0 and K_arr[2, 1] == 0.0 and K_arr[2, 2] == 1.0:
+        return np.array(
             [(u_f - K_arr[0, 2]) / K_arr[0, 0], (v_f - K_arr[1, 2]) / K_arr[1, 1], 1.0],
             dtype=np.float64,
         )
-    else:
-        d_cam = np.linalg.solve(K_arr, np.array([u_f, v_f, 1.0], dtype=np.float64))
+    p_n = np.linalg.solve(K_arr, np.array([u_f, v_f, 1.0], dtype=np.float64))
+    return p_n / p_n[2]
+
+
+def _camera_unit_ray_world(u, v, K_arr: np.ndarray, T_arr: np.ndarray, D_arr: np.ndarray | None) -> np.ndarray:
+    """求原始图像像素 `(u, v)`（单位 `px`）经镜头去畸变后的世界系单位视线方向向量。"""
+    d_cam = _undistort_pixel_normalized(u, v, K_arr, D_arr)
     d_cam = d_cam / max(float(np.linalg.norm(d_cam)), 1e-12)
     d_world = T_arr[:3, :3] @ d_cam
     return d_world / max(float(np.linalg.norm(d_world)), 1e-12)
+
+
+class Camera:
+    """沙盒预载单目相机标定句柄（支持属性与字典下标读取，并提供投影/射线/反投影方法）。
+
+    坐标系约定：
+        - 世界系（`frame_id`，通常 `env_origin`）：右手笛卡尔坐标系，长度单位 `m`。
+        - 相机光学系（OpenCV 约定）：原点位于光心，`+X` 向右、`+Y` 向下、`+Z` 沿光轴向前，长度单位 `m`。
+        - 图像像素系：原始未缩放图像像素 `(u, v)` = `(column, row)`，原点在左上角，单位 `px`，范围 `[0, width) x [0, height)`。
+
+    属性（同时支持 `cam["K"]` 等下标访问）：
+        - `observation_id`, `camera_id`, `frame_id`: 观测 ID、相机 ID 与世界参考系名。
+        - `K`: `(3, 3)` float64 内参矩阵（焦距与主点单位 `px`）。
+        - `width`, `height`: 图像宽高（整数，单位 `px`）。
+        - `T_world_camera`: `(4, 4)` float64 刚体变换（相机光学系 -> 世界系，平移单位 `m`）。
+        - `T_camera_world`: `(4, 4)` float64 刚体逆变换（世界系 -> 相机光学系，平移单位 `m`）。
+        - `position_m`: `(3,)` float64 相机光心在世界系中的位置 `[x, y, z]`（单位 `m`）。
+        - `D`: 非零 OpenCV 畸变系数向量（无量纲），零畸变针孔模型为 `None`。
+    """
+
+    _DICT_KEYS = (
+        "observation_id",
+        "camera_id",
+        "frame_id",
+        "K",
+        "width",
+        "height",
+        "T_world_camera",
+        "T_camera_world",
+        "position_m",
+        "D",
+    )
+
+    def __init__(
+        self,
+        *,
+        observation_id: str,
+        camera_id: str,
+        K,
+        width: int,
+        height: int,
+        T_world_camera,
+        D=None,
+        frame_id: str | None = None,
+    ):
+        self.observation_id = str(observation_id)
+        self.camera_id = str(camera_id)
+        self.frame_id = str(frame_id) if frame_id is not None else None
+        self.K = np.asarray(K, dtype=np.float64).reshape(3, 3).copy()
+        self.width = int(width)
+        self.height = int(height)
+        self.T_world_camera = np.asarray(T_world_camera, dtype=np.float64).reshape(4, 4).copy()
+        R_wc = self.T_world_camera[:3, :3]
+        t_wc = self.T_world_camera[:3, 3]
+        T_cw = np.eye(4, dtype=np.float64)
+        T_cw[:3, :3] = R_wc.T
+        T_cw[:3, 3] = -(R_wc.T @ t_wc)
+        self.T_camera_world = T_cw
+        self.position_m = t_wc.copy()
+        self.D = _nonzero_distortion(D)
+
+    def __getitem__(self, key: str):
+        if key in self._DICT_KEYS:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._DICT_KEYS
+
+    def get(self, key: str, default=None):
+        return getattr(self, key) if key in self._DICT_KEYS else default
+
+    def keys(self):
+        return self._DICT_KEYS
+
+    def project(self, points_world_m) -> np.ndarray:
+        """将世界系三维点（单位 `m`）投影到原始图像像素坐标 `[u, v]`（单位 `px`）。
+
+        输入 `(3,)` 返回 `(2,)`；输入 `(N, 3)` 返回 `(N, 2)`。位于相机后方（相机系 `Z_c <= 0`）的点返回 `[nan, nan]`。
+        """
+        arr = np.asarray(points_world_m, dtype=np.float64)
+        single = arr.ndim == 1
+        if single:
+            if arr.shape != (3,):
+                raise ValueError(f"points_world_m must have shape (3,) or (N, 3), got {arr.shape}")
+            pts = arr.reshape(1, 3)
+        elif arr.ndim == 2 and arr.shape[1] == 3:
+            pts = arr
+        else:
+            raise ValueError(f"points_world_m must have shape (3,) or (N, 3), got {arr.shape}")
+        if len(pts) == 0:
+            return np.empty((0, 2), dtype=np.float64)
+        R_cw = self.T_camera_world[:3, :3]
+        t_cw = self.T_camera_world[:3, 3]
+        p_cam = pts @ R_cw.T + t_cw
+        z_cam = p_cam[:, 2]
+        if self.D is not None:
+            try:
+                import cv2
+            except ImportError as exc:
+                raise RuntimeError("cv2 is required for non-zero lens distortion D in Camera.project") from exc
+            rvec, _ = cv2.Rodrigues(R_cw)
+            uv = cv2.projectPoints(pts, rvec, t_cw, self.K, self.D)[0].reshape(-1, 2).astype(np.float64)
+        else:
+            uvw = p_cam @ self.K.T
+            with np.errstate(divide="ignore", invalid="ignore"):
+                uv = uvw[:, :2] / uvw[:, 2:3]
+        uv[z_cam <= 0.0] = np.nan
+        return uv[0] if single else uv
+
+    def pixel_ray(self, u: float, v: float) -> tuple[np.ndarray, np.ndarray]:
+        """求像素 `(u, v)`（单位 `px`）对应的世界系射线 `(origin_m, unit_dir)`（光心单位 `m`，方向为单位向量）。"""
+        return self.position_m.copy(), _camera_unit_ray_world(u, v, self.K, self.T_world_camera, self.D)
+
+    def backproject(self, u: float, v: float, depth_m: float) -> np.ndarray:
+        """按 OpenCV 相机光轴深度 `depth_m`（即相机系 `Z_c > 0`，单位 `m`）将像素 `(u, v)`（单位 `px`）反投影为世界系三维点 `(3,)`（单位 `m`）。"""
+        depth = float(depth_m)
+        if not math.isfinite(depth) or depth <= 0.0:
+            raise ValueError(f"depth_m must be positive and finite, got {depth_m!r}")
+        p_cam = _undistort_pixel_normalized(u, v, self.K, self.D) * depth
+        return self.T_world_camera[:3, :3] @ p_cam + self.position_m
+
+    def __repr__(self) -> str:
+        return (
+            f"Camera(observation_id={self.observation_id!r}, camera_id={self.camera_id!r}, "
+            f"size=({self.width},{self.height}), position_m={_r(self.position_m, 4)})"
+        )
+
+
+def _lookup_snapshot_camera(snap: dict, observation_id: str, camera_id: str) -> dict | None:
+    """从预载快照的 `cameras` 字段按 `(observation_id, camera_id)` 查找相机标定字典。"""
+    cameras = snap.get("cameras")
+    if isinstance(cameras, list):
+        for entry in cameras:
+            if (
+                isinstance(entry, dict)
+                and entry.get("observation_id") == observation_id
+                and entry.get("camera_id") == camera_id
+            ):
+                return entry
+        return None
+    if isinstance(cameras, dict):
+        obs_entry = cameras.get(observation_id)
+        if isinstance(obs_entry, dict) and isinstance(obs_entry.get(camera_id), dict):
+            return obs_entry[camera_id]
+        if snap.get("observation_id") == observation_id and isinstance(cameras.get(camera_id), dict):
+            return cameras[camera_id]
+    return None
+
+
+_CAMERA_QUERY_CACHE = {}
+
+
+def _fetch_camera_via_client(observation_id: str, camera_id: str, client=None):
+    """经沙盒 `NiRuaClient` 调用 `geometry_query(kind='camera_pose')` 获取标定相机内外参并缓存。"""
+    key = (observation_id, camera_id)
+    if client is None and key in _CAMERA_QUERY_CACHE:
+        return _CAMERA_QUERY_CACHE[key]
+    if client is None:
+        try:
+            from ni_rua_client import NiRuaClient  # type: ignore[import-not-found]
+            client = NiRuaClient()
+        except Exception:
+            return None
+    resp = client.call(
+        "geometry_query",
+        {"request": {"kind": "camera_pose", "observation_id": observation_id, "camera_id": camera_id}},
+    )
+    if not isinstance(resp, dict) or not resp.get("success"):
+        return None
+    data = resp.get("data")
+    if not isinstance(data, dict) or data.get("status") != "supported":
+        return None
+    val = data.get("value")
+    if not isinstance(val, dict) or "T_world_camera" not in val or "K" not in val:
+        return None
+    entry = {
+        "observation_id": observation_id,
+        "camera_id": camera_id,
+        "frame_id": data.get("frame_id"),
+        "K": val["K"],
+        "T_world_camera": val["T_world_camera"],
+        "width": val.get("width"),
+        "height": val.get("height"),
+        "D": val.get("D"),
+    }
+    _CAMERA_QUERY_CACHE[key] = entry
+    return entry
+
+
+def camera(observation_id: str, camera_id: str, *, client=None) -> Camera:
+    """获取指定观测与相机的标定句柄 `Camera`（数据源同 `GeometryTools.camera`）。
+
+    优先从沙盒预载 `_spatial_snapshot.json` 的 `cameras` 字段零 IPC 读取；未预载时自动经沙盒
+    `NiRuaClient.call('geometry_query', {'request': {'kind': 'camera_pose', ...}})` 获取并按
+    `(observation_id, camera_id)` 进程内缓存，无需手敲内参矩阵、旋转矩阵与光心。
+
+    坐标系与单位约定：
+        - 世界系（`frame_id`，通常 `env_origin`）：右手系，单位 `m`。
+        - 相机光学系（OpenCV 约定）：`+X` 右、`+Y` 下、`+Z` 沿光轴前，单位 `m`。
+        - 像素 `(u, v)`：原始图像 `(column, row)`，单位 `px`；`backproject` 的 `depth_m` 为相机系光轴深度 `Z_c`（单位 `m`）。
+
+    参数:
+        observation_id: 本回合已保存的公开观测 ID（如 `'obs_1'`）。
+        camera_id: 该观测中的相机 ID（如 `'cam_head'`、`'cam_wrist_left'`）。
+        client: 可选显式 `NiRuaClient` 实例（省略时自动导入沙盒客户端）。
+
+    返回:
+        `Camera` 句柄，包含 `K (3x3, px)`、`width/height (px)`、`T_world_camera (4x4, m)`、`T_camera_world (4x4, m)`、
+        `position_m (3, m)`，以及方法 `project(points_world_m) -> px`、`pixel_ray(u, v) -> (origin_m, unit_dir)`、
+        `backproject(u, v, depth_m) -> world_m`。观测或相机不存在时抛出 `ValueError`。
+
+    示例:
+        `cam = s3.camera("obs_1", "cam_head")`
+        `uv = cam.project([0.1, -0.2, 0.80])`
+        `origin_m, unit_dir = cam.pixel_ray(uv[0], uv[1])`
+        `pt_world = cam.backproject(uv[0], uv[1], 0.65)`
+    """
+    if not isinstance(observation_id, str) or not observation_id:
+        raise ValueError(f"camera_not_found: invalid observation_id={observation_id!r}")
+    if not isinstance(camera_id, str) or not camera_id:
+        raise ValueError(f"camera_not_found: invalid camera_id={camera_id!r}")
+    entry = None
+    if client is None:
+        snap = _load_workspace_snapshot_dict()
+        if snap is not None:
+            entry = _lookup_snapshot_camera(snap, observation_id, camera_id)
+    if entry is None:
+        entry = _fetch_camera_via_client(observation_id, camera_id, client=client)
+    if entry is None:
+        raise ValueError(
+            f"camera_not_found: observation_id={observation_id!r}, camera_id={camera_id!r} unavailable"
+        )
+    K_arr, T_arr, D_arr = _unpack_camera_calib(entry, None, None, None)
+    width = entry.get("width")
+    height = entry.get("height")
+    if (width is None or height is None) and isinstance(entry.get("image_size"), (list, tuple)) and len(entry["image_size"]) == 2:
+        width, height = entry["image_size"]
+    if width is None or height is None:
+        raise ValueError(f"camera_invalid_dimensions: missing width/height for {observation_id!r}/{camera_id!r}")
+    return Camera(
+        observation_id=observation_id,
+        camera_id=camera_id,
+        K=K_arr,
+        width=int(width),
+        height=int(height),
+        T_world_camera=T_arr,
+        D=D_arr,
+        frame_id=entry.get("frame_id"),
+    )
 
 
 def triangulate_rays(

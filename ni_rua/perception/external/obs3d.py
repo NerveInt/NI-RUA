@@ -423,7 +423,8 @@ def developer_instructions(features, profile=None) -> str:
                 "`s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05)`, "
                 "`s3.fit_surface_plane(region_or_obj_id, radius=0.08, min_conf=0.05)`, "
                 "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
-                "`s3.triangulate_rays(...)`, "
+                "`s3.triangulate_rays(...)`, `s3.camera(observation_id, camera_id)` "
+                "(`K`, `width`/`height`, `T_world_camera`, `T_camera_world`, `position_m`, `.project`, `.pixel_ray`, `.backproject`), "
                 f"{dual_src_dest}"
                 "`s3.check_reachability(arm, position_m, angles_deg, contact_region='pad_center')` (check `yaw +- 180`), "
                 "`s3.solve_reachable_pose(arm, position_m, angles_deg, contact_region='pad_center')` (`s3.jaw_symmetric_angles_deg`), "
@@ -446,7 +447,8 @@ def developer_instructions(features, profile=None) -> str:
                 "`s3.cavity_profile(region_or_obj_id, radius=0.06, min_conf=0.05)`, "
                 "`s3.fit_surface_plane(region_or_obj_id, radius=0.08, min_conf=0.05)`, "
                 "`s3.in_hand_axis(grasp_center_m, radius=0.065, cloud=None, min_conf=0.1)` with `robot=True`, "
-                "and `s3.triangulate_rays(...)`)."
+                "`s3.triangulate_rays(...)`, and `s3.camera(observation_id, camera_id)` "
+                "(`K`, `width`/`height`, `T_world_camera`, `T_camera_world`, `position_m`, `.project`, `.pixel_ray`, `.backproject`))."
                 + (" Pass `obstacle_object_ids=['o1',...]` in `robot_action` when you want specific 3D objects from "
                    "`object_table` converted into AABB obstacles." if "obstacle_object_ids" in profile.supports else "")
             )

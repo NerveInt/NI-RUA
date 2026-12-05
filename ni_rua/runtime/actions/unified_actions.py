@@ -25,6 +25,14 @@ from ...robot.motion.scene_obstacles import (
     resolve_stage_clearance,
 )
 from .inspection import embodiment_of
+from .pose_alternatives import (
+    attach_pose_alternatives_report,
+    build_path_infeasible_reachability_grid,
+    plan_batch_with_pose_alternatives,
+    resolve_reachability_probe_config,
+    validate_pose_alternatives_in_args,
+)
+from .post_measure import run_post_measure, validate_post_measure
 from .robot_action_schema import (
     SCHEMA_COMPLIANCE_PRESETS,
     SCHEMA_GRIP_GUARD_PRESETS,
@@ -1985,14 +1993,16 @@ def compile_request(harness, args, *, obstacle_report=None):
     resized (``scene_obstacles.obstacles_from_object_table``); the action is the same either way."""
     from ...robot.motion.batch_contract import validate_batch_action
     from .plan_continuation import resolve_continuation_args
+    from .stage_defaults import apply_stage_defaults
     args, _ = resolve_continuation_args(harness, args)
     args = normalize_robot_action_args(args, harness)
-    stages = args.get('stages')
-    if not isinstance(stages, list) or not stages:
-        raise ValueError('robot_action_requires_stages')
     profile = embodiment_of(harness)  # the run's EmbodimentProfile
     resolved_contract = getattr(harness, 'resolved_contract', None)
     contract = robot_action_contract(profile, contract=resolved_contract)
+    args = apply_stage_defaults(args, contract.stage_schemas)
+    stages = args.get('stages')
+    if not isinstance(stages, list) or not stages:
+        raise ValueError('robot_action_requires_stages')
     has_compliance = 'compliance' in contract.tool['inputSchema']['properties']
     if 'compliance' in args:
         if not has_compliance:
@@ -2900,27 +2910,69 @@ def _has_closing_jaw_stage(action):
 def _preview(harness, args, correlation, *, render_overlay=True, repair_report=None):
     from .inspection import _trajectory_image
     from .plan_continuation import resolve_continuation_args
+    from .stage_defaults import apply_stage_defaults
     resolved_args, continuation_of = resolve_continuation_args(harness, args)
+    resolved_args = normalize_robot_action_args(resolved_args, harness)
+    profile = embodiment_of(harness)
+    resolved_contract = getattr(harness, 'resolved_contract', None)
+    contract_ns = robot_action_contract(profile, contract=resolved_contract)
+    resolved_args = apply_stage_defaults(resolved_args, contract_ns.stage_schemas)
+    probe_args = resolved_args.pop('reachability_probe', None)
+    post_measure_specs = resolved_args.pop('post_measure', None)
+    if probe_args is not None:
+        resolve_reachability_probe_config(probe_args)
+    if post_measure_specs is not None:
+        validate_post_measure(post_measure_specs, profile=profile)
+    validate_pose_alternatives_in_args(resolved_args)
+    has_pose_alts = any(
+        isinstance(st, dict) and isinstance(st.get('pose_alternatives'), list) and st['pose_alternatives']
+        for st in (resolved_args.get('stages') or ())
+    )
     row_boxes = {}
-    action = compile_request(harness, resolved_args, obstacle_report=row_boxes)
+    precompiled_action = None if has_pose_alts else compile_request(harness, resolved_args, obstacle_report=row_boxes)
     settle = None
     if 'settle' in resolved_args:
         from .stability import validate_options
-        settle = validate_options(resolved_args['settle'], profile=embodiment_of(harness))
+        settle = validate_options(resolved_args['settle'], profile=profile)
     with harness.lock:
         if not harness.accepting or harness.active_action:
             raise ValueError('robot_action_preview_requires_idle_active_run')
         observation = harness.current_observation()
-        validate_action(action, harness.identity, observation['observation_id'], harness.capabilities,
-                        profile=embodiment_of(harness))
-        validate_backend_action(harness.robot, action, harness.capabilities)
         budget_before = harness.action_budget()
-        with harness.robot_lock:
-            raw = harness.robot.preview_batch(action)
+        if not has_pose_alts:
+            action = precompiled_action
+            validate_action(action, harness.identity, observation['observation_id'], harness.capabilities,
+                            profile=profile)
+            validate_backend_action(harness.robot, action, harness.capabilities)
+            with harness.robot_lock:
+                raw = harness.robot.preview_batch(action)
+            pose_report = None
+        else:
+            def _plan_once(trial_args):
+                trial_row_boxes = {}
+                trial_action = compile_request(harness, trial_args, obstacle_report=trial_row_boxes)
+                validate_action(trial_action, harness.identity, observation['observation_id'], harness.capabilities,
+                                profile=profile)
+                validate_backend_action(harness.robot, trial_action, harness.capabilities)
+                with harness.robot_lock:
+                    trial_raw = harness.robot.preview_batch(trial_action)
+                return trial_raw, trial_action, trial_row_boxes
+
+            raw, action, row_boxes, resolved_args, pose_report = plan_batch_with_pose_alternatives(
+                resolved_args, _plan_once
+            )
+        attach_pose_alternatives_report(raw, pose_report)
         effective_tolerances = _summarize_effective_tolerances(harness, action, raw=raw)
         from ...robot.motion.motion_failure import archive_collision_witnesses
         archive_collision_witnesses(harness.store, raw, harness.observation_profile)
         if raw.get('status') != 'planned':
+            if raw.get('reason') == 'path_infeasible':
+                grid = build_path_infeasible_reachability_grid(
+                    harness, observation, resolved_args, raw, profile=profile, probe_args=probe_args
+                )
+                if grid is not None:
+                    fb = raw.get('failure_feedback')
+                    raw['failure_feedback'] = dict(fb, reachability_grid=grid) if isinstance(fb, dict) else {'reachability_grid': grid}
             binding = dict(observation_id=observation['observation_id'], sim_step=observation.get('sim_step'),
                 step_domain=observation.get('step_domain'), robot_state_ref=observation.get('robot_state_ref'))
             zero_step = (raw.get('physics_advanced') is False
@@ -2928,6 +2980,7 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
             failure = {key: deepcopy(raw[key]) for key in (
                 'status', 'reason', 'failed_stage_id', 'failed_arm', 'failure_feedback',
                 'feasible_approach_tilt_angles_deg', 'failure_hint',
+                'effective_pose_index', 'pose_alternatives_report',
                 'motion_safety_checks', 'planned_native_steps', 'stage_costs', 'physics_advanced',
                 'executed_native_steps') if key in raw}
             if isinstance(failure.get('stage_costs'), dict):
@@ -3049,12 +3102,15 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
                 semantics='Additional bounded measured-RGB settling requests; separate from cached motion rows and their cost.')
         from .action_state_ledger import attach_preview_ledger
         summary = attach_preview_ledger(harness, action, summary)
+        attach_pose_alternatives_report(summary, pose_report)
         record = dict(identity=deepcopy(harness.identity), action=action, native_plan_id=raw['plan_id'],
             source_args=deepcopy(resolved_args),
             source_stages=deepcopy(resolved_args['stages']), raw_stages=deepcopy(resolved_args['stages']),
             completed_stage_ids=[],
             remaining_stage_ids=[s['id'] for s in resolved_args['stages']], failed_stage_id=None,
             executable=True, continuation_of=continuation_of,
+            pose_alternatives_report=deepcopy(pose_report),
+            post_measure=deepcopy(post_measure_specs),
             summary=summary, trajectory_ref=reference, settle=settle)
         _records(harness)[short] = record
         from ...core.config import motion_thresholds
@@ -3269,7 +3325,10 @@ def _execute(harness, args, correlation):
                         action_execution='preserved_in_receipt_do_not_replay'))
                 record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
                 result['next_action'] = deepcopy(record['summary']['next_action'])
-            return _action_response(harness, result, action, record, correlation)
+            effective_post_measure = args.get('post_measure') if 'post_measure' in args else record.get('post_measure')
+            return _action_response(
+                harness, result, action, record, correlation, post_measure_specs=effective_post_measure
+            )
         except Exception as error:
             # Optional post-execution bookkeeping or rendering cannot discard acknowledged physical execution.
             if not replay:
@@ -3306,7 +3365,7 @@ def _execute(harness, args, correlation):
             )
 
 
-def _action_response(harness, result, action, record, correlation):
+def _action_response(harness, result, action, record, correlation, *, post_measure_specs=None):
     identifier, action_id = result['plan_id'], result['action_id']
     receipt = result['receipt']
     if record['summary'].get('advisory_notes') and 'advisory_notes' not in result:
@@ -3343,6 +3402,11 @@ def _action_response(harness, result, action, record, correlation):
                 presented[key] = result[key]
         if projected_receipt.get('batch_status', projected_receipt.get('status')) in ('stopped', 'failed') and 'episode_ledger' in result:
             presented['episode_ledger'] = result['episode_ledger']
+    pose_report = record.get('pose_alternatives_report')
+    if pose_report:
+        attach_pose_alternatives_report(program_data, pose_report)
+        if presented is not program_data:
+            attach_pose_alternatives_report(presented, pose_report)
     from .strategy_checkpoint import adaptive_action_checkpoint, checkpoint_triggered
     checkpoint = adaptive_action_checkpoint(harness.store, harness.identity)
     if checkpoint_triggered(checkpoint):
@@ -3400,12 +3464,20 @@ def _action_response(harness, result, action, record, correlation):
             )
         except Exception:
             pass
+    if post_measure_specs:
+        # 严格在真实终态观测与 3D 感知丰富完成后执行后验测量；任一项失败返回类型化 unavailable，绝不改动作回执
+        pm_results, pm_images = run_post_measure(harness, post_measure_specs, observation, correlation)
+        program_data = dict(program_data, post_measure_results=deepcopy(pm_results))
+        presented['post_measure_results'] = deepcopy(pm_results)
+        if pm_images:
+            content.extend(pm_images)
     return ToolResponse(content, data=program_data, kind="action", data_projection="action_result")
 
 
 _PLANNING_ALLOWED_FIELDS = frozenset({
     'mode', 'image_delivery', 'observation_id', 'action_id', 'plan_id', 'skip_failed_stage',
-    'stages', 'source_plan_id', 'start_from_stage_id', 'stage_overrides',
+    'stages', 'stage_defaults', 'post_measure', 'reachability_probe',
+    'source_plan_id', 'start_from_stage_id', 'stage_overrides',
     'checkpoint_after_gripper', 'allow_jaw_symmetry', 'allow_approach_tilt', 'timeout_s', 'camera_id', 'detail', 'settle',
     'obstacles', 'held_object', 'held_objects', 'contact_entity_id', 'initial_contact', 'placement_contact',
     'plan_update', 'auto_execute_if_clean', 'compliance', 'compliance_preset',
@@ -3413,7 +3485,7 @@ _PLANNING_ALLOWED_FIELDS = frozenset({
     *OBSTACLE_CLEARANCE_FIELDS, *ARRIVAL_CORRECTION_FIELDS,
 })
 _EXECUTE_ALLOWED_FIELDS = frozenset({
-    'mode', 'plan_id', 'action_id', 'image_delivery', 'expected_cursor', 'expected_revision',
+    'mode', 'plan_id', 'action_id', 'image_delivery', 'post_measure', 'expected_cursor', 'expected_revision',
     'observation_id', 'timeout_s', 'camera_id', 'detail', 'plan_update', 'auto_execute_if_clean',
 })
 _INSPECT_ALLOWED_FIELDS = frozenset({
@@ -3585,6 +3657,8 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
             raise ValueError('robot_action_requires_plan_id')
         if set(args) - _EXECUTE_ALLOWED_FIELDS:
             raise ValueError('cached_batch_commands_cannot_be_changed')
+        if 'post_measure' in args and args['post_measure'] is not None:
+            validate_post_measure(args['post_measure'], profile=profile)
         return
     if mode == 'reach':
         if 'reach' not in profile.supports:
@@ -3602,6 +3676,18 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
     if mode in ('preview', 'preflight', 'direct', 'execute_if_clean') or is_inline_execute:
         if set(args) - _PLANNING_ALLOWED_FIELDS:
             raise ValueError('robot_action_preview_has_execute_or_inspect_fields')
+        if 'stage_defaults' in args and args['stage_defaults'] is not None:
+            if not isinstance(args.get('stages'), list):
+                raise ValueError('stage_defaults_requires_inline_stages')
+            if isinstance(args['stage_defaults'], dict):
+                for field in ('tolerance_preset', 'stall_guard_preset', 'grip_guard_preset', 'joint_travel_preset', 'compliance_preset'):
+                    _check_preset_value(
+                        args['stage_defaults'], field, ('stage_defaults', field),
+                        profile=profile, allow_legacy_aliases=False,
+                    )
+        validate_pose_alternatives_in_args(args)
+        if 'post_measure' in args and args['post_measure'] is not None:
+            validate_post_measure(args['post_measure'], profile=profile)
         for field in _BATCH_PRESET_FIELDS:
             _check_preset_value(args, field, (field,), profile=profile, allow_legacy_aliases=True)
         stages = args.get('stages')
@@ -3793,11 +3879,12 @@ def _dispatch(harness, args, correlation=None):
     profile = embodiment_of(harness)
     resolved_contract = getattr(harness, 'resolved_contract', None)
     contract_ns = robot_action_contract(profile, contract=resolved_contract)
+    from .stage_defaults import prepare_stage_defaults_for_validation
     args = coerce_schema_string_booleans(args, contract_ns.tool['inputSchema'])
     args = normalize_robot_action_args(args, harness)
     # The run's contract: the same build(profile, contract=...) the registry publishes (fields this embodiment cannot
     # honour are absent, so they fail here instead of being accepted and rejected or ignored later).
-    validate(args, contract_ns.tool['inputSchema'])
+    validate(prepare_stage_defaults_for_validation(args), contract_ns.tool['inputSchema'])
     correlation = correlation or {}
     args = dict(args)
     default_mode = _default_action_mode(harness, correlation=correlation)
@@ -3827,7 +3914,7 @@ def _dispatch(harness, args, correlation=None):
         requested_camera_id = args.get('camera_id')
         for benign_key in ('observation_id', 'timeout_s', 'camera_id', 'detail'):
             args.pop(benign_key, None)
-        if set(args) - {'mode', 'plan_id', 'action_id', 'image_delivery', 'expected_cursor', 'expected_revision'}:
+        if set(args) - {'mode', 'plan_id', 'action_id', 'image_delivery', 'post_measure', 'expected_cursor', 'expected_revision'}:
             raise ValueError('cached_batch_commands_cannot_be_changed')
         exec_args = dict(args, mode='execute')
         has_prior_action = False
@@ -3878,14 +3965,17 @@ def _dispatch(harness, args, correlation=None):
         summary, images = _preview(harness, args, correlation, render_overlay=render_overlay, repair_report=repair_report)
         if plan_update_receipt is not None and isinstance(summary, dict):
             summary['plan_update_receipt'] = plan_update_receipt
-        exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery') if k in args}
+        exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery', 'post_measure') if k in args}
         if mode == 'direct' or is_inline_execute:
             if summary.get('status') == 'planned':
                 return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
             summary = dict(summary, receipt=dict(status=summary.get('status', 'rejected'),
                 reason=summary.get('reason'), failed_stage_id=summary.get('failed_stage_id'),
                 failed_arm=summary.get('failed_arm'), physics_advanced=False, executed_native_steps=0,
-                **({k: deepcopy(summary[k]) for k in ('feasible_approach_tilt_angles_deg', 'failure_hint') if k in summary})))
+                **({k: deepcopy(summary[k]) for k in (
+                    'feasible_approach_tilt_angles_deg', 'failure_hint',
+                    'failure_feedback', 'effective_pose_index', 'pose_alternatives_report',
+                ) if k in summary})))
         elif mode == 'execute_if_clean' or auto_execute_if_clean:
             downgrade_reasons = preview_downgrade_reasons_for_args(harness, args, summary=summary)
             if not downgrade_reasons:
@@ -3904,7 +3994,7 @@ def _dispatch(harness, args, correlation=None):
         # 容忍调用方在确认执行缓存计划时顺带传入不修改动作阶段的上下文元字段（如 observation_id、timeout_s）
         for benign_key in ('observation_id', 'timeout_s', 'camera_id', 'detail'):
             args.pop(benign_key, None)
-        if set(args)-{'mode', 'plan_id', 'action_id', 'image_delivery', 'expected_cursor', 'expected_revision'}:
+        if set(args)-{'mode', 'plan_id', 'action_id', 'image_delivery', 'post_measure', 'expected_cursor', 'expected_revision'}:
             raise ValueError('cached_batch_commands_cannot_be_changed')
         return _execute(harness, args, correlation)
     if set(args)-_INSPECT_ALLOWED_FIELDS:

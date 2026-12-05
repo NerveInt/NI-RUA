@@ -80,6 +80,7 @@ class ToolSpec:
     # exists) may carry ``for_embodiment(profile) -> ToolSpec``: ``create_registry`` then registers the spec it returns
     # for the runtime's EmbodimentProfile, so its definition and output schemas describe that robot.
     for_embodiment: Callable | None = None
+    normalize_for_validation: Callable | None = None
 
     @property
     def name(self):
@@ -218,7 +219,8 @@ class ToolRegistry:
             if reason:
                 raise self._unavailable_error(reason, name, runtime, role)
         schema = spec.legacy_schema if role == 'trusted_legacy' and spec.legacy_schema else spec.definition['inputSchema']
-        issue = next(validator_for(schema).iter_errors(arguments), None)
+        candidate = spec.normalize_for_validation(arguments) if spec.normalize_for_validation is not None else arguments
+        issue = next(validator_for(schema).iter_errors(candidate), None)
         if issue is not None:
             raise schema_input_error(issue)
         if runtime is not None:

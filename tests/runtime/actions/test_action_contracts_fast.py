@@ -342,5 +342,330 @@ class StabilityTests(unittest.TestCase):
 
 
 
+class P1ContractsRegressionTests(unittest.TestCase):
+    """P1-3 与 P1-4 契约回归测试（双入口 Schema 校验 + 运行时行为）。"""
+
+    def _make_harness(self, preview_fn, execute_fn=None):
+        import json
+        import tempfile
+        import threading
+        from copy import deepcopy
+        from pathlib import Path
+        from ni_rua.core.observation_policy import ACTOR_PROFILE
+        from ni_rua.core.storage.store import Store
+        from ni_rua.robot.model.embodiments import ARX_X5_PROFILE
+        from ni_rua.runtime.tools.builtins import create_registry
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="p1-contracts", episode_id="ep1", env_instance_id="fixture", env_generation=1)
+        store = Store(tmp / "store", identity)
+        self.addCleanup(store.close)
+        rs = {
+            "arms": {
+                "left": {"q_rad": [0.0] * 6, "ee_pose": {"position_m": [0.2, 0.2, 0.9], "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]}},
+                "right": {"q_rad": [0.0] * 6, "ee_pose": {"position_m": [0.2, -0.2, 0.9], "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]}},
+            }
+        }
+        rs_ref = store.put_artifact(json.dumps(rs).encode("utf-8"), "robot_state", "application/json")
+        obs = {
+            **identity,
+            "schema_version": "0.1",
+            "world_kind": "observed",
+            "observation_profile": ACTOR_PROFILE,
+            "observation_id": "obs_1",
+            "sim_step": 0,
+            "step_domain": "sim_step",
+            "robot_state_ref": rs_ref,
+            "cameras": [],
+        }
+        store.save("observation", "obs_1", obs)
+        obs2 = dict(obs, observation_id="obs_2", sim_step=5)
+        store.save("observation", "obs_2", obs2)
+
+        def _default_exec(action, correlation):
+            return {
+                "request": action,
+                "receipt": {
+                    "action_id": action["action_id"],
+                    "status": "completed",
+                    "batch_status": "completed",
+                    "result_observation_id": "obs_2",
+                    "executed_native_steps": 5,
+                    "physics_advanced": True,
+                    "stage_results": {st["id"]: {"status": "completed"} for st in action["stages"]},
+                },
+                "current_observation_id": "obs_2",
+                "result_observation_is_current": True,
+            }
+
+        from ni_rua.robot.motion import arx_actions as _arx_actions
+        caps = {
+            "arms": ["left", "right"],
+            "mode": "absolute",
+            "frame_id": ARX_X5_PROFILE.frame_id,
+            "tcp_config_id": ARX_X5_PROFILE.tcp_config_id,
+            "limits_profile": ARX_X5_PROFILE.limits_profiles[0],
+            "limits_profiles": list(ARX_X5_PROFILE.limits_profiles),
+            "action_types": ["EEAction", "BatchAction"],
+        }
+        robot = SimpleNamespace(
+            preview_batch=Mock(side_effect=preview_fn),
+            capabilities=lambda: caps,
+            compile_action=_arx_actions.compile_action,
+            validate_action=lambda *a, **kw: None,
+        )
+        harness = SimpleNamespace(
+            store=store,
+            identity=identity,
+            capabilities=caps,
+            embodiment=ARX_X5_PROFILE,
+            resolved_contract=None,
+            config=SimpleNamespace(features=SimpleNamespace(default_motion_speed_scale=1.0, default_stall_guard_preset=None)),
+            observation_profile=ACTOR_PROFILE,
+            robot=robot,
+            lock=threading.RLock(),
+            robot_lock=threading.RLock(),
+            accepting=True,
+            active_action=False,
+            latest=obs,
+            current_observation=lambda: obs,
+            action_budget=lambda: {
+                "native_steps_used": 0,
+                "native_steps_limit": 400,
+                "native_steps_remaining": 400,
+                "per_request_native_limit": 300,
+                "source": "native_execution_accounting",
+                "unknown_values_are_null": True,
+                "semantics": "test",
+            },
+            execute=Mock(side_effect=execute_fn or _default_exec),
+            observation_content=lambda bundle, corr, **kw: [],
+            observation_pipeline=SimpleNamespace(enrich=lambda *a, **kw: SimpleNamespace(parts=())),
+            tool_registry=create_registry(),
+        )
+        return harness
+
+    def test_dual_entry_schema_validation_for_p1_contracts(self):
+        from copy import deepcopy
+        from ni_rua.core.tool_errors import ToolInputError
+        from ni_rua.runtime.tools.builtins import create_registry
+        from ni_rua.runtime.actions.unified_actions import validate_raw_action_presets
+
+        registry = create_registry()
+        valid_args = {
+            "mode": "preflight",
+            "observation_id": "obs_1",
+            "stage_defaults": {"arm": "right", "speed_preset": "slow", "tolerance_preset": "normal"},
+            "reachability_probe": {"yaw_range_deg": [-180, 180], "yaw_step_deg": 45, "pitch_range_deg": [-30, 30], "pitch_step_deg": 15},
+            "post_measure": [{"kind": "focus_view", "track": "o1", "scale": 2}],
+            "stages": [
+                {
+                    "id": "grasp",
+                    "kind": "move",
+                    "grasp_position_m": [0.18, -0.15, 0.82],
+                    "angles_deg": [0.0, 0.0, -45.0],
+                    "pose_alternatives": [{"yaw_offset_deg": 90.0}, {"angles_deg": [-15.0, 0.0, 135.0]}],
+                },
+                {"id": "close", "kind": "gripper", "goal_normalized": 0.0},
+                {"id": "check", "kind": "observe", "reason": "verify"},
+            ],
+        }
+        for role in ("actor", "program"):
+            registry.validate("robot_action", valid_args, role=role)
+        validate_raw_action_presets(valid_args)
+
+        # 超过 8 个备选位姿、非法 post_measure、超大栅格均在双入口被拒
+        too_many_alts = deepcopy(valid_args)
+        too_many_alts["stages"][0]["pose_alternatives"] = [{"yaw_offset_deg": i * 10.0} for i in range(9)]
+        for role in ("actor", "program"):
+            with self.assertRaises(ToolInputError):
+                registry.validate("robot_action", too_many_alts, role=role)
+
+        bad_probe = deepcopy(valid_args)
+        bad_probe["reachability_probe"] = {"yaw_range_deg": [-180, 180], "yaw_step_deg": 10, "pitch_range_deg": [-90, 90], "pitch_step_deg": 5}
+        with self.assertRaisesRegex(ValueError, "reachability_probe_grid_too_large"):
+            validate_raw_action_presets(bad_probe)
+
+        missing_arm_without_default = deepcopy(valid_args)
+        missing_arm_without_default["stage_defaults"] = {"speed_preset": "slow"}
+        for role in ("actor", "program"):
+            with self.assertRaises(ToolInputError):
+                registry.validate("robot_action", missing_arm_without_default, role=role)
+
+    def test_pose_alternatives_strict_order_principal_branch_and_no_hidden_search(self):
+        from copy import deepcopy
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        seen_calls = []
+
+        def _preview(action):
+            st = action["stages"][0]
+            seen_calls.append(deepcopy(st))
+            idx = len(seen_calls) - 1
+            if idx == 0:
+                return {"status": "failed", "reason": "path_infeasible", "failed_stage_id": "grasp", "failed_arm": "right", "physics_advanced": False, "executed_native_steps": 0}
+            if idx == 1:
+                return {
+                    "status": "failed",
+                    "reason": "motion_safety_rejected",
+                    "failed_stage_id": "grasp",
+                    "failed_arm": "right",
+                    "motion_safety_checks": [{"stage_id": "grasp", "enabled": True, "status": "reject", "arms": {"right": {"status": "reject", "reasons": ["abnormal_joint_travel"]}}}],
+                    "physics_advanced": False,
+                    "executed_native_steps": 0,
+                }
+            return {
+                "status": "planned",
+                "plan_id": "native-p1",
+                "planned_native_steps": 12,
+                "nominal_sim_time_s": 0.4,
+                "stage_costs": {"grasp": {"arm": "right", "kind": "move", "start_native_step": 0, "end_native_step": 12, "native_steps": 12}},
+                "trajectory_data": {"samples": [], "stages": {}},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness = self._make_harness(_preview)
+        resp = dispatch(
+            harness,
+            {
+                "mode": "preflight",
+                "observation_id": "obs_1",
+                "stages": [
+                    {
+                        "id": "grasp",
+                        "kind": "move",
+                        "arm": "right",
+                        "grasp_position_m": [0.18, -0.15, 0.82],
+                        "angles_deg": [0.0, 0.0, 150.0],
+                        "pose_alternatives": [
+                            {"yaw_offset_deg": 60.0},   # 150 + 60 -> -150 deg (主值分支 [-180, 180))
+                            {"angles_deg": [-15.0, 0.0, 180.0], "position_offset_m": [0.0, 0.0, 0.01]},  # 180 -> -180
+                        ],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(resp.kind, "plan")
+        self.assertEqual(resp.data["status"], "planned")
+        self.assertEqual(resp.data["effective_pose_index"], {"grasp": 2})
+        report = resp.data["pose_alternatives_report"]["grasp"]
+        self.assertEqual(report["tried_count"], 3)
+        self.assertEqual([r["pose_index"] for r in report["rejected_candidates"]], [0, 1])
+        self.assertEqual([r["reason"] for r in report["rejected_candidates"]], ["path_infeasible", "motion_safety_rejected"])
+        self.assertEqual(report["selected_pose"]["angles_deg"], [-15.0, 0.0, -180.0])
+        self.assertEqual(report["selected_pose"]["grasp_position_m"], [0.18, -0.15, 0.83])
+        # 验证主值分支折叠与严禁隐式对称翻转搜索
+        self.assertEqual(report["rejected_candidates"][1]["pose"]["angles_deg"], [0.0, 0.0, -150.0])
+        self.assertTrue(all(st.get("allow_jaw_symmetry") is False for st in seen_calls))
+
+    def test_path_infeasible_attaches_advisory_reachability_grid_only_on_infeasible(self):
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        def _fail_infeasible(_action):
+            return {
+                "status": "failed",
+                "reason": "path_infeasible",
+                "failed_stage_id": "grasp",
+                "failed_arm": "right",
+                "failure_feedback": {"stage_id": "grasp"},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness = self._make_harness(_fail_infeasible)
+        resp = dispatch(
+            harness,
+            {
+                "mode": "preflight",
+                "observation_id": "obs_1",
+                "reachability_probe": {"yaw_range_deg": [-90, 90], "yaw_step_deg": 90, "pitch_range_deg": [-15, 15], "pitch_step_deg": 15},
+                "stages": [
+                    {"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [0.0, 0.0, 0.0]}
+                ],
+            },
+        )
+        grid = resp.data["failure_feedback"]["reachability_grid"]
+        self.assertTrue(grid["advisory"])
+        self.assertEqual(grid["status"], "ok")
+        self.assertEqual(grid["yaw_deg_values"], [-90.0, 0.0, 90.0])
+        self.assertEqual(grid["pitch_deg_values"], [-15.0, 0.0, 15.0])
+        self.assertEqual(grid["total_cells"], 9)
+        self.assertEqual(len(grid["feasible_mask"]), 3)
+        self.assertEqual(len(grid["feasible_mask"][0]), 3)
+
+        # enabled=False 时不附带栅格
+        resp_off = dispatch(
+            harness,
+            {
+                "mode": "preflight",
+                "observation_id": "obs_1",
+                "reachability_probe": {"enabled": False},
+                "stages": [
+                    {"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [0.0, 0.0, 0.0]}
+                ],
+            },
+        )
+        self.assertNotIn("reachability_grid", resp_off.data.get("failure_feedback") or {})
+
+    def test_stage_defaults_inheritance_and_post_measure_preserves_receipt(self):
+        from copy import deepcopy
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        captured_actions = []
+
+        def _plan_ok(action):
+            captured_actions.append(deepcopy(action))
+            return {
+                "status": "planned",
+                "plan_id": "native-p2",
+                "planned_native_steps": 10,
+                "nominal_sim_time_s": 0.3,
+                "stage_costs": {st["id"]: {"arm": st.get("arm"), "kind": st["kind"], "start_native_step": 0, "end_native_step": 5, "native_steps": 5} for st in action["stages"]},
+                "trajectory_data": {"samples": [], "stages": {}},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness = self._make_harness(_plan_ok)
+        with patch("ni_rua.core.presentation.feedback_delivery.action_trajectory_feedback", return_value=(None, [])):
+            resp = dispatch(
+                harness,
+                {
+                    "mode": "direct",
+                    "observation_id": "obs_1",
+                    "stage_defaults": {
+                        "arm": "right",
+                        "speed_preset": "slow",
+                        "tolerance_preset": "relaxed",
+                        "grip_guard_preset": "rigid_object",
+                    },
+                    "post_measure": [{"kind": "focus_view", "track": "o_missing"}],
+                    "stages": [
+                        {"id": "m1", "kind": "move", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [0.0, 0.0, 0.0]},
+                        {"id": "m2", "kind": "move", "grasp_position_m": [0.18, -0.15, 0.90], "angles_deg": [0.0, 0.0, 0.0], "position_tolerance_m": 0.005},
+                        {"id": "g1", "kind": "gripper", "goal_normalized": 0.0},
+                        {"id": "obs", "kind": "observe", "reason": "check"},
+                    ],
+                },
+            )
+        # 1) 验证 stage_defaults 原子组继承：m1 继承 relaxed，m2 显式 position_tolerance_m 阻止整组继承，g1 继承 arm+grip_guard，obs 不继承 arm
+        compiled = captured_actions[0]["stages"]
+        self.assertEqual(compiled[0]["arm"], "right")
+        self.assertEqual(compiled[0]["action"]["path"]["tolerance_preset"], "relaxed")
+        self.assertEqual(compiled[1]["action"]["path"]["position_tolerance_m"], 0.005)
+        self.assertNotEqual(compiled[1]["action"]["path"].get("tolerance_preset"), "relaxed")
+        self.assertEqual(compiled[2]["arm"], "right")
+        self.assertEqual(compiled[2]["grip_guard_preset"], "rigid_object")
+        self.assertIsNone(compiled[3].get("arm"))
+
+        # 2) 验证 post_measure 在终态缺失目标时返回类型化 unavailable，绝不篡改或重放物理回执
+        self.assertEqual(harness.execute.call_count, 1)
+        self.assertEqual(resp.kind, "action")
+        self.assertEqual(resp.data["receipt"]["status"], "completed")
+        self.assertEqual(resp.data["post_measure_results"][0]["status"], "unavailable")
+        self.assertTrue(resp.data["post_measure_results"][0]["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1077,5 +1077,196 @@ class Scene3dTool(unittest.TestCase):
                 self.assertIn("image_b64", srv_state["requests"][0][1])
 
 
+class CameraHandleTests(unittest.TestCase):
+    def test_camera_handle_projection_ray_backproject_and_errors(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        snap_path = tmp / "_spatial_snapshot.json"
+        K_pin = np.array([[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T_head = np.array([
+            [1.0, 0.0, 0.0, 0.05],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 1.0, 0.0, 1.10],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        # 带非零 OpenCV 畸变的第二相机
+        T_wrist = np.array([
+            [0.0, 1.0, 0.0, -0.20],
+            [1.0, 0.0, 0.0, 0.15],
+            [0.0, 0.0, -1.0, 1.25],
+            [0.0, 0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        D_wrist = [-0.25, 0.10, 0.001, -0.002, -0.02]
+        snap = {
+            "observation_id": "obs_1",
+            "cameras": [
+                {
+                    "observation_id": "obs_1",
+                    "camera_id": "cam_head",
+                    "frame_id": "env_origin",
+                    "width": 640,
+                    "height": 480,
+                    "K": K_pin.tolist(),
+                    "T_world_camera": T_head.tolist(),
+                    "D": [0.0, 0.0, 0.0, 0.0, 0.0],
+                },
+                {
+                    "observation_id": "obs_1",
+                    "camera_id": "cam_wrist_left",
+                    "frame_id": "env_origin",
+                    "width": 640,
+                    "height": 480,
+                    "K": K_pin.tolist(),
+                    "T_world_camera": T_wrist.tolist(),
+                    "D": D_wrist,
+                },
+            ],
+        }
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+
+        with mock.patch.object(s3, "_snapshot_path", return_value=snap_path):
+            cam = s3.camera("obs_1", "cam_head")
+            self.assertEqual((cam.width, cam.height), (640, 480))
+            self.assertEqual((cam["width"], cam["height"]), (640, 480))
+            self.assertEqual(cam.frame_id, "env_origin")
+            np.testing.assert_allclose(cam.K, K_pin)
+            np.testing.assert_allclose(cam.T_world_camera, T_head)
+            np.testing.assert_allclose(cam.T_world_camera @ cam.T_camera_world, np.eye(4), atol=1e-12)
+            np.testing.assert_allclose(cam.position_m, T_head[:3, 3])
+            np.testing.assert_allclose(cam["position_m"], T_head[:3, 3])
+            self.assertIsNone(cam.D)
+
+            # 单点与批量投影 + 反投影往返 + 射线方向一致
+            pt = np.array([0.12, -0.15, 0.85], dtype=np.float64)
+            uv = cam.project(pt)
+            self.assertEqual(uv.shape, (2,))
+            p_cam = cam.T_camera_world[:3, :3] @ pt + cam.T_camera_world[:3, 3]
+            back = cam.backproject(uv[0], uv[1], p_cam[2])
+            np.testing.assert_allclose(back, pt, atol=1e-9)
+            origin_m, unit_dir = cam.pixel_ray(uv[0], uv[1])
+            np.testing.assert_allclose(origin_m, cam.position_m)
+            self.assertAlmostEqual(float(np.linalg.norm(unit_dir)), 1.0, places=9)
+            expected_dir = (pt - origin_m) / np.linalg.norm(pt - origin_m)
+            np.testing.assert_allclose(unit_dir, expected_dir, atol=1e-9)
+
+            behind = cam.position_m - cam.T_world_camera[:3, 2] * 0.5
+            batch_uv = cam.project(np.vstack([pt, behind]))
+            self.assertEqual(batch_uv.shape, (2, 2))
+            np.testing.assert_allclose(batch_uv[0], uv, atol=1e-9)
+            self.assertTrue(np.all(np.isnan(batch_uv[1])))
+
+            # 带非零 OpenCV 畸变的相机往返与双目 triangulate_rays 兼容
+            cam_w = s3.camera("obs_1", "cam_wrist_left")
+            self.assertIsNotNone(cam_w.D)
+            uv_w = cam_w.project(pt)
+            p_cam_w = cam_w.T_camera_world[:3, :3] @ pt + cam_w.T_camera_world[:3, 3]
+            back_w = cam_w.backproject(uv_w[0], uv_w[1], p_cam_w[2])
+            np.testing.assert_allclose(back_w, pt, atol=1e-4)
+            tri = s3.triangulate_rays(uv[0], uv[1], cam, None, uv_w[0], uv_w[1], cam_w, None)
+            self.assertEqual(tri["status"], "ok")
+            np.testing.assert_allclose(tri["point_m"], pt, atol=1e-3)
+
+            # 错误分支：不存在的观测、不存在的相机、非法深度
+            with self.assertRaisesRegex(ValueError, "camera_not_found"):
+                s3.camera("obs_999", "cam_head")
+            with self.assertRaisesRegex(ValueError, "camera_not_found"):
+                s3.camera("obs_1", "cam_missing")
+            with self.assertRaises(ValueError):
+                cam.backproject(320.0, 240.0, 0.0)
+            with self.assertRaises(ValueError):
+                cam.backproject(320.0, 240.0, -0.5)
+
+        with mock.patch.object(s3, "_snapshot_path", return_value=tmp / "missing.json"):
+            with self.assertRaisesRegex(ValueError, "camera_not_found"):
+                s3.camera("obs_1", "cam_head")
+
+        self.assertEqual(list(s3.API), list(scene3d.API))
+        self.assertTrue(any("camera(observation_id,camera_id)" in entry for entry in s3.API))
+
+    def test_camera_handle_resolves_via_geometry_query_camera_pose_and_caches(self):
+        from ni_rua.core.observation_policy import ACTOR_PROFILE
+        from ni_rua.core.storage.store import Store
+        from ni_rua.perception.scene.store import SceneStore
+        from ni_rua.robot.model.geometry import GeometryTools
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="cam-query", episode_id="ep1", env_instance_id="fixture", env_generation=1)
+        store = Store(tmp / "store", identity)
+        self.addCleanup(store.close)
+        scene = SceneStore(store.root / "scene", store.resolve_artifact, store.put_artifact)
+
+        K_mat = [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]
+        T_mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.5], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+        cal_ref = store.put_artifact(
+            json.dumps({
+                "reference_frame_id": "env_origin",
+                "cameras": {
+                    "cam_head": {
+                        "K": K_mat,
+                        "image_size": [640, 480],
+                        "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+                        "T_world_camera": T_mat,
+                    }
+                },
+            }).encode("utf-8"),
+            "camera_calibration",
+            "application/json",
+        )
+        rs_ref = store.put_artifact(
+            json.dumps({"arms": {}, "sim_step": 0, "step_domain": "sim_step"}).encode("utf-8"),
+            "robot_state",
+            "application/json",
+        )
+        img_ref = store.put_artifact(b"\x89PNG\r\n\x1a\n", "rgb", "image/png")
+        obs_id = "obs_raw_001"
+        bundle = {
+            **identity,
+            "schema_version": "0.1",
+            "world_kind": "observed",
+            "observation_profile": ACTOR_PROFILE,
+            "observation_id": obs_id,
+            "calibration_id": "cal-1",
+            "sim_step": 0,
+            "step_domain": "sim_step",
+            "robot_state_ref": rs_ref,
+            "cameras": [{
+                "camera_id": "cam_head",
+                "frame_id": "env_origin",
+                "sim_step": 0,
+                "step_domain": "sim_step",
+                "width": 640,
+                "height": 480,
+                "rgb_ref": img_ref,
+                "calibration_ref": cal_ref,
+            }],
+        }
+        store.save("observation", obs_id, bundle)
+        scene.import_observation(bundle)
+        tools = GeometryTools(scene)
+
+        calls = []
+
+        class _Client:
+            def call(self, tool_name, arguments):
+                calls.append((tool_name, arguments))
+                req = {**identity, "schema_version": "0.1", **arguments["request"]}
+                return {"success": True, "data": tools.execute(req)}
+
+        s3._CAMERA_QUERY_CACHE.clear()
+        with mock.patch.object(s3, "_snapshot_path", return_value=tmp / "missing.json"):
+            cam = s3.camera(obs_id, "cam_head", client=_Client())
+            np.testing.assert_allclose(cam.K, np.asarray(K_mat))
+            np.testing.assert_allclose(cam.T_world_camera, np.asarray(T_mat))
+            self.assertEqual((cam.width, cam.height), (640, 480))
+            self.assertEqual(len(calls), 1)
+            # 进程内缓存命中：默认无显式 client 时零 IPC 复用
+            cam_cached = s3.camera(obs_id, "cam_head")
+            np.testing.assert_allclose(cam_cached.K, np.asarray(K_mat))
+            self.assertEqual(len(calls), 1)
+            # 未知相机直接报错
+            with self.assertRaisesRegex(ValueError, "camera_not_found"):
+                s3.camera(obs_id, "cam_missing", client=_Client())
+        s3._CAMERA_QUERY_CACHE.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1186,6 +1186,220 @@ class RuntimeCollaboratorsAndToolContextTests(unittest.TestCase):
         self.assertGreater(pt["co_motion"]["main"]["fingertip_flow_px"], 0.5)
 
 
+class PostMeasureContractTests(unittest.TestCase):
+    """P1-4a 动作终态观测后验测量（focus_view / track_geometry / geometry_query）契约回归测试。"""
+
+    def _build_calibrated_harness(self):
+        from ni_rua.perception.external import object_table as ot, obs3d
+        from ni_rua.robot.model.geometry import project
+        from support.fixture_robot import CalibratedThreeCamRobot
+
+        tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        root = Path(tmp_dir)
+        identity = dict(run_id="r-pm", episode_id="ep-pm", env_instance_id="env-pm", env_generation=1)
+        store = Store(root / "store", dict(identity))
+        self.addCleanup(store.close)
+
+        marker_m = [0.03, -0.36, 0.82]
+        robot = CalibratedThreeCamRobot(root / "captures", marker_world_m=marker_m)
+        harness = Harness(store, robot, observation_profile="rgb_proprio_calibrated_v1")
+        obs = harness.start()
+        obs_id = obs["observation_id"]
+
+        cam_head = harness.geometry.camera(harness.identity, obs_id, "cam_head")
+        uv_arr, _, vis = project(cam_head, np.asarray(marker_m, dtype=np.float64).reshape(1, 3))
+        self.assertTrue(bool(vis[0]))
+        u0, v0 = float(uv_arr[0, 0]), float(uv_arr[0, 1])
+        contour = [
+            [u0 - 20.0, v0 - 10.0],
+            [u0 + 20.0, v0 - 10.0],
+            [u0 + 20.0, v0 + 10.0],
+            [u0 - 20.0, v0 + 10.0],
+        ]
+        bbox = [int(round(u0 - 20)), int(round(v0 - 10)), int(round(u0 + 20)), int(round(v0 + 10))]
+        table = {
+            "columns": list(ot.COLUMNS),
+            "table_z": 0.765,
+            "rows": [
+                ["o3", marker_m, 0.84, 0.80, 0.08, 0.04, 15.0, 88.0, "table", "ok", [int(round(u0)), int(round(v0))]]
+            ],
+        }
+        raw_result = {
+            "value": {"camera_id": "cam_head"},
+            "diagnostics": {
+                "objects": [
+                    {
+                        "id": "o3",
+                        "centre_m": marker_m,
+                        "length_m": 0.08,
+                        "width_m": 0.04,
+                        "yaw_deg": 15.0,
+                        "bbox_px": bbox,
+                        "contour_px": contour,
+                        "label_px": [int(round(u0)), int(round(v0))],
+                    }
+                ]
+            },
+        }
+        obs3d._remember(harness, obs_id, "object_table", (table, None, raw_result), bundle=obs)
+        return harness, robot, obs_id, marker_m, (u0, v0)
+
+    def _assert_no_hash_or_storage_keys(self, payload):
+        forbidden = {"sha256", "source_sha256", "md5", "hash", "hashes", "digest", "rgb_ref", "original_rgb_ref"}
+        stack = [payload]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    self.assertNotIn(k, forbidden, msg=f"unexpected metadata key: {k}")
+                    if isinstance(k, str):
+                        self.assertFalse(k.endswith("_ref"), msg=f"unexpected storage ref key: {k}")
+                    stack.append(v)
+            elif isinstance(cur, (list, tuple)):
+                stack.extend(cur)
+
+    def test_post_measure_schema_and_validation(self):
+        from ni_rua.runtime.tools.registry import validator_for
+        from ni_rua.runtime.actions.post_measure import post_measure_schema, validate_post_measure
+
+        profile = arx_x5_profile()
+        schema = post_measure_schema(profile)
+        self.assertEqual(schema["type"], "array")
+        self.assertEqual(schema["maxItems"], 4)
+
+        valid_specs = [
+            {"kind": "focus_view", "track": "o3", "camera_id": "cam_head", "scale": 2},
+            {"kind": "track_geometry", "track": "o3", "cameras": ["cam_head", "cam_left_wrist"]},
+            {"kind": "geometry_query", "request": {"kind": "camera_pose", "camera_id": "cam_head"}},
+        ]
+        self.assertIsNone(next(validator_for(schema).iter_errors(valid_specs), None))
+        validate_post_measure(valid_specs, profile)
+
+        invalid_cases = [
+            [],
+            [{"kind": "focus_view", "track": "o1"}] * 5,
+            [{"kind": "unknown_kind", "track": "o3"}],
+            [{"kind": "focus_view", "track": ""}],
+            [{"kind": "focus_view", "track": "o3", "scale": 5}],
+            [{"kind": "focus_view", "track": "o3", "scale": True}],
+            [{"kind": "focus_view", "track": "o3", "unexpected": 1}],
+            [{"kind": "track_geometry", "track": "o3", "cameras": []}],
+            [{"kind": "track_geometry", "track": "o3", "cameras": ["cam_head", "cam_head"]}],
+            [{"kind": "geometry_query", "request": {}}],
+            [{"kind": "geometry_query", "request": {"kind": ""}}],
+        ]
+        for bad in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                validate_post_measure(bad, profile)
+
+    def test_run_post_measure_all_three_kinds_succeed(self):
+        from ni_rua.runtime.actions.post_measure import run_post_measure
+
+        harness, robot, obs_id, marker_m, (u0, v0) = self._build_calibrated_harness()
+        exec_before = robot.executions
+
+        specs = [
+            {"kind": "focus_view", "track": "o3", "camera_id": "cam_head", "scale": 2},
+            {"kind": "focus_view", "track": "o3", "camera_id": "cam_left_wrist", "scale": 1},
+            {"kind": "track_geometry", "track": "o3", "cameras": ["cam_head", "cam_left_wrist"]},
+            {
+                "kind": "geometry_query",
+                "request": {
+                    "kind": "camera_pose",
+                    "observation_id": "stale-obs-id-must-be-overridden",
+                    "camera_id": "cam_head",
+                },
+            },
+        ]
+        results, extra_content = run_post_measure(
+            harness, specs, obs_id, {"tool_call_id": "tc-pm-1", "turn_id": "t1"}
+        )
+
+        self.assertEqual(robot.executions, exec_before)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(len(extra_content), 2)
+        for part in extra_content:
+            self.assertEqual(part.get("type"), "inputImage")
+            self.assertTrue(str(part.get("imageUrl", "")).startswith("data:image/"))
+
+        # 0: 同相机 2D bbox 无损裁剪放大
+        r0 = results[0]
+        self.assertEqual((r0["index"], r0["kind"], r0["status"]), (0, "focus_view", "ok"))
+        self.assertEqual(r0["camera_id"], "cam_head")
+        self.assertEqual(r0["display_scale"], 2)
+        self.assertEqual(r0["roi_source"], "bbox_px")
+        self.assertEqual(r0["output_size_px"], [r0["crop_xywh_px"][2] * 2, r0["crop_xywh_px"][3] * 2])
+
+        # 1: 跨相机 3D 包络反投影裁剪
+        r1 = results[1]
+        self.assertEqual((r1["index"], r1["kind"], r1["status"]), (1, "focus_view", "ok"))
+        self.assertEqual(r1["camera_id"], "cam_left_wrist")
+        self.assertEqual(r1["roi_source"], "projected_3d_envelope")
+
+        # 2: 多视角质心、主轴端点与三角化 3D 点
+        r2 = results[2]
+        self.assertEqual((r2["index"], r2["kind"], r2["status"]), (2, "track_geometry", "ok"))
+        views_by_cam = {v["camera_id"]: v for v in r2["views"]}
+        self.assertEqual(set(views_by_cam), {"cam_head", "cam_left_wrist"})
+        self.assertAlmostEqual(views_by_cam["cam_head"]["centroid_px"][0], u0, delta=0.5)
+        self.assertAlmostEqual(views_by_cam["cam_head"]["centroid_px"][1], v0, delta=0.5)
+        self.assertEqual(len(views_by_cam["cam_head"]["axis_endpoints_px"]), 2)
+        self.assertEqual(len(views_by_cam["cam_left_wrist"]["axis_endpoints_px"]), 2)
+        tri = r2["triangulated_3d"]
+        self.assertEqual(tri["cameras"], ["cam_head", "cam_left_wrist"])
+        np.testing.assert_allclose(tri["point_m"], marker_m, atol=2e-3)
+        self.assertLess(tri["reprojection_error_px"], 1.0)
+
+        # 3: 经中央注册表调用 geometry_query 并强制绑定终态 observation_id
+        r3 = results[3]
+        self.assertEqual((r3["index"], r3["kind"], r3["status"]), (3, "geometry_query", "ok"))
+        self.assertEqual(r3["observation_id"], obs_id)
+        self.assertEqual(r3["result"]["observation_ids"], [obs_id])
+        self.assertIn("T_world_camera", r3["result"]["value"])
+
+        self._assert_no_hash_or_storage_keys(results)
+
+    def test_run_post_measure_unavailable_on_missing_track_camera_or_query_error(self):
+        from ni_rua.runtime.actions.post_measure import run_post_measure
+
+        harness, robot, obs_id, _, _ = self._build_calibrated_harness()
+        exec_before = robot.executions
+
+        specs = [
+            {"kind": "focus_view", "track": "o999", "camera_id": "cam_head"},
+            {"kind": "focus_view", "track": "o3", "camera_id": "cam_nonexistent"},
+            {"kind": "track_geometry", "track": "o999", "cameras": ["cam_head"]},
+            {"kind": "track_geometry", "track": "o3", "cameras": ["cam_head", "cam_missing"]},
+            {"kind": "geometry_query", "request": {"kind": "camera_pose", "camera_id": "cam_missing"}},
+            {"kind": "geometry_query", "request": {"kind": "camera_pose", "camera_id": "cam_head"}},
+        ]
+        results, extra_content = run_post_measure(harness, specs, obs_id, {"tool_call_id": "tc-pm-2"})
+
+        self.assertEqual(robot.executions, exec_before)
+        self.assertEqual(extra_content, [])
+        self.assertEqual(len(results), 6)
+        self.assertEqual((results[0]["status"], results[0]["reason"]), ("unavailable", "track_not_found"))
+        self.assertEqual((results[1]["status"], results[1]["reason"]), ("unavailable", "unknown_camera"))
+        self.assertEqual((results[2]["status"], results[2]["reason"]), ("unavailable", "track_not_found"))
+        self.assertEqual((results[3]["status"], results[3]["reason"]), ("unavailable", "unknown_camera"))
+        self.assertEqual(results[4]["status"], "unavailable")
+        self.assertTrue(isinstance(results[4]["reason"], str) and len(results[4]["reason"]) > 0)
+        # 局部失败不影响同批次后续合法测量
+        self.assertEqual(results[5]["status"], "ok")
+
+        # 终态观测不存在时同样不抛异常，全部返回 unavailable
+        missing_obs_res, missing_imgs = run_post_measure(
+            harness,
+            [{"kind": "focus_view", "track": "o3"}, {"kind": "track_geometry", "track": "o3"}],
+            "obs-does-not-exist",
+            {"tool_call_id": "tc-pm-3"},
+        )
+        self.assertEqual(missing_imgs, [])
+        self.assertEqual([(r["status"], r["reason"]) for r in missing_obs_res], [
+            ("unavailable", "observation_not_found"),
+            ("unavailable", "observation_not_found"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

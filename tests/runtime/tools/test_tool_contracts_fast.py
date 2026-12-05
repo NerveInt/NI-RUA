@@ -1098,7 +1098,7 @@ class ToolDescriptionTests(unittest.TestCase):
         self.assertIn('Input field guide', observe['description'])
         for text in catalog['robot_wait']['inputSchema']['properties'].values():
             self.assertIn(text['description'], catalog['robot_wait']['description'])
-        for required in ('at most 1 fields', 'otherwise', 'at least one of (requires plan | requires attention | requires ledger)'):
+        for required in ('at most 1 fields', 'otherwise', 'at least one of (requires plan | requires attention | requires ledger | requires ledger_ops)'):
             self.assertIn(required, catalog['task_plan']['description'])
         for required in ('if pixels_a is present, requires pixels_b', 'if pixels_b is present, requires pixels_a'):
             self.assertIn(required, catalog['geometry_query']['description'])

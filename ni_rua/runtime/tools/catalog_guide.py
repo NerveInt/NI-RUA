@@ -675,11 +675,13 @@ def _collect(schema):
             if not isinstance(target, dict):
                 continue
             if _declares(target):
-                # Only "if X is given then X satisfies ..." equals a plain declaration of X.
+                # Only "if X is given then X satisfies ..." or unconditional object-type refinement equals a plain declaration.
                 condition = node.get('if')
-                own = isinstance(condition, dict) and set(condition) == {'required'}
-                if not (branch == 'then' and own and set(target) == {'properties'}
-                        and set(target['properties']) <= set(condition['required'])):
+                own = isinstance(condition, dict) and (
+                    (set(condition) == {'required'} and set(target.get('properties') or ()) <= set(condition['required']))
+                    or condition == {'type': 'object'}
+                )
+                if not (branch == 'then' and own and set(target) == {'properties'}):
                     raise UnsupportedSchema('conditional field declarations at ' + (path or 'input'))
             visit(target, path, form, structural=False)
 
