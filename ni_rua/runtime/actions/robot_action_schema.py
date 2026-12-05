@@ -1273,9 +1273,10 @@ def _build(profile, contract):
         'auto_execute_if_clean': f'Preview/preflight/execute_if_clean only: optional boolean (default false). When true, automatically executes the planned batch in the same call if {auto_when}; otherwise returns the preview plan_id for inspection.',
         'plan_update': (
             'Optional inline task_plan payload {plan?, attention?, ledger?, ledger_ops?}: atomically submits (if no '
-            'task_plan exists yet) or updates task_plan in the same call; on update, ledger_ops=[{id, status, note?}] '
-            'edits existing ledger rows in place (note replaces basis; mutually exclusive with full ledger; unknown '
-            'ids are rejected).'
+            'task_plan exists yet) or updates task_plan in the same call instead of a separate task_plan round trip; '
+            'on update, prefer ledger_ops=[{id, status, note?}] to edit existing ledger rows in place (note replaces '
+            'basis; mutually exclusive with full ledger; unknown ids are rejected). '
+            'Example: {"ledger_ops":[{"id":"L1","status":"supported","note":"o3 seated in obs5"}]}.'
         ),
         'observation_id': (
             ('Required for preview/preflight/execute_if_clean/direct: actual current observation ID grounding the complete batch.'

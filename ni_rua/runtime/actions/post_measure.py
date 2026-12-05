@@ -66,13 +66,12 @@ def _camera_hint(profile: Any) -> str:
     raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
     wrist = tuple(raw_wrist.values()) if isinstance(raw_wrist, dict) else tuple(raw_wrist)
     if wrist:
-        cams = ", ".join([overview, *wrist])
-        return f"当前机体常见相机：{cams}"
-    return f"默认概览相机：{overview}"
+        return f"cameras: {', '.join([overview, *wrist])}"
+    return f"default camera: {overview}"
 
 
 def post_measure_schema(profile: Any = None) -> dict[str, Any]:
-    """返回 `robot_action.post_measure` 的 JSON Schema 契约。"""
+    """返回 `robot_action.post_measure` 的 JSON Schema 契约（英文精简，与 robot_action 同源且经 5000 B 压缩后仍完整可读）。"""
     cam_hint = _camera_hint(profile)
     overview = getattr(profile, "overview_camera", None) or "cam_head"
     raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
@@ -83,8 +82,14 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
         "minItems": 1,
         "maxItems": MAX_POST_MEASURE_ITEMS,
         "description": (
-            "可选的动作后只读后验测量列表（1–4 项），在物理动作完成并取得终态观测后按序执行。"
-            "任一项失败仅返回 status='unavailable' 与类型化短码 reason，不影响动作回执、不重放动作。"
+            f"Optional 1..{MAX_POST_MEASURE_ITEMS} read-only measurements executed on the action's terminal observation "
+            "in the same reply (avoids a follow-up history_view_observation or geometry_query round trip). "
+            "Each item is one of: "
+            f"(1) {{kind:'focus_view', track:'o3', camera_id?:'{overview}', scale?:1..4}} — lossless ROI crop around tracked object (px); "
+            f"(2) {{kind:'track_geometry', track:'o3', cameras?:{example_cams}}} — per-camera 2D centroid/axis (px) + triangulated 3D (m) and reprojection error (px); "
+            f"(3) {{kind:'geometry_query', request:{{kind:'camera_pose'|'pixel_plane'|'triangulate'|..., ...}}}} — runs geometry_query bound to the terminal observation_id. "
+            "Failures return status='unavailable' + reason without altering or replaying the physical receipt. "
+            f"Example: [{{'kind':'focus_view','track':'o3','camera_id':'{overview}','scale':2}},{{'kind':'track_geometry','track':'o3'}}]."
         ),
         "items": {
             "oneOf": [
@@ -95,36 +100,24 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                     "properties": {
                         "kind": {
                             "const": "focus_view",
-                            "description": (
-                                "在终态观测的指定相机帧上，围绕目标物体包围框（同相机 2D 检测）或 3D 包络反投影（跨相机）"
-                                "执行无损 ROI 裁剪放大，并将特写图像附加到动作回执。示例：'focus_view'。"
-                            ),
+                            "description": "Lossless ROI crop around tracked object on the terminal observation frame (attaches crop image).",
                         },
                         "track": {
                             "type": "string",
                             "minLength": 1,
-                            "description": (
-                                "目标物体在终态观测 object_table 中的短引用 / 行 ID（无单位，必填，无默认值）。"
-                                "示例：'o3'。"
-                            ),
+                            "description": "Tracked object short_id/row id in terminal object_table (required, e.g. 'o3').",
                         },
                         "camera_id": {
                             "type": "string",
                             "minLength": 1,
-                            "description": (
-                                f"裁剪源相机 ID（无单位；省略时默认取物体表主相机或概览相机 '{overview}'；{cam_hint}）。"
-                                f"示例：'{overview}'。"
-                            ),
+                            "description": f"Source camera ID (default: table primary or '{overview}'; {cam_hint}).",
                         },
                         "scale": {
                             "type": "integer",
                             "minimum": MIN_FOCUS_SCALE,
                             "maximum": MAX_FOCUS_SCALE,
                             "default": 1,
-                            "description": (
-                                "裁剪图像的显示放大倍率（无量纲整数倍率，默认 1，范围 1–4）。"
-                                "1 表示 1:1 原始传感器像素无重采样模糊；2–4 表示 Lanczos 放大显示。示例：2。"
-                            ),
+                            "description": "Display zoom factor (int 1..4, default 1 = 1:1 sensor pixels; 2..4 = Lanczos).",
                         },
                     },
                 },
@@ -135,19 +128,12 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                     "properties": {
                         "kind": {
                             "const": "track_geometry",
-                            "description": (
-                                "在终态观测上提取目标物体在各相机中的 2D 掩码/包围框质心（px）与主轴端点（px），"
-                                "并在存在 >=2 个有效标定视角时执行多视角三角化，返回 3D 位置（m）与重投影误差（px）。"
-                                "示例：'track_geometry'。"
-                            ),
+                            "description": "Extract per-camera 2D centroid/principal-axis endpoints (px) and multi-view triangulated 3D point (m) + reprojection error (px).",
                         },
                         "track": {
                             "type": "string",
                             "minLength": 1,
-                            "description": (
-                                "目标物体在终态观测 object_table 中的短引用 / 行 ID（无单位，必填，无默认值）。"
-                                "示例：'o3'。"
-                            ),
+                            "description": "Tracked object short_id/row id in terminal object_table (required, e.g. 'o3').",
                         },
                         "cameras": {
                             "type": "array",
@@ -155,11 +141,7 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                             "maxItems": MAX_TRACK_GEOMETRY_CAMERAS,
                             "uniqueItems": True,
                             "items": {"type": "string", "minLength": 1},
-                            "description": (
-                                f"参与 2D 几何提取与多视角三角化的相机 ID 列表（1–{MAX_TRACK_GEOMETRY_CAMERAS} 个不重复字符串；"
-                                f"省略时默认使用终态观测中全部可用标定相机；{cam_hint}）。"
-                                f"示例：{example_cams}。"
-                            ),
+                            "description": f"1..{MAX_TRACK_GEOMETRY_CAMERAS} unique camera IDs (default: all calibrated cameras; {cam_hint}; e.g. {example_cams}).",
                         },
                     },
                 },
@@ -170,10 +152,7 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                     "properties": {
                         "kind": {
                             "const": "geometry_query",
-                            "description": (
-                                "经中央工具注册表（ToolRegistry / ToolContext）在本次终态观测上调用既有只读 geometry_query 工具，"
-                                "自动将 observation_id（或双视角 observation_ids）绑定为本次终态观测 ID。示例：'geometry_query'。"
-                            ),
+                            "description": "Invoke central geometry_query bound to the terminal observation_id.",
                         },
                         "request": {
                             "type": "object",
@@ -182,18 +161,11 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                                 "kind": {
                                     "type": "string",
                                     "minLength": 1,
-                                    "description": (
-                                        "既有 geometry_query 工具支持的子查询类型（如 'pixel_plane'、'camera_pose'、"
-                                        "'triangulate'、'project_points' 等），最终由中央工具注册表校验。"
-                                    ),
+                                    "description": "geometry_query sub-kind (e.g. 'pixel_plane', 'camera_pose', 'triangulate', 'project_points').",
                                 }
                             },
                             "additionalProperties": True,
-                            "description": (
-                                "透传给 geometry_query 的请求对象；物理量单位遵循 geometry_query 契约（像素 px、坐标 m、角度 deg）。"
-                                "其中的 observation_id 会被自动绑定为终态观测 ID。"
-                                f"示例：{{'kind': 'camera_pose', 'camera_id': '{overview}'}}。"
-                            ),
+                            "description": f"geometry_query request object (px/m/deg; observation_id auto-bound; e.g. {{'kind':'camera_pose','camera_id':'{overview}'}}).",
                         },
                     },
                 },

@@ -158,7 +158,7 @@ _NEW_ACTION_HELP = "Optional caller-chosen idempotency ID; omission derives it f
 
 _PARAMETER_DESCRIPTIONS = {
     "task_plan": {
-        "operation": "Optional submit (default), update or read. submit requires plan and ledger (use [] when none is unresolved). update requires an existing plan and at least one of plan/attention/ledger; repeating the same submitted values against the same observation returns status=unchanged. attention updates require an existing freeform plan. read accepts only operation.",
+        "operation": "Optional submit (default), update or read. submit requires plan and ledger (use [] when none is unresolved). update requires an existing plan and at least one of plan/attention/ledger/ledger_ops; prefer robot_action(plan_update={ledger_ops:[...]}) inline instead of a separate task_plan update turn; repeating the same submitted values against the same observation returns status=unchanged. attention updates require an existing freeform plan. read accepts only operation.",
         "observation_id": "Optional on submit/update; defaults to the current episode observation and, when supplied, must match it. Omit on read.",
         "plan": "Required on submit, optional on update: nonempty ordinary prose up to 16000 characters. Suggested short headings: Task understanding (task, scene, assumptions); Approach + completion (rough order and visible completion evidence). Omission on update preserves it. Omit on read; not an executable stage list.",
         "attention": "Optional array of at most three concern/check/when entries; keep only currently relevant questions or choices, evidence and adjustments, and check times. Each text is nonempty and at most 1600 characters; excess is rejected, never truncated. Replace the list to reselect concerns; omission on update preserves it, [] explicitly clears it. Omit on read.",
@@ -899,7 +899,7 @@ def _publish(item, catalog_profile='full_v1', robot=None, *, allow_shell=True, s
 # The layered geometry_query head names the VGGT/SAM request kinds; _describe_public keeps only the enabled ones.
 _LAYERED_VGGT_KINDS = " object_table/scene3d/reanchor_tracks query VGGT/SAM 3D when enabled."
 _LAYERED_DESCRIPTIONS = {
-    "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears) or ledger_ops=[{id,status,note?}] to edit existing rows' status/basis by id; read accepts only operation. Advisory only.",
+    "task_plan": "Save or read this episode's brief task plan, attention list (<=3) and evidence ledger (<=3). Submit plan + ledger ([] if none) before the first physical action; update accepts any subset of plan/attention/ledger (omitted fields kept, [] clears) or ledger_ops=[{id,status,note?}] to edit existing rows' status/basis by id; when calling robot_action, pass plan_update={'ledger_ops':[{'id':'L1','status':'supported','note':'...'}]} inline instead of a separate task_plan update turn; read accepts only operation. Advisory only.",
     "robot_capabilities": "Read frame/TCP conventions, supported action modes, limits, speed/gripper semantics and current budget without moving. Startup supplies capabilities; summary omits unchanged values, detail='full' repeats all.",
     "robot_information": "Read static robot knowledge or latest published calibration without motion. default returns briefing/parameters/geometry reference; calibration rereads latest camera/base transforms; resources lists file IDs; resource + resource_id returns an actor-readable reference for client.artifact.",
     "robot_action_status": "Read a saved action request and execution receipt without re-executing. summary keeps execution/partial/failure evidence; detail='full' returns exact stored evidence.",
@@ -936,7 +936,10 @@ def _layered_robot_action_head(profile):
         "direct (plan+execute), reach (independent IK check per move stage, no plan/motion), inspect (read saved plan_id/action_id/trajectory_ref). "
         f"Move stages take {pose_txt}, optional arm speed and optional gripper_goal_normalized (+ gripper_motion to ramp during motion). "
         "Gripper stage requires goal_normalized (0 closed, 1 open). Observe stage requires reason and pauses at checkpoint (resume via mode='execute' + plan_id, or continue via source_plan_id + start_from_stage_id + stage_overrides). "
-        "Optional plan_update updates task_plan inline; optional grip_guard_preset/tolerance_preset/stall_guard_preset tune contact guards. "
+        "Optional plan_update submits/updates task_plan inline (prefer plan_update={'ledger_ops':[{'id':'L1','status':'supported','note':'...'}]} over standalone task_plan calls); "
+        "optional stage_defaults shares arm/speed/tolerance/guard knobs; optional move pose_alternatives (<=8) tries declared poses strictly in order; "
+        "optional post_measure ([{'kind':'focus_view'|'track_geometry'|'geometry_query',...}]) runs deterministic ROI crop or 2D/3D geometry on the terminal observation in the same reply; "
+        "optional grip_guard_preset/tolerance_preset/stall_guard_preset tune contact guards. "
         "Arrival or closed-jaw commands do not prove object contact or retention."
     )
 
@@ -958,6 +961,7 @@ def _layered_descriptions(profile, *, context_delivery="delta"):
     out["history_view_observation"] = (
         f"Read saved RGB and capture-time state/calibration {still}. "
         f"Supports image_delivery, focus_3d (target_m in {profile.frame_id} m or object_id -> 1:1 crops), or manual camera_id + roi/scale. "
+        "For post-action ROI inspection of a tracked object, prefer robot_action(..., post_measure=[{'kind':'focus_view','track':'o3'}]) in the same turn. "
         "Returns observation_is_current and current budget; detail='full' repeats saved metadata."
     )
     out["robot_contact_overlay"] = (

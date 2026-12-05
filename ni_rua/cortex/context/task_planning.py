@@ -127,7 +127,8 @@ rows for the expected event, current permitted basis and next distinguishing che
 Every initial task_plan submission must include ledger explicitly: use ledger: [] when
 no material prerequisite is unresolved. On updates, omit ledger only when it is unchanged;
 include the replacement ledger whenever an entry's expected or next_check changes, or use
-ledger_ops [{id, status, note?}] to change only existing rows' status and basis in place.
+ledger_ops [{id, status, note?}] to change only existing rows' status and basis in place
+(prefer passing plan_update={'ledger_ops': [...]} inline inside robot_action instead of a separate task_plan update turn).
 Select relevant experience without filling every row or inventing geometry.
 Keep unresolved concerns that still affect the task. Revise or remove them when
 evidence resolves them, a stated reinterpretation corrects the earlier judgment,
