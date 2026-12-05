@@ -2019,8 +2019,9 @@ class VisualGuardContractAndExecutionTests(unittest.TestCase):
         self.assertIn("visual_guard", built.action_field_help)
         vg_branch = next(
             branch["then"]["properties"]["visual_guard"]
-            for branch in schema["allOf"]
-            if branch.get("if", {}).get("required") == ["visual_guard"]
+            for branch in schema.get("allOf", [])
+            if isinstance(branch.get("then", {}).get("properties", {}).get("visual_guard"), dict)
+            and "properties" in branch["then"]["properties"]["visual_guard"]
         )
         self.assertEqual(
             set(vg_branch["properties"]),
