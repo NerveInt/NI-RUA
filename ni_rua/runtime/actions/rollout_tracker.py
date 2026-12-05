@@ -965,10 +965,11 @@ class ProcessRolloutTracker:
         if self.visual_tracker is not None:
             from ...perception.rollout_tracker import (
                 extract_camera_packet_from_bundle,
-                proprio_sample_from_robot_state,
+                proprio_sample_from_bundle,
             )
-            prop = proprio_sample_from_robot_state(
-                bundle.get("robot_state"),
+            prop = proprio_sample_from_bundle(
+                bundle,
+                store=self.store,
                 executed_step=max(0, exec_steps),
                 sim_step=bundle.get("sim_step", progress_value.get("sim_step") if isinstance(progress_value, dict) else None),
                 stage_id=progress_value.get("stage_id") if isinstance(progress_value, dict) else None,

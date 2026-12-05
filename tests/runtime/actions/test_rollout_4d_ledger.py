@@ -2067,6 +2067,159 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         pt_dead = prt_dead.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
         self.assertIsNotNone(pt_dead)
 
+    def test_real_store_list_cameras_artifact_refs_and_action_display_projection(self) -> None:
+        """端到端回归：使用真实 Store 落盘的 list `cameras` + `rgb_ref`/`calibration_ref`/`robot_state_ref` 验证全链路产出 `visual_tracks`。"""
+        import tempfile
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from types import SimpleNamespace
+        from ni_rua.core.presentation.actor_output import project_metadata
+        from ni_rua.core.storage.store import Store
+        from ni_rua.perception.rollout_tracker import default_visual_rollout_tracker_factory, estimate_json_tokens
+        from ni_rua.runtime.actions.compact_trajectory_summary import build_compact_trajectory_summary
+        from ni_rua.runtime.actions.rollout_tracker import ProcessRolloutTracker
+
+        K, T = self._camera_mats()
+        seen_payloads: list[dict] = []
+
+        class _RealFormatStub(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                seen_payloads.append(dict(path=self.path, session_id=req.get("session_id"), camera_id=req.get("camera_id"), has_img=bool(req.get("image_b64"))))
+                if self.path == "/stream_step" and len(seen_payloads) == 1:
+                    body = json.dumps({"status": "error", "error": "session_not_initialized"}).encode("utf-8")
+                    self.send_response(422)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                idx = len(seen_payloads)
+                ans = {
+                    "status": "ok",
+                    "instances": [
+                        {
+                            "track_id": "o1",
+                            "centroid_uv": [320.0 + idx * 2.0, 240.0],
+                            "box_xyxy": [310.0 + idx * 2.0, 230.0, 330.0 + idx * 2.0, 250.0],
+                            "area": 400,
+                            "object_score_logit": 5.3,
+                        }
+                    ],
+                }
+                body = json.dumps(ans).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        # 严格 LIFO 清理顺序：先入栈 TemporaryDirectory，再注册 Store.close 与 HTTP server 关闭
+        tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        store = Store(
+            tmp_dir,
+            {"run_id": "r1", "episode_id": "ep_real_store", "env_instance_id": "e1", "env_generation": 1},
+        )
+        self.addCleanup(store.close)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RealFormatStub)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        cal_ref = store.put_artifact(
+            json.dumps({"cameras": {"cam_head": {"K": K.tolist(), "T_world_camera": T.tolist()}}}).encode("utf-8"),
+            "camera_calibration",
+            "application/json",
+        )
+        fake_runtime = SimpleNamespace(
+            config=SimpleNamespace(
+                features=SimpleNamespace(
+                    external_perception=True,
+                    persistent_object_tracking=True,
+                    vggt_endpoint=f"http://127.0.0.1:{port}",
+                )
+            ),
+            identity={"episode_id": "ep_real_store"},
+            embodiment=SimpleNamespace(primary_camera_id="cam_head", arms=("left",)),
+            store=store,
+            latest=None,
+            visual_rollout_tracker_factory=default_visual_rollout_tracker_factory,
+        )
+        action = {"type": "BatchAction", "held_object": {"arm": "left", "track_id": "o1"}, "stages": []}
+        prt = ProcessRolloutTracker(action=action, runtime=fake_runtime, store=store)
+        self.assertIsNotNone(prt.visual_tracker)
+        self.addCleanup(prt.visual_tracker.close)
+
+        for i in range(3):
+            rgb_ref = store.put_artifact(b"\xff\xd8\xff\xe0fakejpeg" + bytes([i]), "rgb", "image/jpeg")
+            rstate_ref = store.put_artifact(
+                json.dumps(
+                    {
+                        "sim_step": i * 5,
+                        "arms": {
+                            "left": {
+                                "ee_pose": {"position_m": [0.40 + i * 0.004, 0.0, 0.76]},
+                                "gripper": {"aperture_m": 0.02},
+                            }
+                        },
+                    }
+                ).encode("utf-8"),
+                "robot_state",
+                "application/json",
+            )
+            # 真实 publish_observation 输出格式：cameras 为 list[dict]，无内联 K/T/robot_state/image_bytes
+            real_bundle = {
+                "observation_id": f"obs-real-{i}",
+                "sim_step": i * 5,
+                "monotonic_s": 400.0 + i * 0.2,
+                "robot_state_ref": rstate_ref,
+                "cameras": [
+                    {
+                        "camera_id": "cam_head",
+                        "rgb_ref": rgb_ref,
+                        "calibration_ref": cal_ref,
+                        "width": 640,
+                        "height": 480,
+                        "sim_step": i * 5,
+                    }
+                ],
+            }
+            prt.record_progress_observation({"executed_steps": i * 5, "sim_step": i * 5, "stage_id": "lift"}, real_bundle)
+            prt.visual_tracker.flush(timeout_s=1.0)
+
+        # 验证未附带多余 camera_id 后缀，直接与 object_table 共享 session_id
+        self.assertTrue(any(p["path"] == "/stream_init" and p["camera_id"] is None for p in seen_payloads))
+        self.assertTrue(any(p["path"] == "/stream_step" and p["has_img"] for p in seen_payloads))
+
+        # 验证实时 visual_guard 采样可读
+        live_samples = prt.sample_visual_guard("o1", stage_id="lift", step_index=10)
+        self.assertIsNotNone(live_samples)
+        self.assertEqual(live_samples[0]["clock_sync"], "matched")
+
+        before_state = {"sim_step": 0, "arms": {"left": {"ee_pose": {"position_m": [0.40, 0.0, 0.76]}, "gripper": {"aperture_m": 0.02}}}}
+        pt = prt.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
+        self.assertIn("visual_tracks", pt)
+        self.assertGreaterEqual(pt["visual_tracks"]["frames_evaluated"], 3)
+        self.assertLess(estimate_json_tokens(pt["visual_tracks"]), 300)
+        self.assertIn("left", pt["visual_tracks"]["held_co_motion"])
+
+        # 验证经 compact_trajectory_summary 与 ToolOutput(action_display) 投影后 visual_tracks 完好存活
+        sample_0 = dict(native_step=0, sim_step=0, arms=dict(left=dict(tcp_position_m=[0.40, 0.0, 0.76], aperture_m=0.02)))
+        summary = build_compact_trajectory_summary(
+            dict(measured=dict(frame_id="base_link", executed_native_steps=0, samples=[sample_0]), planned=dict(frame_id="base_link", samples=[sample_0])),
+            action,
+            {"status": "completed", "process_trajectory": pt},
+        )
+        self.assertIn("visual_tracks", summary["process_trajectory"])
+        projected = project_metadata({"receipt": {"status": "completed", "process_trajectory": summary["process_trajectory"]}}, "action_display")
+        self.assertIn("visual_tracks", projected["receipt"]["process_trajectory"])
+
 
 if __name__ == "__main__":
     unittest.main()

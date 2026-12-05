@@ -1929,6 +1929,33 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
         self.assertTrue(isinstance(results["p1"], dict) and results["p1"].get("skipped"))
         self.assertEqual(order, ["blocker", "term", "init", "p2"])
 
+    def test_predict_points_multiplex_multi_element_ndarray_no_truth_value_crash(self) -> None:
+        """回归验证 `_predict_points_multiplex` 在低分点兜底返回多个 ndarray 掩码时不触发 `ValueError: truth value ambiguous`。"""
+        H, W = 32, 32
+        m0 = np.zeros((H, W), dtype=bool)
+        m0[4:16, 4:16] = True
+        m1 = np.zeros((H, W), dtype=bool)
+        m1[16:28, 16:28] = True
+
+        class _LowIouEngine:
+            def predict_points_interactive(self, _tri, _pts, _lbls, *, H, W, multimask_output=True):
+                return np.zeros((1, H, W), dtype=bool), np.array([0.45], dtype=np.float64)
+
+            def detect_phrase(self, _tri, _phrase, *, H, W):
+                return dict(
+                    scores=np.array([0.85, 0.72], dtype=np.float32),
+                    masks_bool=np.stack([m0, m1], axis=0),
+                )
+
+        orig_eng = sam31_svc.MULTIPLEX_ENGINE
+        try:
+            sam31_svc.MULTIPLEX_ENGINE = _LowIouEngine()
+            out = sam31_svc._predict_points_multiplex([[8.0, 8.0]], {"sam3": {}}, H, W)
+            self.assertEqual(len(out), 1)
+            self.assertGreaterEqual(len(out[0]["masks"]), 2)
+        finally:
+            sam31_svc.MULTIPLEX_ENGINE = orig_eng
+
 
 if __name__ == "__main__":
     unittest.main()

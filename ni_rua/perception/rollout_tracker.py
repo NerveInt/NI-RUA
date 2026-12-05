@@ -953,7 +953,7 @@ def make_sam31_stream_step_fn(
             return list(packet.precomputed_tracks)
         if not packet.image_bytes or state["tripped"] or not base:
             return []
-        cam = camera_id or packet.camera_id
+        cam = camera_id
         img_b64 = base64.b64encode(packet.image_bytes).decode("ascii")
         payload: dict[str, Any] = dict(
             session_id=session_id,
@@ -1261,6 +1261,66 @@ class VisualRolloutTracker:
 # -------------------- 供 Harness / ProcessRolloutTracker 使用的最小侵入辅助钩子 --------------------
 
 
+def _read_artifact_bytes(store: Any, ref: Any) -> bytes | None:
+    """兼容真实 `Store.artifact(ref) -> (meta, Path)` 及单测桩 `get_artifact(ref)` 读取字节载荷。"""
+    if store is None or not isinstance(ref, str) or not ref:
+        return None
+    if hasattr(store, "artifact"):
+        try:
+            res = store.artifact(ref)
+            if isinstance(res, tuple) and len(res) >= 2:
+                payload = res[1]
+                if hasattr(payload, "read_bytes"):
+                    return payload.read_bytes()
+                if isinstance(payload, (bytes, bytearray)):
+                    return bytes(payload)
+            elif hasattr(res, "read_bytes"):
+                return res.read_bytes()
+            elif isinstance(res, (bytes, bytearray)):
+                return bytes(res)
+        except Exception:
+            return None
+    if hasattr(store, "get_artifact"):
+        try:
+            data = store.get_artifact(ref)
+            return bytes(data) if isinstance(data, (bytes, bytearray)) else None
+        except Exception:
+            return None
+    return None
+
+
+def _read_artifact_json(store: Any, ref: Any) -> dict[str, Any] | None:
+    """读取并解析 JSON artifact（如 `calibration_ref`、`pose_sample_ref`、`robot_state_ref`）。"""
+    raw = _read_artifact_bytes(store, ref)
+    if not raw:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _select_camera_entry(cameras: Any, camera_id: str | None) -> tuple[str | None, dict[str, Any] | None]:
+    """兼容真实 NI-RUA `list[dict]` 与测试用 `dict[str, dict]` 两种 `bundle['cameras']` 结构。"""
+    if isinstance(cameras, list):
+        if not cameras:
+            return None, None
+        if camera_id:
+            for item in cameras:
+                if isinstance(item, dict) and str(item.get("camera_id") or "") == str(camera_id):
+                    return str(camera_id), item
+        first = next((item for item in cameras if isinstance(item, dict)), None)
+        if first is None:
+            return None, None
+        return str(first.get("camera_id") or camera_id or "cam_head"), first
+    if isinstance(cameras, dict) and cameras:
+        chosen = camera_id if (camera_id and camera_id in cameras) else next(iter(cameras.keys()))
+        entry = cameras.get(chosen)
+        return (str(chosen), entry) if isinstance(entry, dict) else (None, None)
+    return None, None
+
+
 def extract_camera_packet_from_bundle(
     progress_value: dict[str, Any] | None,
     bundle: dict[str, Any] | None,
@@ -1269,32 +1329,39 @@ def extract_camera_packet_from_bundle(
     store: Any = None,
     must_deliver: bool = False,
 ) -> VisualFramePacket | None:
-    """从已发布观测包 `bundle` 中无侵入提取主视角 RGB 字节与标定，构造 L0 `VisualFramePacket`。"""
+    """从已发布观测包 `bundle`（支持真实 list `cameras` + artifact refs 与内联 dict）提取 L0 `VisualFramePacket`。"""
     if not isinstance(bundle, dict):
         return None
     obs_id = bundle.get("observation_id")
-    cameras = bundle.get("cameras") or {}
-    if not isinstance(cameras, dict) or not cameras:
-        return None
-    chosen_cam = camera_id if (camera_id and camera_id in cameras) else next(iter(cameras.keys()))
-    cam_entry = cameras.get(chosen_cam)
-    if not isinstance(cam_entry, dict):
+    chosen_cam, cam_entry = _select_camera_entry(bundle.get("cameras"), camera_id)
+    if not chosen_cam or not isinstance(cam_entry, dict):
         return None
 
     img_bytes = cam_entry.get("image_bytes")
     if img_bytes is None and store is not None:
-        ref = cam_entry.get("image_ref") or cam_entry.get("rgb_ref")
-        if isinstance(ref, str) and hasattr(store, "get_artifact"):
-            try:
-                img_bytes = store.get_artifact(ref)
-            except Exception:
-                img_bytes = None
-    K = np.asarray(cam_entry["K"], dtype=np.float64) if cam_entry.get("K") is not None else None
-    T = (
-        np.asarray(cam_entry["T_world_camera"], dtype=np.float64)
-        if cam_entry.get("T_world_camera") is not None
-        else None
-    )
+        ref = cam_entry.get("rgb_ref") or cam_entry.get("image_ref")
+        img_bytes = _read_artifact_bytes(store, ref)
+
+    K_raw = cam_entry.get("K")
+    T_raw = cam_entry.get("T_world_camera")
+    if (K_raw is None or T_raw is None) and store is not None:
+        cal_doc = _read_artifact_json(store, cam_entry.get("calibration_ref"))
+        if isinstance(cal_doc, dict):
+            cal_cam = (cal_doc.get("cameras") or {}).get(chosen_cam) if isinstance(cal_doc.get("cameras"), dict) else cal_doc
+            if isinstance(cal_cam, dict):
+                if K_raw is None and cal_cam.get("K") is not None:
+                    K_raw = cal_cam["K"]
+                if T_raw is None and cal_cam.get("T_world_camera") is not None:
+                    T_raw = cal_cam["T_world_camera"]
+        if T_raw is None:
+            pose_doc = _read_artifact_json(store, cam_entry.get("pose_sample_ref"))
+            if isinstance(pose_doc, dict):
+                pose_cam = (pose_doc.get("cameras") or {}).get(chosen_cam) if isinstance(pose_doc.get("cameras"), dict) else pose_doc
+                if isinstance(pose_cam, dict) and pose_cam.get("T_world_camera") is not None:
+                    T_raw = pose_cam["T_world_camera"]
+
+    K = np.asarray(K_raw, dtype=np.float64) if K_raw is not None else None
+    T = np.asarray(T_raw, dtype=np.float64) if T_raw is not None else None
     img_wh = None
     if cam_entry.get("width") and cam_entry.get("height"):
         img_wh = (int(cam_entry["width"]), int(cam_entry["height"]))
@@ -1330,7 +1397,7 @@ def proprio_sample_from_robot_state(
     stage_id: str | None = None,
     monotonic_s: float | None = None,
 ) -> ProprioSample | None:
-    """将标准 `robot_state` 字典轻量映射为 L0 `ProprioSample`。"""
+    """将标准 `robot_state` 字典轻量映射为 L0 `ProprioSample`（兼容 `gripper.aperture_m` 与直放 `aperture_m`）。"""
     if not isinstance(robot_state, dict) or not isinstance(robot_state.get("arms"), dict):
         return None
     arms_out: dict[str, dict[str, Any]] = {}
@@ -1340,9 +1407,12 @@ def proprio_sample_from_robot_state(
         tcp = arm_val.get("tcp_position_m") or arm_val.get("ee_position_m")
         if tcp is None and isinstance(arm_val.get("ee_pose"), dict):
             tcp = arm_val["ee_pose"].get("position_m")
+        aperture = arm_val.get("aperture_m")
+        if aperture is None and isinstance(arm_val.get("gripper"), dict):
+            aperture = arm_val["gripper"].get("aperture_m")
         arms_out[str(arm_name)] = dict(
             tcp_position_m=tcp,
-            aperture_m=arm_val.get("aperture_m"),
+            aperture_m=aperture,
             link_segments_m=arm_val.get("link_segments_m"),
         )
     s_step = sim_step if sim_step is not None else robot_state.get("sim_step")
@@ -1352,6 +1422,30 @@ def proprio_sample_from_robot_state(
         sim_step=int(s_step) if isinstance(s_step, (int, float)) and not isinstance(s_step, bool) else None,
         stage_id=stage_id,
         arms=arms_out,
+    )
+
+
+def proprio_sample_from_bundle(
+    bundle: dict[str, Any] | None,
+    *,
+    store: Any = None,
+    executed_step: int | None = None,
+    sim_step: int | None = None,
+    stage_id: str | None = None,
+    monotonic_s: float | None = None,
+) -> ProprioSample | None:
+    """从 `bundle`（支持内联 `robot_state` 与真实 `robot_state_ref` artifact）解析 L0 `ProprioSample`。"""
+    if not isinstance(bundle, dict):
+        return None
+    rstate = bundle.get("robot_state")
+    if not isinstance(rstate, dict) and store is not None and bundle.get("robot_state_ref"):
+        rstate = _read_artifact_json(store, bundle.get("robot_state_ref"))
+    return proprio_sample_from_robot_state(
+        rstate,
+        executed_step=executed_step,
+        sim_step=sim_step if sim_step is not None else bundle.get("sim_step"),
+        stage_id=stage_id,
+        monotonic_s=monotonic_s,
     )
 
 
@@ -1403,7 +1497,8 @@ def default_visual_rollout_tracker_factory(
     emb = getattr(runtime, "embodiment", None)
     cam_id = str(getattr(emb, "primary_camera_id", None) or "cam_head")
     held_map = _extract_held_track_map(action)
-    step_fn = make_sam31_stream_step_fn(endpoint, session_id=session_id, camera_id=cam_id, timeout_s=2.0)
+    # 主视角不附加 camera_id 后缀，直接复用 Turn-0 object_table(/track) 创建的共享 session_id 记忆库与 o1..oN 编号
+    step_fn = make_sam31_stream_step_fn(endpoint, session_id=session_id, camera_id=None, timeout_s=2.0)
     return VisualRolloutTracker(
         camera_id=cam_id,
         held_track_by_arm=held_map,

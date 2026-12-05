@@ -335,7 +335,10 @@ def _predict_points_multiplex(points, trihead, H: int, W: int):
                 keep = [int(i) for i in np.argsort(-osc) if osc[i] >= 0.4][:20]
                 obj_masks = det["masks_bool"][keep] if keep else np.zeros((0, H, W), bool)
                 obj_scores = osc[keep] if keep else np.zeros((0,), np.float32)
-            for om, osc_val in zip(obj_masks or (), obj_scores or ()):
+            for om, osc_val in zip(
+                obj_masks if obj_masks is not None else (),
+                obj_scores if obj_scores is not None else (),
+            ):
                 if om[vi, ui]:
                     m_list.append(
                         dict(iou=float(max(osc_val, 0.75)), area=int(om.sum()), mask_b64=_encode_mask_b64(om))
