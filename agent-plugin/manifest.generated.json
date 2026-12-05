@@ -3377,7 +3377,10 @@
                 },
                 "pose_alternatives": {
                   "type": "array",
-                  "maxItems": 8
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object"
+                  }
                 },
                 "reason": {
                   "type": "string"
@@ -5014,6 +5017,9 @@
           },
           "post_measure": {
             "type": "array",
+            "items": {
+              "type": "object"
+            },
             "maxItems": 4
           },
           "reachability_probe": {

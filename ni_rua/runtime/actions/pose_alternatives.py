@@ -142,10 +142,7 @@ def pose_alternatives_schema(
         "items": {"type": "number", "minimum": -0.5, "maximum": 0.5},
         "minItems": 3,
         "maxItems": 3,
-        "description": (
-            f"Relative Cartesian position offset [dx, dy, dz] in {frame} metres (each component in [-0.5, 0.5] m) "
-            "added to the stage's primary target position. Mutually exclusive with explicit position fields."
-        ),
+        "description": f"Relative offset [dx,dy,dz] in {frame} m ([-0.5,0.5] each); exclusive with explicit position.",
     }
 
     item_props: dict[str, Any] = {
@@ -154,37 +151,27 @@ def pose_alternatives_schema(
             "type": "number",
             "minimum": -180,
             "maximum": 180,
-            "description": (
-                f"Relative extrinsic world +z yaw offset in degrees [-180, 180] added to the primary orientation "
-                f"and wrapped into the principal branch [-180, 180) deg ([-pi, pi) rad). Default 0 deg when omitted."
-            ),
+            "description": "World +z yaw offset in deg [-180,180] (wrapped to [-180,180) deg / [-pi,pi) rad; default 0).",
         },
         "pitch_offset_deg": {
             "type": "number",
             "minimum": -180,
             "maximum": 180,
-            "description": (
-                "Relative extrinsic world +x pitch offset in degrees [-180, 180] added to the primary orientation "
-                "and wrapped into the principal branch [-180, 180) deg ([-pi, pi) rad). Default 0 deg when omitted."
-            ),
+            "description": "World +x pitch offset in deg [-180,180] (wrapped to [-180,180) deg / [-pi,pi) rad; default 0).",
         },
         "roll_offset_deg": {
             "type": "number",
             "minimum": -90,
             "maximum": 90,
-            "description": (
-                "Relative extrinsic world +y roll offset in degrees [-90, 90] added to the primary orientation"
-                + (" (final roll on angles_deg stages must stay in [-90, 90] deg)." if grasp_angles else ".")
-                + " Default 0 deg when omitted."
-            ),
+            "description": "World +y roll offset in deg [-90,90] (default 0).",
         },
         "position_m": dict(
             vec3,
-            description=f"Explicit alternative TCP target [x, y, z] in {frame} metres; overrides primary position_m.",
+            description=f"Alternative TCP target [x,y,z] in {frame} m.",
         ),
         "quaternion_xyzw": dict(
             quat4,
-            description=f"Explicit alternative unit TCP quaternion [qx, qy, qz, qw] (dimensionless) in {frame}.",
+            description=f"Alternative unit TCP quaternion [qx,qy,qz,qw] in {frame}.",
         ),
     }
     exclusions = [
@@ -295,13 +282,9 @@ def pose_alternatives_schema(
             "allOf": exclusions,
         },
         "description": (
-            f"Move only: optional ordered list of 1..{MAX_POSE_ALTERNATIVES} model-declared alternative poses or "
-            f"offsets (units: deg in principal branch [-180, 180) / [-pi, pi) rad, and m in {frame}). "
-            "Default omitted (only the stage's primary pose is tried). Planning tries index 0 (primary) first, then "
-            "strictly pose_alternatives[0..K-1] in declared order, adopting the first kinematically feasible candidate "
-            "with clean safety checks; never searches outside your list" + sym_clause + " Receipts report "
-            "effective_pose_index (0=primary, 1..K=alternative, null=all rejected) and pose_alternatives_report. "
-            f"Example: {example}."
+            f"Move only: ordered list of 1..{MAX_POSE_ALTERNATIVES} alternative poses/offsets (deg in [-180,180)/[-pi,pi) rad, m in {frame}; default omitted). "
+            "Tries primary (0) then alternatives in order, adopting first feasible clean candidate (never searches outside list" + sym_clause
+            + " Reports effective_pose_index and pose_alternatives_report. Ex: " + example + "."
         ),
     }
 
@@ -363,13 +346,9 @@ def reachability_probe_schema(frame: str) -> dict[str, Any]:
             },
         },
         "description": (
-            "Preview/preflight/execute_if_clean/direct only: optional controls for the purely objective advisory "
-            f"yaw x pitch batch IK reachability grid computed at the failed target position ({frame} m) ONLY when "
-            "planning fails with reason='path_infeasible' (never runs on successful plans or other failure reasons; "
-            "never blocks or alters commands). Default when omitted: enabled=true, yaw_range_deg=[-180,180], "
-            "yaw_step_deg=45, pitch_range_deg=[-30,30], pitch_step_deg=15 (40 cells; total yaw x pitch cells capped "
-            f"at {MAX_REACHABILITY_GRID_CELLS}). "
-            'Example: {"yaw_range_deg":[-180,180],"yaw_step_deg":30,"pitch_range_deg":[-30,15],"pitch_step_deg":15}.'
+            f"Optional controls for advisory yaw x pitch batch IK reachability_grid ({frame} m) attached to failure_feedback "
+            f"ONLY on reason='path_infeasible' (default enabled=true, yaw [-180,180] step 45 deg, pitch [-30,30] step 15 deg, max {MAX_REACHABILITY_GRID_CELLS} cells). "
+            'Ex: {"yaw_range_deg":[-180,180],"yaw_step_deg":30,"pitch_range_deg":[-30,15],"pitch_step_deg":15}.'
         ),
     }
 

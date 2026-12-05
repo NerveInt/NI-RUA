@@ -696,6 +696,17 @@ def _merged(nodes, path):
     for node in nodes:
         for key in _SIGNATURE_KEYS.intersection(node):
             if key in merged and merged[key] != node[key]:
+                # 允许基础属性声明的轻量类型桩（如 {"type": "object"}）被同类型详细 items 定义细化
+                if (
+                    key == 'items'
+                    and isinstance(merged[key], dict)
+                    and isinstance(node[key], dict)
+                ):
+                    if set(merged[key]) == {'type'} and merged[key]['type'] in (node[key].get('type'), 'object'):
+                        merged[key] = node[key]
+                        continue
+                    if set(node[key]) == {'type'} and node[key]['type'] in (merged[key].get('type'), 'object'):
+                        continue
                 raise UnsupportedSchema(f'two values of {key} for {path}')
             merged[key] = node[key]
     return merged

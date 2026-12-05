@@ -960,11 +960,11 @@ def _build(profile, contract):
     nested_props_omit = frozenset({'target_ref', 'compliance', 'gripper_motion'})
     nested_items_omit = frozenset({'pose_alternatives'})
     stage_flat_props = {
-        field: {k: deepcopy(v) for k, v in value.items()
+        field: {k: ({'type': 'object'} if (k == 'items' and field in nested_items_omit) else deepcopy(v))
+                for k, v in value.items()
                 if not (k == 'enum' and field in enum_omit)
                 and not (k == 'minItems' and field in min_items_omit)
                 and not (k == 'properties' and field in nested_props_omit)
-                and not (k == 'items' and field in nested_items_omit)
                 and not (k == 'pattern' and field == 'reason')
                 and k not in {'minLength', 'required', 'additionalProperties'}}
         for schema in stage_schemas.values()
@@ -1202,8 +1202,7 @@ def _build(profile, contract):
         **deepcopy(correction_schema),
         'timeout_s': {'type': 'number', 'minimum': .1, 'maximum': _num(profile.max_timeout_s)},
         **({'settle': {'type': 'object'}} if 'settle' in supports else {}),
-        **({'obstacles': {'type':'array','maxItems':40,'items': dict(_BOX,
-            properties=dict(_BOX['properties'],id={'type':'string','minLength':1,'maxLength':160}))}} if proxies or world else {}),
+        **({'obstacles': {'type': 'array', 'maxItems': 40, 'items': {'type': 'object'}}} if proxies or world else {}),
         **({'obstacle_object_ids': {'type': 'array', 'maxItems': 40, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 80}}}
            if 'obstacle_object_ids' in supports else {}),
         **({'obstacle_policy': {'type': 'string', 'minLength': 1},
@@ -1227,7 +1226,7 @@ def _build(profile, contract):
         'carry_slip_scope': {'type': 'string', 'minLength': 1},
         'slip_consecutive_steps': {'type': 'integer', 'minimum': 1, 'maximum': 50},
         'stage_defaults': {'type': 'object'},
-        'post_measure': {'type': 'array', 'maxItems': 4},
+        'post_measure': {'type': 'array', 'items': {'type': 'object'}, 'maxItems': 4},
         'reachability_probe': {'type': 'object'},
         'visual_guard': {'type': 'object'}}
     full_stage_defaults_schema = stage_defaults_schema(stage_schemas, stage_field_help, arms)
@@ -1403,6 +1402,9 @@ def _build(profile, contract):
         'post_measure': full_post_measure_schema,
         'reachability_probe': full_reachability_probe_schema,
         'visual_guard': _visual_guard_schema(description=action_field_help['visual_guard']),
+        **({'obstacles': {'type': 'array', 'maxItems': 40, 'description': action_field_help['obstacles'],
+            'items': dict(_BOX, properties=dict(_BOX['properties'], id={'type': 'string', 'minLength': 1, 'maxLength': 160}))}}
+           if proxies or world else {}),
     }
     if has_compliance:
         batch_detail_props['compliance'] = dict(
@@ -1422,7 +1424,7 @@ def _build(profile, contract):
     )
     if proxies or world:
         boxes_to_describe = [
-            properties['obstacles']['items'],
+            batch_detail_props['obstacles']['items'],
             *held_objects_props.values(),
             proxy_held_object if proxies else properties['held_object'],
         ]

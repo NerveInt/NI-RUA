@@ -39,16 +39,12 @@ from ...robot.motion.visual_guard import (
 def visual_guard_field_help() -> str:
     """返回 robot_action.visual_guard 顶层契约说明（同源生成，含单位、默认行为、范围与示例）。"""
     return (
-        'Preview/direct only: optional explicit visual co-motion guard object (strictly default mode="off" when omitted; '
-        'never implicitly enabled). When mode="co_motion_loss", monitors L1 tracked object co-motion relative to the end effector '
-        'for target_id and performs a controlled stop-only pause (checkpoint_reason_code="visual_guard_co_motion_loss", '
-        'never auto-regrasps or undoes) if ee_drift_px > max_ee_drift_px (px) or obj_logit < min_obj_logit for '
-        'consecutive_frames valid frames. Frames occluded by the arm (arm_overlap_frac >= ignore_when_arm_overlap_gte) or '
-        'with clock_sync != "matched" are strictly exempt and never increment the trigger streak. Preview and execute receipts '
-        'echo effective_visual_guard verbatim plus evaluated frames, exempt counts, effective_hz, and coverage_status '
-        '("insufficient_coverage" whenever effective_hz < min_coverage_hz). '
-        'Example: {"visual_guard":{"mode":"co_motion_loss","target_id":"o3","max_ee_drift_px":24.0,'
-        '"min_obj_logit":-1.0,"consecutive_frames":2,"ignore_when_arm_overlap_gte":0.75,"min_coverage_hz":2.0}}.'
+        'Preview/direct only: optional visual co-motion guard (default mode="off"). '
+        'mode="co_motion_loss" stops (checkpoint_reason_code="visual_guard_co_motion_loss", no auto-regrasp) '
+        'when target_id exceeds max_ee_drift_px (px) or drops below min_obj_logit for consecutive_frames; '
+        'arm-occluded (arm_overlap_frac>=ignore_when_arm_overlap_gte) and clock_sync!="matched" frames are exempt; '
+        'reports effective_visual_guard and coverage_status ("insufficient_coverage" if effective_hz<min_coverage_hz). '
+        'Ex: {"mode":"co_motion_loss","target_id":"o3","max_ee_drift_px":24,"min_obj_logit":-1,"consecutive_frames":2}.'
     )
 
 
@@ -62,65 +58,42 @@ def visual_guard_json_schema(*, description: str | None = None) -> dict[str, Any
             "mode": {
                 "type": "string",
                 "enum": list(VISUAL_GUARD_MODES),
-                "description": (
-                    'Visual guard operating mode: "off" (default, zero visual interruption) or '
-                    '"co_motion_loss" (monitors target_id visual-kinematic co-motion residual and presence logit).'
-                ),
+                "description": '"off" (default) or "co_motion_loss" (monitor target_id drift/logit).',
             },
             "target_id": {
                 "type": "string",
                 "minLength": 1,
-                "description": (
-                    'Tracked object short_id/track_id to monitor (e.g. "o3"). Required when mode="co_motion_loss".'
-                ),
+                "description": 'Tracked object short_id (e.g. "o3"); required if mode="co_motion_loss".',
             },
             "max_ee_drift_px": {
                 "type": "number",
                 "exclusiveMinimum": MAX_EE_DRIFT_PX_BOUNDS[0],
                 "maximum": MAX_EE_DRIFT_PX_BOUNDS[1],
-                "description": (
-                    f"Maximum allowed visual-kinematic co-motion residual in image pixels (px), "
-                    f"default {DEFAULT_MAX_EE_DRIFT_PX:g} px, typical range 12..40 px, allowed (0, {MAX_EE_DRIFT_PX_BOUNDS[1]:g}]."
-                ),
+                "description": f"Max co-motion drift in px (default {DEFAULT_MAX_EE_DRIFT_PX:g}, typical 12..40, range (0,{MAX_EE_DRIFT_PX_BOUNDS[1]:g}]).",
             },
             "min_obj_logit": {
                 "type": "number",
                 "minimum": MIN_OBJ_LOGIT_BOUNDS[0],
                 "maximum": MIN_OBJ_LOGIT_BOUNDS[1],
-                "description": (
-                    f"Minimum allowed raw SAM 3.1 object presence score logit (dimensionless), "
-                    f"default {DEFAULT_MIN_OBJ_LOGIT:g}, typical range -2.0..1.0, allowed [{MIN_OBJ_LOGIT_BOUNDS[0]:g}, {MIN_OBJ_LOGIT_BOUNDS[1]:g}]."
-                ),
+                "description": f"Min SAM 3.1 presence logit (default {DEFAULT_MIN_OBJ_LOGIT:g}, typical -2..1, range [{MIN_OBJ_LOGIT_BOUNDS[0]:g},{MIN_OBJ_LOGIT_BOUNDS[1]:g}]).",
             },
             "consecutive_frames": {
                 "type": "integer",
                 "minimum": CONSECUTIVE_FRAMES_BOUNDS[0],
                 "maximum": CONSECUTIVE_FRAMES_BOUNDS[1],
-                "description": (
-                    f"Number of consecutive valid non-occluded clock-matched frames (unit: frames) exceeding thresholds "
-                    f"required to trigger controlled stop, default {DEFAULT_CONSECUTIVE_FRAMES}, typical range 2..4, "
-                    f"allowed [{CONSECUTIVE_FRAMES_BOUNDS[0]}, {CONSECUTIVE_FRAMES_BOUNDS[1]}]."
-                ),
+                "description": f"Consecutive valid frames to stop (default {DEFAULT_CONSECUTIVE_FRAMES}, typical 2..4, range [{CONSECUTIVE_FRAMES_BOUNDS[0]},{CONSECUTIVE_FRAMES_BOUNDS[1]}]).",
             },
             "ignore_when_arm_overlap_gte": {
                 "type": "number",
                 "minimum": ARM_OVERLAP_BOUNDS[0],
                 "maximum": ARM_OVERLAP_BOUNDS[1],
-                "description": (
-                    f"FK arm-mask overlap fraction threshold in [0, 1] (dimensionless) at or above which frames are "
-                    f"occluded-exempt and excluded from trigger streaks, default {DEFAULT_IGNORE_ARM_OVERLAP_GTE:g}, "
-                    f"typical range 0.6..0.9."
-                ),
+                "description": f"Arm FK overlap fraction in [0,1] exempting occluded frames (default {DEFAULT_IGNORE_ARM_OVERLAP_GTE:g}, typical 0.6..0.9).",
             },
             "min_coverage_hz": {
                 "type": "number",
                 "minimum": MIN_COVERAGE_HZ_BOUNDS[0],
                 "maximum": MIN_COVERAGE_HZ_BOUNDS[1],
-                "description": (
-                    f"Minimum expected visual evaluation rate in Hertz (Hz), default {DEFAULT_MIN_COVERAGE_HZ:g} Hz, "
-                    f"typical range 1.0..5.0 Hz, allowed [0, {MIN_COVERAGE_HZ_BOUNDS[1]:g}]; "
-                    f'if observed effective_hz < min_coverage_hz, receipt honestly reports coverage_status="insufficient_coverage".'
-                ),
+                "description": f"Min visual eval rate in Hz (default {DEFAULT_MIN_COVERAGE_HZ:g}, typical 1..5, range [0,{MIN_COVERAGE_HZ_BOUNDS[1]:g}]; below reports insufficient_coverage).",
             },
         },
     }

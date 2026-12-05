@@ -38,12 +38,8 @@ def stage_defaults_schema(stage_schemas, stage_field_help, arms):
             if source is None:
                 continue
             properties[field] = {k: deepcopy(v) for k, v in source.items() if k != 'description'}
-            properties[field]['description'] = (
-                f'Batch default for stage field {field} (same physical meaning, units and bounds as stage {field}).'
-            )
-    properties['arm']['description'] = (
-        'Batch default arm for move/gripper/template stages that omit arm (one of ' + ', '.join(arms)
-        + '); never applied to observe stages, whose arm changes the checkpoint barrier.')
+            properties[field]['description'] = f'Batch default for stage {field} (same units/bounds).'
+    properties['arm']['description'] = f'Default arm ({", ".join(arms)}) for non-observe stages.'
     groups = '; '.join(name + ' {' + ', '.join(f for f in fields if f in properties) + '}'
                        + (' (jaw stages only)' if jaw else '')
                        for name, fields, jaw in STAGE_DEFAULT_GROUPS if any(f in properties for f in fields))
@@ -55,17 +51,9 @@ def stage_defaults_schema(stage_schemas, stage_field_help, arms):
     schema = dict(
         type='object', additionalProperties=False, minProperties=1, properties=properties,
         description=(
-            'Preview/preflight/execute_if_clean/direct/inline execute with stages: optional batch defaults copied into '
-            'every move/gripper/template stage before compilation, so repeated per-stage knobs are written once '
-            '(observe stages never inherit). Fields keep the stage meaning and units (m, rad, dimensionless scales). '
-            'Each group is one knob: a stage that sets ANY field of a group inherits nothing from that group, so an '
-            'explicit stage field always wins and never mixes with default components. Groups: ' + groups + '. A '
-            'field is copied only into stage kinds that admit it; jaw groups only into gripper/grasp_at/place_at '
-            'stages and moves with gripper_goal_normalized. Precedence: stage field > stage_defaults > the older '
-            'batch-level default fields. The expanded stages are what the plan records and replays. Default: none. '
-            'Example: {"stage_defaults":{"arm":"' + arms[0] + '","speed_preset":"slow","tolerance_preset":"normal",'
-            '"stall_guard_preset":"contact_stop"},"stages":[{"id":"descend","kind":"move",...},'
-            '{"id":"close","kind":"gripper","goal_normalized":0}]}.'))
+            'Optional batch defaults expanded into non-observe stages before compilation (same units: m, rad, scales; default none). '
+            'Group-atomic: setting any field in a group suppresses inheriting that group (precedence: stage > stage_defaults > batch fields). '
+            'Groups: ' + groups + '. Ex: {"stage_defaults":{"arm":"' + arms[0] + '","speed_preset":"slow","tolerance_preset":"normal"}}.'))
     if exclusions:
         schema['allOf'] = exclusions
     return schema
