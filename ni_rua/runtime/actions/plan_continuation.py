@@ -87,6 +87,7 @@ def resolve_continuation_args(harness, args):
         'grip_guard_preset', 'min_aperture_m', 'max_aperture_m',
         'joint_travel_preset', 'max_joint_travel_rad', 'max_backtracking_rad',
         'obstacle_object_ids', 'obstacle_policy', 'ignore_obstacle_ids',
+        'visual_guard',
     ):
         if key not in resolved and key in source_args:
             resolved[key] = deepcopy(source_args[key])

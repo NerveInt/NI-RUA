@@ -114,6 +114,7 @@ _BASE_BATCH_FIELDS: frozenset[str] = frozenset({
     "carry_slip_guard",
     "carry_slip_scope",
     "slip_consecutive_steps",
+    "visual_guard",
     "tolerance_preset",
     "position_tolerance_m",
     "orientation_tolerance_rad",

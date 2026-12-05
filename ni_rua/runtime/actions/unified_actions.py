@@ -2355,6 +2355,9 @@ def compile_request(harness, args, *, obstacle_report=None):
     if any(k in action for k in GRIP_GUARD_FIELDS):
         validate_grip_guard_fields({k: action[k] for k in GRIP_GUARD_FIELDS if k in action}, profile=profile)
     validate_batch_carry_slip_guard(action, profile=profile)
+    if 'visual_guard' in args and args['visual_guard'] is not None:
+        from .visual_guard import validate_visual_guard
+        action['visual_guard'] = validate_visual_guard(args['visual_guard'])
     from .obstacle_registry import merge_and_persist_obstacles
     args = merge_and_persist_obstacles(
         harness,
@@ -3057,6 +3060,9 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
                 status='reject' if any(check['status']=='reject' for check in checks) else 'pass',
                 checks=[dict(stage_id=check['stage_id'], status=check['status'], start_state_source=check['start_state_source']) for check in checks])
         summary['effective_tolerances'] = effective_tolerances
+        if 'visual_guard' in action and 'effective_visual_guard' not in summary:
+            from .visual_guard import validate_visual_guard
+            summary['effective_visual_guard'] = validate_visual_guard(action['visual_guard'])
         blocking_risks, advisory_notes = _collect_plan_risks_and_notes(summary, args=resolved_args, harness=harness)
         unarmed_carry_slip = (
             (continuation_of is not None or repair_report is not None)
@@ -3480,7 +3486,7 @@ _PLANNING_ALLOWED_FIELDS = frozenset({
     'source_plan_id', 'start_from_stage_id', 'stage_overrides',
     'checkpoint_after_gripper', 'allow_jaw_symmetry', 'allow_approach_tilt', 'timeout_s', 'camera_id', 'detail', 'settle',
     'obstacles', 'held_object', 'held_objects', 'contact_entity_id', 'initial_contact', 'placement_contact',
-    'plan_update', 'auto_execute_if_clean', 'compliance', 'compliance_preset',
+    'plan_update', 'auto_execute_if_clean', 'compliance', 'compliance_preset', 'visual_guard',
     *TOLERANCE_FIELDS, *STALL_GUARD_FIELDS, *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS,
     *OBSTACLE_CLEARANCE_FIELDS, *ARRIVAL_CORRECTION_FIELDS,
 })
@@ -3688,6 +3694,9 @@ def validate_raw_action_presets(args, embodiment=None) -> None:
         validate_pose_alternatives_in_args(args)
         if 'post_measure' in args and args['post_measure'] is not None:
             validate_post_measure(args['post_measure'], profile=profile)
+        if 'visual_guard' in args and args['visual_guard'] is not None:
+            from .visual_guard import validate_visual_guard
+            validate_visual_guard(args['visual_guard'])
         for field in _BATCH_PRESET_FIELDS:
             _check_preset_value(args, field, (field,), profile=profile, allow_legacy_aliases=True)
         stages = args.get('stages')

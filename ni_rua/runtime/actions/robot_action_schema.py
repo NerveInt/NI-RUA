@@ -275,6 +275,7 @@ def build(profile=None, *, contract=None):
 
 def _build(profile, contract):
     from ...robot.motion.motion_tolerance import MAX_UPWARD_DZ_M, SPLIT_ORIENTATION_FIELDS, arrival_correction_bounds
+    from .visual_guard import visual_guard_field_help as _visual_guard_help, visual_guard_json_schema as _visual_guard_schema
     emb = contract.embodiment
     primary_chain = emb.chains[0]
     primary_ee = primary_chain.end_effector
@@ -1227,7 +1228,8 @@ def _build(profile, contract):
         'slip_consecutive_steps': {'type': 'integer', 'minimum': 1, 'maximum': 50},
         'stage_defaults': {'type': 'object'},
         'post_measure': {'type': 'array', 'maxItems': 4},
-        'reachability_probe': {'type': 'object'}}
+        'reachability_probe': {'type': 'object'},
+        'visual_guard': {'type': 'object'}}
     full_stage_defaults_schema = stage_defaults_schema(stage_schemas, stage_field_help, arms)
     full_post_measure_schema = post_measure_schema(profile)
     full_reachability_probe_schema = reachability_probe_schema(frame)
@@ -1315,6 +1317,7 @@ def _build(profile, contract):
             f'Preview/direct only: optional batch-default integer in [1, 50] (unit: {"native steps" if simulated else "control steps"}, default 1) '
             'of consecutive below-min_aperture_m samples required before pausing; requires carry_slip_guard=true and overridden by stage-level slip_consecutive_steps.'
         ),
+        'visual_guard': _visual_guard_help(),
         'joint_travel_preset': 'Preview/direct only: optional batch-default joint-travel admission preset: standard (default), extended (1.5*pi total / pi excess), or unconstrained.',
         'max_joint_travel_rad': 'Preview/direct only: optional batch-default per-joint total travel threshold in radians (>0); overridden by stage-level settings.',
         'max_backtracking_rad': 'Preview/direct only: optional batch-default per-joint backtracking/winding excess threshold in radians (>0); overridden by stage-level settings.',
@@ -1398,6 +1401,7 @@ def _build(profile, contract):
         'stage_defaults': full_stage_defaults_schema,
         'post_measure': full_post_measure_schema,
         'reachability_probe': full_reachability_probe_schema,
+        'visual_guard': _visual_guard_schema(description=action_field_help['visual_guard']),
     }
     if has_compliance:
         batch_detail_props['compliance'] = dict(

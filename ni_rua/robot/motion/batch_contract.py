@@ -46,6 +46,7 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         validate_grip_squeeze,
     )
     from .motion_safety import JOINT_TRAVEL_FIELDS, extract_joint_travel_options
+    from .visual_guard import VISUAL_GUARD_FIELD, validate_visual_guard
     profile = embodiment_or_default(profile)
     custom = capabilities is not None and not uses_arx_actions(capabilities)
     if action.get('type') != 'BatchAction':
@@ -55,7 +56,7 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         'world_kind', 'type', 'action_id', 'based_on_observation_id', 'mode', 'frame_id',
         'tcp_config_id', 'limits_profile', 'timeout_s', 'stages', 'batch_plan_id',
         'batch_expected_cursor', 'batch_expected_revision', 'review_proxies', 'checkpoint_after_gripper',
-        'allow_jaw_symmetry', 'allow_approach_tilt', 'image_delivery',
+        'allow_jaw_symmetry', 'allow_approach_tilt', 'image_delivery', VISUAL_GUARD_FIELD,
         *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS} | motion_fields
     if set(action) - allowed:
         raise ValueError('unsupported_batch_action_fields')
@@ -75,6 +76,8 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         validate_carry_slip_syntax(action)
     if any(k in action for k in JOINT_TRAVEL_FIELDS):
         extract_joint_travel_options(action)
+    if VISUAL_GUARD_FIELD in action and action[VISUAL_GUARD_FIELD] is not None:
+        validate_visual_guard(action[VISUAL_GUARD_FIELD])
     frame = capabilities.get('frame_id') if custom else profile.frame_id
     tcp = capabilities.get('tcp_config_id') if custom else profile.tcp_config_id
     if not frame or not tcp or action.get('mode') != 'absolute' or action.get('frame_id') != frame or action.get('tcp_config_id') != tcp:

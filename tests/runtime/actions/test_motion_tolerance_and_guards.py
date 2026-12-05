@@ -1942,6 +1942,491 @@ class MotionToleranceAndStallTests(unittest.TestCase):
             self.assertEqual(res_c['status'], expected_status)
 
 
+class VisualGuardContractAndExecutionTests(unittest.TestCase):
+    """显式可配置 visual_guard（默认 off）契约校验、遮挡/时钟豁免、覆盖率诚实性与早停不重抓回归测试。"""
+
+    def execute_batch(self, adapter, action, plan):
+        return adapter.execute(
+            dict(action, batch_plan_id=plan["plan_id"]),
+            lambda update: None,
+            threading.Event(),
+        )
+
+    def test_visual_guard_validation_schema_and_dual_entry_contracts(self):
+        from ni_rua.robot.motion.batch_contract import validate_batch_action
+        from ni_rua.runtime.actions.robot_action_schema import build as build_robot_action_schema
+        from ni_rua.runtime.actions.unified_actions import validate_raw_action_presets
+        from ni_rua.runtime.actions.visual_guard import (
+            VISUAL_GUARD_REASON,
+            VisualGuardSpec,
+            validate_visual_guard,
+        )
+        from ni_rua.runtime.tools.catalog_guide import guide_lines
+
+        # 默认严格关闭
+        self.assertEqual(VisualGuardSpec().mode, "off")
+        self.assertFalse(VisualGuardSpec().is_active)
+        self.assertEqual(validate_visual_guard(None), {"mode": "off"})
+        self.assertEqual(validate_visual_guard({"mode": "off"}), {"mode": "off"})
+
+        # 显式入参 100% 透传零篡改
+        explicit = {
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "max_ee_drift_px": 18.5,
+            "min_obj_logit": -0.5,
+            "consecutive_frames": 3,
+            "ignore_when_arm_overlap_gte": 0.8,
+            "min_coverage_hz": 3.5,
+        }
+        self.assertEqual(validate_visual_guard(explicit), explicit)
+
+        # 非法入参必须报错（拒绝静默容错）
+        invalid_cases = [
+            ("not-a-dict", "invalid_visual_guard"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "unknown_key": 1}, "invalid_visual_guard_fields"),
+            ({"mode": "always_on", "target_id": "o3"}, "invalid_visual_guard_mode"),
+            ({"mode": "co_motion_loss"}, "invalid_visual_guard_target_id"),
+            ({"mode": "co_motion_loss", "target_id": "  "}, "invalid_visual_guard_target_id"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "max_ee_drift_px": 0.0}, "invalid_visual_guard_max_ee_drift_px"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "max_ee_drift_px": float("nan")}, "invalid_visual_guard_max_ee_drift_px"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "max_ee_drift_px": True}, "invalid_visual_guard_max_ee_drift_px"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "min_obj_logit": 25.0}, "invalid_visual_guard_min_obj_logit"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "consecutive_frames": 0}, "invalid_visual_guard_consecutive_frames"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "consecutive_frames": True}, "invalid_visual_guard_consecutive_frames"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "ignore_when_arm_overlap_gte": 1.2}, "invalid_visual_guard_arm_overlap"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "min_coverage_hz": -1.0}, "invalid_visual_guard_min_coverage_hz"),
+            ({"mode": "co_motion_loss", "target_id": "o3", "max_ee_drift_px": None, "min_obj_logit": None}, "invalid_visual_guard_thresholds"),
+        ]
+        for bad, code in invalid_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, code):
+                    validate_visual_guard(bad)
+                with self.assertRaisesRegex(ValueError, code):
+                    validate_batch_action(batch([move("m1")], visual_guard=bad))
+                with self.assertRaisesRegex(ValueError, code):
+                    validate_raw_action_presets({
+                        "mode": "preview",
+                        "observation_id": "obs1",
+                        "stages": [{"id": "m1", "kind": "move", "arm": "left", "position_m": [0.1, 0.2, 0.8], "quaternion_xyzw": [0, 0, 0, 1]}],
+                        "visual_guard": bad,
+                    })
+
+        # 同源 Schema 完整声明 7 个字段且可被 catalog_guide 无错渲染
+        built = build_robot_action_schema(None)
+        schema = built.tool["inputSchema"]
+        self.assertIn("visual_guard", schema["properties"])
+        self.assertIn("visual_guard", built.action_field_help)
+        vg_branch = next(
+            branch["then"]["properties"]["visual_guard"]
+            for branch in schema["allOf"]
+            if branch.get("if", {}).get("required") == ["visual_guard"]
+        )
+        self.assertEqual(
+            set(vg_branch["properties"]),
+            {
+                "mode",
+                "target_id",
+                "max_ee_drift_px",
+                "min_obj_logit",
+                "consecutive_frames",
+                "ignore_when_arm_overlap_gte",
+                "min_coverage_hz",
+            },
+        )
+        self.assertEqual(vg_branch["properties"]["mode"]["enum"], ["off", "co_motion_loss"])
+        self.assertIn(VISUAL_GUARD_REASON, built.action_field_help["visual_guard"])
+        guide_lines(schema)
+
+    def test_visual_guard_default_off_has_zero_impact(self):
+        # 1) 省略 visual_guard：即使测量源持续上报极端漂移，也零影响、不触发、不注入多余字段
+        adapter, _, _ = preview_adapter()
+        jaws(adapter)
+        calls = []
+
+        class _AlarmingSource:
+            def sample_visual_guard(self, target_id, *, stage_id=None, step_index=None):
+                calls.append((target_id, stage_id, step_index))
+                return {
+                    "target_id": target_id,
+                    "ee_drift_px": 150.0,
+                    "obj_logit": -9.0,
+                    "arm_overlap_frac": 0.0,
+                    "clock_sync": "matched",
+                    "effective_hz": 5.0,
+                }
+
+        adapter.visual_guard_source = _AlarmingSource()
+        act_default = batch([move("m1"), move("m2", angle=-0.15)])
+        plan_default = adapter.preview_batch(act_default)
+        self.assertNotIn("effective_visual_guard", plan_default)
+        res_default = self.execute_batch(adapter, act_default, plan_default)
+        self.assertEqual(res_default["status"], "completed")
+        self.assertEqual(calls, [])
+        self.assertNotIn("visual_guard", res_default)
+        self.assertNotIn("effective_visual_guard", res_default)
+
+        # 2) 显式 mode="off"：原样透明回报 effective_visual_guard={"mode": "off"} 且零中断
+        adapter_off, _, _ = preview_adapter()
+        jaws(adapter_off)
+        adapter_off.visual_guard_source = _AlarmingSource()
+        act_off = batch([move("m1"), move("m2", angle=-0.15)], visual_guard={"mode": "off"})
+        plan_off = adapter_off.preview_batch(act_off)
+        self.assertEqual(plan_off["effective_visual_guard"], {"mode": "off"})
+        res_off = self.execute_batch(adapter_off, act_off, plan_off)
+        self.assertEqual(res_off["status"], "completed")
+        self.assertEqual(calls, [])
+        self.assertEqual(res_off["effective_visual_guard"], {"mode": "off"})
+        self.assertEqual(res_off["visual_guard"]["coverage_status"], "off")
+        self.assertFalse(res_off["visual_guard"]["triggered"])
+
+    def test_visual_guard_co_motion_loss_triggers_stop_only_without_regrasp(self):
+        from ni_rua.core.presentation.feedback_delivery import is_requested_checkpoint_receipt
+        from ni_rua.runtime.actions.visual_guard import VISUAL_GUARD_REASON
+
+        adapter, _, dispatched = preview_adapter()
+        jaws(adapter)
+        adapter.last_dispatched_goals["left"] = 1.0
+        vg_cfg = {
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "max_ee_drift_px": 24.0,
+            "min_obj_logit": -1.0,
+            "consecutive_frames": 2,
+            "ignore_when_arm_overlap_gte": 0.75,
+            "min_coverage_hz": 2.0,
+        }
+        # 宏动作：[close -> lift -> transport -> release]
+        action = batch(
+            [
+                jaw(identifier="close", goal=0.0),
+                move("lift", angle=-0.20),
+                move("transport", angle=-0.40),
+                jaw(identifier="release", goal=1.0),
+            ],
+            visual_guard=vg_cfg,
+        )
+        plan = adapter.preview_batch(action)
+        self.assertEqual(plan["status"], "planned")
+        self.assertEqual(plan["effective_visual_guard"], vg_cfg)
+
+        lift_start = plan["stage_costs"]["lift"]["start_native_step"]
+        lift_end = plan["stage_costs"]["lift"]["end_native_step"]
+        self.assertGreaterEqual(lift_end - lift_start, 3)
+
+        # 仅在 lift 阶段第 0/1/2 步分别喂 1 帧正常 + 2 帧连续漂移超限
+        samples_by_step = {
+            lift_start: {
+                "track_id": "o3",
+                "ee_drift_px": 6.5,
+                "obj_logit": 4.2,
+                "arm_overlap_frac": 0.1,
+                "clock_sync": "matched",
+                "effective_hz": 5.0,
+                "frame_index": 10,
+            },
+            lift_start + 1: {
+                "track_id": "o3",
+                "ee_drift_px": 28.0,
+                "obj_logit": 3.5,
+                "arm_overlap_frac": 0.1,
+                "clock_sync": "matched",
+                "effective_hz": 5.0,
+                "frame_index": 11,
+            },
+            lift_start + 2: {
+                "track_id": "o3",
+                "ee_drift_px": 33.4,
+                "obj_logit": 2.9,
+                "arm_overlap_frac": 0.15,
+                "clock_sync": "matched",
+                "effective_hz": 5.0,
+                "frame_index": 12,
+                "keyframe_obs_id": "obs-kf-12",
+            },
+        }
+
+        class _DriftSource:
+            def sample_visual_guard(self, target_id, *, stage_id=None, step_index=None):
+                return samples_by_step.get(step_index)
+
+        adapter.visual_guard_source = _DriftSource()
+        result = self.execute_batch(adapter, action, plan)
+
+        # 安全停止，且不被误认作模型自设检查点
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["reason"], "observation_checkpoint")
+        self.assertTrue(result["paused_at_checkpoint"])
+        self.assertEqual(result["checkpoint_reason"], VISUAL_GUARD_REASON)
+        self.assertEqual(result["checkpoint_reason_code"], VISUAL_GUARD_REASON)
+        self.assertEqual(result["checkpoint_stage_id"], "lift")
+        self.assertFalse(is_requested_checkpoint_receipt(result))
+
+        # 透明回报生效配置、评估帧数、覆盖率与触发实测值
+        self.assertEqual(result["effective_visual_guard"], vg_cfg)
+        vg_report = result["visual_guard"]
+        self.assertTrue(vg_report["triggered"])
+        self.assertEqual(vg_report["reason"], VISUAL_GUARD_REASON)
+        self.assertEqual(vg_report["frames_evaluated"], 3)
+        self.assertEqual(vg_report["occluded_exempt_frames"], 0)
+        self.assertEqual(vg_report["clock_unmatched_exempt_frames"], 0)
+        self.assertEqual(vg_report["effective_hz"], 5.0)
+        self.assertEqual(vg_report["coverage_status"], "ok")
+        self.assertEqual(vg_report["peak_ee_drift_px"], 33.4)
+        self.assertEqual(vg_report["triggered_sample"]["ee_drift_px"], 33.4)
+        self.assertEqual(vg_report["triggered_sample"]["violation_reasons"], ["ee_drift_px_exceeded"])
+        self.assertEqual(vg_report["triggered_sample"]["consecutive_violations"], 2)
+        self.assertEqual(vg_report["triggered_sample"]["keyframe_obs_id"], "obs-kf-12")
+
+        # 严禁自动重抓/撤销：后续阶段 transport/release 未执行，且在 lift 早停处立停
+        self.assertEqual(result["stage_results"]["lift"]["status"], "paused_at_checkpoint")
+        self.assertEqual(result["stage_results"]["transport"]["status"], "pending")
+        self.assertEqual(result["stage_results"]["transport"]["completed_steps"], 0)
+        self.assertEqual(result["stage_results"]["release"]["status"], "pending")
+        self.assertEqual(result["stage_results"]["release"]["completed_steps"], 0)
+        # 已执行批步数严格等于 lift_start + 3（绝无额外回退或重抓步）
+        self.assertEqual(result["batch_cursor"], lift_start + 3)
+        self.assertEqual(result["executed_steps"], lift_start + 3)
+        # 验证在 lift 早停后，左臂夹爪保持闭合指令（绝无自动开爪/重抓或撤销动作）
+        self.assertEqual(adapter.last_dispatched_goals["left"], 0.0)
+        self.assertEqual(len(dispatched), lift_start + 3 + int(result["stop_confirmation"].get("settling_steps", 0)))
+
+    def test_visual_guard_arm_occlusion_and_clock_mismatch_exemptions(self):
+        # 1) 手臂遮挡豁免：arm_overlap_frac >= ignore_when_arm_overlap_gte（含边界相等）绝不计入连续触发
+        adapter_occ, _, _ = preview_adapter()
+        jaws(adapter_occ)
+        vg_cfg = {
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "max_ee_drift_px": 20.0,
+            "min_obj_logit": -1.0,
+            "consecutive_frames": 2,
+            "ignore_when_arm_overlap_gte": 0.75,
+            "min_coverage_hz": 2.0,
+        }
+        action_occ = batch([move("lift", angle=-0.20)], visual_guard=vg_cfg)
+        plan_occ = adapter_occ.preview_batch(action_occ)
+        # 步 0 有效违例 -> 步 1 边界遮挡(0.75) -> 步 2 重度遮挡(0.92) -> 步 3 有效违例（连续计数被豁免帧打断，仍仅 1 帧）
+        occ_samples = {
+            0: {"target_id": "o3", "ee_drift_px": 40.0, "obj_logit": -3.0, "arm_overlap_frac": 0.2, "clock_sync": "matched", "effective_hz": 5.0},
+            1: {"target_id": "o3", "ee_drift_px": 90.0, "obj_logit": -8.0, "arm_overlap_frac": 0.75, "clock_sync": "matched", "effective_hz": 5.0},
+            2: {"target_id": "o3", "ee_drift_px": 95.0, "obj_logit": -9.0, "arm_overlap_frac": 0.92, "clock_sync": "matched", "effective_hz": 5.0},
+            3: {"target_id": "o3", "ee_drift_px": 35.0, "obj_logit": -2.0, "arm_overlap_frac": 0.1, "clock_sync": "matched", "effective_hz": 5.0},
+        }
+        adapter_occ.visual_guard_source = lambda tid, stage_id=None, step_index=None: occ_samples.get(step_index)
+        res_occ = self.execute_batch(adapter_occ, action_occ, plan_occ)
+        self.assertEqual(res_occ["status"], "completed")
+        vg_occ = res_occ["visual_guard"]
+        self.assertFalse(vg_occ["triggered"])
+        self.assertEqual(vg_occ["frames_total"], 4)
+        self.assertEqual(vg_occ["frames_evaluated"], 2)
+        self.assertEqual(vg_occ["occluded_exempt_frames"], 2)
+        self.assertEqual(vg_occ["clock_unmatched_exempt_frames"], 0)
+        self.assertEqual(vg_occ["max_consecutive_violations"], 1)
+        self.assertEqual(vg_occ["coverage_status"], "ok")
+
+        # 2) 时钟错位豁免：clock_sync != "matched" 帧绝不计入连续触发计数
+        adapter_clk, _, _ = preview_adapter()
+        jaws(adapter_clk)
+        action_clk = batch([move("lift", angle=-0.20)], visual_guard=vg_cfg)
+        plan_clk = adapter_clk.preview_batch(action_clk)
+        clk_samples = {
+            0: {"target_id": "o3", "ee_drift_px": 50.0, "obj_logit": -4.0, "arm_overlap_frac": 0.0, "clock_sync": "matched", "effective_hz": 5.0},
+            1: {"target_id": "o3", "ee_drift_px": 88.0, "obj_logit": -7.0, "arm_overlap_frac": 0.0, "clock_sync": "unknown", "effective_hz": 5.0},
+            2: {"target_id": "o3", "ee_drift_px": 92.0, "obj_logit": -8.0, "arm_overlap_frac": 0.0, "clock_sync": "skewed", "effective_hz": 5.0},
+            3: {"target_id": "o3", "ee_drift_px": 45.0, "obj_logit": -3.0, "arm_overlap_frac": 0.0, "clock_sync": "matched", "effective_hz": 5.0},
+        }
+        adapter_clk.visual_guard_source = lambda tid, stage_id=None, step_index=None: clk_samples.get(step_index)
+        res_clk = self.execute_batch(adapter_clk, action_clk, plan_clk)
+        self.assertEqual(res_clk["status"], "completed")
+        vg_clk = res_clk["visual_guard"]
+        self.assertFalse(vg_clk["triggered"])
+        self.assertEqual(vg_clk["frames_total"], 4)
+        self.assertEqual(vg_clk["frames_evaluated"], 2)
+        self.assertEqual(vg_clk["clock_unmatched_exempt_frames"], 2)
+        self.assertEqual(vg_clk["occluded_exempt_frames"], 0)
+        self.assertEqual(vg_clk["max_consecutive_violations"], 1)
+
+    def test_visual_guard_low_coverage_honestly_reports_insufficient_coverage(self):
+        # 1) 无测量源 / 零帧覆盖 -> 诚实回报 insufficient_coverage 与 effective_hz=0.0
+        adapter_none, _, _ = preview_adapter()
+        jaws(adapter_none)
+        vg_cfg = {
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "max_ee_drift_px": 24.0,
+            "min_obj_logit": -1.0,
+            "consecutive_frames": 2,
+            "ignore_when_arm_overlap_gte": 0.75,
+            "min_coverage_hz": 2.0,
+        }
+        act_none = batch([move("lift", angle=-0.20)], visual_guard=vg_cfg)
+        plan_none = adapter_none.preview_batch(act_none)
+        res_none = self.execute_batch(adapter_none, act_none, plan_none)
+        self.assertEqual(res_none["status"], "completed")
+        self.assertEqual(res_none["effective_visual_guard"], vg_cfg)
+        self.assertEqual(res_none["visual_guard"]["frames_total"], 0)
+        self.assertEqual(res_none["visual_guard"]["frames_evaluated"], 0)
+        self.assertEqual(res_none["visual_guard"]["effective_hz"], 0.0)
+        self.assertEqual(res_none["visual_guard"]["coverage_status"], "insufficient_coverage")
+
+        # 2) 上报帧率低于 min_coverage_hz -> 诚实回报 insufficient_coverage
+        adapter_low, _, _ = preview_adapter()
+        jaws(adapter_low)
+
+        class _LowHzSource:
+            def sample_visual_guard(self, target_id, *, stage_id=None, step_index=None):
+                if step_index == 0:
+                    return {
+                        "target_id": target_id,
+                        "ee_drift_px": 3.0,
+                        "obj_logit": 4.0,
+                        "arm_overlap_frac": 0.0,
+                        "clock_sync": "matched",
+                        "effective_hz": 1.25,
+                    }
+                return None
+
+            def visual_guard_effective_hz(self):
+                return 1.25
+
+        adapter_low.visual_guard_source = _LowHzSource()
+        act_low = batch([move("lift", angle=-0.20)], visual_guard=vg_cfg)
+        plan_low = adapter_low.preview_batch(act_low)
+        res_low = self.execute_batch(adapter_low, act_low, plan_low)
+        self.assertEqual(res_low["status"], "completed")
+        self.assertEqual(res_low["visual_guard"]["frames_evaluated"], 1)
+        self.assertEqual(res_low["visual_guard"]["effective_hz"], 1.25)
+        self.assertEqual(res_low["visual_guard"]["coverage_status"], "insufficient_coverage")
+
+    def test_stateless_evaluator_and_compile_request_propagation(self):
+        from ni_rua.runtime.actions.visual_guard import (
+            VISUAL_GUARD_REASON,
+            VisualGuardSample,
+            evaluate_visual_guard,
+        )
+
+        # L1 无状态批量求值：obj_logit 连续低于阈值触发 + 忽略其他 target_id
+        spec = {
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "max_ee_drift_px": 24.0,
+            "min_obj_logit": -1.0,
+            "consecutive_frames": 2,
+            "ignore_when_arm_overlap_gte": 0.75,
+            "min_coverage_hz": 2.0,
+        }
+        report = evaluate_visual_guard(
+            spec,
+            [
+                VisualGuardSample(target_id="o9", ee_drift_px=99.0, obj_logit=-9.0, arm_overlap_frac=0.0, clock_sync="matched"),
+                {"track_id": "o3", "ee_drift_px": 4.0, "obj_logit": -1.5, "arm_overlap_frac": 0.2, "clock_sync_status": "matched", "timestamp_s": 0.0},
+                {"track_id": "o3", "ee_drift_px": 5.0, "obj_logit": -2.2, "arm_overlap_frac": 0.2, "clock_sync_status": "matched", "timestamp_s": 0.2},
+            ],
+            duration_s=0.4,
+        )
+        self.assertTrue(report["triggered"])
+        self.assertEqual(report["reason"], VISUAL_GUARD_REASON)
+        self.assertEqual(report["frames_evaluated"], 2)
+        self.assertEqual(report["effective_hz"], 5.0)
+        self.assertEqual(report["coverage_status"], "ok")
+        self.assertEqual(report["triggered_sample"]["violation_reasons"], ["obj_logit_below_min"])
+
+        # 核验 compile_request 将 visual_guard 透传进编译后 BatchAction 且保持显式入参零篡改
+        from types import SimpleNamespace
+        from ni_rua.robot.motion.batch_scheduler import BatchScheduler
+
+        harness = SimpleNamespace(
+            identity={
+                "run_id": "r1",
+                "episode_id": "e1",
+                "env_instance_id": "i1",
+                "env_generation": 1,
+            },
+            capabilities={
+                "frame_id": "env_origin",
+                "tcp_config_id": "arx-x5-link6-v1",
+                "limits_profile": "simulation-slow-v1",
+                "motion_execution_mode": "resampled",
+                "dual_arm": True,
+            },
+            config=SimpleNamespace(features=SimpleNamespace(default_motion_speed_scale=1.0)),
+            lock=threading.Lock(),
+            store=SimpleNamespace(record_sequence=lambda kind, prefix: 0),
+        )
+        compiled = compile_request(
+            harness,
+            {
+                "mode": "preview",
+                "observation_id": "obs-1",
+                "stages": [
+                    {
+                        "id": "m1",
+                        "kind": "move",
+                        "arm": "left",
+                        "position_m": [0.1, 0.2, 0.8],
+                        "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0],
+                    }
+                ],
+                "visual_guard": spec,
+            },
+        )
+        self.assertEqual(compiled["visual_guard"], spec)
+
+        # 核验 BatchScheduler.run_stage_plan 路径的早停与低覆盖率诚实回报
+        class _StubCtrl:
+            def __init__(self, vg_source=None):
+                self.visual_guard_source = vg_source
+                self.hold_calls = 0
+
+            def hold(self):
+                self.hold_calls += 1
+                return {"confirmed": True, "settling_steps": 1}
+
+        ctrl = _StubCtrl(
+            vg_source=lambda tid, stage_id=None, step_index=None: [
+                {"target_id": tid, "ee_drift_px": 30.0, "obj_logit": 2.0, "arm_overlap_frac": 0.0, "clock_sync": "matched", "effective_hz": 5.0},
+                {"target_id": tid, "ee_drift_px": 35.0, "obj_logit": 2.0, "arm_overlap_frac": 0.0, "clock_sync": "matched", "effective_hz": 5.0},
+            ] if stage_id == "lift" else None
+        )
+        sched = BatchScheduler(ctrl)
+        plan_obj = {
+            "order": ["lift", "place"],
+            "index": 0,
+            "cursor": 0,
+            "status": "executing",
+            "completed": [],
+            "jaw_pauses": {},
+            "records": {
+                "lift": {"kind": "move", "arm": "left"},
+                "place": {"kind": "move", "arm": "left"},
+            },
+        }
+        rcpt = {}
+        stages_run = []
+        sched.run_stage_plan(
+            plan_id="p_vg",
+            plan=plan_obj,
+            action={"stages": [{"id": "lift", "kind": "move", "arm": "left"}, {"id": "place", "kind": "move", "arm": "left"}], "visual_guard": spec},
+            receipt=rcpt,
+            default_arm="left",
+            failed_reasons=(),
+            on_stage_progress=lambda sid: stages_run.append(sid),
+            on_pause=lambda *a, **kw: None,
+            on_carry_slip_hold=lambda: ({"confirmed": True}, lambda: None),
+            run_stage=lambda sid, st, rec, res, mon: (True, None, 0.2, 0.2),
+            compute_facts=lambda b, e: {"measured_aperture_m": 0.02, "jaw_delta": 0.0},
+            is_downward_move=lambda rec, b: False,
+            post_grasp_recheck=False,
+            guard_parameters={},
+        )
+        self.assertEqual(stages_run, ["lift"])
+        self.assertEqual(ctrl.hold_calls, 1)
+        self.assertEqual(rcpt["status"], "stopped")
+        self.assertEqual(rcpt["checkpoint_reason_code"], VISUAL_GUARD_REASON)
+        self.assertEqual(rcpt["stage_results"]["place"]["status"], "pending")
+        self.assertTrue(rcpt["visual_guard"]["triggered"])
+
 
 if __name__ == "__main__":
     unittest.main()

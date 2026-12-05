@@ -23,6 +23,14 @@ from .grip_guard import (
     format_effective_grip_guard,
     jaw_checkpoints,
 )
+from .visual_guard import (
+    VISUAL_GUARD_REASON,
+    VisualGuardMonitor,
+    format_visual_guard_pause_message,
+    poll_visual_guard_source,
+    resolve_visual_guard,
+    source_effective_hz,
+)
 
 
 @dataclass(frozen=True)
@@ -324,13 +332,15 @@ def pause_receipt(
     checkpoint_stage_id: str | None = None,
     effective_grip_guard: Mapping[str, Any] | None = None,
     slip_detected_at: Mapping[str, Any] | None = None,
+    effective_visual_guard: Mapping[str, Any] | None = None,
+    visual_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a canonical checkpoint-pause receipt update dictionary across all backends.
 
     ``checkpoint_reason_code`` is always populated with a typed machine code:
     ``"observation_checkpoint"``, ``"jaw_checkpoint"``, or the guard's typed code
     (e.g., ``"aperture_below_min_m"``, ``"aperture_above_max_m"``, ``"jaw_not_settled"``,
-    ``"carry_slip_aperture_below_min_m"``).
+    ``"carry_slip_aperture_below_min_m"``, ``"visual_guard_co_motion_loss"``).
     """
     code = checkpoint_reason_code or checkpoint_reason or "observation_checkpoint"
     payload: dict[str, Any] = {
@@ -350,6 +360,10 @@ def pause_receipt(
         payload["effective_grip_guard"] = deepcopy(dict(effective_grip_guard))
     if slip_detected_at is not None:
         payload["slip_detected_at"] = deepcopy(dict(slip_detected_at))
+    if effective_visual_guard is not None:
+        payload["effective_visual_guard"] = deepcopy(dict(effective_visual_guard))
+    if visual_guard is not None:
+        payload["visual_guard"] = deepcopy(dict(visual_guard))
     return payload
 
 
@@ -688,6 +702,67 @@ class BatchScheduler:
         )
 
     @staticmethod
+    def check_visual_guard_step(
+        monitor: VisualGuardMonitor | None,
+        source: Any,
+        *,
+        stage_id: str | None = None,
+        step_index: int | None = None,
+    ) -> dict[str, Any] | None:
+        """从视觉测量源拉取本步新帧并交给 VisualGuardMonitor 求值；触发时返回实测样本字典。"""
+        if monitor is None or not monitor.spec.is_active:
+            return None
+        for sample in poll_visual_guard_source(source, monitor.spec, stage_id=stage_id, step_index=step_index):
+            hit = monitor.observe(sample, stage_id=stage_id, step_index=step_index)
+            if hit is not None:
+                return hit
+        return None
+
+    @staticmethod
+    def record_visual_guard_pause(
+        plan: dict[str, Any],
+        receipt: dict[str, Any],
+        stage_results: dict[str, dict[str, Any]],
+        stage_id: str,
+        visual_guard_report: Mapping[str, Any],
+        stop_confirmation: Mapping[str, Any] | None,
+        *,
+        stages: Sequence[Mapping[str, Any]] | None = None,
+        dependencies: Mapping[str, set[str]] | None = None,
+    ) -> None:
+        """记录视觉护栏触发后的安全停止现场回执（仅停机与跳过后续阶段，严禁自动重抓或撤销）。"""
+        report_copy = deepcopy(dict(visual_guard_report))
+        eff_guard = deepcopy(dict(report_copy.get("effective_visual_guard") or {}))
+        message = format_visual_guard_pause_message(report_copy)
+        stage_res = stage_results[stage_id]
+        stage_res.update(
+            status="paused_at_checkpoint",
+            checkpoint_reason=VISUAL_GUARD_REASON,
+            checkpoint_reason_code=VISUAL_GUARD_REASON,
+            effective_visual_guard=deepcopy(eff_guard),
+            visual_guard=deepcopy(report_copy),
+        )
+        if stages is not None:
+            skip_dependents(stage_id, stages, dependencies, stage_results=stage_results)
+        confirmed = (
+            not isinstance(stop_confirmation, Mapping)
+            or (stop_confirmation.get("confirmed") is not False and stop_confirmation.get("status") != "unknown")
+        )
+        plan["status"] = "awaiting_observation" if confirmed else "failed"
+        receipt.update(
+            pause_receipt(
+                [stage_id],
+                {stage_id: message},
+                stop_confirmation,
+                checkpoint_reason=VISUAL_GUARD_REASON,
+                checkpoint_reason_code=VISUAL_GUARD_REASON,
+                checkpoint_stage_id=stage_id,
+                effective_visual_guard=eff_guard,
+                visual_guard=report_copy,
+            )
+        )
+
+    @staticmethod
     def evaluate_post_stage_grip_guard(
         armed_grip_guard: dict[str, Any],
         carry_monitors: dict[str, CarrySlipMonitor],
@@ -779,6 +854,14 @@ class BatchScheduler:
             }
         carry_monitors: dict[str, CarrySlipMonitor] = plan.setdefault("active_carry_slip_monitors", {})
         armed_grip = plan.setdefault("armed_grip_guard", {})
+        vg_spec = resolve_visual_guard(action)
+        vg_monitor = VisualGuardMonitor(vg_spec) if vg_spec is not None else None
+        vg_source = (
+            getattr(self.controller, "visual_guard_source", None)
+            or getattr(self.controller, "rollout_tracker", None)
+        )
+        if vg_spec is not None:
+            receipt["effective_visual_guard"] = vg_spec.to_dict()
         failed: str | None = None
         while plan["index"] < len(plan["order"]):
             identifier = plan["order"][plan["index"]]
@@ -857,6 +940,26 @@ class BatchScheduler:
                     on_stage_failed(identifier, reason, result)
                 break
             self.finish_stage_carry_slip(carry_monitors, arm, record["kind"], goal_f)
+            if vg_monitor is not None and vg_monitor.spec.is_active:
+                vg_hit = self.check_visual_guard_step(
+                    vg_monitor,
+                    vg_source,
+                    stage_id=identifier,
+                    step_index=int(plan.get("cursor", 0)),
+                )
+                if vg_hit is not None:
+                    stop_conf = self.hold()
+                    vg_report = vg_monitor.finalize(effective_hz=source_effective_hz(vg_source))
+                    self.record_visual_guard_pause(
+                        plan,
+                        receipt,
+                        results,
+                        identifier,
+                        vg_report,
+                        stop_conf,
+                        stages=action["stages"],
+                    )
+                    break
             facts = result["grip_facts"] = compute_facts(begin_sample, end_sample)
             if on_after_stage_facts is not None:
                 on_after_stage_facts(identifier, record, result, end_sample)
@@ -952,6 +1055,9 @@ class BatchScheduler:
             plan["status"] = "completed"
             receipt.update(status="completed", reason=None)
         plan.pop("active_stage_id", None)
+        if vg_monitor is not None and "visual_guard" not in receipt:
+            receipt["visual_guard"] = vg_monitor.finalize(effective_hz=source_effective_hz(vg_source))
+            receipt["effective_visual_guard"] = vg_monitor.effective_visual_guard
         if failed is not None:
             plan["status"] = "failed"
             if on_batch_failed is not None:

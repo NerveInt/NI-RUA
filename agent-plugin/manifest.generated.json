@@ -5013,6 +5013,9 @@
           },
           "reachability_probe": {
             "type": "object"
+          },
+          "visual_guard": {
+            "type": "object"
           }
         },
         "examples": [

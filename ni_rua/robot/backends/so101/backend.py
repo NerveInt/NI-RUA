@@ -141,7 +141,7 @@ class RobotBackend(WorkerProcess):
             "expected_cursor", "expected_revision", "trajectory_ref", "path_kind",
             "stages", "checkpoint_after_gripper",
             "min_aperture_m", "max_aperture_m",
-            "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
+            "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps", "visual_guard",
             "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
             "speed_preset", "speed_scale", "gripper_speed_preset", "gripper_speed_scale",
             "timeout_s",

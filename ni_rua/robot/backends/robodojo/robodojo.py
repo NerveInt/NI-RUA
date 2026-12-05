@@ -137,7 +137,7 @@ class RobotBackend(RobotProcess):
                 "expected_cursor", "expected_revision", "trajectory_ref", "path_kind",
                 "stages", "checkpoint_after_gripper", "allow_jaw_symmetry", "allow_approach_tilt",
                 "grip_guard_preset", "min_aperture_m", "max_aperture_m",
-                "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps",
+                "carry_slip_guard", "carry_slip_scope", "slip_consecutive_steps", "visual_guard",
                 "joint_travel_preset", "max_joint_travel_rad", "max_backtracking_rad",
                 "tolerance_preset", "position_tolerance_m", "orientation_tolerance_rad",
                 "max_upward_dz_m", "max_downward_dz_m", "stall_guard_preset", "max_tracking_divergence_m",

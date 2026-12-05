@@ -166,6 +166,7 @@ def libero_execution_spec() -> BackendExecutionSpec:
             "allow_approach_tilt",
             *GRIP_GUARD_FIELDS,
             *CARRY_SLIP_GUARD_FIELDS,
+            "visual_guard",
             "tolerance_preset",
             "position_tolerance_m",
             "orientation_tolerance_rad",

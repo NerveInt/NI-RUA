@@ -49,6 +49,7 @@ def is_clean_completed_receipt(receipt):
 # | aperture_below_min_m              | grip guard: measured aperture under the stage's minimum         | guard           |
 # | aperture_above_max_m              | grip guard: measured aperture over the stage's maximum          | guard           |
 # | carry_slip_aperture_below_min_m   | carry slip guard during a later move                            | guard           |
+# | visual_guard_co_motion_loss       | explicit visual guard detected sustained co-motion loss         | guard           |
 # | any other value, or no code       | a guard code this table does not know, or an older receipt      | guard           |
 #
 # A stop that carries both (an ``observe`` stage reached while a guard triggered) has the guard's code.
@@ -72,6 +73,7 @@ def is_requested_checkpoint_receipt(receipt):
         and not receipt.get("error")
         and not receipt.get("slip_detected_at")
         and not receipt.get("effective_grip_guard")
+        and not (isinstance(receipt.get("visual_guard"), dict) and receipt["visual_guard"].get("triggered"))
         and not (isinstance(validation, dict) and validation.get("status") != "valid")
         and not execution_unconfirmed(receipt)
         and not any(execution_exception(arm) for field in ("arm_results", "gripper_execution")

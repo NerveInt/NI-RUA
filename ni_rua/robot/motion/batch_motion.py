@@ -13,6 +13,7 @@ import numpy as np
 
 from .batch_contract import ARMS, validate_batch_action
 from .batch_scheduler import ArmLayout, BatchScheduler, pause_receipt, skip_dependents, summarize_batch
+from .visual_guard import VisualGuardMonitor, resolve_visual_guard, source_effective_hz
 from ...core.config import motion_thresholds
 from .contact_diagnostics import build_contact_block_summary
 from .contact_reanchor import (
@@ -533,6 +534,7 @@ def preview_batch(adapter, action):
     layout = _layout(adapter)
     arms_tuple = layout.arms
     dependencies = validate_batch_action(action, adapter.capabilities(), profile=profile)
+    vg_spec = resolve_visual_guard(action)
     if getattr(adapter, 'motion_execution_mode', 'resampled') != 'resampled':
         raise ValueError('batch_requires_resampled_execution')
     if adapter.env.end_flag[0]:
@@ -983,7 +985,8 @@ def preview_batch(adapter, action):
         orientation_tolerances=dict.fromkeys(arms_tuple, float(base_thresholds.get('orientation_tolerance_rad', .15))),
         downward_dz_tolerances=dict.fromkeys(arms_tuple, 0.0),
         post_gripper_rebound_dz_m=dict.fromkeys(arms_tuple, 0.0),
-        initial_state=before)
+        initial_state=before,
+        **({'visual_guard': vg_spec.to_dict()} if vg_spec is not None else {}))
     arm_costs = {}
     for arm in arms_tuple:
         arm_j_slice = layout.joint_slice(arm)
@@ -1046,6 +1049,8 @@ def preview_batch(adapter, action):
     if continuation_of is not None:
         planned['continuation'] = continuation_of
         planned['continuation_of'] = continuation_of
+    if vg_spec is not None:
+        planned['effective_visual_guard'] = vg_spec.to_dict()
     return planned
 
 
@@ -1210,6 +1215,17 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
 
     receipt.update(batch_plan_id=action['batch_plan_id'], batch_status='executing', stage_results=results)
     _sync_execution_semantics()
+    vg_spec = resolve_visual_guard(action)
+    if vg_spec is None and cache.get('visual_guard') is not None:
+        vg_spec = resolve_visual_guard({'visual_guard': cache['visual_guard']})
+    vg_monitor = VisualGuardMonitor(vg_spec) if vg_spec is not None else None
+    vg_source = (
+        getattr(adapter, 'visual_guard_source', None)
+        or getattr(adapter, 'rollout_tracker', None)
+    )
+    executed_steps_start = int(receipt.get('executed_steps', 0))
+    if vg_spec is not None:
+        receipt['effective_visual_guard'] = vg_spec.to_dict()
     if cache.get('resume_validation'):
         receipt['resume_validation'] = deepcopy(cache['resume_validation'])
     checked_starts = set()
@@ -1746,6 +1762,53 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                     receipt['checkpoint_reasons'][pid] = p_eval['message']
                 _save_paused_cache_state(stop_conf)
                 return
+            if vg_monitor is not None and vg_monitor.spec.is_active:
+                active_vg_ids = [
+                    cache['contexts'][cursor][arm]['stage_id']
+                    for arm in arms_tuple
+                    if cache['contexts'][cursor][arm]['stage_id']
+                ]
+                active_vg_stage_id = active_vg_ids[0] if active_vg_ids else None
+                vg_hit = BatchScheduler.check_visual_guard_step(
+                    vg_monitor,
+                    vg_source,
+                    stage_id=active_vg_stage_id,
+                    step_index=cursor,
+                )
+                if vg_hit is not None and active_vg_stage_id is not None:
+                    peer_finished = [
+                        oid for oid, orec in records.items()
+                        if orec['kind'] != 'observe'
+                        and orec['end'] == cache['cursor']
+                        and oid != active_vg_stage_id
+                        and oid not in cache['completed']
+                    ]
+                    ok_peers, _ = _complete_finished_stages(
+                        peer_finished, post_step_state=post_step_state, pause_on_guard=False
+                    )
+                    if not ok_peers:
+                        return
+                    if records[active_vg_stage_id]['end'] == cache['cursor'] and active_vg_stage_id not in pending_final_stage_ids:
+                        pending_final_stage_ids.append(active_vg_stage_id)
+                    stop_conf = scheduler.hold()
+                    step_delta = max(0, int(receipt.get('executed_steps', 0)) - executed_steps_start)
+                    ctrl_hz = float(getattr(adapter, 'control_hz', 0) or 0)
+                    duration_s = (step_delta / ctrl_hz) if ctrl_hz > 0 else None
+                    vg_report = vg_monitor.finalize(
+                        duration_s=duration_s,
+                        effective_hz=source_effective_hz(vg_source),
+                    )
+                    BatchScheduler.record_visual_guard_pause(
+                        cache,
+                        receipt,
+                        results,
+                        active_vg_stage_id,
+                        vg_report,
+                        stop_conf,
+                        stages=action['stages'],
+                    )
+                    _save_paused_cache_state(stop_conf)
+                    return
             for arm in arms_tuple:
                 identifier = cache['contexts'][cursor][arm]['stage_id']
                 if not identifier or records[identifier]['kind'] != 'move':
@@ -1853,6 +1916,15 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
             if not ok_fin:
                 return
     finally:
+        if vg_monitor is not None and 'visual_guard' not in receipt:
+            step_delta = max(0, int(receipt.get('executed_steps', 0)) - executed_steps_start)
+            ctrl_hz = float(getattr(adapter, 'control_hz', 0) or 0)
+            duration_s = (step_delta / ctrl_hz) if ctrl_hz > 0 else None
+            receipt['visual_guard'] = vg_monitor.finalize(
+                duration_s=duration_s,
+                effective_hz=source_effective_hz(vg_source),
+            )
+            receipt['effective_visual_guard'] = vg_monitor.effective_visual_guard
         summarize_batch(
             action['batch_plan_id'],
             cache,

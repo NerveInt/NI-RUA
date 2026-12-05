@@ -162,6 +162,7 @@ def robotwin_execution_spec() -> BackendExecutionSpec:
             "allow_jaw_symmetry",
             *GRIP_GUARD_FIELDS,
             *CARRY_SLIP_GUARD_FIELDS,
+            "visual_guard",
             "joint_travel_preset",
             "max_joint_travel_rad",
             "max_backtracking_rad",
