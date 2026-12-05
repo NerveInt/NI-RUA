@@ -322,7 +322,9 @@ def settle_model_records(session):
 
 
 def episode_summary(store, identity, session, harness, *, benchmark, final_status,
-                    started_at, infrastructure_error=None, model_records_settled=SETTLE_IN_SUMMARY):
+                    started_at, infrastructure_error=None, model_records_settled=SETTLE_IN_SUMMARY,
+                    decision_complete_at=None, decision_complete_wall_s=None,
+                    artifact_complete_at=None, video_export=None):
     """``runtime_protocol`` is the native action protocol of the run's embodiment (``harness.embodiment
     .limits_profiles[0]``: RoboDojo ``robodojo-native-v1``, SO-101 ``so101-deployment-v1``); a harness double
     without ``embodiment`` is the default ARX-X5 robot. ``model_records_settled``: the caller's
@@ -359,6 +361,9 @@ def episode_summary(store, identity, session, harness, *, benchmark, final_statu
                   model=session.model, provider=session.provider, price_card=session.price_card),
               "tool_calls": len(store.records("tool_call")),
               "elapsed_wall_s": time.monotonic() - started_at,
+              "decision_complete_at": decision_complete_at,
+              "decision_complete_wall_s": decision_complete_wall_s,
+              "artifact_complete_at": artifact_complete_at,
               "infrastructure_error": infrastructure_error,
               "runtime_protocol": embodiment.limits_profiles[0],
               "benchmark": benchmark,
@@ -380,6 +385,8 @@ def episode_summary(store, identity, session, harness, *, benchmark, final_statu
     for key in getattr(session, "summary_null_fields", ()):
         # Not measurable on this backend (external: no relay, so no served model or token usage): null, never 0.
         result[key] = None
+    if video_export is not None:
+        result["video_export"] = dict(video_export)
     result.update(observer_summary(store, identity, final_status))
     return classify_episode_result(result, final_status)
 

@@ -11,6 +11,14 @@ from typing import NamedTuple
 from ..session.wire.openai_responses import OpenAIResponsesWire
 from .continuity import HELPER as HELPER_CALL, MAIN as MAIN_CALL, SUBAGENT as SUBAGENT_CALL, is_helper_request
 from .guard import ContinuityAdmission
+from .image_trim import (
+    IMAGE_TRIM_BLOCK_SIZE,
+    IMAGE_TRIM_MIN_KEEP_LATEST,
+    IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+    IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
+    advance_fixed_block_watermark,
+    force_advance_fixed_block_watermark,
+)
 
 PROVIDER_CONTEXT_EDIT = "provider_context_edit"
 
@@ -323,7 +331,132 @@ class PayloadMixin:
         return _RESPONSES.trim_oldest_images(body, keep_latest)
 
     def _prepare_responses_body(self, state, base_request, base_body, *, force_advance=False, retry_index=0):
-        """Image-trim sliding window state machine for one actor generation request."""
+        """为单次 actor 生成请求执行图像裁剪（默认追加式固定块，可回退旧滑窗实现）。"""
+        if getattr(self, "image_trim_strategy", IMAGE_TRIM_STRATEGY_FIXED_BLOCK) == IMAGE_TRIM_STRATEGY_LEGACY_WINDOW:
+            return self._prepare_responses_body_legacy(
+                state,
+                base_request,
+                base_body,
+                force_advance=force_advance,
+                retry_index=retry_index,
+            )
+        return self._prepare_responses_body_fixed_block(
+            state,
+            base_request,
+            base_body,
+            force_advance=force_advance,
+            retry_index=retry_index,
+        )
+
+    def _prepare_responses_body_fixed_block(self, state, base_request, base_body, *, force_advance=False, retry_index=0):
+        """固定块边界追加式图像裁剪：仅整块替换最旧完整块 `[0, watermark)`，保持已裁剪前缀字节级不变。"""
+        wire = self.wire
+        identity = state["identity"]
+        thread_key = identity.get("native_thread_id") or ""
+        block_size = getattr(self, "image_trim_block_size", IMAGE_TRIM_BLOCK_SIZE)
+        locations = wire.image_locations(base_request)
+        total_images = len(locations)
+        with self.lock:
+            watermark, last_total = self._image_trim_watermarks.get(thread_key, (0, 0))
+            if total_images < last_total or watermark > total_images:
+                watermark = 0
+            previous_wm = watermark
+            if force_advance and total_images > 0:
+                watermark = force_advance_fixed_block_watermark(
+                    total_images=total_images,
+                    current_watermark=watermark,
+                    block_size=block_size,
+                    min_keep_latest=IMAGE_TRIM_MIN_KEEP_LATEST,
+                    retry_index=retry_index,
+                )
+
+        def render(s_idx, wm):
+            working = base_request
+            if wm > s_idx:
+                working, _ = wire.trim_image_range(working, s_idx, wm)
+            image_stats = None
+            if self.image_reuse:
+                rewritten, image_stats = wire.reuse_exact_images(working)
+                if image_stats["replaced"]:
+                    working = rewritten
+            if wm <= s_idx and not (image_stats and image_stats["replaced"]):
+                encoded = base_body
+            else:
+                encoded = json.dumps(working, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+            return working, encoded, image_stats
+
+        working, encoded, image_stats = render(0, watermark)
+        limit = self.max_inline_images
+
+        def image_count(request):
+            return len(wire.image_locations(request))
+
+        bytes_over = len(encoded) > wire.body_limit_bytes
+        count_over = bool(limit) and image_count(working) > limit
+        reason = "body_bytes_and_image_count" if bytes_over and count_over else "image_count" if count_over else "body_bytes"
+        if self.image_trim and (bytes_over or count_over) and total_images > IMAGE_TRIM_MIN_KEEP_LATEST:
+            watermark, working, encoded, image_stats = advance_fixed_block_watermark(
+                locations=locations,
+                wire=wire,
+                current_watermark=watermark,
+                block_size=block_size,
+                min_keep_latest=IMAGE_TRIM_MIN_KEEP_LATEST,
+                render_fn=render,
+                image_count_fn=image_count,
+                bytes_over=bytes_over,
+                count_over=count_over,
+                target_bytes=wire.trim_target_bytes,
+                target_images=limit * 2 // 3,
+                working=working,
+                encoded=encoded,
+                image_stats=image_stats,
+            )
+
+        with self.lock:
+            self._image_trim_watermarks[thread_key] = (watermark, total_images)
+            self._image_trim_starts[thread_key] = 0
+
+        blocks_trimmed = (watermark + block_size - 1) // block_size if watermark > 0 else 0
+        previous_blocks = (previous_wm + block_size - 1) // block_size if previous_wm > 0 else 0
+        blocks_added = max(0, blocks_trimmed - previous_blocks)
+        triggered = watermark > previous_wm
+        # 仅写入服务端内部 state 供观察者事件消费，严禁混入上游请求体
+        state["image_trim_telemetry"] = {
+            "image_trim_triggered": triggered,
+            "image_trim_blocks_trimmed": blocks_trimmed,
+            "image_trim_blocks_added": blocks_added,
+            "image_trim_block_size": block_size,
+        }
+        if watermark != previous_wm:
+            self._record(
+                "model_images_trimmed",
+                **identity,
+                reason="provider_rejected" if force_advance else reason,
+                images_total=total_images,
+                images_forwarded=image_count(working),
+                window_start=0,
+                window_end=watermark,
+                previous_window=[0, previous_wm],
+                blocks_trimmed=blocks_trimmed,
+                blocks_added=blocks_added,
+                block_size=block_size,
+                trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+                original_body_bytes=len(base_body),
+                forwarded_body_bytes=len(encoded),
+            )
+        if not force_advance and image_stats and image_stats["replaced"]:
+            self._record(
+                "model_images_reused",
+                **identity,
+                **image_stats,
+                original_body_bytes=len(base_body),
+                forwarded_body_bytes=len(encoded),
+                forwarded_body_sha256=hashlib.sha256(encoded).hexdigest(),
+            )
+        return working, encoded
+
+    def _prepare_responses_body_legacy(self, state, base_request, base_body, *, force_advance=False, retry_index=0):
+        """旧版中段滑窗图像裁剪实现（保留用于回退与 D2 消融对照）。"""
         wire = self.wire
         identity = state["identity"]
         thread_key = identity.get("native_thread_id") or ""
@@ -398,6 +531,12 @@ class PayloadMixin:
         with self.lock:
             self._image_trim_watermarks[thread_key] = (watermark, total_images)
             self._image_trim_starts[thread_key] = start_idx
+        state["image_trim_telemetry"] = {
+            "image_trim_triggered": (start_idx, watermark) != previous,
+            "image_trim_blocks_trimmed": max(0, watermark - start_idx),
+            "image_trim_blocks_added": 0,
+            "image_trim_block_size": 1,
+        }
         if (start_idx, watermark) != previous:
             self._record(
                 "model_images_trimmed",

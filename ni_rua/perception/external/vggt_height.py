@@ -231,11 +231,12 @@ def pixel_plane_with_estimate(runtime, request):
     estimate, error = None, None
     try:
         _, image = runtime.scene.resolve_artifact(camera["frame"]["rgb_ref"])
+        from ._service_http import runtime_endpoint
         from .object_table import effective_support_z_m
         from .rectify import rectified_cached
         rectified = rectified_cached(camera, image)   # pinhole service: distorted cameras are sent undistorted
         support_z = effective_support_z_m(features, camera, profile)
-        answer, item = query_service(features.vggt_endpoint, rectified.image_bytes, camera["K"], camera["T"],
+        answer, item = query_service(runtime_endpoint(runtime), rectified.image_bytes, camera["K"], camera["T"],
                                      support_z, rectified.to_rectified([pixel])[0], features.vggt_timeout_s)
         estimate = (answer, item)
     except (ServiceError, ValueError) as caught:

@@ -1514,6 +1514,14 @@ class Workbench:
             self.require_observer_idle()
             return record_video(self.store, self.identity, self.robot.save_video())
 
+    def observer_prepare_video_job(self):
+        """在释放仿真 Worker 前封存录制帧清单，供独立进程异步编码 MP4。"""
+        with self.harness.robot_lock:
+            self.require_observer_idle()
+            job = self.robot.prepare_video_job()
+            self.store.event("observer.video_job_prepared", {**self.identity, **job}, source="private_evaluator")
+            return job
+
     def _supports_shutdown_video_export(self):
         config = getattr(self, "config", None)
         run_cfg = getattr(config, "run", None)

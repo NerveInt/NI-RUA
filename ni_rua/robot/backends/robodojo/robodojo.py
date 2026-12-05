@@ -306,6 +306,11 @@ class RobotBackend(RobotProcess):
         with self.operation_lock:
             return self._request("save_video")
 
+    def prepare_video_job(self):
+        """封存录制帧清单到 video_job.json，供独立进程异步编码 MP4。"""
+        with self.operation_lock:
+            return self._request("prepare_video_job")
+
     def execute(self, action, progress_callback=None, cancel_flag=None):
         if action.get("type") == "JointPrefixAction":
             validate_joint_prefix(action)

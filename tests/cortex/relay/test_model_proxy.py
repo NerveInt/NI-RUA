@@ -17,6 +17,12 @@ import unittest
 from unittest import mock
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from ni_rua.cortex.relay.image_trim import (
+    IMAGE_TRIM_BLOCK_SIZE,
+    IMAGE_TRIM_MIN_KEEP_LATEST,
+    IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+    IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
+)
 from ni_rua.cortex.relay.server import ModelRequestProxy
 from ni_rua.core.presentation.image_reuse import reuse_exact_images
 
@@ -1493,30 +1499,30 @@ class ModelProxyTest(unittest.TestCase):
             for i in range(14):
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
 
-            # At step 15 (16th step, raw > 4.5MB): single-shot middle-window compression triggers once
+            # At step 15 (16th step, raw > 4.5MB): fixed-block append-only prefix trim triggers once
             trigger_idx = next(i for i, item in enumerate(sent) if item[4] > 0)
             _, fw_bytes, trig_input, start_idx, wm = sent[trigger_idx]
-            self.assertGreater(start_idx, 0)
-            self.assertGreater(wm, start_idx)
+            self.assertEqual(start_idx, 0)
+            self.assertGreater(wm, 0)
+            self.assertEqual(wm % IMAGE_TRIM_BLOCK_SIZE, 0)
             self.assertLessEqual(fw_bytes, 2_400_000)
-            # Preserved prefix [0, start_idx) matches a complete earlier request byte-for-byte
-            matched_earlier = any(trig_input[:len(prev[2])] == prev[2] for prev in sent[:trigger_idx])
-            self.assertTrue(matched_earlier)
-            # Omitted middle images carry exact observation_id and camera recovery labels
+            # Omitted oldest-block images carry exact observation_id and camera recovery labels
             trig_json = json.dumps(trig_input)
             self.assertIn("observation_id=obs_", trig_json)
             self.assertIn("camera=cam_head", trig_json)
             self.assertIn("history_view_observation(observation_id='obs_", trig_json)
-            # Subsequent steps after trigger keep the exact same (start_idx, wm) and extend the prefix
+            # Subsequent steps after trigger keep the exact same (0, wm) and extend the prefix byte-for-byte
             for i in range(trigger_idx, len(sent) - 1):
-                self.assertEqual((sent[i + 1][3], sent[i + 1][4]), (start_idx, wm))
+                self.assertEqual((sent[i + 1][3], sent[i + 1][4]), (0, wm))
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
-            # Exactly one rewrite is recorded, with the window it applied.
+            # Exactly one rewrite is recorded, with fixed-block metadata.
             trimmed = [e for e in proxy.events if e['kind'] == 'model_images_trimmed']
             self.assertEqual(len(trimmed), 1)
             self.assertEqual(trimmed[0]['reason'], 'body_bytes')
-            self.assertEqual((trimmed[0]['window_start'], trimmed[0]['window_end']), (start_idx, wm))
+            self.assertEqual((trimmed[0]['window_start'], trimmed[0]['window_end']), (0, wm))
             self.assertEqual(trimmed[0]['previous_window'], [0, 0])
+            self.assertEqual(trimmed[0]['blocks_trimmed'], wm // IMAGE_TRIM_BLOCK_SIZE)
+            self.assertEqual(trimmed[0]['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
 
 
     def test_oversized_request_trim_switch_off_forwards_native_history_unchanged(self):
@@ -1739,18 +1745,175 @@ class ModelProxyTest(unittest.TestCase):
             self.assertEqual((event['reason'], event['images_total']), ('image_count', 63))
             self.assertLessEqual(event['images_forwarded'], 40)
             start, end = event['window_start'], event['window_end']
-            self.assertGreater(start, 0)
-            self.assertLessEqual(end, 63 - 12)
+            self.assertEqual(start, 0)
+            self.assertGreater(end, 0)
+            self.assertEqual(end % IMAGE_TRIM_BLOCK_SIZE, 0)
+            self.assertLessEqual(end, 63 - IMAGE_TRIM_MIN_KEEP_LATEST)
+            self.assertEqual(event['blocks_trimmed'], end // IMAGE_TRIM_BLOCK_SIZE)
+            self.assertEqual(event['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
             trigger = sent[20][2]
-            # The kept opening is byte-identical to an earlier forwarded request.
-            self.assertTrue(any(trigger[:len(prev)] == prev for _, _, prev in sent[:20] if len(prev) <= 2 * (start // 3)))
-            self.assertEqual(json.dumps(trigger[:2 * (start // 3)]), json.dumps(sent[19][2][:2 * (start // 3)]))
             text = json.dumps(trigger)
             self.assertIn("history_view_observation(observation_id='obs_", text)
             self.assertIn('camera=cam_left', text)
-            # The window stays locked: later requests extend the trimmed one.
+            # The window stays locked: later requests extend the trimmed one byte-for-byte.
             for i in range(20, len(sent) - 1):
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
+
+    def test_fixed_block_append_only_multi_round_trim_preserves_prefix_bytes_and_latest_images(self):
+        # 连续多轮触发裁剪时，已裁剪块前缀保持字节级不变，最新观测图与关键文本完整保留
+        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as proxy:
+            state = {'identity': {'native_thread_id': 'thread-multi-block'}}
+            items = []
+            round_snapshots = []
+            for step in range(28):
+                obs_id = f'obs_{step + 1}'
+                meta = json.dumps({
+                    'bundle': {'observation_id': obs_id, 'cameras': [{'camera_id': 'cam_head'}, {'camera_id': 'cam_wrist'}]},
+                    'plan_revision': f'rev-{step + 1}',
+                    'error_diagnostic': f'diag-{step + 1}',
+                })
+                items.extend([
+                    {'type': 'function_call', 'name': 'robot_observe', 'call_id': f'c_{step}', 'arguments': '{}'},
+                    {'type': 'function_call_output', 'call_id': f'c_{step}', 'output': [
+                        {'type': 'input_text', 'text': meta},
+                        {'type': 'input_image', 'image_url': f'data:image/webp;base64,{obs_id}_h_' + ('X' * 200)},
+                        {'type': 'input_image', 'image_url': f'data:image/webp;base64,{obs_id}_w_' + ('Y' * 200)},
+                    ]},
+                ])
+                req = {'model': 'fixture', 'input': list(items)}
+                raw = json.dumps(req, separators=(',', ':')).encode()
+                out_req, _ = proxy._prepare_responses_body(state, req, raw)
+                start_idx = proxy._image_trim_starts['thread-multi-block']
+                wm = proxy._image_trim_watermarks['thread-multi-block'][0]
+                self.assertEqual(start_idx, 0)
+                self.assertEqual(wm % 4, 0)
+                if state['image_trim_telemetry']['image_trim_triggered']:
+                    round_snapshots.append((wm, out_req['input']))
+                # 关键文本（计划修订与错误诊断）与最新观测图像在任意轮次都不得丢失
+                out_text = json.dumps(out_req['input'])
+                self.assertIn('rev-1', out_text)
+                self.assertIn('diag-1', out_text)
+                self.assertEqual(out_req['input'][-1]['output'][-1]['type'], 'input_image')
+                self.assertEqual(out_req['input'][-1]['output'][-2]['type'], 'input_image')
+                self.assertGreaterEqual(len(ModelRequestProxy._inline_image_locations(out_req)), min((step + 1) * 2, IMAGE_TRIM_MIN_KEEP_LATEST))
+
+            # 28 steps * 2 images = 56 images，max_inline_images=24（target=16）会触发至少 3 轮整块推进
+            self.assertGreaterEqual(len(round_snapshots), 3)
+            watermarks = [wm for wm, _ in round_snapshots]
+            self.assertEqual(watermarks, sorted(set(watermarks)))
+            # 前缀字节不变性：第 r 轮已裁剪区间 [0, wm_r) 对应的条目在后续任意轮次中字节级完全一致
+            for r in range(len(round_snapshots) - 1):
+                wm_r, inp_r = round_snapshots[r]
+                prefix_item_count = wm_r  # 每步 2 条目 + 2 图，前 wm_r 个条目恰覆盖前 wm_r 张图
+                prefix_bytes_r = json.dumps(inp_r[:prefix_item_count], separators=(',', ':')).encode()
+                for _, inp_later in round_snapshots[r + 1:]:
+                    prefix_bytes_later = json.dumps(inp_later[:prefix_item_count], separators=(',', ':')).encode()
+                    self.assertEqual(prefix_bytes_later, prefix_bytes_r)
+
+        # 确定性：相同输入历史在全新实例上产生字节级完全一致的输出
+        final_req = {'model': 'fixture', 'input': list(items)}
+        final_raw = json.dumps(final_req, separators=(',', ':')).encode()
+        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as p1, \
+                ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as p2:
+            _, b1 = p1._prepare_responses_body({'identity': {'native_thread_id': 't1'}}, final_req, final_raw)
+            _, b2 = p2._prepare_responses_body({'identity': {'native_thread_id': 't2'}}, final_req, final_raw)
+            self.assertEqual(b1, b2)
+
+        # 旧版滑窗实现保留可回退，且非法参数立即报错
+        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_strategy=IMAGE_TRIM_STRATEGY_LEGACY_WINDOW) as legacy:
+            out_legacy, _ = legacy._prepare_responses_body({'identity': {'native_thread_id': 't-leg'}}, final_req, final_raw)
+            self.assertLessEqual(len(ModelRequestProxy._inline_image_locations(out_legacy)), 24)
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, image_trim_block_size=0)
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, image_trim_strategy='unknown')
+
+    def test_observer_telemetry_parallel_tool_calls_phase_latencies_and_trim_not_leaked(self):
+        # 观察者埋点记录 parallel_tool_calls、阶段时延与裁剪块数，且严禁泄露到上游请求体
+        two_calls_sse = (
+            'event: response.output_item.done\n'
+            'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"tool_a","arguments":"{}"}}\n\n'
+            'event: response.output_item.done\n'
+            'data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"tool_b","arguments":"{}"}}\n\n'
+            'event: response.completed\n'
+            'data: {"type":"response.completed","response":{"id":"resp-2","status":"completed","model":"fixture","output":[],"usage":{"input_tokens":10,"output_tokens":5}}}\n\n'
+        ).encode()
+        no_calls_sse = (
+            'event: response.completed\n'
+            'data: {"type":"response.completed","response":{"id":"resp-0","status":"completed","model":"fixture","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}\n\n'
+        ).encode()
+        replies = [two_calls_sse, no_calls_sse]
+        captured_bodies = []
+
+        class TelemetryUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', 0))
+                captured_bodies.append(self.rfile.read(length))
+                payload = replies.pop(0)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(payload)))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        upstream_srv = ThreadingHTTPServer(('127.0.0.1', 0), TelemetryUpstream)
+        upstream_srv.daemon_threads = True
+        upstream_thread = threading.Thread(target=upstream_srv.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        upstream_thread.start()
+        self.addCleanup(upstream_thread.join, 1)
+        self.addCleanup(upstream_srv.server_close)
+        self.addCleanup(upstream_srv.shutdown)
+        upstream_url = f'http://127.0.0.1:{upstream_srv.server_port}/v1'
+
+        with ModelRequestProxy(upstream_url, max_inline_images=24, image_trim_block_size=4) as proxy:
+            req_parallel = dict(self.image_steps(10, payload=40), stream=True, parallel_tool_calls=True)
+            self.request(proxy, json.dumps(req_parallel).encode(), headers={'thread-id': 'thread-obs'})
+            req_serial = {'model': 'fixture', 'stream': True, 'parallel_tool_calls': False, 'input': []}
+            self.request(proxy, json.dumps(req_serial).encode(), headers={'thread-id': 'thread-obs-2'})
+            self.assert_completed_calls(proxy, 2)
+
+            finished = self.kinds(proxy, 'model_request_finished')
+            self.assertEqual(len(finished), 2)
+            first, second = finished[0], finished[1]
+
+            self.assertIs(first['parallel_tool_calls_declared'], True)
+            self.assertEqual(first['response_tool_call_count'], 2)
+            self.assertIs(first['image_trim_triggered'], True)
+            self.assertGreater(first['image_trim_blocks_trimmed'], 0)
+
+            self.assertIs(second['parallel_tool_calls_declared'], False)
+            self.assertEqual(second['response_tool_call_count'], 0)
+            self.assertIs(second['image_trim_triggered'], False)
+            self.assertEqual(second['image_trim_blocks_trimmed'], 0)
+
+            for ev in (first, second):
+                for key in ('request_sent_s', 'first_upstream_byte_s', 'stream_end_s', 'elapsed_s'):
+                    self.assertIsInstance(ev[key], float)
+                    self.assertGreaterEqual(ev[key], 0.0)
+                self.assertLessEqual(ev['request_sent_s'], ev['first_upstream_byte_s'])
+                self.assertLessEqual(ev['first_upstream_byte_s'], ev['stream_end_s'])
+                self.assertLessEqual(ev['stream_end_s'], ev['elapsed_s'])
+
+            # 埋点字段严禁出现在上游请求体中
+            forbidden_keys = (
+                'image_trim_triggered',
+                'image_trim_blocks_trimmed',
+                'image_trim_telemetry',
+                'response_tool_call_count',
+                'parallel_tool_calls_declared',
+                'request_sent_s',
+                'stream_end_s',
+            )
+            self.assertEqual(len(captured_bodies), 2)
+            for raw_body in captured_bodies:
+                forwarded = json.loads(raw_body.decode())
+                for key in forbidden_keys:
+                    self.assertNotIn(key, forwarded)
 
     def test_inline_image_count_limit_disabled_or_inactive_without_trim(self):
         request = self.image_steps(25)

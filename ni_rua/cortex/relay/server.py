@@ -37,6 +37,12 @@ if __package__:
         GuardMixin,
         IdleRun,
     )
+    from .image_trim import (
+        IMAGE_TRIM_BLOCK_SIZE,
+        IMAGE_TRIM_STRATEGIES,
+        IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        extract_parallel_tool_calls_declared,
+    )
     from .payload import (
         ACTOR_UPSTREAM,
         AUTH_HEADERS,
@@ -70,6 +76,12 @@ else:  # ``--http-worker`` runs this file as a script: import adapters from this
         ContinuityAdmission,
         GuardMixin,
         IdleRun,
+    )
+    from ni_rua.cortex.relay.image_trim import (
+        IMAGE_TRIM_BLOCK_SIZE,
+        IMAGE_TRIM_STRATEGIES,
+        IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        extract_parallel_tool_calls_declared,
     )
     from ni_rua.cortex.relay.payload import (
         ACTOR_UPSTREAM,
@@ -209,6 +221,7 @@ def _http_worker():
     connection = connection_type(url.hostname, url.port, timeout=None)
     body = base64.b64decode(payload["body"])
     phase, incoming, first_byte = "connecting_upstream", 0, None
+    request_sent_s, stream_end_s = None, None
     response = None
     raw = bytearray()
     try:
@@ -219,6 +232,7 @@ def _http_worker():
         phase = "sending_upstream_body"
         event("model_attempt_phase", phase=phase)
         connection.request("POST", _request_target(url), body=body, headers=payload["headers"])
+        request_sent_s = time.monotonic() - started
         event("model_request_forwarded", body_bytes=len(body), body_sha256=hashlib.sha256(body).hexdigest())
         phase = "awaiting_response_headers"
         event("model_attempt_phase", phase=phase)
@@ -245,6 +259,7 @@ def _http_worker():
             if terminal_seen:
                 event("model_response_terminal_received")
                 break
+        stream_end_s = time.monotonic() - started
         if not terminal_seen and response.length not in (None, 0):
             raise http.client.IncompleteRead(b"", response.length)
         result = dict(
@@ -263,7 +278,18 @@ def _http_worker():
         )
     finally:
         connection.close()
-    print(json.dumps(dict(result=result, incoming_bytes=incoming, first_upstream_byte_s=first_byte)), flush=True)
+    print(
+        json.dumps(
+            dict(
+                result=result,
+                incoming_bytes=incoming,
+                request_sent_s=request_sent_s,
+                first_upstream_byte_s=first_byte,
+                stream_end_s=stream_end_s,
+            )
+        ),
+        flush=True,
+    )
 
 
 class ModelRequestProxy(GuardMixin, PayloadMixin):
@@ -287,6 +313,8 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         metrics_path=None,
         image_reuse=False,
         image_trim=True,
+        image_trim_block_size=IMAGE_TRIM_BLOCK_SIZE,
+        image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
         request_projection=None,
         upstream_auth_headers=None,
         request_context=None,
@@ -343,6 +371,12 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         if type(image_trim) is not bool:
             raise ValueError("model_proxy_image_trim_requires_boolean")
         self.image_trim = image_trim
+        if type(image_trim_block_size) is not int or image_trim_block_size < 1:
+            raise ValueError("model_proxy_invalid_image_trim_block_size")
+        self.image_trim_block_size = image_trim_block_size
+        if image_trim_strategy not in IMAGE_TRIM_STRATEGIES:
+            raise ValueError("model_proxy_invalid_image_trim_strategy")
+        self.image_trim_strategy = image_trim_strategy
         if type(max_inline_images) is not int or not (max_inline_images == 0 or max_inline_images >= MIN_TRIM_IMAGE_LIMIT):
             raise ValueError("model_proxy_invalid_inline_image_limit")
         self.max_inline_images = max_inline_images
@@ -582,6 +616,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         if not any(k.lower() == "connection" for k in req_headers):
             req_headers["Connection"] = "keep-alive"
         phase, incoming, first_byte = "connecting_upstream", 0, None
+        request_sent_s, stream_end_s = None, None
         response = None
         connection = None
         reused_ok = False
@@ -602,6 +637,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             awaiting_emitted = False
             try:
                 connection.request("POST", _request_target(url), body=body, headers=req_headers)
+                request_sent_s = time.monotonic() - started
                 emit("model_request_forwarded", body_bytes=len(body), body_sha256=hashlib.sha256(body).hexdigest())
                 forwarded_emitted = True
                 phase = "awaiting_response_headers"
@@ -623,6 +659,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 _enable_tcp_keepalive(getattr(connection, "sock", None))
                 phase = "sending_upstream_body"
                 connection.request("POST", _request_target(url), body=body, headers=req_headers)
+                request_sent_s = time.monotonic() - started
                 if not forwarded_emitted:
                     emit("model_request_forwarded", body_bytes=len(body), body_sha256=hashlib.sha256(body).hexdigest())
                 phase = "awaiting_response_headers"
@@ -652,6 +689,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 if terminal_seen:
                     emit("model_response_terminal_received")
                     break
+            stream_end_s = time.monotonic() - started
             if not terminal_seen and response.length not in (None, 0):
                 raise http.client.IncompleteRead(b"", response.length)
             result = dict(
@@ -685,7 +723,16 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                     pass
             attempt.returncode = 0
             attempt.done.set()
-        return dict(result=result, incoming_bytes=incoming, first_upstream_byte_s=first_byte), phase
+        return (
+            dict(
+                result=result,
+                incoming_bytes=incoming,
+                request_sent_s=request_sent_s,
+                first_upstream_byte_s=first_byte,
+                stream_end_s=stream_end_s,
+            ),
+            phase,
+        )
 
     def _record(self, kind, **fields):
         event = {"kind": kind, "wall_time": time.time(), "transport_schema_version": "2", **fields}
@@ -1111,6 +1158,14 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 raise stream_incomplete("model response ended without completed status", "not_completed")
             if self.continuity is not None:
                 state["context_edit_applied"] = wire.context_edit_applied(terminal)
+            # 观察者轻量统计响应中实际发出的工具调用数（仅写归档事件，不修改响应体）
+            try:
+                emitted_calls = wire.emitted_tool_calls(raw)
+                state["emitted_tool_calls"] = emitted_calls
+                state["response_tool_call_count"] = len(emitted_calls)
+            except (ValueError, TypeError):
+                state.pop("emitted_tool_calls", None)
+                state["response_tool_call_count"] = None
             return raw, response["headers"]
         finally:
             _kill(process)
@@ -1120,17 +1175,24 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 state["process"] = None
             info = result or {}
             response = info.get("result", {})
+            trim_telemetry = state.get("image_trim_telemetry") or {}
             self._record(
                 "model_request_finished",
                 **identity,
                 http_status=response.get("status"),
                 elapsed_s=time.monotonic() - started,
+                request_sent_s=info.get("request_sent_s"),
                 first_upstream_byte_s=info.get("first_upstream_byte_s"),
+                stream_end_s=info.get("stream_end_s"),
                 incoming_bytes=info.get("incoming_bytes"),
                 outgoing_bytes=0,
                 transport_complete=bool(result and not response.get("error_type")),
                 timed_out=False,
                 phase=phase,
+                parallel_tool_calls_declared=state.get("parallel_tool_calls_declared"),
+                response_tool_call_count=state.pop("response_tool_call_count", None),
+                image_trim_triggered=bool(trim_telemetry.get("image_trim_triggered", False)),
+                image_trim_blocks_trimmed=int(trim_telemetry.get("image_trim_blocks_trimmed", 0)),
                 **state.pop("attempt_evidence", dict(usage=None, usage_known=False)),
             )
 
@@ -1634,6 +1696,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                         state["base_request"] = request
                         state["base_body"] = body
                         request, body = owner._prepare_responses_body(state, request, body)
+                    state["parallel_tool_calls_declared"] = extract_parallel_tool_calls_declared(request)
                     identity["requested_model"] = wire.requested_model(request)
                     streaming = wire.is_streaming(request)
                     self.connection.settimeout(None)
@@ -1655,7 +1718,10 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                         owner._context_discontinuity(state, PROVIDER_CONTEXT_EDIT)
                     if actor and owner.on_tool_calls is not None and not state.get("delivering_failed_response"):
                         try:
-                            _invoke_on_tool_calls(owner.on_tool_calls, chain_thread, wire.emitted_tool_calls(raw), call_purpose)
+                            calls = state.get("emitted_tool_calls")
+                            if calls is None:
+                                calls = wire.emitted_tool_calls(raw)
+                            _invoke_on_tool_calls(owner.on_tool_calls, chain_thread, calls, call_purpose)
                         except Exception as error:  # noqa: BLE001 - ordering information only; deliver as usual
                             owner._record(
                                 "model_tool_call_order_unavailable",

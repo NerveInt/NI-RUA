@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 import collections
 import contextlib
+import hashlib
 import http.client
 import json
 import socket
@@ -139,6 +140,49 @@ def close_pool() -> None:
 
 
 atexit.register(close_pool)
+
+
+#: 服务端 GPU 队列优先级（请求体可选字段 ``priority``：``"terminal"`` > ``"normal"`` > ``"low"``，或整数越大越优先；
+#: 同级严格 FIFO；缺省 = ``"normal"``）。动作终态观测（``robot_action`` / ``robot_wait``）标 ``PRIORITY_TERMINAL``。
+PRIORITY_NORMAL = "normal"
+PRIORITY_TERMINAL = "terminal"
+
+
+def normalize_priority(priority) -> str | int | None:
+    """规范化客户端请求优先级；缺省或普通（``None`` / ``"normal"`` / ``0``）返回 ``None``（不写入请求体，保持向后兼容）。"""
+    if priority is None or priority is False:
+        return None
+    if isinstance(priority, bool):
+        return PRIORITY_TERMINAL
+    if isinstance(priority, int):
+        return None if priority == 0 else priority
+    text = str(priority).strip().lower()
+    if not text or text == PRIORITY_NORMAL:
+        return None
+    return text
+
+
+def service_endpoints(value) -> tuple[str, ...]:
+    """``features.vggt_endpoint`` 拆分为有序副本 URL 元组：单个 URL 或逗号分隔的多副本 URL 列表（空白项忽略）。"""
+    return tuple(part.strip() for part in str(value or "").split(",") if part.strip())
+
+
+def route_endpoint(value, affinity_key) -> str:
+    """按 ``affinity_key``（episode_id）在副本列表中做最高随机权重（rendezvous）稳定哈希亲和路由。
+
+    同一 episode 的 ``/object_table``、``/points``、``/held``、``/height`` 与 ``/session_close`` 恒落同一副本
+    （共享该副本的图像/深度缓存与跟踪会话）；增删副本只迁移落在被增删副本上的 episode。单 URL 原样返回。"""
+    endpoints = service_endpoints(value)
+    if len(endpoints) <= 1:
+        return value
+    key = str(affinity_key or "")
+    return max(endpoints, key=lambda ep: hashlib.sha256(f"{key}\n{ep}".encode()).digest())
+
+
+def runtime_endpoint(runtime) -> str:
+    """当前运行时 episode 亲和的感知服务端点（``features.vggt_endpoint`` 经 ``route_endpoint`` 路由）。"""
+    features = getattr(getattr(runtime, "config", runtime), "features", runtime)
+    return route_endpoint(features.vggt_endpoint, (getattr(runtime, "identity", None) or {}).get("episode_id"))
 
 
 def parse_http_endpoint(endpoint: str, path: str) -> tuple[str, int, str] | None:
@@ -315,7 +359,6 @@ def post_json_keepalive(
 def make_image_cache_key(image_sha256: str, K, T=None, support_z: float | None = None) -> tuple[str, str]:
     """Neural feature LRU cache key decoupled from ``T`` and ``support_z``: strictly ``(image_sha256, K_digest)``."""
     _ = T, support_z
-    import hashlib
     k_digest = hashlib.sha256(np.asarray(K, dtype=np.float64).reshape(3, 3).tobytes()).hexdigest()
     return (str(image_sha256).lower(), k_digest)
 

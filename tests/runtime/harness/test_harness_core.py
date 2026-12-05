@@ -2020,6 +2020,142 @@ class ToolOutputAndReadbackTests(unittest.TestCase):
         self.assertIn("TypeError", summary["infrastructure_error"])
 
 
+class ProgressArchiverNonBlockingTests(unittest.TestCase):
+    """P0-3 Harness 侧 5 Hz 过程帧非阻塞归档与 Latest-Frame-Wins 契约测试。"""
+
+    def test_progress_callback_never_blocks_and_applies_latest_frame_wins(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="p03-run", episode_id="p03-ep", env_instance_id="p03-env", env_generation=1)
+        store = Store(root / "run", identity)
+        self.addCleanup(store.close)
+        robot = _HarnessProtocolRobot(root / "robot")
+        harness = Harness(store, robot)
+        self.addCleanup(harness.close)
+        harness.start()
+        harness.task_planning.call(
+            dict(operation="submit", plan="progress archiver", observation_id=harness.latest["observation_id"], ledger=[]),
+            harness.identity,
+            harness.latest,
+            {},
+        )
+
+        first_publish_entered = threading.Event()
+        release_first_publish = threading.Event()
+        published_steps = []
+        orig_publish = harness.publish_observation
+
+        def gated_publish(raw, correlation=None, last_action_id=None, make_current=True, **kwargs):
+            if not make_current and raw.get("sim_step") == 101:
+                first_publish_entered.set()
+                release_first_publish.wait(timeout=3.0)
+            bundle = orig_publish(raw, correlation, last_action_id, make_current=make_current, **kwargs)
+            if not make_current:
+                published_steps.append(bundle["sim_step"])
+            return bundle
+
+        def make_progress_raw(step):
+            obs = robot.observe()
+            obs["sim_step"] = step
+            return obs
+
+        submit_elapsed = []
+        orig_execute = robot.execute
+
+        def slow_progress_execute(action, progress_callback=None, cancel_flag=None):
+            # 1) 首帧（executed_steps=1, 必达）进入归档并阻塞在闸门处
+            t0 = time.monotonic()
+            progress_callback({"phase": "executing", "executed_steps": 1, "sim_step": 101, "observation": make_progress_raw(101)})
+            submit_elapsed.append(time.monotonic() - t0)
+            self.assertTrue(first_publish_entered.wait(timeout=2.0))
+            # 2) 在后台线程阻塞期间连续投递 4 个中间 5 Hz 帧，回调必须零阻塞且仅保留最新帧 120
+            for idx, sim_step in ((5, 105), (10, 110), (15, 115), (20, 120)):
+                t1 = time.monotonic()
+                progress_callback({"phase": "executing", "executed_steps": idx, "sim_step": sim_step, "observation": make_progress_raw(sim_step)})
+                submit_elapsed.append(time.monotonic() - t1)
+            # 3) 显式关键帧必达
+            progress_callback({"phase": "executing", "executed_steps": 25, "sim_step": 125, "keyframe": True, "observation": make_progress_raw(125)})
+            release_first_publish.set()
+            return orig_execute(action, progress_callback=None, cancel_flag=cancel_flag)
+
+        action = dict(
+            schema_version="0.1",
+            **harness.identity,
+            world_kind="observed",
+            action_id="act-p03-lfw",
+            based_on_observation_id=harness.latest["observation_id"],
+            frame_id=FRAME_ID,
+            tcp_config_id=TCP_CONFIG_ID,
+            mode="absolute",
+            limits_profile="simulation-slow-v1",
+            timeout_s=5.0,
+            path=dict(
+                kind="backend_free",
+                orientation="backend_free",
+                blend_radius_m=0,
+                position_tolerance_m=0.005,
+                waypoints=[dict(left=dict(position_m=[0.01, 0, 1], quaternion_xyzw=[0, 0, 0, 1]))],
+            ),
+            gripper_events=[],
+        )
+        with patch.object(harness, "publish_observation", side_effect=gated_publish), \
+             patch.object(robot, "execute", side_effect=slow_progress_execute):
+            result = harness.execute(action, {"tool_call_id": "call-p03"})
+
+        self.assertEqual(result["receipt"]["status"], "completed")
+        # 每次 progress 回调均 O(1) 非阻塞返回（远小于闸门等待时间）
+        self.assertLess(max(submit_elapsed), 0.5)
+        # 必达首帧（101）与关键帧（125）必须完整归档，被覆盖的旧中间帧（105/110/115）被丢弃
+        self.assertIn(101, published_steps)
+        self.assertIn(125, published_steps)
+        self.assertNotIn(105, published_steps)
+        self.assertNotIn(110, published_steps)
+        self.assertNotIn(115, published_steps)
+        # 过程帧绝不覆写 self.latest 决策锚点
+        self.assertEqual(harness.latest["observation_id"], result["receipt"]["result_observation_id"])
+        # 内部丢帧统计写入 internal 事件
+        stats_events = [e for e in store.events() if e["type"] == "action.progress_archiver_stats"]
+        self.assertEqual(len(stats_events), 1)
+        self.assertEqual(stats_events[0]["world_kind"], "internal")
+        self.assertGreaterEqual(stats_events[0]["payload"]["dropped_intermediate"], 3)
+
+    def test_hold_native_steps_wait_samples_remain_mandatory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="p03-wait-run", episode_id="p03-wait-ep", env_instance_id="p03-wait-env", env_generation=1)
+        store = Store(root / "run", identity)
+        self.addCleanup(store.close)
+        robot = _HarnessProtocolRobot(root / "robot")
+        harness = Harness(store, robot)
+        self.addCleanup(harness.close)
+        harness.start()
+        harness.task_planning.call(
+            dict(operation="submit", plan="wait mandatory", observation_id=harness.latest["observation_id"], ledger=[]),
+            harness.identity,
+            harness.latest,
+            {},
+        )
+        orig_execute = robot.execute
+
+        def wait_execute(action, progress_callback=None, cancel_flag=None):
+            for step in (1, 5, 10, 15, 20):
+                progress_callback({"phase": "executing", "executed_steps": step, "sim_step": step, "observation": robot.observe()})
+            return orig_execute(action, progress_callback=None, cancel_flag=cancel_flag)
+
+        harness.capabilities["bounded_wait"] = dict(max_native_steps=50)
+        if "hold" not in harness.capabilities["path_kinds"]:
+            harness.capabilities["path_kinds"].append("hold")
+        action = harness._action_from_args(
+            "robot_wait",
+            dict(
+                observation_id=harness.latest["observation_id"],
+                native_steps=30,
+                action_id="act-p03-wait",
+                timeout_s=5.0,
+            ),
+        )
+        with patch.object(robot, "execute", side_effect=wait_execute):
+            result = harness.execute(action, {"tool_call_id": "call-p03-wait"})
+        self.assertEqual(len(result["receipt"]["wait_observation_ids"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

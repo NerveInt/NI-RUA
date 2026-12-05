@@ -3206,102 +3206,104 @@ def _execute(harness, args, correlation):
             action['stages'] = [dict(stage, action=dict(stage['action'],
                 based_on_observation_id=action['based_on_observation_id'])) if 'action' in stage else dict(stage)
                 for stage in action['stages']]
-    result = harness.execute(action, correlation)
-    receipt = result['receipt']
-    result = dict(result, plan_id=identifier, action_id=action_id)
-    if not replay:
-        record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
-        record['summary']['status'] = receipt.get('batch_status', receipt.get('status', 'unknown'))
-        record['summary']['last_action_id'] = action_id
-        if 'batch_cursor' in receipt:
-            record['summary']['executed_batch_native_steps'] = receipt['batch_cursor']
-        if 'batch_revision' in receipt:
-            record['summary']['plan_revision'] = receipt['batch_revision']
-    try:
-        from ...perception.external.obs3d import attached_table
-        from .action_state_ledger import attach_execution_ledger, record_execution_outcome
-        from .batch_repair import build_repair_hint
-        from .plan_continuation import build_next_action, summarize_stage_progress
-        if not replay:
-            record_execution_outcome(
-                harness,
-                identifier,
-                action,
-                receipt,
-                object_table=attached_table(harness, action.get('based_on_observation_id')),
-            )
-            progress = summarize_stage_progress(record, receipt)
-            record['completed_stage_ids'] = progress['completed_stage_ids']
-            record['remaining_stage_ids'] = progress['remaining_stage_ids']
-            record['failed_stage_id'] = progress['failed_stage_id']
-            record['summary']['completed_stage_ids'] = progress['completed_stage_ids']
-            record['summary']['remaining_stage_ids'] = progress['remaining_stage_ids']
-            record['summary']['failed_stage_id'] = progress['failed_stage_id']
-            if receipt.get('batch_status') == 'awaiting_observation':
-                record['summary'].pop('repair_action', None)
-                record['summary']['checkpoint_observation_id'] = receipt.get('result_observation_id')
-            else:
-                hint = build_repair_hint(identifier, receipt)
-                if hint is not None:
-                    record['summary']['repair_action'] = hint
-                else:
-                    record['summary'].pop('repair_action', None)
-            record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
-        result = attach_execution_ledger(
-            harness,
-            dict(result, plan_id=identifier, action_id=action_id, next_action=deepcopy(record['summary']['next_action'])),
-            record['summary'],
-        )
-        if 'repair_action' in record['summary']:
-            result['repair_action'] = deepcopy(record['summary']['repair_action'])
-        if record.get('continuation_of') is not None:
-            result['continuation_of'] = deepcopy(record['continuation_of'])
-        hook = getattr(harness, 'unified_action_postprocess', None)
-        if hook is not None and not replay:
-            try:
-                updated = hook(result, correlation, settle=record.get('settle'))
-                if updated is not None:
-                    result = updated
-            except Exception as error:
-                result = dict(result, postprocess=dict(status='unavailable', reason=type(error).__name__,
-                    action_execution='preserved_in_receipt_do_not_replay'))
-            record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
-            result['next_action'] = deepcopy(record['summary']['next_action'])
-        return _action_response(harness, result, action, record, correlation)
-    except Exception as error:
-        # Optional post-execution bookkeeping or rendering cannot discard acknowledged physical execution.
+    from ..terminal_fanout import enable_terminal_fanout
+    with enable_terminal_fanout(harness):
+        result = harness.execute(action, correlation)
+        receipt = result['receipt']
+        result = dict(result, plan_id=identifier, action_id=action_id)
         if not replay:
             record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
-        fallback = dict(
-            result,
-            plan_id=identifier,
-            action_id=action_id,
-            post_execution_bookkeeping_error=dict(
-                error_type=type(error).__name__,
-                action_replay_permitted=False,
-            ),
-        )
-        if (correlation or {}).get('program_id'):
-            stage_res = receipt.get('stage_results') if isinstance(receipt, dict) else None
-            fallback = dict(
-                fallback,
-                status=receipt.get('status') if isinstance(receipt, dict) else 'unknown',
-                reason=receipt.get('reason') if isinstance(receipt, dict) else None,
-                failed_stage_id=receipt.get('failed_stage_id') if isinstance(receipt, dict) else None,
-                failed_arm=receipt.get('failed_arm') if isinstance(receipt, dict) else None,
-                observation_id=(
-                    fallback.get('current_observation_id')
-                    or (receipt.get('result_observation_id') if isinstance(receipt, dict) else None)
-                ),
-                result_observation_id=receipt.get('result_observation_id') if isinstance(receipt, dict) else None,
-                stages=deepcopy(stage_res if isinstance(stage_res, dict) else {}),
+            record['summary']['status'] = receipt.get('batch_status', receipt.get('status', 'unknown'))
+            record['summary']['last_action_id'] = action_id
+            if 'batch_cursor' in receipt:
+                record['summary']['executed_batch_native_steps'] = receipt['batch_cursor']
+            if 'batch_revision' in receipt:
+                record['summary']['plan_revision'] = receipt['batch_revision']
+        try:
+            from ...perception.external.obs3d import attached_table
+            from .action_state_ledger import attach_execution_ledger, record_execution_outcome
+            from .batch_repair import build_repair_hint
+            from .plan_continuation import build_next_action, summarize_stage_progress
+            if not replay:
+                record_execution_outcome(
+                    harness,
+                    identifier,
+                    action,
+                    receipt,
+                    object_table=attached_table(harness, action.get('based_on_observation_id')),
+                )
+                progress = summarize_stage_progress(record, receipt)
+                record['completed_stage_ids'] = progress['completed_stage_ids']
+                record['remaining_stage_ids'] = progress['remaining_stage_ids']
+                record['failed_stage_id'] = progress['failed_stage_id']
+                record['summary']['completed_stage_ids'] = progress['completed_stage_ids']
+                record['summary']['remaining_stage_ids'] = progress['remaining_stage_ids']
+                record['summary']['failed_stage_id'] = progress['failed_stage_id']
+                if receipt.get('batch_status') == 'awaiting_observation':
+                    record['summary'].pop('repair_action', None)
+                    record['summary']['checkpoint_observation_id'] = receipt.get('result_observation_id')
+                else:
+                    hint = build_repair_hint(identifier, receipt)
+                    if hint is not None:
+                        record['summary']['repair_action'] = hint
+                    else:
+                        record['summary'].pop('repair_action', None)
+                record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
+            result = attach_execution_ledger(
+                harness,
+                dict(result, plan_id=identifier, action_id=action_id, next_action=deepcopy(record['summary']['next_action'])),
+                record['summary'],
             )
-        return output_contract_error(
-            ToolOutput(fallback, kind="action", projection="action_result").response(),
-            "robot_action",
-            "action_feedback_unavailable",
-            "/content",
-        )
+            if 'repair_action' in record['summary']:
+                result['repair_action'] = deepcopy(record['summary']['repair_action'])
+            if record.get('continuation_of') is not None:
+                result['continuation_of'] = deepcopy(record['continuation_of'])
+            hook = getattr(harness, 'unified_action_postprocess', None)
+            if hook is not None and not replay:
+                try:
+                    updated = hook(result, correlation, settle=record.get('settle'))
+                    if updated is not None:
+                        result = updated
+                except Exception as error:
+                    result = dict(result, postprocess=dict(status='unavailable', reason=type(error).__name__,
+                        action_execution='preserved_in_receipt_do_not_replay'))
+                record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
+                result['next_action'] = deepcopy(record['summary']['next_action'])
+            return _action_response(harness, result, action, record, correlation)
+        except Exception as error:
+            # Optional post-execution bookkeeping or rendering cannot discard acknowledged physical execution.
+            if not replay:
+                record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
+            fallback = dict(
+                result,
+                plan_id=identifier,
+                action_id=action_id,
+                post_execution_bookkeeping_error=dict(
+                    error_type=type(error).__name__,
+                    action_replay_permitted=False,
+                ),
+            )
+            if (correlation or {}).get('program_id'):
+                stage_res = receipt.get('stage_results') if isinstance(receipt, dict) else None
+                fallback = dict(
+                    fallback,
+                    status=receipt.get('status') if isinstance(receipt, dict) else 'unknown',
+                    reason=receipt.get('reason') if isinstance(receipt, dict) else None,
+                    failed_stage_id=receipt.get('failed_stage_id') if isinstance(receipt, dict) else None,
+                    failed_arm=receipt.get('failed_arm') if isinstance(receipt, dict) else None,
+                    observation_id=(
+                        fallback.get('current_observation_id')
+                        or (receipt.get('result_observation_id') if isinstance(receipt, dict) else None)
+                    ),
+                    result_observation_id=receipt.get('result_observation_id') if isinstance(receipt, dict) else None,
+                    stages=deepcopy(stage_res if isinstance(stage_res, dict) else {}),
+                )
+            return output_contract_error(
+                ToolOutput(fallback, kind="action", projection="action_result").response(),
+                "robot_action",
+                "action_feedback_unavailable",
+                "/content",
+            )
 
 
 def _action_response(harness, result, action, record, correlation):
@@ -3345,8 +3347,12 @@ def _action_response(harness, result, action, record, correlation):
     checkpoint = adaptive_action_checkpoint(harness.store, harness.identity)
     if checkpoint_triggered(checkpoint):
         presented = {**presented, "strategy_checkpoint": checkpoint}
-    from ...core.presentation.feedback_delivery import action_trajectory_feedback
-    trajectory, trajectory_images = action_trajectory_feedback(harness, action, receipt, correlation)
+    from ..terminal_fanout import run_action_feedback_concurrently
+    observation = result.get('current_observation_id') or receipt.get('result_observation_id')
+    bundle = harness.store.read('observation', observation) if observation else None
+    trajectory, trajectory_images, prebuilt_obs_parts, fanout_timings = run_action_feedback_concurrently(
+        harness, action, receipt, bundle, correlation
+    )
     refined_process_traj = (
         ((trajectory or {}).get('compact_3d_trajectory') or {}).get('process_trajectory')
         if isinstance(trajectory, dict)
@@ -3364,16 +3370,17 @@ def _action_response(harness, result, action, record, correlation):
                 dict(trajectory_ref=trajectory['trajectory_feedback_ref'],identity=deepcopy(harness.identity)))
     content = ToolOutput(presented, extra_content=tuple(trajectory_images),
         projection="action_result" if correlation.get("program_id") else "action_display").content_parts()
-    observation = result.get('current_observation_id') or receipt.get('result_observation_id')
-    if observation:
-        bundle = harness.store.read('observation', observation)
+    if bundle is not None:
         effective_receipt = (
             {**receipt, 'process_trajectory': deepcopy(refined_process_traj)}
             if isinstance(refined_process_traj, dict) and 'process_trajectory' not in receipt
             else receipt
         )
-        content += harness.observation_content(bundle, correlation,
-            feedback_action=action, feedback_receipt=effective_receipt, structured=True)
+        if prebuilt_obs_parts is not None:
+            content += prebuilt_obs_parts
+        else:
+            content += harness.observation_content(bundle, correlation,
+                feedback_action=action, feedback_receipt=effective_receipt, structured=True)
         pipeline = getattr(harness, 'observation_pipeline', None)
         if pipeline is not None:
             content += list(pipeline.enrich(
@@ -3383,6 +3390,16 @@ def _action_response(harness, result, action, record, correlation):
         else:
             from ...perception.external.obs3d import action_attachments
             content += action_attachments(harness, bundle, correlation, before_observation_id=action.get('based_on_observation_id'))
+    if fanout_timings and hasattr(harness, 'store') and callable(getattr(harness.store, 'event', None)):
+        try:
+            harness.store.event(
+                'action.terminal_fanout_timing',
+                {'action_id': action_id, 'observation_id': observation, **fanout_timings},
+                correlation,
+                world_kind='internal',
+            )
+        except Exception:
+            pass
     return ToolResponse(content, data=program_data, kind="action", data_projection="action_result")
 
 

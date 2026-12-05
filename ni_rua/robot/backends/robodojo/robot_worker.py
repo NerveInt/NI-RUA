@@ -663,6 +663,7 @@ class RoboDojoAdapter:
         if enabled:
             self.recorded_frames = []
             self.video_export = None
+            self.video_job = None
             self.observe(video_only=True)
         return {"enabled": enabled, "sampling": "actual RGB every 50 adapter steps (5 Hz), plus observation boundaries"}
 
@@ -682,11 +683,12 @@ class RoboDojoAdapter:
         return {"audience": "observer_only", "source_kind": "simulator_hidden_scene_state", "frame_id": self.robot_description.frame_id,
                 "sim_step": self.control_step, "step_domain": "adapter_control_step", "objects": objects}
 
-    def save_video(self):
-        from concurrent.futures import ThreadPoolExecutor
-        import cv2
-        if getattr(self, "video_export", None) is not None:
-            return self.video_export
+    def prepare_video_job(self):
+        """封存录制帧清单到 video_job.json，不在 Worker 内执行 ffmpeg 编码。"""
+        from ni_rua.robot.backends.robodojo.video_encode import VIDEO_JOB_SCHEMA
+
+        if getattr(self, "video_job", None) is not None:
+            return self.video_job
         if self.recording:
             self.observe(video_only=True)
         self.recording = False
@@ -695,80 +697,43 @@ class RoboDojoAdapter:
         directory = self.directory / "videos" / str(uuid.uuid4())
         directory.mkdir(parents=True)
         cameras = list(self.recorded_frames[0]["cameras"])
+        job = {
+            "schema": VIDEO_JOB_SCHEMA,
+            "audience": "observer_only",
+            "data_origin": "robodojo_runtime",
+            "output_dir": str(directory),
+            "fps": 5.0,
+            "cameras": cameras,
+            "recorded_frames": list(self.recorded_frames),
+        }
+        job_path = directory / "video_job.json"
+        job_path.write_text(json.dumps(job, indent=2))
+        summary = {
+            "schema": VIDEO_JOB_SCHEMA,
+            "audience": "observer_only",
+            "data_origin": "robodojo_runtime",
+            "job_path": str(job_path),
+            "output_dir": str(directory),
+            "frame_count": len(self.recorded_frames),
+            "cameras": [camera["camera_id"] for camera in cameras],
+        }
+        self.video_job = summary
+        return summary
 
-        def _encode_camera(camera):
-            name, width, height = camera["camera_id"], camera["width"], camera["height"]
-            path = directory / f"{name}.mp4"
-            log_path = directory / f"{name}.ffmpeg.log"
-            command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
-                       "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{width}x{height}", "-framerate", "5",
-                       "-i", "pipe:0", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-threads", "2",
-                       "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
-            mapping = []
-            try:
-                with log_path.open("xb") as log:
-                    pipe_broken = False
-                    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log) as encoder:
-                        try:
-                            for frame in self.recorded_frames:
-                                source = next(item for item in frame["cameras"] if item["camera_id"] == name)
-                                image = cv2.imread(str(camera_path(source)))
-                                if image is None or image.shape != (height, width, 3):
-                                    raise ValueError(f"missing or mismatched RGB frame: {camera_path(source)}")
-                                encoder.stdin.write(image.tobytes())
-                                mapping.append({"video_frame": len(mapping), "pts_s": len(mapping) / 5.0,
-                                                "sim_step": frame["sim_step"], "step_domain": frame["step_domain"],
-                                                "sim_time_s": frame["sim_time_s"], "source_rgb": str(camera_path(source)),
-                                                "source_retained": True,
-                                                "source_sha256": source.get("image_encoding", {}).get("sha256"),
-                                                "raw_observation_id": frame["raw_observation_id"], "frame_id": source["frame_id"]})
-                        except BrokenPipeError:
-                            pipe_broken = True
-                        finally:
-                            if encoder.stdin is not None:
-                                try:
-                                    encoder.stdin.close()
-                                except BrokenPipeError:
-                                    pipe_broken = True
-                    if encoder.returncode or pipe_broken:
-                        raise RuntimeError(f"ffmpeg exited with status {encoder.returncode}")
-                    probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error",
-                        "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=codec_name,pix_fmt,nb_read_frames",
-                        "-of", "json", str(path)], stderr=log))["streams"][0]
-                    if probe["codec_name"] != "h264" or probe["pix_fmt"] != "yuv420p" or int(probe["nb_read_frames"]) != len(mapping):
-                        raise ValueError("encoded video codec, pixel format or frame count mismatch")
-            except Exception as error:
-                raise RuntimeError(f"video encoding failed: {path}; inspect {log_path}: {error}") from error
-            return {"camera_id": name, "video_path": str(path), "frames": len(mapping), "fps": 5.0,
-                    "codec": "h264", "pixel_format": "yuv420p", "faststart": True, "encoder_log_path": str(log_path),
-                    "timing": "5 fps observation sequence; frame mapping carries actual nonuniform simulation times", "frame_mapping": mapping}
+    def save_video(self):
+        """保留同步导出语义：先封存作业清单，再调用独立编码模块完成 MP4 编码。"""
+        from ni_rua.robot.backends.robodojo.video_encode import encode_video_job
 
-        with ThreadPoolExecutor(max_workers=max(1, min(3, len(cameras)))) as pool:
-            futures = [pool.submit(_encode_camera, camera) for camera in cameras]
-            videos = [future.result() for future in futures]
-        manifest = {"audience": "observer_only", "data_origin": "robodojo_runtime", "videos": videos}
-        # Seal the verified video/index before removing its temporary inputs.
-        (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
-        # Only private video-only frames are temporary. Published observation
-        # paths and immutable Store artifacts remain available to history/tools.
-        cleanup_errors = []
-        for frame in self.recorded_frames:
-            if frame.get("video_only"):
-                for camera in frame["cameras"]:
-                    try:
-                        camera_path(camera).unlink(missing_ok=True)
-                    except OSError as error:
-                        cleanup_errors.append(dict(path=str(camera_path(camera)), error=type(error).__name__))
-                try:
-                    camera_path(frame["cameras"][0]).parent.rmdir()
-                except OSError:
-                    pass  # A failed unlink or extra file must not invalidate the video.
-        for video in videos:
-            for frame in video["frame_mapping"]:
-                frame["source_retained"] = Path(frame["source_rgb"]).exists()
-        manifest["temporary_frame_cleanup_errors"] = cleanup_errors
+        if getattr(self, "video_export", None) is not None:
+            return self.video_export
+        job_info = self.prepare_video_job()
+        try:
+            manifest = encode_video_job(job_info["job_path"])
+        except Exception:
+            # 编码失败时清除失败作业缓存，确保后续重试分配全新输出目录不与既有日志冲突。
+            self.video_job = None
+            raise
         self.video_export = manifest
-        (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
         return manifest
 
     def state(self):
@@ -1867,7 +1832,13 @@ class RoboDojoAdapter:
         deadline = time.monotonic() + action.get("timeout_s", 20)
         segments, planning_diagnostics = [], []
         from ni_rua.robot.motion.execution_evidence import ExecutionEvidence
+        from ni_rua.robot.backends.robodojo.progress_async import (
+            AsyncWorkerProgressEmitter,
+            capture_progress_snapshot,
+            materialize_progress_observation,
+        )
         evidence = ExecutionEvidence(receipt, segments)
+        progress_emitter = AsyncWorkerProgressEmitter(progress)
 
         def sample():
             evidence.sample(self.control_step, self.state())
@@ -1943,15 +1914,45 @@ class RoboDojoAdapter:
                         receipt["stop_confirmation"] = self._hold()
                         return False
             if receipt["executed_steps"] == 1 or receipt["executed_steps"] % 5 == 0:
-                self._cache_next_observe = True
-                try:
-                    progress_obs = self.observe()
-                finally:
-                    self._cache_next_observe = False
-                progress({"phase": "executing", "waypoint_index": waypoint_index,
-                          **({"arm_context": arm_context} if arm_context is not None else {}),
-                          "executed_steps": receipt["executed_steps"], "sim_step": self.control_step,
-                          "observation": progress_obs, "episode_terminal": self.episode_terminal()})
+                exec_steps = receipt["executed_steps"]
+                ep_terminal = self.episode_terminal()
+                mandatory_progress = (
+                    exec_steps == 1
+                    or "hold_native_steps" in action
+                    or bool(isinstance(ep_terminal, dict) and ep_terminal.get("ended"))
+                )
+                base_payload = {
+                    "phase": "executing",
+                    "waypoint_index": waypoint_index,
+                    **({"arm_context": deepcopy(arm_context)} if arm_context is not None else {}),
+                    "executed_steps": exec_steps,
+                    "sim_step": self.control_step,
+                    "episode_terminal": ep_terminal,
+                }
+                # 常规运动期 5 Hz 中间帧将图像编码落盘与发包移出物理主线程（Latest-Frame-Wins）；
+                # 首帧关键帧、有界等待采样及测试覆盖 observe 时保持同步递交以确保即时取消与精确采样语义
+                can_async_snapshot = (
+                    not mandatory_progress
+                    and "observe" not in self.__dict__
+                    and hasattr(self, "obs")
+                    and hasattr(self, "env")
+                )
+                if can_async_snapshot:
+                    snapshot = capture_progress_snapshot(self)
+                    progress_emitter.submit(
+                        lambda snap=snapshot, payload=base_payload: {
+                            **payload,
+                            "observation": materialize_progress_observation(self, snap),
+                        },
+                        mandatory=False,
+                    )
+                else:
+                    self._cache_next_observe = True
+                    try:
+                        progress_obs = self.observe()
+                    finally:
+                        self._cache_next_observe = False
+                    progress({**base_payload, "observation": progress_obs})
             return not interrupted("execution")
 
         def gripper_rows(state):
@@ -2321,6 +2322,7 @@ class RoboDojoAdapter:
         self.dispatch_log = None
         if int(self.env.take_action_cnt[0]) > start_native_count or self.control_step > start_step:
             self._last_process_score = self._snapshot_initial_process_score()
+        progress_emitter.finish(drop_pending_intermediate=True)
         terminal_sample_captured = False
         try:
             sample()

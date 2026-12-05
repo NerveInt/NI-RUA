@@ -409,5 +409,303 @@ class TestObs3dPositiveSlack(unittest.TestCase):
             vggt_svc.object_table = orig_ot
 
 
+class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
+    """P0-2 契约回归：多副本 episode 亲和路由、服务端优先级队列（同级 FIFO）与同帧重建缓存复用。"""
+
+    def setUp(self) -> None:
+        self._tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = Store(Path(self._tmp_dir) / "run", dict(IDENTITY))
+        self.addCleanup(self.store.close)
+        self.scene = SceneStore(
+            Path(self._tmp_dir) / "scene",
+            self.store.resolve_artifact,
+            self.store.put_artifact,
+        )
+        self.bundle, _ = two_camera_observation(self.store)
+        self.scene.import_observation(self.bundle)
+
+    def _make_runtime(self, *, endpoint: str, episode_id: str = "ep_alpha", timeout_s: float = 5.0):
+        cfg = Config().with_overrides(
+            {
+                "features": {
+                    "external_perception": True,
+                    "object_table_observe": True,
+                    "scene3d_observe": True,
+                    "object_table": True,
+                    "scene3d": True,
+                    "vggt_endpoint": endpoint,
+                    "vggt_support_z_m": 0.765,
+                    "obs3d_timeout_s": timeout_s,
+                    "vggt_timeout_s": timeout_s,
+                }
+            }
+        )
+        identity = {**IDENTITY, "episode_id": episode_id}
+        return SimpleNamespace(
+            config=cfg,
+            identity=identity,
+            scene=self.scene,
+            store=self.store,
+            image_settings=None,
+        )
+
+    def test_multi_endpoint_affinity_single_url_compat_and_internal_diagnostics(self) -> None:
+        """单 URL 原样兼容；多副本按 episode_id 稳定亲和且路由信息仅落内部事件、严禁进模型载荷。"""
+        from ni_rua.perception.external._service_http import route_endpoint, service_endpoints
+        from ni_rua.runtime.actions.rollout_tracker import notify_session_close
+
+        single = "http://127.0.0.1:28331"
+        self.assertEqual(service_endpoints(single), (single,))
+        self.assertEqual(route_endpoint(single, "ep_any"), single)
+
+        multi = "http://127.0.0.1:28331, http://127.0.0.1:28332 , http://127.0.0.1:28333"
+        eps = service_endpoints(multi)
+        self.assertEqual(eps, ("http://127.0.0.1:28331", "http://127.0.0.1:28332", "http://127.0.0.1:28333"))
+        chosen = route_endpoint(multi, "ep_stable_42")
+        self.assertIn(chosen, eps)
+        for _ in range(10):
+            self.assertEqual(route_endpoint(multi, "ep_stable_42"), chosen)
+        # 覆盖多个 episode 时分布到多个副本而非硬编码首副本
+        spread = {route_endpoint(multi, f"ep_{i}") for i in range(40)}
+        self.assertEqual(spread, set(eps))
+
+        # 验证 /object_table、/points 与 /session_close 落到同一亲和副本，且 reply="action" 携带 priority="terminal"
+        ot_calls: list[tuple[str, dict]] = []
+        s3_calls: list[tuple[str, dict]] = []
+        close_urls: list[str] = []
+
+        def _fake_ot(endpoint, body, *_a, on_sent=None, **_kw):
+            if callable(on_sent):
+                on_sent()
+            ot_calls.append((endpoint, dict(body)))
+            return {"status": "ok", "version": "object-table-v6", "objects": [], "support_z_m": 0.765}
+
+        def _fake_s3(endpoint, body, *_a, **_kw):
+            s3_calls.append((endpoint, dict(body)))
+            raise scene3d.ServiceError("stub_stop")
+
+        def _fake_urlopen(req, timeout=None):
+            close_urls.append(req.full_url)
+            class _Resp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, n=-1): return b'{"status":"ok"}'
+            return _Resp()
+
+        ep_id = str(IDENTITY["episode_id"])
+        chosen_ep = route_endpoint(multi, ep_id)
+        rt_action = self._make_runtime(endpoint=multi, episode_id=ep_id)
+        with (
+            mock.patch.object(object_table, "query_service", side_effect=_fake_ot),
+            mock.patch.object(scene3d, "query_service", side_effect=_fake_s3),
+            mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+        ):
+            parts_action = obs3d.attachments(rt_action, self.bundle, {"turn": 1}, reply="action")
+            notify_session_close(multi, ep_id)
+
+        self.assertEqual(len(ot_calls), 1)
+        self.assertEqual(len(s3_calls), 1)
+        self.assertEqual(ot_calls[0][0], chosen_ep)
+        self.assertEqual(s3_calls[0][0], chosen_ep)
+        self.assertEqual(ot_calls[0][1].get("priority"), "terminal")
+        self.assertEqual(s3_calls[0][1].get("priority"), "terminal")
+        self.assertEqual(close_urls, [f"{chosen_ep}/session_close"])
+
+        # 模型可见 StructuredText 不得包含任何 endpoint/路由诊断元数据
+        shown = parts_action[0].value
+        self.assertNotIn("endpoint", shown)
+        self.assertNotIn("endpoint_pool_size", shown)
+        self.assertNotIn("priority", shown)
+
+        # 内部诊断事件（world_kind=internal）记录了实际路由副本与优先级
+        attached_events = self.store.events_by_type(["geometry.obs3d_attached"])
+        self.assertTrue(attached_events)
+        last_ev = attached_events[-1]
+        self.assertEqual(last_ev.get("world_kind"), "internal")
+        payload = last_ev.get("payload") or {}
+        self.assertEqual(payload.get("endpoint"), chosen_ep)
+        self.assertEqual(payload.get("endpoint_pool_size"), 3)
+        self.assertEqual(payload.get("priority"), "terminal")
+
+        # reply="observe" 保持向后兼容：不写入 priority 字段
+        ot_calls.clear()
+        s3_calls.clear()
+        rt_obs = self._make_runtime(endpoint=single, episode_id=ep_id)
+        with (
+            mock.patch.object(object_table, "query_service", side_effect=_fake_ot),
+            mock.patch.object(scene3d, "query_service", side_effect=_fake_s3),
+        ):
+            obs3d.attachments(rt_obs, self.bundle, {"turn": 2}, reply="observe")
+        self.assertEqual(ot_calls[0][0], single)
+        self.assertNotIn("priority", ot_calls[0][1])
+        self.assertNotIn("priority", s3_calls[0][1])
+
+    def test_server_priority_queue_ordering_and_fifo_within_level(self) -> None:
+        """服务端队列按 terminal > normal(缺省) > low 出队，同优先级严格保持入队 FIFO 顺序。"""
+        orig_handle = vggt_svc.handle
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), vggt_svc.H)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        url = f"http://127.0.0.1:{port}"
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        head_entered = threading.Event()
+        head_release = threading.Event()
+        executed: list[str] = []
+
+        def _ordered_handle(req: dict) -> dict:
+            rid = str(req.get("req_id") or "")
+            executed.append(rid)
+            if rid == "blocker":
+                head_entered.set()
+                head_release.wait(timeout=3.0)
+            return {"status": "ok", "req_id": rid}
+
+        vggt_svc.handle = _ordered_handle
+        try:
+            t_head = threading.Thread(
+                target=lambda: _http_json(f"{url}/height", {"req_id": "blocker", "timeout_s": 5.0}),
+                daemon=True,
+            )
+            t_head.start()
+            self.assertTrue(head_entered.wait(timeout=1.5))
+
+            # 依次排队入队，通过 Q.qsize() 确认前一条已入堆后再发下一条，消除线程调度不确定性
+            specs = [
+                ("normal_default_1", None),
+                ("normal_explicit_2", "normal"),
+                ("low_1", "low"),
+                ("terminal_1", "terminal"),
+                ("terminal_2", "terminal"),
+            ]
+            threads: list[threading.Thread] = []
+            results: dict[str, tuple[int, dict]] = {}
+            for idx, (rid, prio) in enumerate(specs, start=1):
+                body = {"req_id": rid, "timeout_s": 5.0}
+                if prio is not None:
+                    body["priority"] = prio
+
+                def _send(r_id=rid, b=body):
+                    results[r_id] = _http_json(f"{url}/height", b, timeout=5.0)
+
+                th = threading.Thread(target=_send, daemon=True)
+                th.start()
+                threads.append(th)
+                deadline = time.monotonic() + 2.0
+                while vggt_svc.Q.qsize() < idx and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(vggt_svc.Q.qsize(), idx)
+
+            head_release.set()
+            t_head.join(timeout=3.0)
+            for th in threads:
+                th.join(timeout=3.0)
+
+            for rid, _ in specs:
+                self.assertEqual(results[rid][0], 200)
+            self.assertEqual(
+                executed,
+                ["blocker", "terminal_1", "terminal_2", "normal_default_1", "normal_explicit_2", "low_1"],
+            )
+        finally:
+            head_release.set()
+            vggt_svc.handle = orig_handle
+
+    def test_same_frame_object_table_and_points_reuse_depth_and_reconstruction(self) -> None:
+        """同帧 /object_table 后紧跟 image_sha256 /points：零重复 VGGT 推理、零重复反投影/RANSAC 重建，且改参不误命中。"""
+        import base64
+        import hashlib
+        import numpy as np
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 24), color=(120, 140, 160)).save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+        img_sha = hashlib.sha256(img_bytes).hexdigest()
+        K = np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 12.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        # 相机位于 z=1.5m 垂直向下看桌面 z=0.765m（距相机 0.735m）
+        T = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 1.5],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        support_z = 0.765
+        fake_depth = np.full((24, 32), 0.735, dtype=np.float32)
+        fake_conf = np.full((24, 32), 10.0, dtype=np.float32)
+
+        vggt_calls = 0
+        recon_calls = 0
+        orig_run = vggt_svc._run_vggt_batch
+        orig_recon = vggt_svc._reconstruct_from_depth
+        key = vggt_svc.image_key(img_bytes, K)
+
+        def _fake_run(imgs):
+            nonlocal vggt_calls
+            vggt_calls += 1
+            return [fake_depth.copy() for _ in imgs], [fake_conf.copy() for _ in imgs], "mock", 0.01
+
+        def _spy_recon(*a, **kw):
+            nonlocal recon_calls
+            recon_calls += 1
+            return orig_recon(*a, **kw)
+
+        with vggt_svc.CLOCK:
+            vggt_svc.CACHE.pop(key, None)
+        rec_hits_before = vggt_svc.STATS["rec_cache_hits"]
+        vggt_svc._run_vggt_batch = _fake_run
+        vggt_svc._reconstruct_from_depth = _spy_recon
+        try:
+            # 1) 模拟 /object_table 首次处理该帧
+            _, hit1, rec1 = vggt_svc._entry_with_rec(img_bytes, K, T, support_z)
+            self.assertFalse(hit1)
+            self.assertEqual(vggt_calls, 1)
+            self.assertEqual(recon_calls, 1)
+
+            # 2) 同帧紧随 /points（仅传 image_sha256，不重复上传 image_b64）：命中深度缓存 + 重建缓存
+            pts_res = vggt_svc.points(
+                {
+                    "image_sha256": img_sha,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "voxel_m": 0.01,
+                }
+            )
+            self.assertEqual(pts_res["status"], "ok")
+            self.assertTrue(pts_res["cache_hit"])
+            self.assertGreater(pts_res["n_points"], 0)
+            self.assertTrue(base64.b64decode(pts_res["npz_b64"]))
+            self.assertEqual(vggt_calls, 1)
+            self.assertEqual(recon_calls, 1)
+            self.assertEqual(vggt_svc.STATS["rec_cache_hits"], rec_hits_before + 1)
+            self.assertAlmostEqual(pts_res["scale"], rec1["s"], places=6)
+
+            # 3) 变更 support_z_m 后不误用旧 rec，但仍复用深度图（不重跑 VGGT）
+            pts_res2 = vggt_svc.points(
+                {
+                    "image_sha256": img_sha,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z + 0.05,
+                    "voxel_m": 0.01,
+                }
+            )
+            self.assertEqual(pts_res2["status"], "ok")
+            self.assertTrue(pts_res2["cache_hit"])
+            self.assertEqual(vggt_calls, 1)
+            self.assertEqual(recon_calls, 2)
+        finally:
+            vggt_svc._run_vggt_batch = orig_run
+            vggt_svc._reconstruct_from_depth = orig_recon
+            with vggt_svc.CLOCK:
+                vggt_svc.CACHE.pop(key, None)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ import gc
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import math
 import os
@@ -143,7 +144,7 @@ args = build_arg_parser().parse_args([])
 DEV = "cuda"
 DEBUG_DIR = os.environ.get("OT_DEBUG_DIR", "")   # dev only: dump the object masks of each /object_table call
 VERSION = "vggt-height-v2"
-SERVICE_CAPS = ["points_image_sha256"]
+SERVICE_CAPS = ["points_image_sha256", "priority_queue"]
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 CUDA_FATAL_ERROR: str | None = None
 WIN = 10                    # window half width (px), fixed a priori in section 9
@@ -2107,19 +2108,11 @@ def points(req):
                 STATS["vggt_s"].append(rec["vggt_s"])
         else:
             entry = cached_entry
-            rec = _reconstruct_from_depth(
-                entry["depth"],
-                entry["conf"],
-                K,
-                T,
-                support_z,
-                entry["vggt_s"],
-                entry["mode"],
-                **recon_kw,
-            )
+            rec, _ = _get_or_reconstruct(entry, K, T, support_z, **recon_kw)
             extra_preds = []
             hit = True
-            STATS["cache_hits"] += 1
+            with CLOCK:
+                STATS["cache_hits"] += 1
     elif extra_views:
         ev_bytes_list = [base64.b64decode(ev["image_b64"]) for ev in extra_views]
         mv_key = multiview_key(c_key, extra_views, ev_bytes_list=ev_bytes_list)
@@ -2443,10 +2436,47 @@ SESSION_CACHE_KEYS = collections.OrderedDict()
 SESSION_MAX_TRACK_NUM = collections.OrderedDict()
 SESSION_KNOWN_TRACKS = collections.OrderedDict()
 CLOCK = threading.Lock()
-STATS = dict(requests=0, images=0, cache_hits=0, errors=0, abandoned=0, skipped_insufficient_budget=0,
-             client_disconnects=0, busy_s=0.0, vggt_s=[], total_s=[], peak_mb=0.0,
+STATS = dict(requests=0, images=0, cache_hits=0, rec_cache_hits=0, errors=0, abandoned=0,
+             skipped_insufficient_budget=0, client_disconnects=0, busy_s=0.0, vggt_s=[], total_s=[], peak_mb=0.0,
              started=time.strftime("%F %T %Z"))
-Q = queue.Queue(maxsize=args.max_queue)
+
+_PRIORITY_RANKS = {"terminal": 10, "high": 10, "normal": 0, "low": -10, "background": -10}
+
+
+def parse_priority_rank(val) -> int:
+    """解析请求体 ``priority`` 为整数排序分（越大越先出队；缺省或 ``"normal"`` 为 0）。"""
+    if val is None or isinstance(val, bool):
+        return 10 if val is True else 0
+    if isinstance(val, int):
+        return val
+    text = str(val).strip().lower()
+    if text in _PRIORITY_RANKS:
+        return _PRIORITY_RANKS[text]
+    try:
+        return int(text)
+    except ValueError:
+        return 0
+
+
+class _PriorityJobQueue(queue.PriorityQueue):
+    """按优先级出队、同优先级按单调序号严格 FIFO 的任务队列，兼容直接 ``put_nowait(job_dict)``。"""
+
+    def __init__(self, maxsize: int = 0):
+        super().__init__(maxsize=maxsize)
+        self._seq = itertools.count()
+
+    def _put(self, item):
+        if isinstance(item, dict):
+            rank = int(item.get("priority_rank", parse_priority_rank((item.get("req") or {}).get("priority"))))
+            item = (-rank, next(self._seq), item)
+        super()._put(item)
+
+    def _get(self):
+        entry = super()._get()
+        return entry[2] if isinstance(entry, tuple) and len(entry) == 3 and isinstance(entry[2], dict) else entry
+
+
+Q = _PriorityJobQueue(maxsize=args.max_queue)
 _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
 
@@ -2480,6 +2510,63 @@ def multiview_key(c_key: tuple[str, str] | str, extra_views: list[dict], *, ev_b
     )
 
 
+def _recon_cache_key(
+    T,
+    support_z: float,
+    allow_no_table: bool = False,
+    *,
+    prior_support_surfaces=None,
+    workspace_min_m=None,
+    workspace_max_m=None,
+    metric_depth_m=None,
+    cached_scale_hint=None,
+) -> tuple:
+    """确定性重建缓存键：相同深度图与相机外参/支撑面/工作区参数直接复用 ``rec``，免去重复反投影与 RANSAC。"""
+    t_bytes = np.asarray(T, dtype=np.float64).reshape(4, 4).tobytes()
+    prior_key = json.dumps(prior_support_surfaces, sort_keys=True, separators=(",", ":")) if prior_support_surfaces else ""
+    wmin_bytes = np.asarray(workspace_min_m, dtype=np.float64).tobytes() if workspace_min_m is not None else b""
+    wmax_bytes = np.asarray(workspace_max_m, dtype=np.float64).tobytes() if workspace_max_m is not None else b""
+    mdepth_sha = (
+        hashlib.sha256(np.asarray(metric_depth_m, dtype=np.float32).tobytes()).hexdigest()
+        if metric_depth_m is not None
+        else ""
+    )
+    hint_key = json.dumps(cached_scale_hint, sort_keys=True, separators=(",", ":")) if cached_scale_hint is not None else ""
+    return (t_bytes, float(support_z), bool(allow_no_table), prior_key, wmin_bytes, wmax_bytes, mdepth_sha, hint_key)
+
+
+def _get_or_reconstruct(entry: dict, K, T, support_z, allow_no_table: bool = False, **recon_kwargs):
+    """命中同帧重建缓存时直接返回 ``entry["recs"][r_key]``，否则执行 ``_reconstruct_from_depth`` 并写入缓存。"""
+    r_key = _recon_cache_key(T, support_z, allow_no_table, **recon_kwargs)
+    with CLOCK:
+        recs = entry.get("recs")
+        if isinstance(recs, collections.OrderedDict) and r_key in recs:
+            recs.move_to_end(r_key)
+            rec = recs[r_key]
+            entry["rec"] = rec
+            STATS["rec_cache_hits"] += 1
+            return rec, True
+    rec = _reconstruct_from_depth(
+        entry["depth"],
+        entry["conf"],
+        K,
+        T,
+        support_z,
+        entry["vggt_s"],
+        entry["mode"],
+        allow_no_table=allow_no_table,
+        **recon_kwargs,
+    )
+    with CLOCK:
+        recs = entry.setdefault("recs", collections.OrderedDict())
+        recs[r_key] = rec
+        recs.move_to_end(r_key)
+        while len(recs) > 4:
+            recs.popitem(last=False)
+        entry["rec"] = rec
+    return rec, False
+
+
 def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs):
     key = image_key(data, K)
     with CLOCK:
@@ -2487,19 +2574,8 @@ def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs)
         if entry is not None:
             CACHE.move_to_end(key)
     if entry is not None:
-        rec = _reconstruct_from_depth(
-            entry["depth"],
-            entry["conf"],
-            K,
-            T,
-            support_z,
-            entry["vggt_s"],
-            entry["mode"],
-            allow_no_table=allow_no_table,
-            **recon_kwargs,
-        )
+        rec, _ = _get_or_reconstruct(entry, K, T, support_z, allow_no_table=allow_no_table, **recon_kwargs)
         with CLOCK:
-            entry["rec"] = rec
             STATS["cache_hits"] += 1
         return entry, True, rec
 
@@ -2524,14 +2600,21 @@ def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs)
         allow_no_table=allow_no_table,
         **recon_kwargs,
     )
+    r_key = _recon_cache_key(T, support_z, allow_no_table, **recon_kwargs)
     with CLOCK:
         existing = CACHE.get(key)
         if existing is not None:
             CACHE.move_to_end(key)
             existing["rec"] = rec
+            recs = existing.setdefault("recs", collections.OrderedDict())
+            recs[r_key] = rec
+            recs.move_to_end(r_key)
+            while len(recs) > 4:
+                recs.popitem(last=False)
             entry = existing
         else:
-            entry = dict(depth=depth_0, conf=conf_0, vggt_s=dt, mode=mode, hw=depth_0.shape[:2], rec=rec, img=img)
+            recs = collections.OrderedDict([(r_key, rec)])
+            entry = dict(depth=depth_0, conf=conf_0, vggt_s=dt, mode=mode, hw=depth_0.shape[:2], rec=rec, recs=recs, img=img)
             CACHE[key] = entry
             while len(CACHE) > args.cache:
                 CACHE.popitem(last=False)
@@ -2806,7 +2889,8 @@ def health():
                allocated_mb=torch.cuda.memory_allocated() / 2**20 if _cuda_ready() else 0.0,
                reserved_mb=torch.cuda.memory_reserved() / 2**20 if _cuda_ready() else 0.0,
                peak_request_mb=STATS["peak_mb"],
-               requests=STATS["requests"], images=STATS["images"], cache_hits=STATS["cache_hits"], errors=STATS["errors"],
+               requests=STATS["requests"], images=STATS["images"], cache_hits=STATS["cache_hits"],
+               rec_cache_hits=STATS["rec_cache_hits"], errors=STATS["errors"],
                abandoned=STATS["abandoned"],
                skipped_insufficient_budget=STATS["skipped_insufficient_budget"],
                client_disconnects=STATS["client_disconnects"],
@@ -2921,6 +3005,7 @@ class H(BaseHTTPRequestHandler):
             timeout_s=timeout_s,
             deadline=t_enq + timeout_s,
             kind=kind,
+            priority_rank=parse_priority_rank(req.get("priority")),
         )
         try:
             Q.put_nowait(job)
@@ -2948,7 +3033,7 @@ def main(argv=None):
     global args, Q
     args = build_arg_parser().parse_args(argv)
     _probe_bind_port(args.host, args.port)
-    Q = queue.Queue(maxsize=args.max_queue)
+    Q = _PriorityJobQueue(maxsize=args.max_queue)
     load_runtime_model(args)
     ensure_worker_started()
     srv = ThreadingHTTPServer((args.host, args.port), H)

@@ -82,8 +82,10 @@ def notify_session_close(
     """发起短超时（<=1.0s）非阻塞 POST /session_close 回收旧 Episode 显存会话，失败静默忽略。"""
     if not (isinstance(endpoint, str) and endpoint.strip() and isinstance(session_id, str) and session_id.strip()):
         return
+    from ...perception.external._service_http import route_endpoint
+    target_endpoint = route_endpoint(endpoint, session_id.strip())
     bounded_timeout = max(0.05, min(float(timeout_s), 1.0))
-    url = endpoint.rstrip("/") + "/session_close"
+    url = target_endpoint.rstrip("/") + "/session_close"
     payload = json.dumps({"session_id": session_id.strip()}).encode("utf-8")
 
     def _send() -> None:

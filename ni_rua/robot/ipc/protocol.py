@@ -264,6 +264,11 @@ def serve_worker(
                     result = adapter.motion_video.save()
                 else:
                     raise ValueError("unsupported operation")
+            elif operation == "prepare_video_job":
+                if hasattr(adapter, "prepare_video_job"):
+                    result = adapter.prepare_video_job()
+                else:
+                    raise ValueError("unsupported operation")
             elif operation == "fast_forward_slice" and hasattr(adapter, "fast_forward_slice"):
                 result = adapter.fast_forward_slice(payload)
             elif operation == "operator" and hasattr(adapter, "operator"):

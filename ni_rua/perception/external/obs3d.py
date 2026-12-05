@@ -564,7 +564,17 @@ def _obs3d_http_slack_s(runtime, timeout_s: float) -> float:
     return min(3.0, max(0.05, 0.35 * t))
 
 
-def _object_table(runtime, observation_id, timeout_s, max_objects, *, camera_id=None, targets=(), on_before_send=None):
+def _object_table(
+    runtime,
+    observation_id,
+    timeout_s,
+    max_objects,
+    *,
+    camera_id=None,
+    targets=(),
+    on_before_send=None,
+    priority="normal",
+):
     from .object_table import object_table_query
     cam_id = camera_id or camera_of(runtime)
     request = {"kind": "object_table", "observation_id": observation_id, "camera_id": cam_id}
@@ -581,6 +591,7 @@ def _object_table(runtime, observation_id, timeout_s, max_objects, *, camera_id=
         max_objects=max_objects,
         slack_s=slack_s,
         on_before_send=on_before_send,
+        priority=priority,
     )
     if isinstance(result, dict):
         result["object_labels"] = list(labels)   # memo reuse key: a table is reused only for the same labels
@@ -632,7 +643,7 @@ def attached_table_view(value):
     return shown
 
 
-def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None):
+def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None, priority="normal"):
     from .scene3d import scene3d_query
     features = getattr(getattr(runtime, "config", runtime), "features", runtime)
     include_wrist = bool(getattr(features, "multiview_scene3d", False))
@@ -640,7 +651,7 @@ def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None):
     return scene3d_query(runtime, {"kind": "scene3d", "observation_id": observation_id,
                                    "camera_id": camera_id or camera_of(runtime),
                                    "include_wrist_views": include_wrist},
-                         timeout_s=timeout_s, slack_s=slack_s, auto_filter_wrist_views=True)
+                         timeout_s=timeout_s, slack_s=slack_s, auto_filter_wrist_views=True, priority=priority)
 
 
 def _scene3d_store(runtime, observation_id, correlation, result, data, *, camera_id=None):
@@ -1019,11 +1030,21 @@ def attachments(
     if camera is None:
         return []
     from ...core.tool_output import StructuredText
+    from ._service_http import PRIORITY_NORMAL, PRIORITY_TERMINAL, runtime_endpoint, service_endpoints
     features = runtime.config.features
     timeout_s = float(getattr(features, "obs3d_timeout_s", 10.0))
     observation_id = bundle["observation_id"]
+    req_priority = PRIORITY_TERMINAL if reply == "action" else PRIORITY_NORMAL
+    raw_vggt_ep = getattr(features, "vggt_endpoint", None)
+    routed_ep = runtime_endpoint(runtime) if raw_vggt_ep else None
+    ep_pool = service_endpoints(raw_vggt_ep) if raw_vggt_ep else ()
     shown = {"observation_id": observation_id}
-    images, diagnostics = [], {"observation_id": observation_id, "camera_id": cam_id, "reply": reply}
+    images, diagnostics = [], {"observation_id": observation_id, "camera_id": cam_id, "reply": reply, "priority": req_priority}
+    if routed_ep:
+        # 路由选择仅写入内部诊断事件（world_kind=internal），严禁进入模型可见 shown 载荷
+        diagnostics["endpoint"] = routed_ep
+        if len(ep_pool) > 1:
+            diagnostics["endpoint_pool_size"] = len(ep_pool)
     started = _monotonic()
     memo = _memo(runtime, observation_id)
     table = cloud = None
@@ -1039,7 +1060,7 @@ def attachments(
             t_s3 = _monotonic()
             s3_box["t_start"] = t_s3
             try:
-                s3_box["res"] = _scene3d_fetch(runtime, observation_id, timeout_s, camera_id=cam_id)
+                s3_box["res"] = _scene3d_fetch(runtime, observation_id, timeout_s, camera_id=cam_id, priority=req_priority)
             except Exception as exc:
                 s3_box["err"] = exc
             s3_box["elapsed_s"] = _monotonic() - t_s3
@@ -1071,7 +1092,8 @@ def attachments(
                                                                [c.get("camera_id") for c in bundle.get("cameras") or []
                                                                 if isinstance(c, dict)],
                                                            ),
-                                                           on_before_send=ot_dispatched.set)
+                                                           on_before_send=ot_dispatched.set,
+                                                           priority=req_priority)
                 except Exception as error:  # an optional attachment never hides the observation
                     ot_dispatched.set()
                     table, overlay, result = ("unavailable: " + short_reason(type(error).__name__ + ":" + str(error)),
@@ -1191,7 +1213,9 @@ def attachments(
                     s3_latency_s = max(0.0, _monotonic() - float(s3_box.get("t_start", t0)))
             else:
                 try:
-                    s3_result, s3_data_bytes = _scene3d_fetch(runtime, observation_id, timeout_s, camera_id=cam_id)
+                    s3_result, s3_data_bytes = _scene3d_fetch(
+                        runtime, observation_id, timeout_s, camera_id=cam_id, priority=req_priority
+                    )
                     cloud, result = _scene3d_store(runtime, observation_id, correlation, s3_result, s3_data_bytes, camera_id=cam_id)
                 except Exception as error:
                     s3_data_bytes = None

@@ -95,6 +95,7 @@
     "grasp_memory_dir": "~/.local/share/ni-rua/grasp-memory",
     "record_video": true,
     "export_video": true,
+    "async_video_export": true,
     "terminal": true,
     "budgeted_action_reply": true,
     "reply_same_as": true,

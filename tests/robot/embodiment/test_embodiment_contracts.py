@@ -429,6 +429,7 @@ class RetiredThresholdFieldsTests(unittest.TestCase):
                               "action_reply_profile", "reply_compact_encoding", "robot_urdf_delivery",
                               # externalized perception / supervision / OpenCode thresholds (607f429, 1325629)
                               "obs3d_min_above_m", "obs3d_min_relief_m", "obs3d_relief_sigma_multiplier",
+                              "async_video_export",
                               "obs3d_above_support_frac", "obs3d_suppress_non_fixture_color_submasks",
                               "obs3d_control_element_min_collar_step_m", "runtime_inactivity_timeout_s",
                               "model_generation_inactivity_timeout_s", "opencode_output_limit_ceiling_tokens",

@@ -481,6 +481,7 @@ class FeaturesConfig(Section):
     )
     record_video: bool = option(True, cli=True, queue_case=True)
     export_video: bool = option(True, cli=True, queue_case=True)
+    async_video_export: bool = option(True, cli=True, queue_case=True)
     terminal: bool = option(True, cli=True, queue_case=True)
     # --- Actor reply delivery (all agent backends; docs/development/tool-output-contract.md, "Reply shaping order") ---
     # budgeted_action_reply: kind="action" replies are laid out by decision value (execution result, scene change,

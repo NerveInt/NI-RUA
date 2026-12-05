@@ -67,10 +67,12 @@ from . import embodiment_of
 from ._service_http import (
     close_pool,
     make_image_cache_key,
+    normalize_priority,
     note_image_upload_finished,
     note_image_upload_started,
     parse_http_endpoint,
     post_json_keepalive,
+    runtime_endpoint,
 )
 from .rectify import Rectified, rectified_cached
 
@@ -1743,6 +1745,7 @@ def object_table_query(
     query_type=KIND,
     on_before_send=None,
     track_held=True,
+    priority=None,
 ):
     """Returns (result, overlays) where overlays is a list of (camera_id, encoded JPEG bytes, original rgb_ref).
 
@@ -1868,10 +1871,14 @@ def object_table_query(
             inferred_qi = infer_query_intent(labels)
             if inferred_qi.value != "manipuland":
                 body["query_intent"] = inferred_qi.value
+        eff_priority = normalize_priority(priority)
+        if eff_priority is not None:
+            body["priority"] = eff_priority
         if body.get("session_id"):
             mark_active = getattr(runtime, "mark_perception_session_active", None)
             if callable(mark_active):
                 mark_active(body["session_id"])
+        endpoint = runtime_endpoint(runtime)
         track_upload = urllib.request.urlopen is _STDLIB_URLOPEN and query_service is _DEFAULT_QUERY_SERVICE
         upload_started = False
         upload_ok = False
@@ -1880,17 +1887,17 @@ def object_table_query(
             nonlocal upload_started
             if track_upload and not upload_started:
                 upload_started = True
-                note_image_upload_started(features.vggt_endpoint, cache_key)
+                note_image_upload_started(endpoint, cache_key)
             _notify_before_send()
 
         try:
             if callable(on_before_send):
-                answer = query_service(features.vggt_endpoint, body, limit, slack_s, on_sent=_on_ot_sent)
+                answer = query_service(endpoint, body, limit, slack_s, on_sent=_on_ot_sent)
             else:
                 if track_upload:
                     upload_started = True
-                    note_image_upload_started(features.vggt_endpoint, cache_key)
-                answer = query_service(features.vggt_endpoint, body, limit, slack_s)
+                    note_image_upload_started(endpoint, cache_key)
+                answer = query_service(endpoint, body, limit, slack_s)
             if prepared is not None and answer.get("version") == "object-table-v5" and not answer.get("robot_mask"):
                 # Backward-compatibility with an un-restarted object-table-v5 service: re-run with capsule segments
                 # if available so robot links are still filtered while keeping client-side held rows.
@@ -1900,13 +1907,13 @@ def object_table_query(
                         k: v for k, v in body.items() if k not in ("robot_mask_b64", "robot_mask_shape", "held")
                     }
                     fallback_body["robot_segments_m"] = segments
-                    answer = query_service(features.vggt_endpoint, fallback_body, limit, slack_s)
+                    answer = query_service(endpoint, fallback_body, limit, slack_s)
             upload_ok = True
             if track_upload:
-                note_image_upload_finished(features.vggt_endpoint, cache_key, ok=True, answer=answer)
+                note_image_upload_finished(endpoint, cache_key, ok=True, answer=answer)
         finally:
             if upload_started and not upload_ok:
-                note_image_upload_finished(features.vggt_endpoint, cache_key, ok=False)
+                note_image_upload_finished(endpoint, cache_key, ok=False)
         # 纵深防御：若服务端携带 backend_error 且分割未产出任何跟踪/文本结果与物体（无显式 pixels），拒绝把服务故障伪装为空桌面
         if (
             answer.get("backend_error")
@@ -1941,7 +1948,7 @@ def object_table_query(
     held_meta = {}
     if prepared is not None:
         rectified.map_objects([item for item in answer.get("held") or [] if isinstance(item, dict)])
-        objects, held_meta = prepared.apply(objects, answer, features.vggt_endpoint, limit, record=track_held)
+        objects, held_meta = prepared.apply(objects, answer, endpoint, limit, record=track_held)
     objects = _normalize_persistent_ids(objects, held_meta=held_meta)
 
     public_ids = {_object_id(o, idx) for idx, o in enumerate(objects) if isinstance(o, dict)}

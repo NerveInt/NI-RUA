@@ -545,6 +545,7 @@ class Harness:
         self.consecutive_tool_internal_errors = {}
         self.internal_runtime_tripped = None
         self._admitted_action_calls = set()
+        self._terminal_fanout_depth = 0
         self.host_truncation_limit = None
         self._wire_late_reply_hook()
         # Lost worker acknowledgements are never automatically retried on recovery.
@@ -861,10 +862,11 @@ class Harness:
         else:
             rollout_tracker = None
 
-        def progress(value):
-            value = dict(value)
-            self._native_progress(value.pop("episode_terminal", None))
-            raw_observation = value.pop("observation", None)
+        from .progress_archiver import AsyncProgressArchiver
+
+        first_obs_seen = False
+
+        def _archive_progress_item(value, raw_observation):
             if raw_observation:
                 # 运动中途 5Hz 过程帧仅作历史证据与多视角缓存，严禁覆写 self.latest 正式决策锚点
                 published_progress = self.publish_observation(
@@ -881,13 +883,50 @@ class Harness:
                         and steps < action["hold_native_steps"]):
                     wait_observations.append(value["observation_id"])
             stage = value.get("phase", "progress")
-            self.states[action_id] = dict(status="running", progress=value)
+            if self.states.get(action_id, {}).get("status") in ("accepted", "running"):
+                self.states[action_id] = dict(status="running", progress=value)
             self.store.event("action.started" if stage == "started" else "action.progress", value, correlation)
 
+        progress_archiver = AsyncProgressArchiver(_archive_progress_item)
+
+        def progress(value):
+            nonlocal first_obs_seen
+            value = dict(value)
+            # 读线程只做 O(1) 终态标记与非阻塞入队，避免 5 Hz 过程帧归档阻塞 IPC 读线程与物理步进
+            self._native_progress(value.pop("episode_terminal", None))
+            raw_observation = value.pop("observation", None)
+            stage = value.get("phase", "progress")
+            steps = value.get("executed_steps", 0)
+            is_wait_sample = bool(
+                "hold_native_steps" in action
+                and steps
+                and steps % 10 == 0
+                and steps < action["hold_native_steps"]
+            )
+            is_first_obs = raw_observation is not None and not first_obs_seen
+            if is_first_obs:
+                first_obs_seen = True
+            mandatory = (
+                raw_observation is None
+                or is_first_obs
+                or steps == 1
+                or is_wait_sample
+                or stage != "executing"
+                or bool(value.get("keyframe"))
+            )
+            self.states[action_id] = dict(status="running", progress=dict(value))
+            progress_archiver.submit(value, raw_observation=raw_observation, mandatory=mandatory)
+
         acknowledged_receipt = None
+        progress_stats = None
         try:
             with self.robot_lock:
-                raw_receipt = self.robot.execute(action, progress_callback=progress, cancel_flag=self.cancel)
+                try:
+                    raw_receipt = self.robot.execute(action, progress_callback=progress, cancel_flag=self.cancel)
+                finally:
+                    # 动作返回瞬间停止未启动的中间帧，等待必达帧与当前在途帧收敛后再发终态观测
+                    progress_archiver.stop_intermediate()
+                    progress_stats = progress_archiver.finish(drop_pending_intermediate=True)
                 episode_terminal = raw_receipt.pop("episode_terminal", None)
                 terminal_raw = raw_receipt.pop("terminal_observation", None)
                 before_raw = raw_receipt.pop("before_observation", None)
@@ -925,6 +964,10 @@ class Harness:
                 if terminal_raw:
                     terminal = self.publish_observation(terminal_raw, correlation, action_id)
                     receipt["result_observation_id"] = terminal["observation_id"]
+                    if getattr(self, "_terminal_fanout_depth", 0) > 0:
+                        # 正式终态观测已发布，立即并发扇出 obs3d，与后续诊断/轨迹反馈/视图构建重叠
+                        from .terminal_fanout import start_terminal_obs3d_fanout
+                        start_terminal_obs3d_fanout(self, terminal, action, receipt, correlation)
                     has_grasp_pose = bool(action.get("input_grasp_pose")) or (
                         action.get("type") == "BatchAction"
                         and any(
@@ -982,6 +1025,8 @@ class Harness:
                             error_type=type(error).__name__,
                         )
         except Exception as error:
+            from .terminal_fanout import drain_terminal_obs3d_fanout
+            drain_terminal_obs3d_fanout(self, timeout_s=2.0)
             self.latest = None
             if self.home_check is not None:
                 self.home_check.invalidate_current("post_execution_publication_failed"
@@ -1027,6 +1072,13 @@ class Harness:
                 try:
                     self.store.save("action_receipt", action_id, receipt)
                     self.store.event(event_type, receipt, correlation)
+                    if progress_stats and progress_stats.get("dropped_intermediate", 0) > 0:
+                        self.store.event(
+                            "action.progress_archiver_stats",
+                            {"action_id": action_id, **progress_stats},
+                            correlation,
+                            world_kind="internal",
+                        )
                 except Exception as persist_error:
                     self.accepting = False
                     receipt["storage_persist_error"] = dict(
@@ -1794,6 +1846,7 @@ class Harness:
                     minimal_example={"tool": TOOL_SEARCH_NAME, "arguments": {"names": [name]}},
                 )
         args = self._normalize_tool_call_args(name, args, role=role)
+        self._terminal_fanout_depth = getattr(self, "_terminal_fanout_depth", 0) + 1
         try:
             result = self.tool_registry.invoke(name, args, correlation, runtime=self, role=role)
         except Exception as error:
@@ -1807,6 +1860,10 @@ class Harness:
                 raise wrapped from error
             raise
         finally:
+            self._terminal_fanout_depth = max(0, getattr(self, "_terminal_fanout_depth", 1) - 1)
+            if self._terminal_fanout_depth == 0:
+                from .terminal_fanout import drain_terminal_obs3d_fanout
+                drain_terminal_obs3d_fanout(self)
             # 每次工具调用返回时清空同轮瞬态 obs3d 预取槽位，严防未消费槽位残留至后续调用
             slot_reset(self, PENDING_OBSERVE_OBS3D_SLOT)
             slot_reset(self, PENDING_ACTION_OBS3D_SLOT)
@@ -2009,4 +2066,6 @@ class Harness:
 
     def close(self):
         """幂等关闭运行时，停止动作准入并通知外部感知服务释放当前 Episode 会话。"""
+        from .terminal_fanout import drain_terminal_obs3d_fanout
+        drain_terminal_obs3d_fanout(self)
         self.request_stop()

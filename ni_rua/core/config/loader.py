@@ -250,10 +250,11 @@ class Config(Section):
     def __post_init__(self):
         super().__post_init__()
         if self.remote.enabled and self.features.external_perception and self.features.vggt_height:
-            endpoint = urlsplit(self.features.vggt_endpoint)
-            if endpoint.hostname in ('127.0.0.1', 'localhost') and endpoint.port not in {
-                    item.effective_local_port for item in self.remote.services}:
-                raise ConfigError(f'remote_service_missing_for_vggt_endpoint: no remote.services local_port is {endpoint.port}')
+            local_ports = {item.effective_local_port for item in self.remote.services}
+            for raw_ep in (p.strip() for p in str(self.features.vggt_endpoint or '').split(',') if p.strip()):
+                endpoint = urlsplit(raw_ep)
+                if endpoint.hostname in ('127.0.0.1', 'localhost') and endpoint.port not in local_ports:
+                    raise ConfigError(f'remote_service_missing_for_vggt_endpoint: no remote.services local_port is {endpoint.port}')
         if not self.features.airborne_handoff and self.features.handoff_preference == 'airborne':
             raise ConfigError('airborne_handoff_preference_requires_airborne_handoff_enabled')
         if self.features.motion_execution_mode == 'feedback':

@@ -1474,5 +1474,221 @@ class WorkerIpcAndMotionExceptionContractTests(unittest.TestCase):
         self.assertIsNotNone(recorder.last_error)
 
 
+class RoboDojoAsyncVideoEncodeTests(unittest.TestCase):
+    """P0-4 回归测试：视频编码作业清单、独立编码与失败不伪造 artifact_complete。"""
+
+    def _make_recorded_frames(self, root: Path):
+        import cv2
+        import numpy as np
+
+        obs_dir = root / "private" / "robot" / "observations"
+        video_only_dir = obs_dir / "raw-vo-0"
+        formal_dir = obs_dir / "raw-formal-1"
+        video_only_dir.mkdir(parents=True)
+        formal_dir.mkdir(parents=True)
+        img0 = np.full((32, 48, 3), 64, dtype=np.uint8)
+        img1 = np.full((32, 48, 3), 180, dtype=np.uint8)
+        p0 = video_only_dir / "cam_head.jpg"
+        p1 = formal_dir / "cam_head.jpg"
+        cv2.imwrite(str(p0), img0)
+        cv2.imwrite(str(p1), img1)
+        frames = [
+            {
+                "raw_observation_id": "raw-vo-0",
+                "sim_step": 0,
+                "step_domain": "adapter_control_step",
+                "sim_time_s": 0.0,
+                "video_only": True,
+                "cameras": [
+                    {"camera_id": "cam_head", "frame_id": "raw-vo-0-cam_head",
+                     "rgb_path": str(p0), "width": 48, "height": 32, "image_encoding": {"sha256": "a" * 64}},
+                ],
+            },
+            {
+                "raw_observation_id": "raw-formal-1",
+                "sim_step": 50,
+                "step_domain": "adapter_control_step",
+                "sim_time_s": 0.2,
+                "video_only": False,
+                "cameras": [
+                    {"camera_id": "cam_head", "frame_id": "raw-formal-1-cam_head",
+                     "rgb_path": str(p1), "width": 48, "height": 32, "image_encoding": {"sha256": "b" * 64}},
+                ],
+            },
+        ]
+        return frames, p0, p1
+
+    def test_prepare_video_job_and_standalone_encode_cleanup_semantics(self):
+        from ni_rua.robot.backends.robodojo.robot_worker import RoboDojoAdapter
+        from ni_rua.robot.backends.robodojo.video_encode import VIDEO_JOB_SCHEMA, encode_video_job
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        frames, vo_path, formal_path = self._make_recorded_frames(root)
+        adapter = object.__new__(RoboDojoAdapter)
+        adapter.directory = root / "private" / "robot"
+        adapter.recording = False
+        adapter.recorded_frames = frames
+        adapter.video_export = None
+        adapter.video_job = None
+
+        with patch("subprocess.Popen") as popen_mock:
+            job_info = adapter.prepare_video_job()
+            popen_mock.assert_not_called()
+
+        job_path = Path(job_info["job_path"])
+        self.assertTrue(job_path.is_file())
+        self.assertEqual(job_info["schema"], VIDEO_JOB_SCHEMA)
+        self.assertEqual(job_info["audience"], "observer_only")
+        self.assertEqual(job_info["frame_count"], 2)
+        self.assertEqual(job_info["cameras"], ["cam_head"])
+        # 封存作业清单阶段不删任何帧，确保 Worker 关闭后帧仍存活
+        self.assertTrue(vo_path.is_file())
+        self.assertTrue(formal_path.is_file())
+        # 幂等重调返回缓存
+        self.assertEqual(adapter.prepare_video_job(), job_info)
+
+        # 使用真实 ffmpeg（若可用）或桩 ffmpeg 验证独立编码与临时帧清理语义
+        manifest = encode_video_job(job_path)
+        self.assertEqual(manifest["audience"], "observer_only")
+        self.assertEqual(manifest["temporary_frame_cleanup_errors"], [])
+        self.assertEqual(len(manifest["videos"]), 1)
+        video = manifest["videos"][0]
+        self.assertTrue(Path(video["video_path"]).is_file())
+        self.assertEqual(video["frames"], 2)
+        # video_only 临时帧被清理，正式观测帧保留
+        self.assertFalse(vo_path.exists())
+        self.assertTrue(formal_path.is_file())
+        self.assertFalse(video["frame_mapping"][0]["source_retained"])
+        self.assertTrue(video["frame_mapping"][1]["source_retained"])
+
+    def test_finalize_video_job_success_and_failure_never_fakes_artifact_complete(self):
+        from ni_rua.core.storage.store import Store
+        from ni_rua.apps.evaluation.video_export import finalize_video_job
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = {"run_id": "r1", "episode_id": "ep1", "env_instance_id": "env1", "env_generation": 1}
+
+        # 1) 成功路径：真实编码完成后才写 video.json、observer.video_exported 与 artifact_complete_at
+        run_ok = root / "run_ok"
+        store_ok = Store(run_ok, identity)
+        store_ok.close()
+        (run_ok / "summary.json").write_text(json.dumps({
+            "status": "completed",
+            "decision_complete_at": "2026-12-05T09:00:00Z",
+            "artifact_complete_at": None,
+            "video_export": {"status": "pending", "async": True},
+        }))
+        fake_mp4 = run_ok / "cam_head.mp4"
+        fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        job_ok = run_ok / "video_job.json"
+        job_ok.write_text("{}")
+
+        def _fake_encode(_path):
+            return {
+                "audience": "observer_only",
+                "data_origin": "robodojo_runtime",
+                "videos": [{"camera_id": "cam_head", "video_path": str(fake_mp4), "frames": 2, "fps": 5.0}],
+            }
+
+        res = finalize_video_job(job_ok, run_ok, identity, encode_fn=_fake_encode)
+        self.assertEqual(res["status"], "completed")
+        self.assertIsNotNone(res["artifact_complete_at"])
+        self.assertTrue((run_ok / "video.json").is_file())
+        summary_ok = json.loads((run_ok / "summary.json").read_text())
+        self.assertEqual(summary_ok["artifact_complete_at"], res["artifact_complete_at"])
+        self.assertEqual(summary_ok["video_export"]["status"], "completed")
+        ro = Store(run_ok, identity, read_only=True)
+        self.addCleanup(ro.close)
+        exported_events = ro.events_by_type(("observer.video_exported",))
+        self.assertEqual(len(exported_events), 1)
+        self.assertEqual(exported_events[0]["source"], "private_evaluator")
+
+        # 2) 失败路径：严禁写 video.json、严禁发 observer.video_exported、严禁伪造 artifact_complete_at
+        run_fail = root / "run_fail"
+        store_fail = Store(run_fail, identity)
+        store_fail.close()
+        (run_fail / "summary.json").write_text(json.dumps({
+            "status": "completed",
+            "decision_complete_at": "2026-12-05T09:00:00Z",
+            "artifact_complete_at": None,
+            "video_export": {"status": "pending", "async": True},
+        }))
+        job_fail = run_fail / "video_job.json"
+        job_fail.write_text("{}")
+
+        def _failing_encode(_path):
+            raise RuntimeError("ffmpeg exited with status 1")
+
+        with self.assertRaises(RuntimeError):
+            finalize_video_job(job_fail, run_fail, identity, encode_fn=_failing_encode)
+        self.assertFalse((run_fail / "video.json").exists())
+        status_fail = json.loads((run_fail / "video_export_status.json").read_text())
+        self.assertEqual(status_fail["status"], "failed")
+        self.assertIsNone(status_fail["artifact_complete_at"])
+        self.assertIn("ffmpeg exited with status 1", status_fail["error"])
+        summary_fail = json.loads((run_fail / "summary.json").read_text())
+        self.assertIsNone(summary_fail["artifact_complete_at"])
+        self.assertEqual(summary_fail["video_export"]["status"], "failed")
+        ro_fail = Store(run_fail, identity, read_only=True)
+        self.addCleanup(ro_fail.close)
+        self.assertEqual(ro_fail.events_by_type(("observer.video_exported",)), [])
+        self.assertEqual(len(ro_fail.events_by_type(("observer.video_export_failed",))), 1)
+
+    def test_spawn_async_video_encode_injects_thread_env_and_closes_fds(self):
+        from ni_rua.core.config import DEFAULT_SUBPROCESS_THREAD_ENV
+        from ni_rua.apps.evaluation.video_export import spawn_async_video_encode
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        job_path = root / "videos" / "job1" / "video_job.json"
+        job_path.parent.mkdir(parents=True)
+        job_path.write_text("{}")
+        fake_proc = SimpleNamespace(pid=424242)
+        with patch("ni_rua.apps.evaluation.video_export.subprocess.Popen", return_value=fake_proc) as popen:
+            info = spawn_async_video_encode(job_path, root, {"run_id": "r1"})
+        self.assertEqual(info["pid"], 424242)
+        _, kwargs = popen.call_args
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertTrue(kwargs["close_fds"])
+        for key, val in DEFAULT_SUBPROCESS_THREAD_ENV.items():
+            self.assertEqual(kwargs["env"][key], val)
+
+
+class RoboDojoAsyncProgressEmitterTests(unittest.TestCase):
+    """P0-3 Worker 侧 5 Hz 非阻塞进度发包器契约测试。"""
+
+    def test_mandatory_fifo_and_intermediate_latest_frame_wins(self):
+        import threading
+        from ni_rua.robot.backends.robodojo.progress_async import AsyncWorkerProgressEmitter
+
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        emitted = []
+
+        def slow_emit(payload):
+            if payload["step"] == 1:
+                first_entered.set()
+                release_first.wait(timeout=3.0)
+            emitted.append(payload["step"])
+
+        emitter = AsyncWorkerProgressEmitter(slow_emit)
+        emitter.submit(lambda: {"step": 1}, mandatory=True)
+        self.assertTrue(first_entered.wait(timeout=2.0))
+        # 中间帧 5/10/15 在后台阻塞期覆盖为 Latest-Frame-Wins，仅保留 15；必达帧 20 保证送达
+        emitter.submit(lambda: {"step": 5}, mandatory=False)
+        emitter.submit(lambda: {"step": 10}, mandatory=False)
+        emitter.submit(lambda: {"step": 15}, mandatory=False)
+        emitter.submit(lambda: {"step": 20}, mandatory=True)
+        release_first.set()
+        stats = emitter.finish(timeout_s=5.0, drop_pending_intermediate=False)
+
+        self.assertEqual(emitted[0], 1)
+        self.assertIn(20, emitted)
+        self.assertIn(15, emitted)
+        self.assertNotIn(5, emitted)
+        self.assertNotIn(10, emitted)
+        self.assertEqual(stats["dropped_intermediate"], 2)
+        self.assertEqual(stats["errors_total"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

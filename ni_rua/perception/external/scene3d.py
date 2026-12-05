@@ -36,10 +36,12 @@ from ._service_http import (
     evict_cached_image_key,
     get_endpoint_sha_mode,
     make_image_cache_key,
+    normalize_priority,
     note_image_uploaded,
     note_server_response,
     parse_http_endpoint,
     post_json_keepalive,
+    runtime_endpoint,
     should_try_points_sha256,
 )
 from .object_table import DEFAULT_CAMERA, default_camera, effective_support_z_m
@@ -1171,8 +1173,11 @@ def _collect_wrist_extra_views(
     return extra_views, progress_obs_ids
 
 
-def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_wrist_views=False):
-    """Returns (result, npz bytes or None). The caller stores the bytes and fills value.artifact."""
+def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_wrist_views=False, priority=None):
+    """Returns (result, npz bytes or None). The caller stores the bytes and fills value.artifact.
+
+    ``priority``：服务端 GPU 队列优先级（``_service_http.PRIORITY_*``，越大越先出队）；None/0 不写入请求体（普通）。
+    ``/points`` 发往 ``runtime_endpoint(runtime)``（多副本按 episode_id 亲和，与同帧 ``/object_table`` 同副本）。"""
     from ...robot.model.geometry import GeometryTools
     from .object_table import robot_segments, LINK_RADIUS_M, persistent_tracking_enabled
     from .sensor_frame_contract import select_primary_fixed_camera_id
@@ -1318,31 +1323,35 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
                 }
                 segments = list(unique_segs.values())
                 base_body["robot_segments_m"] = segments
+        eff_priority = normalize_priority(priority)
+        if eff_priority is not None:
+            base_body["priority"] = eff_priority
         if base_body.get("session_id"):
             mark_active = getattr(runtime, "mark_perception_session_active", None)
             if callable(mark_active):
                 mark_active(base_body["session_id"])
+        endpoint = runtime_endpoint(runtime)
         use_std_transport = urllib.request.urlopen is _STDLIB_URLOPEN and query_service is _DEFAULT_QUERY_SERVICE
-        if use_std_transport and should_try_points_sha256(features.vggt_endpoint, cache_key):
+        if use_std_transport and should_try_points_sha256(endpoint, cache_key):
             sha_body = dict(base_body, image_sha256=rectified.sha256)
             t_call = time.monotonic()
             try:
-                answer = query_service(features.vggt_endpoint, sha_body, limit, slack_s)
+                answer = query_service(endpoint, sha_body, limit, slack_s)
             except ImageCacheMiss as miss:
-                evict_cached_image_key(features.vggt_endpoint, cache_key, legacy_unsupported=miss.legacy)
+                evict_cached_image_key(endpoint, cache_key, legacy_unsupported=miss.legacy)
                 rem_limit = max(0.05, limit - (time.monotonic() - t_call))
                 full_body = dict(
                     base_body,
                     image_b64=base64.b64encode(image_bytes).decode("ascii"),
                     timeout_s=rem_limit,
                 )
-                answer = query_service(features.vggt_endpoint, full_body, rem_limit, slack_s)
-                note_image_uploaded(features.vggt_endpoint, cache_key, answer=answer)
+                answer = query_service(endpoint, full_body, rem_limit, slack_s)
+                note_image_uploaded(endpoint, cache_key, answer=answer)
         else:
             full_body = dict(base_body, image_b64=base64.b64encode(image_bytes).decode("ascii"))
-            answer = query_service(features.vggt_endpoint, full_body, limit, slack_s)
+            answer = query_service(endpoint, full_body, limit, slack_s)
             if use_std_transport:
-                note_image_uploaded(features.vggt_endpoint, cache_key, answer=answer)
+                note_image_uploaded(endpoint, cache_key, answer=answer)
         data = map_npz_uv(base64.b64decode(answer["npz_b64"]), rectified)   # uv in the original image
         from . import scene3d_helpers as s3
         parsed_cloud = s3.from_bytes(data)

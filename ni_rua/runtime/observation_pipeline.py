@@ -188,6 +188,15 @@ class ObservationPipeline:
             suppress_overlay=suppress_overlay,
             basis_valid=basis_valid,
         )
+        if reply == "action":
+            from .terminal_fanout import consume_terminal_obs3d_fanout
+
+            consume_terminal_obs3d_fanout(
+                h,
+                bundle,
+                corr,
+                before_observation_id=before_observation_id if basis_valid else None,
+            )
         parts: list[Any] = []
         facts: dict[str, Any] = {}
         for enricher in self.enrichers:
@@ -490,14 +499,20 @@ class ObservationPipeline:
             if action_policy == "none":
                 if supports_action_obs3d:
                     from ..perception.external.obs3d import prefetch_action_attachments
+                    from .terminal_fanout import consume_terminal_obs3d_fanout
 
-                    prefetch_action_attachments(
-                        h,
-                        bundle,
-                        correlation,
-                        before_observation_id=feedback_action.get("based_on_observation_id"),
-                        suppress_overlay=True,
+                    before_id = feedback_action.get("based_on_observation_id")
+                    matched, _ = consume_terminal_obs3d_fanout(
+                        h, bundle, correlation, before_observation_id=before_id, suppress_overlay=True
                     )
+                    if not matched:
+                        prefetch_action_attachments(
+                            h,
+                            bundle,
+                            correlation,
+                            before_observation_id=before_id,
+                            suppress_overlay=True,
+                        )
                 selection = dict(
                     policy="none", selected_camera_ids=[], skipped_camera_ids=all_camera_ids, reason="explicit_none"
                 )
@@ -544,14 +559,20 @@ class ObservationPipeline:
                 obs3d_healthy = False
                 if clean_receipt and supports_action_obs3d:
                     from ..perception.external.obs3d import prefetch_action_attachments
+                    from .terminal_fanout import consume_terminal_obs3d_fanout
 
-                    obs3d_healthy = prefetch_action_attachments(
-                        h,
-                        bundle,
-                        correlation,
-                        before_observation_id=feedback_action.get("based_on_observation_id"),
-                        suppress_overlay=True,
+                    before_id = feedback_action.get("based_on_observation_id")
+                    matched, obs3d_healthy = consume_terminal_obs3d_fanout(
+                        h, bundle, correlation, before_observation_id=before_id, suppress_overlay=True
                     )
+                    if not matched:
+                        obs3d_healthy = prefetch_action_attachments(
+                            h,
+                            bundle,
+                            correlation,
+                            before_observation_id=before_id,
+                            suppress_overlay=True,
+                        )
                 if clean_receipt and slip_anomaly:
                     overview = h.embodiment.overview_camera or "cam_head"
                     selected_ids = [overview] if overview in all_camera_ids else all_camera_ids[:1]
@@ -607,13 +628,20 @@ class ObservationPipeline:
                 elif isinstance(feedback_action, dict) and (
                     feedback_action.get("type") == "BatchAction" or "hold_native_steps" in feedback_action
                 ):
-                    prefetch_action_attachments(
-                        h,
-                        bundle,
-                        correlation,
-                        before_observation_id=feedback_action.get("based_on_observation_id"),
-                        suppress_overlay=True,
+                    from .terminal_fanout import consume_terminal_obs3d_fanout
+
+                    before_id = feedback_action.get("based_on_observation_id")
+                    matched, _ = consume_terminal_obs3d_fanout(
+                        h, bundle, correlation, before_observation_id=before_id, suppress_overlay=True
                     )
+                    if not matched:
+                        prefetch_action_attachments(
+                            h,
+                            bundle,
+                            correlation,
+                            before_observation_id=before_id,
+                            suppress_overlay=True,
+                        )
         use_adaptive = action_policy == "adaptive" or (
             feedback_action is None and h.image_settings.get("feedback_policy", "all") == "adaptive"
         )

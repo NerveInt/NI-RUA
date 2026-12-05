@@ -923,5 +923,189 @@ class DeltaScopeIsolationAndTruncationTests(unittest.TestCase):
         self.assertEqual(self.h._last_delivered_views["cam_head"]["observation_id"], baseline_head_obs)
 
 
+class TerminalFanoutPipelineTests(unittest.TestCase):
+    """P0-1 动作终态并发扇出（T0 流水线）契约回归测试。"""
+
+    def _make_action(self, harness, action_id, **extra):
+        harness.capabilities["bounded_wait"] = dict(max_native_steps=50)
+        if "hold" not in harness.capabilities["path_kinds"]:
+            harness.capabilities["path_kinds"].append("hold")
+        action = harness._action_from_args(
+            "robot_wait",
+            dict(
+                observation_id=harness.latest["observation_id"],
+                native_steps=1,
+                action_id=action_id,
+                timeout_s=5.0,
+            ),
+        )
+        action["image_delivery"] = "all"
+        action.update(extra)
+        return action
+
+    def _make_harness(self):
+        from ni_rua.core.config import Config
+        from ni_rua.core.storage.store import Store
+        from ni_rua.runtime.harness import Harness
+        from tests.runtime.harness.test_harness_core import _HarnessProtocolRobot
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="fanout-run", episode_id="fanout-ep", env_instance_id="fanout-env", env_generation=1)
+        store = Store(root / "run", identity)
+        self.addCleanup(store.close)
+        robot = _HarnessProtocolRobot(root / "robot")
+        cfg = Config().with_overrides(
+            {
+                "features": {
+                    "external_perception": True,
+                    "object_table_observe": True,
+                    "scene3d_observe": False,
+                    "trajectory_preview": True,
+                }
+            }
+        )
+        harness = Harness(store, robot, observation_profile="rgb_proprio_v1", config=cfg)
+        self.addCleanup(harness.close)
+        harness.start()
+        return harness, robot
+
+    def test_terminal_fanout_overlaps_obs3d_trajectory_and_observation_content(self):
+        from ni_rua.core.episode_state import slot_set
+        from ni_rua.core.tool_output import StructuredText
+        from ni_rua.perception.external.obs3d import PENDING_ACTION_OBS3D_SLOT
+        from ni_rua.runtime.terminal_fanout import (
+            consume_terminal_obs3d_fanout,
+            enable_terminal_fanout,
+            run_action_feedback_concurrently,
+        )
+
+        harness, _ = self._make_harness()
+        obs3d_entered = threading.Event()
+        traj_entered = threading.Event()
+        obs_content_entered = threading.Event()
+        all_overlapped = threading.Event()
+        prefetch_calls = []
+
+        def fake_prefetch(rt, bundle, corr, *, before_observation_id=None, suppress_overlay=False):
+            prefetch_calls.append((bundle["observation_id"], before_observation_id, suppress_overlay))
+            obs3d_entered.set()
+            # 只有当轨迹反馈与视图构建均已并发进入时才放行，严格证明三路真正重叠执行
+            if traj_entered.wait(timeout=2.0) and obs_content_entered.wait(timeout=2.0):
+                all_overlapped.set()
+            slot_set(
+                rt,
+                PENDING_ACTION_OBS3D_SLOT,
+                dict(
+                    observation_id=bundle["observation_id"],
+                    before_observation_id=before_observation_id,
+                    is_program=bool((corr or {}).get("program_id")),
+                    tool_call_id=(corr or {}).get("tool_call_id"),
+                    suppress_overlay=bool(suppress_overlay),
+                    with_overlay=False,
+                    parts=[StructuredText({"observation_id": bundle["observation_id"], "object_table": {"rows": []}}, projection="data")],
+                ),
+                legacy_attr="_pending_action_obs3d",
+            )
+            return True
+
+        def fake_traj(h, action, receipt, correlation):
+            traj_entered.set()
+            obs_content_entered.wait(timeout=2.0)
+            return {"available": True, "action_id": action["action_id"]}, []
+
+        orig_obs_content = harness.observation_content
+
+        def spy_obs_content(bundle, correlation, **kwargs):
+            obs_content_entered.set()
+            traj_entered.wait(timeout=2.0)
+            return orig_obs_content(bundle, correlation, **kwargs)
+
+        harness.task_planning.call(
+            dict(operation="submit", plan="fanout test", observation_id=harness.latest["observation_id"], ledger=[]),
+            harness.identity,
+            harness.latest,
+            {},
+        )
+        action = self._make_action(harness, "act-fanout-1")
+        corr = {"tool_call_id": "call-fanout-1"}
+        with patch("ni_rua.perception.external.obs3d.prefetch_action_attachments", side_effect=fake_prefetch), \
+             patch("ni_rua.core.presentation.feedback_delivery.action_trajectory_feedback", side_effect=fake_traj), \
+             patch.object(harness, "observation_content", side_effect=spy_obs_content):
+            with enable_terminal_fanout(harness):
+                res = harness.execute(action, corr)
+                self.assertTrue(obs3d_entered.wait(timeout=2.0), "终态发布后应立即并发派发 obs3d")
+                receipt = res["receipt"]
+                bundle = harness.store.read("observation", receipt["result_observation_id"])
+                traj, _, obs_parts, timings = run_action_feedback_concurrently(
+                    harness, action, receipt, bundle, corr
+                )
+                matched, healthy = consume_terminal_obs3d_fanout(
+                    harness,
+                    bundle,
+                    corr,
+                    before_observation_id=action["based_on_observation_id"],
+                    suppress_overlay=False,
+                )
+        self.assertTrue(all_overlapped.is_set(), "obs3d、trajectory_feedback 与 observation_content 未实现三路并发重叠")
+        self.assertTrue(matched)
+        self.assertTrue(healthy)
+        self.assertTrue(traj["available"])
+        self.assertIsNotNone(obs_parts)
+        self.assertIn("concurrent_feedback_wall_s", timings)
+        self.assertEqual(len(prefetch_calls), 1)
+
+    def test_terminal_fanout_never_starts_for_unconfirmed_receipt_or_missing_terminal(self):
+        from ni_rua.runtime.terminal_fanout import should_fanout_terminal_obs3d, start_terminal_obs3d_fanout
+
+        harness, _ = self._make_harness()
+        terminal = harness.latest
+        action = {"type": "BatchAction", "based_on_observation_id": terminal["observation_id"]}
+        eligible_missing, _ = should_fanout_terminal_obs3d(harness, None, action, {"status": "completed"})
+        self.assertFalse(eligible_missing)
+        eligible_unknown, _ = should_fanout_terminal_obs3d(harness, terminal, action, {"status": "unknown"})
+        self.assertFalse(eligible_unknown)
+        eligible_stop_unconfirmed, _ = should_fanout_terminal_obs3d(
+            harness, terminal, action, {"status": "stopped", "stop_confirmed": False}
+        )
+        self.assertFalse(eligible_stop_unconfirmed)
+        with patch("ni_rua.perception.external.obs3d.prefetch_action_attachments") as prefetch:
+            self.assertIsNone(start_terminal_obs3d_fanout(harness, terminal, action, {"status": "unknown"}, {}))
+            prefetch.assert_not_called()
+
+    def test_terminal_fanout_presentation_error_never_replays_action(self):
+        from ni_rua.runtime.terminal_fanout import (
+            consume_terminal_obs3d_fanout,
+            enable_terminal_fanout,
+            run_action_feedback_concurrently,
+        )
+
+        harness, robot = self._make_harness()
+        harness.task_planning.call(
+            dict(operation="submit", plan="error isolation", observation_id=harness.latest["observation_id"], ledger=[]),
+            harness.identity,
+            harness.latest,
+            {},
+        )
+        action = self._make_action(harness, "act-fanout-err")
+        corr = {"tool_call_id": "call-fanout-err"}
+        with patch("ni_rua.perception.external.obs3d.prefetch_action_attachments", side_effect=RuntimeError("vggt_boom")), \
+             patch("ni_rua.core.presentation.feedback_delivery.action_trajectory_feedback", return_value=({"available": True}, [])):
+            with enable_terminal_fanout(harness):
+                res = harness.execute(action, corr)
+                receipt = res["receipt"]
+                bundle = harness.store.read("observation", receipt["result_observation_id"])
+                with patch.object(harness, "observation_content", side_effect=RuntimeError("render_boom")):
+                    with self.assertRaisesRegex(RuntimeError, "render_boom"):
+                        run_action_feedback_concurrently(harness, action, receipt, bundle, corr)
+                matched, healthy = consume_terminal_obs3d_fanout(
+                    harness, bundle, corr, before_observation_id=action["based_on_observation_id"]
+                )
+        self.assertFalse(matched)
+        self.assertFalse(healthy)
+        # 渲染或感知失败绝不重放物理动作，已确认回执保持完整
+        self.assertEqual(robot.executions, 1)
+        self.assertEqual(receipt["status"], "completed")
+
+
 if __name__ == "__main__":
     unittest.main()

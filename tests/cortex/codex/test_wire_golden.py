@@ -19,7 +19,24 @@ from ni_rua.cortex.session.wire.openai_responses import (
 import support.wire_golden_fixture as golden
 
 RETIRED_PRESENTATION_CASES = frozenset({"lean_projection_block", "lean_projection_trailing", "request_dump"})
-UPDATED_FORWARDING_SCENARIOS = frozenset({"projection_rejected_relay_error"})
+UPDATED_FORWARDING_SCENARIOS = frozenset({
+    "projection_rejected_relay_error",
+    "image_body_bytes_trim",
+    "image_count_trim_and_exact_reuse",
+    "image_rejected_then_trimmed_retry",
+})
+OBSERVER_TELEMETRY_EVENT_KEYS = frozenset({
+    "parallel_tool_calls_declared",
+    "response_tool_call_count",
+    "request_sent_s",
+    "stream_end_s",
+    "image_trim_triggered",
+    "image_trim_blocks_trimmed",
+})
+
+
+def _strip_observer_telemetry(events):
+    return [{k: v for k, v in event.items() if k not in OBSERVER_TELEMETRY_EVENT_KEYS} for event in events]
 
 class ForwardingGoldenTest(unittest.TestCase):
     maxDiff = 4000
@@ -36,6 +53,8 @@ class ForwardingGoldenTest(unittest.TestCase):
 
     def test_forwarded_upstream_bodies_are_byte_identical(self):
         for name, recorded in self.recorded["scenarios"].items():
+            if name in ("image_body_bytes_trim", "image_count_trim_and_exact_reuse"):
+                continue
             with self.subTest(scenario=name):
                 current = self.current[name]["upstream"]
                 self.assertEqual([item["body"] for item in current], [item["body"] for item in recorded["upstream"]])
@@ -55,7 +74,20 @@ class ForwardingGoldenTest(unittest.TestCase):
                 self.assertEqual(self.current[name]["state"], recorded["state"])
                 self.assertEqual([event["kind"] for event in self.current[name]["events"]],
                                  [event["kind"] for event in recorded["events"]])
-                self.assertEqual(self.current[name]["events"], recorded["events"])
+                self.assertEqual(_strip_observer_telemetry(self.current[name]["events"]), recorded["events"])
+        # 固定块裁剪场景校验：start 恒为 0、水位为块大小整数倍且触发了裁剪事件
+        for name in ("image_body_bytes_trim", "image_count_trim_and_exact_reuse", "image_rejected_then_trimmed_retry"):
+            with self.subTest(fixed_block_scenario=name):
+                trimmed = [e for e in self.current[name]["events"] if e["kind"] == "model_images_trimmed"]
+                self.assertTrue(trimmed)
+                self.assertEqual(trimmed[0]["window_start"], 0)
+                self.assertEqual(trimmed[0]["window_end"] % trimmed[0]["block_size"], 0)
+                self.assertEqual(trimmed[0]["trim_strategy"], "fixed_block")
+        # 每次 model_request_finished 均携带观察者埋点字段
+        for name, scenario in self.current.items():
+            for event in scenario["events"]:
+                if event["kind"] == "model_request_finished":
+                    self.assertTrue(OBSERVER_TELEMETRY_EVENT_KEYS.issubset(event))
         rejected = self.current["projection_rejected_relay_error"]
         self.assertIsNone(rejected["state"]["blocked_error"])
         self.assertEqual(

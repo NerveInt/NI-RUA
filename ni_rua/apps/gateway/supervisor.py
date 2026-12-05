@@ -13,7 +13,8 @@ from aiohttp import web
 
 from ... import __file__ as NI_RUA_PACKAGE_FILE
 from ...core.config import Config
-from ...core.contracts import canonical
+from ...core.contracts import canonical, utc_now
+from ..evaluation.video_export import spawn_async_video_encode
 from ...core.presentation.actor_payload import DEFAULT_ACTOR_PAYLOAD_PROFILE
 from ...cortex.agents.base import session_backend_kind
 from ...cortex.agents.factory import backend_requirements
@@ -255,6 +256,11 @@ class RunSupervisor:
         final_status = "stopped"
         infrastructure_error = None
         bound_port = args.port
+        decision_complete_at = None
+        decision_complete_wall_s = None
+        artifact_complete_at = None
+        video_export_meta = None
+        pending_video_job = None
 
         async def heartbeat():
             while True:
@@ -384,12 +390,44 @@ class RunSupervisor:
                     async with workbench.control_lock:
                         evaluation = await asyncio.to_thread(workbench.observer_evaluate)
                         (root / "evaluation.json").write_text(json.dumps(evaluation, indent=2))
-                        if (
-                            getattr(workbench, "config", Config()).features.export_video
-                            and getattr(workbench, "config", Config()).features.record_video
-                        ):
-                            video = await asyncio.to_thread(workbench.observer_video)
-                            (root / "video.json").write_text(json.dumps(video, indent=2))
+                        decision_complete_at = utc_now()
+                        decision_complete_wall_s = time.monotonic() - started_at
+                        workbench.store.event(
+                            "observer.decision_complete",
+                            {
+                                "decision_complete_at": decision_complete_at,
+                                "decision_complete_wall_s": decision_complete_wall_s,
+                            },
+                            source="private_evaluator",
+                        )
+                        features = getattr(workbench, "config", Config()).features
+                        if features.export_video and features.record_video:
+                            supports_async = (
+                                getattr(features, "async_video_export", True)
+                                and callable(getattr(workbench, "observer_prepare_video_job", None))
+                                and callable(getattr(getattr(workbench, "robot", None), "prepare_video_job", None))
+                            )
+                            if supports_async:
+                                pending_video_job = await asyncio.to_thread(workbench.observer_prepare_video_job)
+                                artifact_complete_at = None
+                                video_export_meta = {
+                                    "audience": "observer_only",
+                                    "status": "pending",
+                                    "async": True,
+                                    "job_path": pending_video_job["job_path"],
+                                }
+                            else:
+                                video = await asyncio.to_thread(workbench.observer_video)
+                                (root / "video.json").write_text(json.dumps(video, indent=2))
+                                artifact_complete_at = utc_now()
+                                video_export_meta = {
+                                    "audience": "observer_only",
+                                    "status": "completed",
+                                    "async": False,
+                                    "artifact_complete_at": artifact_complete_at,
+                                }
+                        else:
+                            artifact_complete_at = decision_complete_at
                 self.say(canonical({"turn_result": workbench.session.turn_result}))
                 done.set()
             else:
@@ -511,6 +549,10 @@ class RunSupervisor:
                                 started_at=started_at,
                                 infrastructure_error=infrastructure_error,
                                 model_records_settled=settled,
+                                decision_complete_at=decision_complete_at,
+                                decision_complete_wall_s=decision_complete_wall_s,
+                                artifact_complete_at=artifact_complete_at,
+                                video_export=video_export_meta,
                             )
                     finally:
                         cleanup_report = await workbench.close()
@@ -547,6 +589,28 @@ class RunSupervisor:
                         final_summary = classify_episode_result(final_summary, final_status)
                         final_summary = handoff.summary_links(final_summary, workbench, launch, final_status)
                         self.finish_run(root, status=final_status, summary=final_summary)
+                        # Isaac Worker 与 Store 均已关闭并释放 GPU 槽位，再派发独立后台子进程编码 MP4。
+                        if pending_video_job is not None:
+                            try:
+                                spawn_async_video_encode(
+                                    pending_video_job["job_path"],
+                                    root,
+                                    workbench.identity,
+                                )
+                            except Exception as error:
+                                failed_status = {
+                                    "audience": "observer_only",
+                                    "status": "failed",
+                                    "async": True,
+                                    "job_path": pending_video_job["job_path"],
+                                    "failed_at": utc_now(),
+                                    "artifact_complete_at": None,
+                                    "error": f"{type(error).__name__}: {error}",
+                                }
+                                (root / "video_export_status.json").write_text(json.dumps(failed_status, indent=2))
+                                final_summary["artifact_complete_at"] = None
+                                final_summary["video_export"] = failed_status
+                                self.finish_run(root, status=final_status, summary=final_summary)
         successor = handoff.next_launch(workbench, signals, final_status)
         if successor is not None:
             self.say(

@@ -1210,6 +1210,108 @@ class NativeFailureSummaryTest(unittest.IsolatedAsyncioTestCase):
             await client.close()
             await workbench.close()
 
+    async def test_benchmark_async_video_releases_worker_before_encode_and_records_dual_timestamps(self):
+        for async_enabled, spawn_fails in ((True, False), (True, True), (False, False)):
+            with self.subTest(async_enabled=async_enabled, spawn_fails=spawn_fails):
+                tmp = self.enterContext(tempfile.TemporaryDirectory())
+                root = Path(tmp) / "run"
+                identity = {"run_id": "r-vid", "episode_id": "ep-vid", "env_instance_id": "env-vid", "env_generation": 1}
+                store = Store(root, identity)
+                self.addCleanup(store.close)
+                terminal = threading.Event()
+                terminal.set()
+                episode_done = threading.Event()
+                native_terminal = {"ended": True, "success": True, "reason": "task_success"}
+                episode_done.set()
+                store.set_state("runtime", "native_episode", native_terminal)
+                order = []
+
+                def evaluate():
+                    order.append("evaluate")
+                    evaluation = {**identity, "result": {"task_success": True, "normalized_score": 1.0, "valid_episode": True}}
+                    ref = store.put_artifact(json.dumps(evaluation).encode(), "evaluation", "application/json", "observer")
+                    store.event("observer.evaluated", {"result_ref": ref})
+                    return evaluation
+
+                def prepare_job():
+                    order.append("prepare_video_job")
+                    job_path = root / "private" / "robot" / "videos" / "j1" / "video_job.json"
+                    job_path.parent.mkdir(parents=True, exist_ok=True)
+                    job_path.write_text("{}")
+                    return {"audience": "observer_only", "job_path": str(job_path)}
+
+                def sync_video():
+                    order.append("sync_video")
+                    return {"audience": "observer_only", "videos": []}
+
+                def close_wb():
+                    order.append("close")
+                    store.close()
+                    return {
+                        "steps": {"robot": "completed"},
+                        "errors": [],
+                        "robot": {"native_close_acknowledged": True, "process_exit_confirmed": True, "returncode": 0},
+                    }
+
+                def fake_spawn(job_path, run_dir, ident):
+                    order.append("spawn_async_encode")
+                    if spawn_fails:
+                        raise RuntimeError("spawn_boom")
+                    return {"pid": 9999, "job_path": str(job_path)}
+
+                config = Config.from_dict({
+                    "features": {
+                        "record_video": True,
+                        "export_video": True,
+                        "async_video_export": async_enabled,
+                    }
+                })
+                session = SimpleNamespace(
+                    thread_id="t-vid", state="completed", turn_done=terminal,
+                    turn_result={"status": "completed", "error": None},
+                    model="fixture", provider="fixture", price_card=None,
+                    model_proxy=SimpleNamespace(limit_notified=False),
+                )
+                workbench = SimpleNamespace(
+                    store=store, identity=identity, session=session, status="running", config=config,
+                    robot=SimpleNamespace(prepare_video_job=prepare_job),
+                    harness=SimpleNamespace(action_count=1, active_action=None, episode_done=episode_done,
+                        episode_terminal=native_terminal, native_action_count=1, started_at=time.monotonic()),
+                    app=web.Application, snapshot=lambda: {"status": "running"},
+                    start=AsyncMock(), stop=AsyncMock(), close=AsyncMock(side_effect=close_wb),
+                    current_unknown_actions=lambda: [], control_lock=asyncio.Lock(),
+                    has_active_programs=lambda: False,
+                    observer_evaluate=Mock(side_effect=evaluate),
+                    observer_prepare_video_job=Mock(side_effect=prepare_job),
+                    observer_video=Mock(side_effect=sync_video),
+                )
+                args = SimpleNamespace(
+                    run_dir=str(root), resume=False, replay=False, price_card=None,
+                    category="diagnostic", task="fixture", title="fixture", tag=[],
+                    gpu=0, max_actions=1, observation_profile="rgb_proprio_v1", seed=0, layout_id=0,
+                    port=0, prompt="fixture", task_notes=None, task_notes_source=None,
+                    wall_budget_s=1, exit_after_turn=True, benchmark=True,
+                )
+                with patch("ni_rua.apps.gateway.server.Workbench", return_value=workbench), \
+                        patch("ni_rua.apps.gateway.supervisor.spawn_async_video_encode", side_effect=fake_spawn), \
+                        redirect_stdout(io.StringIO()):
+                    await serve(args)
+
+                summary = json.loads((root / "summary.json").read_text())
+                self.assertIsNotNone(summary["decision_complete_at"])
+                self.assertGreaterEqual(summary["decision_complete_wall_s"], 0.0)
+                if async_enabled:
+                    self.assertEqual(order, ["evaluate", "prepare_video_job", "close", "spawn_async_encode"])
+                    workbench.observer_video.assert_not_called()
+                    self.assertFalse((root / "video.json").exists())
+                    self.assertIsNone(summary["artifact_complete_at"])
+                    self.assertEqual(summary["video_export"]["status"], "failed" if spawn_fails else "pending")
+                else:
+                    self.assertEqual(order, ["evaluate", "sync_video", "close"])
+                    workbench.observer_prepare_video_job.assert_not_called()
+                    self.assertTrue((root / "video.json").is_file())
+                    self.assertIsNotNone(summary["artifact_complete_at"])
+                    self.assertEqual(summary["video_export"]["status"], "completed")
 
 
 if __name__ == "__main__":
