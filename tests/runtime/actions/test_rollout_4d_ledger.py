@@ -2220,6 +2220,31 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         projected = project_metadata({"receipt": {"status": "completed", "process_trajectory": summary["process_trajectory"]}}, "action_display")
         self.assertIn("visual_tracks", projected["receipt"]["process_trajectory"])
 
+        # 空块抑制：未追踪到任何真实目标（tracked_objects == 0）时严禁向 process_trajectory 写入空 visual_tracks 块
+        from ni_rua.perception.rollout_tracker import VisualRolloutTracker, has_visual_tracks_content
+
+        empty_vt = VisualRolloutTracker(
+            camera_id="cam_head",
+            track_step_fn=lambda _pkt: [],
+            async_worker=False,
+        )
+        self.addCleanup(empty_vt.close)
+        prt_empty = ProcessRolloutTracker(action={"type": "BatchAction", "stages": []}, visual_tracker=empty_vt, store=store)
+        prt_empty.record_progress_observation(
+            {"executed_steps": 5, "sim_step": 5, "stage_id": "lift"},
+            {
+                "observation_id": "obs-empty-0",
+                "sim_step": 5,
+                "monotonic_s": 500.0,
+                "cameras": [{"camera_id": "cam_head", "rgb_ref": rgb_ref, "calibration_ref": cal_ref, "width": 640, "height": 480}],
+            },
+        )
+        pt_empty = prt_empty.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
+        self.assertIsNotNone(pt_empty)
+        self.assertNotIn("visual_tracks", pt_empty)
+        self.assertFalse(has_visual_tracks_content({"frames_evaluated": 3, "held_co_motion": {}, "stationary_other_count": 0, "collateral_motion": []}))
+        self.assertTrue(has_visual_tracks_content({"frames_evaluated": 3, "held_co_motion": {}, "stationary_other_count": 2, "collateral_motion": []}))
+
 
 if __name__ == "__main__":
     unittest.main()

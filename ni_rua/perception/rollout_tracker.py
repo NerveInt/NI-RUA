@@ -710,6 +710,17 @@ def estimate_json_tokens(obj: Any) -> int:
     return int(math.ceil(len(text) / 3.5))
 
 
+def has_visual_tracks_content(vt: dict[str, Any] | None) -> bool:
+    """判断 `visual_tracks` 是否包含真实追踪目标数据；无任何有效目标时抑制空块输出以节省上下文。"""
+    if not isinstance(vt, dict) or int(vt.get("frames_evaluated") or 0) <= 0:
+        return False
+    return bool(
+        vt.get("held_co_motion")
+        or int(vt.get("stationary_other_count") or 0) > 0
+        or vt.get("collateral_motion")
+    )
+
+
 def build_visual_tracks_summary(
     *,
     camera_id: str,
@@ -948,6 +959,26 @@ def make_sam31_stream_step_fn(
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _run_init_handshake(img_b64: str, cam: str | None) -> dict[str, Any] | None:
+        init_payload: dict[str, Any] = dict(
+            session_id=session_id,
+            image_b64=img_b64,
+            phrases=["object"],
+            generic_phrases=["object"],
+            return_masks=False,
+            priority="init",
+            timeout_s=max(float(timeout_s), 5.0),
+        )
+        if cam:
+            init_payload["camera_id"] = cam
+        try:
+            return _post_json(init_url, init_payload)
+        except Exception:
+            state["consecutive_errors"] += 1
+            if state["consecutive_errors"] >= max_consecutive_errors:
+                state["tripped"] = True
+            return None
+
     def _call(packet: VisualFramePacket) -> list[dict[str, Any]]:
         if packet.precomputed_tracks is not None:
             return list(packet.precomputed_tracks)
@@ -968,30 +999,15 @@ def make_sam31_stream_step_fn(
         try:
             ans = _post_json(step_url, payload)
         except urllib.error.HTTPError as err:
-            # 会话尚未初始化（422 session_not_initialized）时自动触发一次 /stream_init
+            # 收到 422 或响应体含 session_not_initialized 时自动执行一次 /stream_init 握手
             body_txt = ""
             try:
                 body_txt = err.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            if err.code == 422 and "session_not_initialized" in body_txt:
-                init_payload = dict(
-                    session_id=session_id,
-                    image_b64=img_b64,
-                    phrases=["object"],
-                    generic_phrases=["object"],
-                    return_masks=False,
-                    priority="init",
-                    timeout_s=max(float(timeout_s), 5.0),
-                )
-                if cam:
-                    init_payload["camera_id"] = cam
-                try:
-                    ans = _post_json(init_url, init_payload)
-                except Exception:
-                    state["consecutive_errors"] += 1
-                    if state["consecutive_errors"] >= max_consecutive_errors:
-                        state["tripped"] = True
+            if err.code == 422 or "session_not_initialized" in body_txt:
+                ans = _run_init_handshake(img_b64, cam)
+                if ans is None:
                     return []
             else:
                 state["consecutive_errors"] += 1
@@ -1003,6 +1019,13 @@ def make_sam31_stream_step_fn(
             if state["consecutive_errors"] >= max_consecutive_errors:
                 state["tripped"] = True
             return []
+
+        if ans.get("status") != "ok" and "session_not_initialized" in (
+            str(ans.get("error") or "") + " " + str(ans.get("reason") or "")
+        ):
+            ans = _run_init_handshake(img_b64, cam)
+            if ans is None:
+                return []
 
         state["consecutive_errors"] = 0
         if ans.get("status") != "ok" or ans.get("skipped"):

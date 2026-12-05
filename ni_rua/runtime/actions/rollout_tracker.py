@@ -1054,6 +1054,7 @@ class ProcessRolloutTracker:
         if self.visual_tracker is not None:
             from ...perception.rollout_tracker import (
                 extract_camera_packet_from_bundle,
+                has_visual_tracks_content,
                 proprio_sample_from_robot_state,
             )
             for s in measured_samples:
@@ -1075,7 +1076,8 @@ class ProcessRolloutTracker:
                 if term_pkt is not None:
                     self.visual_tracker.submit_frame(term_pkt)
             vt = self.visual_tracker.finalize()
-            if isinstance(vt, dict) and vt.get("frames_evaluated", 0) > 0:
+            # 空块抑制：仅在追踪到真实目标数据时才写入 process_trajectory.visual_tracks
+            if has_visual_tracks_content(vt):
                 if pt is None:
                     pt = dict(co_motion={}, in_place_motion={}, event_keyframes=[])
                 pt["visual_tracks"] = vt

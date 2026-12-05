@@ -759,8 +759,8 @@ def _sam31_release_conn(scheme: str, host: str, port: int, conn: http.client.HTT
             conn.close()
 
 
-def _sam31_post_json(path: str, body: dict, timeout_s: float) -> dict:
-    """调用 SAM 3.1 服务 JSON 接口，复用 HTTP/1.1 Keep-Alive 连接并将不可达/超时/5xx 显式转为 `UpstreamServiceError`。"""
+def _sam31_post_json(path: str, body: dict, timeout_s: float, *, return_status: bool = False):
+    """调用 SAM 3.1 服务 JSON 接口，复用 HTTP/1.1 Keep-Alive 连接；`return_status=True` 时原样返回 `(status, json)` 保留 4xx。"""
     base = args.sam31.rstrip("/")
     parsed = urlsplit(base)
     scheme = (parsed.scheme or "http").lower()
@@ -810,12 +810,12 @@ def _sam31_post_json(path: str, body: dict, timeout_s: float) -> dict:
                 ans = {"status": "error", "error": f"http_{status}"}
             if status >= 500:
                 raise UpstreamServiceError(f"sam31_http_{status}: {ans.get('error', '')}"[:200]) from None
-            return ans
+            return (status, ans) if return_status else ans
 
         ans = json.loads(raw)
         if not isinstance(ans, dict):
             raise UpstreamServiceError(f"sam31_non_object_response:{path}")
-        return ans
+        return (status, ans) if return_status else ans
 
     raise UpstreamServiceError("sam31_unreachable: keepalive_retry_exhausted")
 
@@ -2995,7 +2995,7 @@ class H(BaseHTTPRequestHandler):
         if kind in ("stream_init", "stream_step", "stream_add_or_reanchor"):
             code = 200
             try:
-                res = _sam31_post_json("/" + kind, req, float(req.get("timeout_s", 5.0)))
+                code, res = _sam31_post_json("/" + kind, req, float(req.get("timeout_s", 5.0)), return_status=True)
             except Exception as e:
                 STATS["errors"] += 1
                 code, res = _classify_and_recover_exception(e)

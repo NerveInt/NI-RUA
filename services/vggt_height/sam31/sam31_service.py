@@ -1100,6 +1100,13 @@ class H(BaseHTTPRequestHandler):
             try:
                 res = fn(req)
                 return 200, res
+            except ValueError as e:
+                # 未初始化会话触发 422 握手信号属于正常流式控制路径，静默返回 422 JSON 不刷 Traceback
+                if str(e) == "session_not_initialized":
+                    return 422, dict(status="error", reason="session_not_initialized", error="session_not_initialized")
+                STATS["errors"] += 1
+                log("error", traceback.format_exc()[-800:])
+                return _classify_and_recover_exception(e)
             except Exception as e:  # reported to the caller, never crashes the server
                 STATS["errors"] += 1
                 log("error", traceback.format_exc()[-800:])

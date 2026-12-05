@@ -1956,6 +1956,76 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
         finally:
             sam31_svc.MULTIPLEX_ENGINE = orig_eng
 
+    def test_stream_step_422_passthrough_no_traceback_and_auto_init_handshake(self) -> None:
+        """端到端回归：sam31 未初始化返 422 无刷屏 -> vggt 透传保留 422 不吞成 503 -> 客户端自动 /stream_init 握手成功。"""
+        from ni_rua.perception.rollout_tracker import VisualFramePacket, make_sam31_stream_step_fn
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        engine = _FakeMultiplexEngine()
+        pool = mt.MultiplexSessionPool(max_sessions=16, max_gpu_hot_sessions=4, gpu_device="cuda")
+        mgr = mt.MultiplexTrackerManager(engine, pool)
+
+        sam_srv = ThreadingHTTPServer(("127.0.0.1", 0), sam31_svc.H)
+        sam_srv.daemon_threads = True
+        sam_port = sam_srv.server_address[1]
+        threading.Thread(target=sam_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(sam_srv.server_close)
+        self.addCleanup(sam_srv.shutdown)
+
+        vggt_srv = ThreadingHTTPServer(("127.0.0.1", 0), vggt_svc.H)
+        vggt_srv.daemon_threads = True
+        vggt_port = vggt_srv.server_address[1]
+        threading.Thread(target=vggt_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(vggt_srv.server_close)
+        self.addCleanup(vggt_srv.shutdown)
+
+        orig_mgr = sam31_svc.MULTIPLEX_MANAGER
+        orig_eng = sam31_svc.MULTIPLEX_ENGINE
+        orig_err_cnt = sam31_svc.STATS["errors"]
+        orig_sam31_url = vggt_svc.args.sam31
+        logged_errors: list[str] = []
+        orig_log = sam31_svc.log
+
+        H, W = 64, 80
+        img = np.full((H, W, 3), 170, dtype=np.uint8)
+        img[10:28, 10:28] = (230, 30, 30)  # box
+        img_buf = io.BytesIO()
+        Image.fromarray(img).save(img_buf, format="PNG")
+        img_bytes = img_buf.getvalue()
+        img_b64 = base64.b64encode(img_bytes).decode("ascii")
+
+        try:
+            sam31_svc.MULTIPLEX_ENGINE = engine
+            sam31_svc.MULTIPLEX_MANAGER = mgr
+            sam31_svc.STATS["errors"] = 0
+            sam31_svc.log = lambda *a: logged_errors.append(" ".join(str(x) for x in a))
+            vggt_svc.args.sam31 = f"http://127.0.0.1:{sam_port}"
+            vggt_svc._sam31_close_all_conns()
+
+            # 1) 未初始化直接调 VGGT 透传 /stream_step -> 必须原样保留 HTTP 422（绝不吞成 503/200），且 sam31 零报错日志
+            code, ans = _http_json(
+                f"http://127.0.0.1:{vggt_port}/stream_step",
+                {"session_id": "ep_422_wire", "image_b64": img_b64},
+            )
+            self.assertEqual(code, 422)
+            self.assertEqual(ans.get("error"), "session_not_initialized")
+            self.assertEqual(sam31_svc.STATS["errors"], 0)
+            self.assertEqual(logged_errors, [])
+
+            # 2) 客户端 make_sam31_stream_step_fn 经 VGGT 端口自动完成 422 -> /stream_init 握手并持续 /stream_step
+            step_fn = make_sam31_stream_step_fn(f"http://127.0.0.1:{vggt_port}", session_id="ep_422_wire", timeout_s=5.0)
+            inst1 = step_fn(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, image_bytes=img_bytes))
+            self.assertEqual([x["track_id"] for x in inst1], ["o1"])
+            inst2 = step_fn(VisualFramePacket(camera_id="cam_head", monotonic_s=1.2, image_bytes=img_bytes))
+            self.assertEqual([x["track_id"] for x in inst2], ["o1"])
+        finally:
+            sam31_svc.MULTIPLEX_MANAGER = orig_mgr
+            sam31_svc.MULTIPLEX_ENGINE = orig_eng
+            sam31_svc.STATS["errors"] = orig_err_cnt
+            sam31_svc.log = orig_log
+            vggt_svc._sam31_close_all_conns()
+            vggt_svc.args.sam31 = orig_sam31_url
+
 
 if __name__ == "__main__":
     unittest.main()
