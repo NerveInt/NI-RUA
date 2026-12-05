@@ -418,6 +418,8 @@ class Workbench:
                                observation_profile=observation_profile, motion_review=self.motion_review,
                                grasp_memory_store=self.grasp_memory_store, vision_compare=vision_compare, config=self.config,
                                task_plan_required=eff_task_plan_required, tool_specs=configured_specs)
+        from ...perception.rollout_tracker import default_visual_rollout_tracker_factory
+        self.harness.visual_rollout_tracker_factory = default_visual_rollout_tracker_factory
         self.harness.shared_program_runtime = shared_program_runtime
         self.embodiment = self.harness.embodiment
         if resume: self.harness.accepting=True  # Fresh environment generation; old unknown receipts remain immutable.

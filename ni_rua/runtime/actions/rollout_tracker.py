@@ -934,6 +934,18 @@ class ProcessRolloutTracker:
         from ...perception.rollout_tracker import evaluate_visual_guard_from_l1
         return evaluate_visual_guard_from_l1(guard_spec, samples=[], l1={})
 
+    def sample_visual_guard(
+        self,
+        target_id: str,
+        *,
+        stage_id: str | None = None,
+        step_index: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """代理 D1-A `VisualGuardMeasurementSource.sample_visual_guard` 接口。"""
+        if self.visual_tracker is not None:
+            return self.visual_tracker.sample_visual_guard(target_id, stage_id=stage_id, step_index=step_index)
+        return None
+
     def record_progress_observation(self, progress_value: dict, bundle: dict) -> None:
         """记录已通过 publish_observation 正式注册的过程观测帧摘要，并同步更新准静态腕部视角缓存与 L0 视觉旁路。"""
         obs_id = bundle.get("observation_id") if isinstance(bundle, dict) else None
@@ -1039,7 +1051,10 @@ class ProcessRolloutTracker:
             profile=self.profile,
         )
         if self.visual_tracker is not None:
-            from ...perception.rollout_tracker import proprio_sample_from_robot_state
+            from ...perception.rollout_tracker import (
+                extract_camera_packet_from_bundle,
+                proprio_sample_from_robot_state,
+            )
             for s in measured_samples:
                 prop = proprio_sample_from_robot_state(
                     {"arms": s.get("arms") or {}, "sim_step": s.get("sim_step")},
@@ -1048,6 +1063,16 @@ class ProcessRolloutTracker:
                 )
                 if prop is not None:
                     self.visual_tracker.record_proprio(prop)
+            if isinstance(terminal_observation, dict):
+                term_pkt = extract_camera_packet_from_bundle(
+                    {"executed_steps": last_step, "sim_step": terminal_observation.get("sim_step"), "stage_id": "terminal"},
+                    terminal_observation,
+                    camera_id=getattr(self.visual_tracker, "camera_id", None),
+                    store=store if store is not None else self.store,
+                    must_deliver=True,
+                )
+                if term_pkt is not None:
+                    self.visual_tracker.submit_frame(term_pkt)
             vt = self.visual_tracker.finalize()
             if isinstance(vt, dict) and vt.get("frames_evaluated", 0) > 0:
                 if pt is None:

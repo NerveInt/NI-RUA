@@ -1919,6 +1919,154 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         self.assertIn("visual_tracks", summary["process_trajectory"])
         self.assertEqual(summary["process_trajectory"]["visual_tracks"]["frames_evaluated"], 3)
 
+    def test_default_factory_http_auto_init_stream_step_guard_source_and_graceful_degrade(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from types import SimpleNamespace
+        from ni_rua.perception.rollout_tracker import (
+            default_visual_rollout_tracker_factory,
+            estimate_json_tokens,
+        )
+        from ni_rua.runtime.actions.rollout_tracker import ProcessRolloutTracker
+
+        K, T = self._camera_mats()
+        calls: list[str] = []
+        initialized_sessions: set[str] = set()
+
+        class _StubHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                calls.append(self.path)
+                sid = req["session_id"]
+                if self.path == "/stream_step" and sid not in initialized_sessions:
+                    body = json.dumps({"status": "error", "error": "session_not_initialized"}).encode("utf-8")
+                    self.send_response(422)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/stream_init":
+                    initialized_sessions.add(sid)
+                idx = len(calls)
+                ans = {
+                    "status": "ok",
+                    "instances": [
+                        {
+                            "track_id": "o1",
+                            "centroid_uv": [320.0 + idx * 2.0, 240.0],
+                            "box_xyxy": [310.0 + idx * 2.0, 230.0, 330.0 + idx * 2.0, 250.0],
+                            "area": 400,
+                            "object_score_logit": 5.1,
+                        }
+                    ],
+                }
+                body = json.dumps(ans).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        # 1) 默认工厂在 external_perception + persistent_object_tracking 开启时自动注入并驱动 /stream_init -> /stream_step
+        fake_runtime = SimpleNamespace(
+            config=SimpleNamespace(
+                features=SimpleNamespace(
+                    external_perception=True,
+                    persistent_object_tracking=True,
+                    vggt_endpoint=f"http://127.0.0.1:{port}",
+                )
+            ),
+            identity={"episode_id": "ep_e2e_wire"},
+            embodiment=SimpleNamespace(primary_camera_id="cam_head", arms=("left",)),
+            store=None,
+            latest=None,
+            visual_rollout_tracker_factory=default_visual_rollout_tracker_factory,
+        )
+        action = {"type": "BatchAction", "held_object": {"arm": "left", "track_id": "o1"}, "stages": []}
+        prt = ProcessRolloutTracker(action=action, runtime=fake_runtime)
+        self.assertIsNotNone(prt.visual_tracker)
+        self.addCleanup(prt.visual_tracker.close)
+
+        for i in range(3):
+            bundle = dict(
+                observation_id=f"obs-e2e-{i}",
+                sim_step=i * 5,
+                monotonic_s=200.0 + i * 0.2,
+                robot_state={"sim_step": i * 5, "arms": {"left": {"tcp_position_m": [0.40 + i * 0.004, 0.0, 0.76], "aperture_m": 0.02}}},
+                cameras={"cam_head": {"K": K.tolist(), "T_world_camera": T.tolist(), "width": 640, "height": 480, "image_bytes": b"fakejpg"}},
+            )
+            prt.record_progress_observation({"executed_steps": i * 5, "sim_step": i * 5, "stage_id": "lift"}, bundle)
+            prt.visual_tracker.flush(timeout_s=1.0)
+
+        # 验证 D1-A VisualGuardMeasurementSource 增量采样接口契约
+        guard_samples = prt.sample_visual_guard("o1", stage_id="lift", step_index=10)
+        self.assertIsNotNone(guard_samples)
+        self.assertGreaterEqual(len(guard_samples), 1)
+        self.assertEqual(guard_samples[0]["target_id"], "o1")
+        self.assertEqual(guard_samples[0]["clock_sync"], "matched")
+        self.assertIn("ee_drift_px", guard_samples[0])
+        self.assertIn("obj_logit", guard_samples[0])
+        self.assertIn("effective_hz", guard_samples[0])
+        # 无新帧时再次采样应返回 None
+        self.assertIsNone(prt.sample_visual_guard("o1"))
+
+        before_state = {"sim_step": 0, "arms": {"left": {"tcp_position_m": [0.40, 0.0, 0.76], "aperture_m": 0.02}}}
+        pt = prt.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
+        self.assertIn("/stream_init", calls)
+        self.assertIn("/stream_step", calls)
+        self.assertIsNotNone(pt)
+        self.assertIn("visual_tracks", pt)
+        vt = pt["visual_tracks"]
+        self.assertGreaterEqual(vt["frames_evaluated"], 3)
+        self.assertLess(estimate_json_tokens(vt), 300)
+        self.assertIn("left", vt["held_co_motion"])
+        for forbidden in ("slipped", "failed", "drop_detected", "verdict"):
+            self.assertNotIn(forbidden, vt)
+
+        # 2) 服务不可达时优雅降级，绝不抛异常、绝不阻断物理执行
+        dead_runtime = SimpleNamespace(
+            config=SimpleNamespace(
+                features=SimpleNamespace(
+                    external_perception=True,
+                    persistent_object_tracking=True,
+                    vggt_endpoint="http://127.0.0.1:1",
+                )
+            ),
+            identity={"episode_id": "ep_dead"},
+            embodiment=SimpleNamespace(primary_camera_id="cam_head", arms=("left",)),
+            store=None,
+            latest=None,
+            visual_rollout_tracker_factory=default_visual_rollout_tracker_factory,
+        )
+        prt_dead = ProcessRolloutTracker(action=action, runtime=dead_runtime)
+        self.assertIsNotNone(prt_dead.visual_tracker)
+        self.addCleanup(prt_dead.visual_tracker.close)
+        prt_dead.record_progress_observation(
+            {"executed_steps": 5, "sim_step": 5, "stage_id": "lift"},
+            dict(
+                observation_id="obs-dead-0",
+                sim_step=5,
+                monotonic_s=300.0,
+                robot_state={"sim_step": 5, "arms": {"left": {"tcp_position_m": [0.40, 0.0, 0.76], "aperture_m": 0.02}}},
+                cameras={"cam_head": {"K": K.tolist(), "T_world_camera": T.tolist(), "width": 640, "height": 480, "image_bytes": b"fakejpg"}},
+            ),
+        )
+        pt_dead = prt_dead.finalize(before_state=before_state, actual_trace=[], planned_trace=None, receipt={"status": "completed"})
+        self.assertIsNotNone(pt_dead)
+
 
 if __name__ == "__main__":
     unittest.main()

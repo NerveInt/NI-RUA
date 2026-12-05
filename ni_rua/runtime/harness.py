@@ -852,6 +852,10 @@ class Harness:
             task_plan = self.task_planning.current(self.identity)
             self.store.event("action.accepted", {"task_plan_id": task_plan["plan_id"] if task_plan else None}, correlation)
 
+        # 未显式覆写工厂时，若已开启 external_perception + persistent_object_tracking 自动接入默认视觉旁路工厂
+        if not hasattr(self, "visual_rollout_tracker_factory"):
+            from ..perception.rollout_tracker import default_visual_rollout_tracker_factory
+            self.visual_rollout_tracker_factory = default_visual_rollout_tracker_factory
         use_rollout_tracker = (
             (self.embodiment.clock == "simulated_steps" and "grasp_angles" in self.embodiment.pose_inputs)
             or callable(getattr(self, "visual_rollout_tracker_factory", None))
@@ -1108,6 +1112,26 @@ class Harness:
             return self.action(action_id)
         except Exception:
             return dict(request=deepcopy(action), receipt=deepcopy(self.states.get(action_id, receipt)))
+
+    @property
+    def visual_guard_source(self):
+        """暴露符合 `VisualGuardMeasurementSource` 协议的实时视觉护栏测量源（供 D1-A `VisualGuardMonitor` 零摩擦接入）。"""
+        return self
+
+    def sample_visual_guard(self, target_id, *, stage_id=None, step_index=None):
+        """从当前活跃 `ProcessRolloutTracker` 增量采样 L1 客观视觉测量（无活跃追踪器或无新帧返回 None）。"""
+        tracker = getattr(self, "_active_rollout_tracker", None)
+        if tracker is not None:
+            return tracker.sample_visual_guard(target_id, stage_id=stage_id, step_index=step_index)
+        return None
+
+    def evaluate_visual_guard(self, guard_spec):
+        """只读评估当前活跃追踪器的 L1 视觉护栏状态。"""
+        tracker = getattr(self, "_active_rollout_tracker", None)
+        if tracker is not None:
+            return tracker.evaluate_visual_guard(guard_spec)
+        from ..perception.rollout_tracker import evaluate_visual_guard_from_l1
+        return evaluate_visual_guard_from_l1(guard_spec, samples=[], l1={})
 
     def _on_late_worker_reply(self, orphan, message):
         if not isinstance(orphan, dict):

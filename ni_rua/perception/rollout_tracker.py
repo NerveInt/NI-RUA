@@ -23,6 +23,7 @@ import json
 import math
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -908,31 +909,36 @@ def evaluate_visual_guard_from_l1(
 # -------------------- 可插拔流式客户端与 VisualRolloutTracker 门面 --------------------
 
 
+def _select_affinity_endpoint(raw_endpoint: str, session_id: str) -> str:
+    """支持单 URL 或逗号分隔多副本 URL，按 `session_id` 稳定哈希亲和路由（与 P0-2 一致）。"""
+    parts = [p.strip().rstrip("/") for p in str(raw_endpoint or "").split(",") if p.strip()]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    import hashlib
+    digest = int(hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:8], 16)
+    return parts[digest % len(parts)]
+
+
 def make_sam31_stream_step_fn(
     endpoint: str,
     *,
     session_id: str,
     camera_id: str | None = None,
     timeout_s: float = 2.0,
+    max_consecutive_errors: int = 2,
 ) -> Callable[[VisualFramePacket], list[dict[str, Any]]]:
-    """构造面向 `:8333/stream_step` 的轻量非阻塞 HTTP 旁路追踪回调（`priority="progress"`, `return_masks=False`）。"""
-    url = endpoint.rstrip("/") + "/stream_step"
+    """构造面向 `/stream_step`（未初始化时自动 `/stream_init`）的轻量非阻塞 HTTP 旁路回调。
 
-    def _call(packet: VisualFramePacket) -> list[dict[str, Any]]:
-        if packet.precomputed_tracks is not None:
-            return list(packet.precomputed_tracks)
-        if not packet.image_bytes:
-            return []
-        payload: dict[str, Any] = dict(
-            session_id=session_id,
-            image_b64=base64.b64encode(packet.image_bytes).decode("ascii"),
-            priority="terminal" if packet.must_deliver else "progress",
-            return_masks=False,
-            include_occluded=True,
-            timeout_s=float(timeout_s),
-        )
-        if camera_id or packet.camera_id:
-            payload["camera_id"] = camera_id or packet.camera_id
+    - 支持直连 `:8333` 或经 `:8331` 无锁代理透传，连续失败达到阈值时熔断降级，绝不阻断物理执行。
+    """
+    base = _select_affinity_endpoint(endpoint, session_id)
+    step_url = base + "/stream_step"
+    init_url = base + "/stream_init"
+    state = {"consecutive_errors": 0, "tripped": False}
+
+    def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -940,7 +946,65 @@ def make_sam31_stream_step_fn(
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
-            ans = json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _call(packet: VisualFramePacket) -> list[dict[str, Any]]:
+        if packet.precomputed_tracks is not None:
+            return list(packet.precomputed_tracks)
+        if not packet.image_bytes or state["tripped"] or not base:
+            return []
+        cam = camera_id or packet.camera_id
+        img_b64 = base64.b64encode(packet.image_bytes).decode("ascii")
+        payload: dict[str, Any] = dict(
+            session_id=session_id,
+            image_b64=img_b64,
+            priority="terminal" if packet.must_deliver else "progress",
+            return_masks=False,
+            include_occluded=True,
+            timeout_s=float(timeout_s),
+        )
+        if cam:
+            payload["camera_id"] = cam
+        try:
+            ans = _post_json(step_url, payload)
+        except urllib.error.HTTPError as err:
+            # 会话尚未初始化（422 session_not_initialized）时自动触发一次 /stream_init
+            body_txt = ""
+            try:
+                body_txt = err.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            if err.code == 422 and "session_not_initialized" in body_txt:
+                init_payload = dict(
+                    session_id=session_id,
+                    image_b64=img_b64,
+                    phrases=["object"],
+                    generic_phrases=["object"],
+                    return_masks=False,
+                    priority="init",
+                    timeout_s=max(float(timeout_s), 5.0),
+                )
+                if cam:
+                    init_payload["camera_id"] = cam
+                try:
+                    ans = _post_json(init_url, init_payload)
+                except Exception:
+                    state["consecutive_errors"] += 1
+                    if state["consecutive_errors"] >= max_consecutive_errors:
+                        state["tripped"] = True
+                    return []
+            else:
+                state["consecutive_errors"] += 1
+                if state["consecutive_errors"] >= max_consecutive_errors:
+                    state["tripped"] = True
+                return []
+        except Exception:
+            state["consecutive_errors"] += 1
+            if state["consecutive_errors"] >= max_consecutive_errors:
+                state["tripped"] = True
+            return []
+
+        state["consecutive_errors"] = 0
         if ans.get("status") != "ok" or ans.get("skipped"):
             return []
         return list(ans.get("instances") or [])
@@ -1008,6 +1072,7 @@ class VisualRolloutTracker:
         self._prev_monotonic_s: float | None = None
         self._prev_step: int | None = None
         self._worker_errors: int = 0
+        self._guard_cursor: dict[str, int] = {}
 
         self.queue = LatestFrameQueue(maxsize=queue_maxsize)
         self._async_worker = bool(async_worker)
@@ -1099,6 +1164,67 @@ class VisualRolloutTracker:
         """只读求值当前 L1 轨迹是否满足 `guard_spec` 条件（供 D1-A 调用，无任何副作用）。"""
         samples, l1 = self._compute_l1_snapshot()
         return evaluate_visual_guard_from_l1(guard_spec, samples=samples, l1=l1)
+
+    def sample_visual_guard(
+        self,
+        target_id: str,
+        *,
+        stage_id: str | None = None,
+        step_index: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """对齐 D1-A `VisualGuardMeasurementSource` 协议：增量返回新到达的 L1 客观测量样本。
+
+        无新帧时返回 `None`；每条样本严格包含 `target_id`、`ee_drift_px`、`obj_logit`、
+        `arm_overlap_frac`、`clock_sync`、`effective_hz`、`frame_index`、`step_index`、`stage_id`、
+        `timestamp_s`、`visibility` 与 `keyframe_obs_id`。
+        """
+        tid = str(target_id or "").strip()
+        if not tid:
+            return None
+        samples, l1 = self._compute_l1_snapshot()
+        if not samples:
+            return None
+        frames_eval = len(samples)
+        if frames_eval >= 2:
+            dt = max(0.0, float(samples[-1].monotonic_s) - float(samples[0].monotonic_s))
+            eff_hz = round(float(frames_eval - 1) / dt, 2) if dt > 1e-4 else 0.0
+        else:
+            eff_hz = 0.0
+
+        rows = (l1.get("co_motion_traces") or {}).get(tid)
+        if rows is None:
+            rows = (l1.get("per_track_timeline") or {}).get(tid, [])
+        if not rows:
+            return None
+
+        with self._lock:
+            cursor = int(self._guard_cursor.get(tid, -1))
+            new_rows = [r for r in rows if int(r.get("frame_index", -1)) > cursor]
+            if not new_rows:
+                return None
+            self._guard_cursor[tid] = max(int(r["frame_index"]) for r in new_rows)
+
+        ts_by_idx = {s.frame_index: s.monotonic_s for s in samples}
+        out: list[dict[str, Any]] = []
+        for r in new_rows:
+            fidx = int(r["frame_index"])
+            out.append(
+                dict(
+                    target_id=tid,
+                    ee_drift_px=r.get("ee_drift_px"),
+                    obj_logit=r.get("object_score_logit"),
+                    arm_overlap_frac=r.get("arm_overlap_frac"),
+                    clock_sync=str(r.get("clock_sync") or "unknown"),
+                    effective_hz=eff_hz,
+                    frame_index=fidx,
+                    step_index=r.get("executed_step") if r.get("executed_step") is not None else step_index,
+                    stage_id=r.get("stage_id") or stage_id,
+                    timestamp_s=ts_by_idx.get(fidx),
+                    visibility=r.get("visibility"),
+                    keyframe_obs_id=r.get("observation_id"),
+                )
+            )
+        return out
 
     def flush(self, timeout_s: float = 1.0) -> None:
         """等待异步队列排空（用于动作终态收口）。"""
@@ -1226,4 +1352,61 @@ def proprio_sample_from_robot_state(
         sim_step=int(s_step) if isinstance(s_step, (int, float)) and not isinstance(s_step, bool) else None,
         stage_id=stage_id,
         arms=arms_out,
+    )
+
+
+def _extract_held_track_map(action: dict[str, Any] | None) -> dict[str, str]:
+    """从动作载荷中提取已知的持物目标短引用映射（`arm -> track_id`），无启发式猜测。"""
+    if not isinstance(action, dict):
+        return {}
+    out: dict[str, str] = {}
+    ho = action.get("held_object")
+    if isinstance(ho, dict) and ho.get("arm") and (ho.get("track_id") or ho.get("entity_id") or ho.get("object_id")):
+        out[str(ho["arm"])] = str(ho.get("track_id") or ho.get("entity_id") or ho.get("object_id"))
+    for item in action.get("held_objects") or []:
+        if isinstance(item, dict) and item.get("arm") and (item.get("track_id") or item.get("entity_id") or item.get("object_id")):
+            out[str(item["arm"])] = str(item.get("track_id") or item.get("entity_id") or item.get("object_id"))
+    vg = action.get("visual_guard")
+    if isinstance(vg, dict) and vg.get("target_id"):
+        # 若显式声明了 visual_guard.target_id 且动作只有单臂，则绑定该臂以启用共动残差计算
+        arms = {
+            str(st.get("arm"))
+            for st in (action.get("stages") or [])
+            if isinstance(st, dict) and st.get("arm")
+        }
+        if len(arms) == 1:
+            arm_only = next(iter(arms))
+            out.setdefault(arm_only, str(vg["target_id"]))
+    return out
+
+
+def default_visual_rollout_tracker_factory(
+    *,
+    action: dict[str, Any] | None = None,
+    runtime: Any = None,
+) -> VisualRolloutTracker | None:
+    """默认 `VisualRolloutTracker` 构造工厂：当开启 `external_perception` 与 `persistent_object_tracking` 时自动启用。"""
+    cfg = getattr(runtime, "config", None)
+    features = getattr(cfg, "features", None) if cfg is not None else None
+    if features is None:
+        return None
+    if not bool(getattr(features, "external_perception", False)):
+        return None
+    if not bool(getattr(features, "persistent_object_tracking", False)):
+        return None
+    endpoint = getattr(features, "vggt_endpoint", None)
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return None
+
+    identity = getattr(runtime, "identity", None)
+    session_id = str((identity or {}).get("episode_id") or "default").strip() or "default"
+    emb = getattr(runtime, "embodiment", None)
+    cam_id = str(getattr(emb, "primary_camera_id", None) or "cam_head")
+    held_map = _extract_held_track_map(action)
+    step_fn = make_sam31_stream_step_fn(endpoint, session_id=session_id, camera_id=cam_id, timeout_s=2.0)
+    return VisualRolloutTracker(
+        camera_id=cam_id,
+        held_track_by_arm=held_map,
+        track_step_fn=step_fn,
+        async_worker=True,
     )

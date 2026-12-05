@@ -2946,6 +2946,12 @@ class H(BaseHTTPRequestHandler):
             kind = "reconstruct"
         elif self.path.startswith("/session_close"):
             kind = "session_close"
+        elif self.path.startswith("/stream_init"):
+            kind = "stream_init"
+        elif self.path.startswith("/stream_step"):
+            kind = "stream_step"
+        elif self.path.startswith("/stream_add_or_reanchor"):
+            kind = "stream_add_or_reanchor"
         elif self.path.startswith("/height"):
             kind = "height"
         else:
@@ -2974,7 +2980,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, dict(status="error", error="invalid_json"))
         if not isinstance(req, dict):
             return self._send(400, dict(status="error", error="invalid_json"))
-        # /session_close 仅走 CLOCK 轻量字典锁并转发 :8333/session_close，无需排入 GPU 队列 Q
+        # /session_close 与 /stream_* 直接透传至 :8333 SAM 3.1 Multiplex，绕过 VGGT GPU 队列 Q 零阻塞
         if kind == "session_close":
             code = 200
             try:
@@ -2985,6 +2991,15 @@ class H(BaseHTTPRequestHandler):
                 code, res = _classify_and_recover_exception(e)
             STATS["requests"] += 1
             res["queue_wait_s"] = 0.0
+            return self._send(code, res)
+        if kind in ("stream_init", "stream_step", "stream_add_or_reanchor"):
+            code = 200
+            try:
+                res = _sam31_post_json("/" + kind, req, float(req.get("timeout_s", 5.0)))
+            except Exception as e:
+                STATS["errors"] += 1
+                code, res = _classify_and_recover_exception(e)
+            STATS["requests"] += 1
             return self._send(code, res)
         try:
             raw_timeout = float(req.get("timeout_s", 120))
