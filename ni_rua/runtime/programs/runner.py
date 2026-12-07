@@ -1483,6 +1483,8 @@ class ProgramRunner:
             'has_cloud': has_cloud,
         }
         for opt_key in (
+            'scene3d_status',
+            'scene3d_camera_id',
             'field_rev',
             'calib_rev',
             'view_coverage',

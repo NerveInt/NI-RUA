@@ -68,9 +68,10 @@ Immediately after the standard observation JSON and camera images, the response 
       "observation_id": "obs-...",
       "scene3d": {
         "status": "lazy",
+        "observation_id": "obs-...",
         "camera_id": "cam_head",
         "table_z": 0.765,
-        "use": "lazy on-demand 3D point cloud: call geometry_query(kind='scene3d', observation_id=..., queries=[{'op':...}]) to auto-fetch and query (<50ms cached), or geometry_query(kind='scene3d', observation_id=...) to get an artifact handle for s3.load(artifact) (s3.API)"
+        "use": "lazy on-demand 3D point cloud: geometry_query(kind='scene3d', queries=[{'op':...}]) or program_run s3.load(scene3d) / s3.top_z(...) auto-fetches from cache (s3.API)"
       }
     }
     ```

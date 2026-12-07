@@ -1312,15 +1312,44 @@ class Obs3dCheck(unittest.TestCase):
         shown = parts[0].value
         self.assertEqual([p for p, _ in fake.requests], ["/object_table"])
         self.assertEqual(shown["scene3d"]["status"], "lazy")
+        self.assertEqual(shown["scene3d"]["observation_id"], obs1_id)
+        self.assertEqual(shown["scene3d"]["camera_id"], "cam_head")
         self.assertEqual(shown["scene3d"]["table_z"], TABLE)
         self.assertNotIn("endpoint", shown["scene3d"])
         self.assertNotIn("priority", shown["scene3d"])
         snap1 = self.artifacts.read_state("perception", "spatial_snapshot")
         self.assertEqual(snap1["observation_id"], obs1_id)
         self.assertIsNone(snap1["cloud_artifact"])
+        self.assertEqual(snap1["scene3d_status"], "lazy")
+        self.assertEqual(snap1["scene3d_camera_id"], "cam_head")
         wobs1 = get_world_observation(rt, obs1_id)
         self.assertIsNotNone(wobs1)
         self.assertIsNone(wobs1.cloud_artifact_ref)
+
+        # 1b) 验证 ProgramRunner._write_spatial_snapshot 透传 scene3d_status="lazy" 与 scene3d_camera_id 且无过期点云文件；
+        #     当 scene3d 未启用/不可用时不注入 scene3d_status="lazy"（保持 CloudNotLoadedError 语义）
+        from ni_rua.core.presentation.actor_presentation import ActorPresentation
+        from ni_rua.runtime.programs.runner import ProgramRunner
+        ws_lazy = Path(self.tmp_dir) / "ws_lazy"
+        ws_lazy.mkdir(parents=True, exist_ok=True)
+        fake_runner = object.__new__(ProgramRunner)
+        fake_runner.store = self.artifacts
+        fake_runner.services = SimpleNamespace(
+            observation=lambda: {"observation_id": obs1_id, "observation_profile": "rgb_proprio_calibrated_v1"}
+        )
+        pres = ActorPresentation(self.artifacts)
+        fake_runner._write_spatial_snapshot(ws_lazy, pres)
+        ws_snap = json.loads((ws_lazy / "_spatial_snapshot.json").read_text(encoding="utf-8"))
+        self.assertFalse((ws_lazy / "_spatial_cloud.npz").exists())
+        self.assertFalse(ws_snap["has_cloud"])
+        self.assertEqual(ws_snap["scene3d_status"], "lazy")
+        self.assertEqual(ws_snap["scene3d_camera_id"], "cam_head")
+        self.assertEqual(pres.restore(ws_snap["observation_id"]), obs1_id)
+        # 真实长 UUID 观测 ID 经脱敏后在 scene3d 懒句柄与 _spatial_snapshot.json 中均映射为可逆短 ID
+        long_obs_id = "obs-abcdef0123456789abcdef0123456789"
+        long_shown = pres.present({"observation_id": long_obs_id, "scene3d": dict(shown["scene3d"], observation_id=long_obs_id)})
+        self.assertNotIn(long_obs_id, json.dumps(long_shown))
+        self.assertEqual(pres.restore(long_shown["scene3d"]["observation_id"]), long_obs_id)
 
         # 2) 纯元数据与纯运动学查询（surface_slices / support_surfaces / check_reachability / se3_screw）零 /points HTTP
         cf_res, cf_data = scene3d.scene3d_query(
@@ -1404,6 +1433,68 @@ class Obs3dCheck(unittest.TestCase):
         self.assertTrue(str(q4_resp.data["value"]["artifact"]).startswith("artifact:"))
         self.assertEqual([p for p, _ in fake.requests], ["/object_table", "/points", "/object_table", "/points"])
         self.assertIsNotNone(getattr(obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field"), "_cloud_data", None))
+        snap2 = self.artifacts.read_state("perception", "spatial_snapshot")
+        self.assertEqual(snap2["scene3d_status"], "hydrated")
+        self.assertEqual(snap2["cloud_artifact"], q4_resp.data["value"]["artifact"])
+
+        # 7) 历史帧按需水合严禁倒拨当前活跃 _obs3d_memo / WorldObservation3D / VirtualSpatialField / spatial_snapshot
+        obs_hist_id = "obs-hist-1"
+        obs_live_id = "obs-live-5"
+        for oid in (obs_hist_id, obs_live_id):
+            b = dict(deepcopy(self.bundle), observation_id=oid)
+            self.artifacts.save("observation", oid, b)
+            self.scene.import_observation(b)
+            obs3d.attachments(rt, b, {"tool_call_id": f"tc-{oid}"}, reply="action")
+        self.assertEqual(obs3d.slot_peek(rt, obs3d.OBS3D_MEMO_SLOT, None, legacy_attr="_obs3d_memo")[0], obs_live_id)
+        self.assertEqual(get_world_observation(rt, None).observation_id, obs_live_id)
+        vf_before = obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+        self.assertEqual(vf_before.observation_id, obs_live_id)
+        self.assertIsNone(getattr(vf_before, "_cloud_data", None))
+
+        # 对历史帧 obs-hist-1 执行按需点云查询
+        hist_q = handlers.geometry_query(
+            rt,
+            {
+                "request": {
+                    "kind": "scene3d",
+                    "observation_id": obs_hist_id,
+                    "queries": [{"op": "top_z", "region": {"center": [-0.10, 0.10], "radius": 0.03}}],
+                }
+            },
+            {"tool_call_id": "tc-hist-q"},
+        )
+        self.assertEqual(hist_q.data["status"], "conditional")
+        hist_art = hist_q.data["value"]["artifact"]
+        # 历史帧自身在 history、WorldObservation3D(obs-hist-1) 与 perception 归档中正确水合
+        self.assertEqual(obs3d._memo(rt, obs_hist_id)["scene3d"][0]["artifact"], hist_art)
+        self.assertEqual(get_world_observation(rt, obs_hist_id).cloud_artifact_ref, hist_art)
+        self.assertEqual(self.artifacts.read_state("perception", obs_hist_id)["scene3d"]["artifact"], hist_art)
+        # 当前活跃帧 obs-live-5 的头指针、世界模型头指针、VirtualSpatialField 与 spatial_snapshot 100% 不受倒拨污染
+        self.assertEqual(obs3d.slot_peek(rt, obs3d.OBS3D_MEMO_SLOT, None, legacy_attr="_obs3d_memo")[0], obs_live_id)
+        self.assertEqual(get_world_observation(rt, None).observation_id, obs_live_id)
+        vf_after = obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+        self.assertEqual(vf_after.observation_id, obs_live_id)
+        self.assertIsNone(getattr(vf_after, "_cloud_data", None))
+        snap_live = self.artifacts.read_state("perception", "spatial_snapshot")
+        self.assertEqual(snap_live["observation_id"], obs_live_id)
+        self.assertEqual(snap_live["scene3d_status"], "lazy")
+        self.assertIsNone(snap_live["cloud_artifact"])
+
+        # 8) scene3d_observe=False 时 spatial_snapshot 与 _spatial_snapshot.json 均不含 scene3d_status
+        rt_no_s3 = self.action_runtime(ot=True, s3o=False, endpoint=fake.url)
+        obs_nos3 = dict(deepcopy(self.bundle), observation_id="obs-no-s3")
+        self.artifacts.save("observation", "obs-no-s3", obs_nos3)
+        self.scene.import_observation(obs_nos3)
+        obs3d.attachments(rt_no_s3, obs_nos3, {"tool_call_id": "tc-nos3"}, reply="action")
+        snap_nos3 = self.artifacts.read_state("perception", "spatial_snapshot")
+        self.assertNotIn("scene3d_status", snap_nos3)
+        fake_runner.services = SimpleNamespace(
+            observation=lambda: {"observation_id": "obs-no-s3", "observation_profile": "rgb_proprio_calibrated_v1"}
+        )
+        fake_runner._write_spatial_snapshot(ws_lazy, pres)
+        ws_snap_nos3 = json.loads((ws_lazy / "_spatial_snapshot.json").read_text(encoding="utf-8"))
+        self.assertFalse(ws_snap_nos3["has_cloud"])
+        self.assertNotIn("scene3d_status", ws_snap_nos3)
 
 
 if __name__ == "__main__":

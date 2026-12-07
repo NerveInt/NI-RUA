@@ -146,9 +146,8 @@ SCENE3D_USE = (
     "or program_run: import scene3d_helpers as s3; s3.load(artifact) (s3.API)"
 )
 SCENE3D_USE_LAZY = (
-    "lazy on-demand 3D point cloud: call geometry_query(kind='scene3d', observation_id=..., "
-    "queries=[{'op':...}]) to auto-fetch and query (<50ms cached), or geometry_query(kind='scene3d', "
-    "observation_id=...) to get an artifact handle for s3.load(artifact) (s3.API)"
+    "lazy on-demand 3D point cloud: geometry_query(kind='scene3d', queries=[{'op':...}]) or "
+    "program_run s3.load(scene3d) / s3.top_z(...) auto-fetches from cache (s3.API)"
 )
 _CATALOGUE_PREFIX = " {camera}-camera observations here and in robot_action / robot_wait replies also carry the frame's "
 # Default-robot (ARX-X5) renderings under their historical names; the code renders per profile.
@@ -872,13 +871,29 @@ def ensure_scene3d_hydrated(
     if not isinstance(cloud, dict) or s3_data_bytes is None:
         return None, None, stored_res if isinstance(stored_res, dict) else {}
 
-    _remember(runtime, observation_id, "scene3d", (cloud, stored_res), bundle=bundle if "cameras" in bundle else None)
+    cur_memo = slot_peek(runtime, OBS3D_MEMO_SLOT, None, legacy_attr="_obs3d_memo")
+    cur_memo_obs_id = cur_memo[0] if isinstance(cur_memo, tuple) and len(cur_memo) == 2 else None
+    cur_vf = slot_peek(runtime, VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+    cur_vf_obs_id = getattr(cur_vf, "observation_id", None) if cur_vf is not None else None
+    # 仅当目标观测即当前活跃观测（或尚无活跃状态）时推进头指针与空间场；水合历史帧只原地回填历史记录
+    is_active_memo = cur_memo_obs_id in (None, observation_id)
+    is_active_vf = cur_vf is None or cur_vf_obs_id in (None, observation_id)
 
-    ot_entry = _memo(runtime, observation_id).get("object_table")
-    cached_table = ot_entry[0] if isinstance(ot_entry, tuple) and ot_entry and isinstance(ot_entry[0], dict) else None
-    cached_ot_res = ot_entry[2] if isinstance(ot_entry, tuple) and len(ot_entry) > 2 and isinstance(ot_entry[2], dict) else None
-    raw_objs = (cached_ot_res.get("diagnostics") or {}).get("objects") if isinstance(cached_ot_res, dict) else None
-    _sync_virtual_field(runtime, bundle, cached_table, cloud_npz=s3_data_bytes, raw_objects=raw_objs)
+    _remember(
+        runtime,
+        observation_id,
+        "scene3d",
+        (cloud, stored_res),
+        bundle=bundle if "cameras" in bundle else None,
+        update_head=is_active_memo,
+    )
+
+    if is_active_vf:
+        ot_entry = _memo(runtime, observation_id).get("object_table")
+        cached_table = ot_entry[0] if isinstance(ot_entry, tuple) and ot_entry and isinstance(ot_entry[0], dict) else None
+        cached_ot_res = ot_entry[2] if isinstance(ot_entry, tuple) and len(ot_entry) > 2 and isinstance(ot_entry[2], dict) else None
+        raw_objs = (cached_ot_res.get("diagnostics") or {}).get("objects") if isinstance(cached_ot_res, dict) else None
+        _sync_virtual_field(runtime, bundle, cached_table, cloud_npz=s3_data_bytes, raw_objects=raw_objs)
 
     # 回填内部 perception 归档（补齐 scene3d 句柄与七段计时中的 points_serialize_s）及 spatial_snapshot
     store = getattr(runtime, "store", None)
@@ -917,7 +932,12 @@ def ensure_scene3d_hydrated(
         try:
             snap = read_state("perception", "spatial_snapshot")
             if isinstance(snap, dict) and snap.get("observation_id") == observation_id:
-                updated_snap = dict(snap, cloud_artifact=cloud.get("artifact"))
+                updated_snap = dict(
+                    snap,
+                    cloud_artifact=cloud.get("artifact"),
+                    scene3d_status="hydrated",
+                    scene3d_camera_id=eff_cam,
+                )
                 set_state("perception", "spatial_snapshot", updated_snap)
         except Exception:
             pass
@@ -997,11 +1017,17 @@ def attached_table(runtime, observation_id):
     return entry[0] if isinstance(entry, tuple) and entry else (entry if isinstance(entry, dict) else None)
 
 
-def _sync_world_model(runtime, observation_id, entry, *, bundle=None):
+def _sync_world_model(runtime, observation_id, entry, *, bundle=None, update_head: bool = True):
     """Synchronize immutable ``WorldObservation3D`` snapshot for ``observation_id``."""
     if not observation_id or not isinstance(entry, dict):
         return
-    from ..world_model import WorldObservation3D, get_world_observation, record_world_observation
+    from ..world_model import (
+        MAX_WORLD_HISTORY,
+        WORLD_OBS3D_HISTORY_SLOT,
+        WorldObservation3D,
+        get_world_observation,
+        record_world_observation,
+    )
     ot_entry = entry.get("object_table")
     table = None
     raw_objects = None
@@ -1042,14 +1068,28 @@ def _sync_world_model(runtime, observation_id, entry, *, bundle=None):
             cloud=cloud,
             robot_state=robot_state,
         )
-    record_world_observation(runtime, wobs)
+    if update_head:
+        record_world_observation(runtime, wobs)
+    else:
+        # 历史观测仅原地更新 WORLD_OBS3D_HISTORY_SLOT，绝不倒拨 WORLD_OBS3D_MEMO_SLOT 活跃头指针
+        try:
+            history = slot_get(runtime, WORLD_OBS3D_HISTORY_SLOT)
+            if not isinstance(history, dict):
+                history = {}
+                slot_set(runtime, WORLD_OBS3D_HISTORY_SLOT, history)
+            history[wobs.observation_id] = wobs
+            while len(history) > MAX_WORLD_HISTORY:
+                history.pop(next(iter(history)))
+        except Exception:
+            pass
 
 
-def _remember(runtime, observation_id, key, value, *, bundle=None):
+def _remember(runtime, observation_id, key, value, *, bundle=None, update_head: bool = True):
     entry = dict(_memo(runtime, observation_id))
     entry[key] = value
     try:
-        slot_set(runtime, OBS3D_MEMO_SLOT, (observation_id, entry), legacy_attr="_obs3d_memo")
+        if update_head:
+            slot_set(runtime, OBS3D_MEMO_SLOT, (observation_id, entry), legacy_attr="_obs3d_memo")
         history = slot_get(runtime, OBS3D_HISTORY_SLOT, legacy_attr="_obs3d_history")
         if not isinstance(history, dict):
             history = {}
@@ -1059,7 +1099,7 @@ def _remember(runtime, observation_id, key, value, *, bundle=None):
             history.pop(next(iter(history)))
     except Exception:
         pass
-    _sync_world_model(runtime, observation_id, entry, bundle=bundle)
+    _sync_world_model(runtime, observation_id, entry, bundle=bundle, update_head=update_head)
 
 
 def _extract_bundle_robot_state(runtime, bundle):
@@ -1218,10 +1258,17 @@ def _persist_spatial_snapshot(runtime, bundle, shown, *, full_table=None):
     snap_table = deepcopy(table) if table is not None else None
     if isinstance(snap_table, dict) and historical_unobserved:
         snap_table["historical_unobserved_objects"] = historical_unobserved
+    cloud_artifact = cloud.get("artifact") if isinstance(cloud, dict) else None
+    scene3d_status = (
+        "lazy"
+        if isinstance(cloud, dict) and cloud.get("status") == "lazy" and not cloud_artifact
+        else ("hydrated" if isinstance(cloud_artifact, str) and cloud_artifact else None)
+    )
+    scene3d_camera_id = cloud.get("camera_id") if isinstance(cloud, dict) and cloud.get("camera_id") else None
     snapshot = {
         "observation_id": obs_id,
         "object_table": snap_table,
-        "cloud_artifact": cloud.get("artifact") if isinstance(cloud, dict) else None,
+        "cloud_artifact": cloud_artifact,
         "table_z": table_z,
         "robot_state": public_rs,
         "cavity_depths_m": cavity_depths_m,
@@ -1230,6 +1277,10 @@ def _persist_spatial_snapshot(runtime, bundle, shown, *, full_table=None):
         "persisted_objects": persisted_objects,
         "historical_unobserved_objects": historical_unobserved,
     }
+    if scene3d_status is not None:
+        snapshot["scene3d_status"] = scene3d_status
+    if scene3d_camera_id is not None:
+        snapshot["scene3d_camera_id"] = scene3d_camera_id
     set_state("perception", "spatial_snapshot", snapshot)
 
 
@@ -1574,6 +1625,7 @@ def attachments(
                 if isinstance(table, dict):
                     cloud = dict(
                         status="lazy",
+                        observation_id=observation_id,
                         camera_id=cam_id,
                         table_z=table.get("table_z"),
                         use=SCENE3D_USE_LAZY,
