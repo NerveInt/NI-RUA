@@ -625,13 +625,14 @@ class OnAnomalyReceiptAndSinglePanelTests(unittest.TestCase):
         return harness, robot, store
 
     def test_default_configs_and_legacy_archive_compat(self) -> None:
-        """默认配置采用 automatic + adaptive（配合高画质 WebP）避免图像冗余，并与旧归档保持兼容。"""
+        """默认配置采用 automatic + all + legacy_window（配合高画质 WebP），并与旧归档保持兼容。"""
         cfg_cls = Config()
         cfg_file = Config.load(environ={})
         for cfg in (cfg_cls, cfg_file):
             self.assertEqual(cfg.features.action_trajectory_delivery, "automatic")
-            self.assertEqual(cfg.images.action_feedback_policy, "adaptive")
+            self.assertEqual(cfg.images.action_feedback_policy, "all")
             self.assertEqual(cfg.images.feedback_policy, "all")
+            self.assertEqual(cfg.images.trim_strategy, "legacy_window")
 
         # 验证不含 action_feedback_policy 的旧归档恢复时保持原有 feedback_policy
         legacy_dir = self.root / "legacy-store"

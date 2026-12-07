@@ -64,7 +64,8 @@ class BriefingTextTests(unittest.TestCase):
         # robot_urdf_delivery="file" 默认省略 46k-60k 原始 URDF 并引导按需调 robot_information（零路径泄露）；
         # 显式 robot_urdf_delivery="inline" 时仍与托管 inline 简报严格对齐。
         startup_inline = host_startup(embodiment, {"features": {"tool_catalog_profile": "compact_v1",
-                                                                "robot_urdf_delivery": "inline"}})
+                                                                "robot_urdf_delivery": "inline",
+                                                                "sandbox_enabled": False}})
         host = startup_inline["instructions"]
         robot_id = "arx-x5" if embodiment == "x5" else "so101"
         urdf = read_robot_information(robot_id)["urdf"]
@@ -734,7 +735,7 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
         root = Path(directory.name).resolve()
         config = Config.from_dict({
             "features": {"grasp_memory_dir": str(root / "memory"), "observation_profile": "rgb_proprio_v1",
-                         "motion_review": False, "terminal": False, "record_video": False},
+                         "motion_review": False, "terminal": False, "record_video": False, "sandbox_enabled": False},
             "agent": {"backend": "external", "external": {"mcp_port": 0}},
             "run": {"experiment_root": str(root / "exp"), "category": "external", "task": "fixture", "port": 0,
                     "prompt": "Report the gripper opening."}})
@@ -792,7 +793,7 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
         config = Config.from_dict({
             "agent": {"backend": "external", "external": {"mcp_port": 0}},
             "features": {"grasp_memory_dir": str(root / "memory"), "observation_profile": "rgb_proprio_v1",
-                         "motion_review": False, "terminal": False, "record_video": False},
+                         "motion_review": False, "terminal": False, "record_video": False, "sandbox_enabled": False},
             "run": {"experiment_root": str(root / "exp"), "category": "external", "task": "fixture", "port": 0,
                     "prompt": "Hold open turn."},
         })
@@ -843,7 +844,7 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
         config = Config.from_dict({
             "agent": {"backend": "external", "external": {"mcp_port": 0}},
             "features": {"grasp_memory_dir": str(root / "memory"), "observation_profile": "rgb_proprio_v1",
-                         "motion_review": False, "terminal": False, "record_video": False},
+                         "motion_review": False, "terminal": False, "record_video": False, "sandbox_enabled": False},
             "run": {"experiment_root": str(root / "exp"), "category": "external", "task": "fixture", "port": 0,
                     "prompt": "Finish and evaluate."},
         })
@@ -919,7 +920,7 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
         config = Config.from_dict({
             "agent": {"backend": "external", "external": {"mcp_port": 0}},
             "features": {"grasp_memory_dir": str(root / "memory"), "observation_profile": "rgb_proprio_v1",
-                         "motion_review": False, "terminal": False, "record_video": False},
+                         "motion_review": False, "terminal": False, "record_video": False, "sandbox_enabled": False},
             "run": {"experiment_root": str(root / "exp"), "category": "external", "task": "fixture", "port": 0,
                     "prompt": "Finish then reset."},
         })
@@ -992,7 +993,7 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
         config = Config.from_dict({
             "agent": {"backend": "external", "external": {"mcp_port": 0}},
             "features": {"grasp_memory_dir": str(root / "memory"), "observation_profile": "rgb_proprio_v1",
-                         "motion_review": False, "terminal": False, "record_video": False},
+                         "motion_review": False, "terminal": False, "record_video": False, "sandbox_enabled": False},
             "run": {"experiment_root": str(root / "exp"), "category": "external", "task": "fixture", "port": 0,
                     "prompt": "Native terminal."},
         })

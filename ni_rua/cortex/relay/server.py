@@ -43,6 +43,7 @@ if __package__:
         IMAGE_TRIM_MIN_KEEP_LATEST,
         IMAGE_TRIM_STRATEGIES,
         IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
         extract_parallel_tool_calls_declared,
         resolve_trim_target_images,
     )
@@ -86,6 +87,7 @@ else:  # ``--http-worker`` runs this file as a script: import adapters from this
         IMAGE_TRIM_MIN_KEEP_LATEST,
         IMAGE_TRIM_STRATEGIES,
         IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
         extract_parallel_tool_calls_declared,
         resolve_trim_target_images,
     )
@@ -320,7 +322,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         image_reuse=False,
         image_trim=True,
         image_trim_block_size=IMAGE_TRIM_BLOCK_SIZE,
-        image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        image_trim_strategy=IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
         image_trim_min_stride_blocks=IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS,
         image_trim_target_images=None,
         request_projection=None,

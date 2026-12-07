@@ -1127,7 +1127,7 @@ def attachments(
             else:
                 try:
                     table, overlay, result = _object_table(runtime, observation_id, timeout_s,
-                                                           int(getattr(features, "obs3d_max_objects", 20)),
+                                                           int(getattr(features, "obs3d_max_objects", 10)),
                                                            camera_id=cam_id,
                                                            targets=attached_targets(
                                                                embodiment_of(runtime),

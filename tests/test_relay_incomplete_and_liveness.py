@@ -777,7 +777,12 @@ class ModelRequestLimitAndKeepaliveTests(unittest.TestCase):
                 store = Store(store_dir, {})
                 cfg_2 = Config.from_dict({"features": {"model_request_limit": 2}})
                 sess = _DummyMcpSession(store, cfg_2, priv_dir)
-                image_settings = {"reuse_exact_images": False, "trim_oversized_requests": False, "trim_max_inline_images": 0}
+                image_settings = {
+                    "reuse_exact_images": False,
+                    "trim_oversized_requests": False,
+                    "trim_max_inline_images": 0,
+                    "trim_strategy": "legacy_window",
+                }
                 proxy = sess._start_relay(
                     upstream.base_url,
                     upstream_auth_headers={},

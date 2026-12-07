@@ -782,6 +782,28 @@ def _distal_fingertip_support_clearance(
     return None, min_tip_z, None
 
 
+# 感知明确标注未接地或超出高度上限的浮空/背景幽灵行不得作为横向扫掠硬阻断墙（零坐标魔法数）。
+_UNGROUNDED_OBB_QUALITY_FLAGS: frozenset[str] = frozenset({"floating", "height_above_max", "no_support_below"})
+
+
+def _row_quality_flags(row: dict) -> set[str]:
+    """提取物体表行中感知输出的质量标记集合（兼容 `quality='low:f1,f2'` 与显式 `flags` 列表）。"""
+    flags: set[str] = set()
+    raw_flags = row.get("flags")
+    if isinstance(raw_flags, (list, tuple, set, frozenset)):
+        for item in raw_flags:
+            if isinstance(item, str) and item.strip():
+                flags.add(item.strip())
+    quality = row.get("quality")
+    if isinstance(quality, str):
+        tail = quality.partition(":")[2] if ":" in quality else quality
+        for token in tail.split(","):
+            tok = token.strip()
+            if tok:
+                flags.add(tok)
+    return flags
+
+
 def _parse_obb_rows(table: dict) -> list[dict]:
     columns = list(table.get("columns") or [])
     out: list[dict] = []
@@ -793,6 +815,8 @@ def _parse_obb_rows(table: dict) -> list[dict]:
         if not oid or oid == "table":
             continue
         if str(row.get("support") or "").startswith("held_") or row.get("quality") == "held_fk_depth":
+            continue
+        if _row_quality_flags(row) & _UNGROUNDED_OBB_QUALITY_FLAGS:
             continue
         centre = row.get("centre_m")
         if not isinstance(centre, (list, tuple)) or len(centre) != 3:

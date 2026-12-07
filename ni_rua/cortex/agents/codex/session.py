@@ -1086,6 +1086,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
                 compaction="unchanged",
                 oversized_trim=self.image_settings["trim_oversized_requests"],
                 max_inline_images=self.image_settings["trim_max_inline_images"],
+                trim_strategy=self.image_settings["trim_strategy"],
             ),
         )
         relay_seed = self.store.read_state("runtime", "model_usage_relay", None)
@@ -1142,6 +1143,7 @@ class CodexSession(CodexModelListingMixin, AgentSession):
                 on_event=request_event,
                 image_reuse=self.image_settings["reuse_exact_images"],
                 image_trim=self.image_settings["trim_oversized_requests"],
+                image_trim_strategy=self.image_settings["trim_strategy"],
                 max_inline_images=self.image_settings["trim_max_inline_images"],
                 transport_recovery=recovery,
                 recovery_gate=self._transport_recovery_block,

@@ -611,7 +611,8 @@ class McpSessionMixin(ModelListingMixin):
         self.store.set_state("runtime", "model_image_policy", dict(
             enabled=image_settings["reuse_exact_images"], policy=IMAGE_REUSE_POLICY, compaction="unchanged",
             oversized_trim=image_settings["trim_oversized_requests"],
-            max_inline_images=image_settings["trim_max_inline_images"]))
+            max_inline_images=image_settings["trim_max_inline_images"],
+            trim_strategy=image_settings["trim_strategy"]))
         proxy = ModelRequestProxy(
             upstream_url, upstream_auth_headers=upstream_auth_headers, wire=self.wire,
             default_thread_id=default_thread_id, max_requests=None if limit is None else limit - used,
@@ -620,6 +621,7 @@ class McpSessionMixin(ModelListingMixin):
             on_limit=lambda _event: self.model_limit_reached.set(),
             on_context_discontinuity=self._relay_discontinuity,
             image_reuse=image_settings["reuse_exact_images"], image_trim=image_settings["trim_oversized_requests"],
+            image_trim_strategy=image_settings["trim_strategy"],
             max_inline_images=image_settings["trim_max_inline_images"], transport_recovery=recovery,
             recovery_gate=self._transport_recovery_block, request_projection=request_projection,
             metrics_path=self.private / (new_id("model-requests") + ".jsonl"), tool_result_images=tool_result_images,

@@ -122,11 +122,11 @@ class TestB5HandlesAndThinPlateRetention(unittest.TestCase):
 
 
 class TestC3Obs3dMaxObjects20(unittest.TestCase):
-    def test_config_and_obs3d_request_default_max_objects_20(self) -> None:
+    def test_config_and_obs3d_request_default_max_objects_10_and_supports_override_20(self) -> None:
         cfg_default = Config()
         cfg_loaded = Config.load(environ={}, ignore_local=True)
-        self.assertEqual(cfg_default.features.obs3d_max_objects, 20)
-        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 20)
+        self.assertEqual(cfg_default.features.obs3d_max_objects, 10)
+        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 10)
 
         captured_reqs: list[dict] = []
 
@@ -198,8 +198,19 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                         camera_id="cam_head",
                     )
                     self.assertEqual(len(captured_reqs), 1)
-                    self.assertEqual(captured_reqs[0]["max_objects"], 20)
-                    self.assertEqual(len(table["rows"]), 15)
+                    self.assertEqual(captured_reqs[0]["max_objects"], 10)
+                    self.assertEqual(len(table["rows"]), 10)
+                    # 显式覆写 obs3d_max_objects=20 时完整透传上限 20 并返回全部 15 行
+                    table_20, _overlay_20, _raw_20 = obs3d._object_table(
+                        runtime,
+                        bundle["observation_id"],
+                        5.0,
+                        20,
+                        camera_id="cam_head",
+                    )
+                    self.assertEqual(len(captured_reqs), 2)
+                    self.assertEqual(captured_reqs[1]["max_objects"], 20)
+                    self.assertEqual(len(table_20["rows"]), 15)
                 finally:
                     store.close()
         finally:

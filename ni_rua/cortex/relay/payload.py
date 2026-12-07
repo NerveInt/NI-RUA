@@ -339,8 +339,8 @@ class PayloadMixin:
         return _RESPONSES.trim_oldest_images(body, keep_latest)
 
     def _prepare_responses_body(self, state, base_request, base_body, *, force_advance=False, retry_index=0):
-        """为单次 actor 生成请求执行图像裁剪（默认追加式固定块，可回退旧滑窗实现）。"""
-        if getattr(self, "image_trim_strategy", IMAGE_TRIM_STRATEGY_FIXED_BLOCK) == IMAGE_TRIM_STRATEGY_LEGACY_WINDOW:
+        """为单次 actor 生成请求执行图像裁剪（默认中段滑窗 legacy_window，可显式配置 fixed_block）。"""
+        if getattr(self, "image_trim_strategy", IMAGE_TRIM_STRATEGY_LEGACY_WINDOW) == IMAGE_TRIM_STRATEGY_LEGACY_WINDOW:
             return self._prepare_responses_body_legacy(
                 state,
                 base_request,

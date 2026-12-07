@@ -19,7 +19,7 @@ IMAGE_TRIM_MIN_KEEP_LATEST = 8
 #: 单次水位推进的最少整块步幅（默认 1 块兼容既有单测；调大可减少长局重复击穿次数）。
 IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS = 1
 
-#: 图像裁剪策略枚举：默认追加式固定块，保留 `legacy_window` 供消融对比与回退。
+#: 图像裁剪策略枚举：默认旧版中段滑窗 `legacy_window`，保留 `fixed_block` 供显式配置与消融对比。
 IMAGE_TRIM_STRATEGY_FIXED_BLOCK = "fixed_block"
 IMAGE_TRIM_STRATEGY_LEGACY_WINDOW = "legacy_window"
 IMAGE_TRIM_STRATEGIES = (IMAGE_TRIM_STRATEGY_FIXED_BLOCK, IMAGE_TRIM_STRATEGY_LEGACY_WINDOW)

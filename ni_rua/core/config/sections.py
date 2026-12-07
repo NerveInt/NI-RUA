@@ -24,6 +24,7 @@ class ConfigError(ValueError):
 # explicit numbers (m) must lie in SUPPORT_Z_RANGE_M.
 SUPPORT_Z_FROM_PROFILE = 'profile'
 SUPPORT_Z_RANGE_M = (-3.0, 3.0)
+IMAGE_TRIM_STRATEGIES = ('fixed_block', 'legacy_window')
 
 
 def option(
@@ -131,8 +132,8 @@ CATALOGUE_DELIVERY_ABSENT = {
     "tool_catalog_profile": "full_v1",
     "robot_urdf_delivery": "inline",
 }
-# External-perception switches that commit 7ea0fdd turned on by default (obs3d_action_overlay is off again): an
-# archive or frozen runtime that lacks one of these keys ran with that feature off, whatever the current default.
+# External-perception switches that commit 7ea0fdd briefly turned on by default (all three are now off by
+# default again): an archive or frozen runtime that lacks one of these keys ran with that feature off.
 PERCEPTION_DEFAULT_ON_ABSENT = {
     "persistent_object_tracking": False,
     "obs3d_action_overlay": False,
@@ -258,7 +259,7 @@ class RunConfig(Section):
 
 @dataclass(frozen=True)
 class FeaturesConfig(Section):
-    sandbox_enabled: bool = False
+    sandbox_enabled: bool = True
     program_seccomp_enabled: bool = False
     programs_dir: str | None = None
     observation_profile: str = option(
@@ -427,11 +428,11 @@ class FeaturesConfig(Section):
     scene3d_z_below_m: float | None = option(0.05, minimum=0.0, maximum=2.0, cli=True, queue_case=True)
     object_table_observe: bool = option(True, cli=True, queue_case=True)
     scene3d_observe: bool = option(True, cli=True, queue_case=True)
-    persistent_object_tracking: bool = option(True, cli=True, queue_case=True)
+    persistent_object_tracking: bool = option(False, cli=True, queue_case=True)
     multiview_scene3d: bool = option(False, cli=True, queue_case=True)
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
-    obs3d_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
-    obs3d_action_overlay: bool = option(True, cli=True, queue_case=True)
+    obs3d_max_objects: int = option(10, minimum=1, maximum=40, cli=True, queue_case=True)
+    obs3d_action_overlay: bool = option(False, cli=True, queue_case=True)
     obs3d_min_above_m: float = option(
         0.002, minimum=0.0, maximum=0.05, cli=True, queue_case=True,
         cli_help='Minimum height above support plane (m) before sigma_fit_m noise scaling in VGGT object_table',
@@ -457,7 +458,7 @@ class FeaturesConfig(Section):
         cli_help='Minimum 3D collar step (m) to expose a contrasting submask directly on non-fixture parents',
     )
     pose_skill: bool = option(False, cli=True, queue_case=True)
-    held_perception: bool = option(True, cli=True, queue_case=True)
+    held_perception: bool = option(False, cli=True, queue_case=True)
     runtime_inactivity_timeout_s: float = option(
         1800.0, minimum=1.0, cli=True, queue_case=True,
         cli_help='Host supervision inactivity timeout (s) when no model generation request is in flight',
@@ -695,9 +696,9 @@ class ImagesConfig(Section):
         cli_help='Automatic action camera delivery; explicit observations retain all requested views',
     )
     action_feedback_policy: str = option(
-        'adaptive', choices=('on_anomaly', 'none', 'focus_roi', 'head_only', 'adaptive', 'all'),
+        'all', choices=('on_anomaly', 'none', 'focus_roi', 'head_only', 'adaptive', 'all'),
         cli='action_image_feedback_policy', queue_case=True,
-        cli_help='Action/wait camera image delivery policy (default adaptive: omit unchanged camera views vs last model delivery; all delivers every view; on_anomaly omits routine images on clean completion)',
+        cli_help='Action/wait camera image delivery policy (default all: deliver every camera view; adaptive omits unchanged camera views vs last model delivery; on_anomaly omits routine images on clean completion)',
     )
     transport_format: str = option('webp', choices=('webp', 'jpeg'))
     webp_quality: int = option(85, minimum=1, maximum=100)
@@ -707,6 +708,11 @@ class ImagesConfig(Section):
     reuse_exact_images: bool = True
     trim_oversized_requests: bool = True
     trim_max_inline_images: int = option(60, minimum=0, maximum=1000)
+    trim_strategy: str = option(
+        'legacy_window', choices=IMAGE_TRIM_STRATEGIES,
+        cli='image_trim_strategy', queue_case=True,
+        cli_help='Relay image-trimming strategy when requests exceed byte or inline-image limits: legacy_window (default, middle window keeping head and tail) or fixed_block (append-only prefix blocks)',
+    )
 
 
 @dataclass(frozen=True)

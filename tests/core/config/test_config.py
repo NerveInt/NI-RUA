@@ -111,7 +111,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(changed.features.enable_wait)
 
     def test_sandbox_switch_is_strict_and_preserved_in_snapshots(self):
-        self.assertFalse(Config.from_dict({}).features.sandbox_enabled)
+        self.assertTrue(Config.from_dict({}).features.sandbox_enabled)
         config = Config.load(self.save({'features': {'sandbox_enabled': True}}), environ={})
         self.assertTrue(config.features.sandbox_enabled)
         self.assertTrue(Config.from_dict(config.to_dict()).features.sandbox_enabled)
@@ -194,27 +194,39 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(model.verbosity, 'high')
         self.assertEqual(self.default_config.model.verbosity, 'high')
         self.assertEqual(model.codex_home, str(Path('~/.codex').expanduser().resolve()))
-        self.assertFalse(config.features.sandbox_enabled)
-        self.assertFalse(self.default_config.features.sandbox_enabled)
+        self.assertTrue(config.features.sandbox_enabled)
+        self.assertTrue(self.default_config.features.sandbox_enabled)
         self.assertTrue(config.features.external_perception)
         self.assertTrue(config.features.vggt_height)
         self.assertTrue(config.features.object_table)
         self.assertTrue(config.features.scene3d)
         self.assertTrue(config.features.object_table_observe)
         self.assertTrue(config.features.scene3d_observe)
-        self.assertTrue(config.features.persistent_object_tracking)
+        self.assertFalse(config.features.persistent_object_tracking)
         self.assertFalse(config.features.multiview_scene3d)
-        self.assertTrue(self.default_config.features.persistent_object_tracking)
+        self.assertFalse(self.default_config.features.persistent_object_tracking)
         self.assertFalse(self.default_config.features.multiview_scene3d)
-        self.assertTrue(config.features.held_perception)
-        self.assertTrue(config.features.obs3d_action_overlay)
+        self.assertFalse(config.features.held_perception)
+        self.assertFalse(config.features.obs3d_action_overlay)
+        self.assertEqual(config.features.obs3d_max_objects, 10)
+        self.assertEqual(self.default_config.features.obs3d_max_objects, 10)
         self.assertEqual(config.features.action_trajectory_delivery, 'automatic')
-        self.assertEqual(config.images.action_feedback_policy, 'adaptive')
-        self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
-        self.assertTrue(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
+        self.assertEqual(config.images.action_feedback_policy, 'all')
+        self.assertEqual(config.images.trim_strategy, 'legacy_window')
+        self.assertEqual(self.default_config.images.trim_strategy, 'legacy_window')
+        from ni_rua.core.config import IMAGE_TRIM_STRATEGIES
+        from ni_rua.cortex.relay.image_trim import IMAGE_TRIM_STRATEGIES as RELAY_TRIM_STRATEGIES
+        self.assertEqual(IMAGE_TRIM_STRATEGIES, RELAY_TRIM_STRATEGIES)
+        for strategy in IMAGE_TRIM_STRATEGIES:
+            self.assertEqual(Config.from_dict({'images': {'trim_strategy': strategy}}).images.trim_strategy, strategy)
+        for bad_strategy in ('sliding', '', None, 1):
+            with self.subTest(bad_strategy=bad_strategy), self.assertRaises(ValueError):
+                Config.from_dict({'images': {'trim_strategy': bad_strategy}})
+        self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.held_perception)
+        self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.persistent_object_tracking)
         self.assertFalse(Config.from_dict({'features': {'external_perception': True}}).features.multiview_scene3d)
-        self.assertFalse(Config.from_dict({'features': {'external_perception': True, 'held_perception': False}}).features.held_perception)
-        self.assertFalse(Config.from_dict({'features': {'external_perception': True, 'persistent_object_tracking': False}}).features.persistent_object_tracking)
+        self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'held_perception': True}}).features.held_perception)
+        self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'persistent_object_tracking': True}}).features.persistent_object_tracking)
         self.assertTrue(Config.from_dict({'features': {'external_perception': True, 'multiview_scene3d': True}}).features.multiview_scene3d)
         self.assertFalse(config.features.self_briefing)
         self.assertTrue(config.features.startup_inline_grounding)
@@ -232,10 +244,15 @@ class ConfigTests(unittest.TestCase):
                 self.assertLessEqual(set(values.keys()) - set(example_raw[section].keys()),
                                      {'vggt_camera_id', 'deployment'}, section)
         example_cfg = Config.from_dict(example_raw)
-        self.assertFalse(example_cfg.features.sandbox_enabled)
+        self.assertTrue(example_cfg.features.sandbox_enabled)
         self.assertEqual(example_cfg.model.verbosity, 'high')
         self.assertFalse(example_cfg.features.persistent_object_tracking)
         self.assertFalse(example_cfg.features.multiview_scene3d)
+        self.assertFalse(example_cfg.features.held_perception)
+        self.assertFalse(example_cfg.features.obs3d_action_overlay)
+        self.assertEqual(example_cfg.features.obs3d_max_objects, 10)
+        self.assertEqual(example_cfg.images.action_feedback_policy, 'all')
+        self.assertEqual(example_cfg.images.trim_strategy, 'legacy_window')
         self.assertEqual(example_cfg.queue, self.default_config.queue)
 
     def test_local_file_is_strictly_validated_before_explicit_overrides(self):
@@ -734,9 +751,9 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertTrue(cfg.features.external_perception)
         for flag in ("vggt_height", "object_table", "scene3d", "object_table_observe", "scene3d_observe"):
             self.assertTrue(getattr(cfg.features, flag), flag)
-        self.assertTrue(cfg.features.held_perception)
+        self.assertFalse(cfg.features.held_perception)
         self.assertFalse(cfg.features.pose_skill)
-        self.assertTrue(cfg.features.persistent_object_tracking)
+        self.assertFalse(cfg.features.persistent_object_tracking)
         self.assertFalse(cfg.features.multiview_scene3d)
         self.assertEqual(cfg.features.vggt_height_mode, "optional")
         self.assertEqual(vggt_height.mode(cfg), "optional")
@@ -749,19 +766,19 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertNotIn("pose_plan", catalog)
         self.assertIn("object_table", catalog["geometry_query"]["description"])
         self.assertIn("scene3d", catalog["geometry_query"]["description"])
-        self.assertIn("reanchor_tracks", catalog["geometry_query"]["description"])
+        self.assertNotIn("reanchor_tracks", catalog["geometry_query"]["description"])
         self.assertIn("VGGT", catalog["robot_observe"]["description"])
         dev_prompt = obs3d.developer_instructions(cfg.features)
         self.assertIn("## 3D Perception (VGGT + SAM)", dev_prompt)
         self.assertIn("object_table", dev_prompt)
         self.assertIn("scene3d_helpers", dev_prompt)
-        self.assertIn("reanchor_tracks", dev_prompt)
-        cfg_untracked = cfg.with_overrides({"features": {"persistent_object_tracking": False}})
-        rt_untracked = _catalog_runtime(cfg_untracked)
-        catalog_untracked = {item["name"]: item
-                             for item in create_registry(runtime=rt_untracked).catalog(rt_untracked, role="actor")}
-        self.assertNotIn("reanchor_tracks", catalog_untracked["geometry_query"]["description"])
-        self.assertNotIn("reanchor_tracks", obs3d.developer_instructions(cfg_untracked.features))
+        self.assertNotIn("reanchor_tracks", dev_prompt)
+        cfg_tracked = cfg.with_overrides({"features": {"persistent_object_tracking": True}})
+        rt_tracked = _catalog_runtime(cfg_tracked)
+        catalog_tracked = {item["name"]: item
+                           for item in create_registry(runtime=rt_tracked).catalog(rt_tracked, role="actor")}
+        self.assertIn("reanchor_tracks", catalog_tracked["geometry_query"]["description"])
+        self.assertIn("reanchor_tracks", obs3d.developer_instructions(cfg_tracked.features))
         _ = canonical
 
     def test_explicit_false_restores_native_standalone_mode(self):
@@ -801,9 +818,9 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
         self.assertTrue(feat.scene3d)
         self.assertTrue(feat.object_table_observe)
         self.assertTrue(feat.scene3d_observe)
-        self.assertTrue(feat.held_perception)
+        self.assertFalse(feat.held_perception)
         self.assertFalse(feat.pose_skill)
-        self.assertTrue(feat.persistent_object_tracking)
+        self.assertFalse(feat.persistent_object_tracking)
         self.assertFalse(feat.multiview_scene3d)
         self.assertEqual(feat.vggt_height_mode, "optional")
 
@@ -829,7 +846,7 @@ class ExternalPerceptionSwitchTest(unittest.TestCase):
             self.assertFalse(getattr(feat_off, flag), flag)
 
         cfg_on = Config.from_dict({"features": {"external_perception": True}})
-        self.assertTrue(cfg_on.features.persistent_object_tracking)
+        self.assertFalse(cfg_on.features.persistent_object_tracking)
         self.assertFalse(cfg_on.features.multiview_scene3d)
         cfg_off = cfg_on.with_overrides({"features": {"external_perception": False}})
         self.assertFalse(cfg_off.features.external_perception)
@@ -1082,8 +1099,11 @@ DEFAULT_FALSE_EXPERIMENTAL_FLAGS = (
     "robotic_view",
     "stereo_guide",
     "pose_skill",
+    "persistent_object_tracking",
+    "obs3d_action_overlay",
+    "held_perception",
 )
-# Default-on perception switches: an archive that lacks the key ran with the switch off.
+# External-perception switches whose absence in older archives restores as False.
 DEFAULT_ON_ABSENT_OFF_FLAGS = tuple(name for name in PERCEPTION_DEFAULT_ON_ABSENT if name not in DEFAULT_FALSE_EXPERIMENTAL_FLAGS)
 ARCHIVED_EXPERIMENTAL_FLAGS = (*DEFAULT_FALSE_EXPERIMENTAL_FLAGS, *DEFAULT_ON_ABSENT_OFF_FLAGS)
 

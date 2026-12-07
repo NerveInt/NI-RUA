@@ -144,7 +144,7 @@ class OpenCodeRealBinarySmoke(unittest.TestCase):
                 "wire_api": "anthropic_messages", "base_url": server.base_url, "api_key_env": OC_SMOKE_KEY_ENV,
                 "auth_scheme": "x-api-key", "provider": "fake"}}},
             "model": {"name": "claude-smoke-model", "effort": "high"},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
         self.assertIsNone(factory.backend_requirements(config))
         calls, disconnects = [], []
 
@@ -282,7 +282,7 @@ class OpenCodeDetachedChildren(unittest.TestCase):
                 "wire_api": "anthropic_messages", "base_url": server.base_url, "api_key_env": OC_SMOKE_KEY_ENV,
                 "auth_scheme": "x-api-key", "provider": "fake"}}},
             "model": {"name": "claude-smoke-model", "effort": "high"},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
         session = factory.create_session(config, root, store, lambda params: {"success": True, "contentItems": []})
         self.assertIsInstance(session, OpenCodeSession)
         self.addCleanup(session.close)
@@ -458,7 +458,7 @@ class SessionCase(unittest.TestCase):
                                          "api_key_env": KEY_ENV, "auth_scheme": "x-api-key", "provider": "fake"},
                 **opencode}},
             "model": {"name": MODEL, "effort": effort},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
 
     def client_factory(self, base_url, password, unix_socket=None):
         self.clients.append((base_url, password))
@@ -2310,7 +2310,7 @@ class OpenCodeTerminalAttachSmoke(unittest.IsolatedAsyncioTestCase):
                 "wire_api": "anthropic_messages", "base_url": server.base_url, "api_key_env": OC_TERM_KEY_ENV,
                 "auth_scheme": "x-api-key", "provider": "fake"}}},
             "model": {"name": "claude-tui-model", "effort": "high"},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
         calls = []
 
         def handler(params):

@@ -114,7 +114,7 @@ class ClaudeCodeRealBinarySmoke(unittest.TestCase):
             "agent": {"backend": "claude_code", "claude_code": {"upstream": {
                 "base_url": server.base_url, "api_key_env": SMOKE_KEY_ENV, "auth_scheme": "x-api-key"}}},
             "model": {"name": "claude-smoke-model", "effort": "low"},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
         calls, disconnects = [], []
 
         def handler(params):
@@ -228,7 +228,7 @@ class ClaudeCodeRealBinaryResume(unittest.TestCase):
             "agent": {"backend": "claude_code", "claude_code": {"upstream": {
                 "base_url": self.server.base_url, "api_key_env": SMOKE_KEY_ENV, "auth_scheme": "x-api-key"}}},
             "model": {"name": "claude-smoke-model", "effort": "low"},
-            "features": {"self_briefing": False, "visual_review_model": None}})
+            "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}})
         session = ClaudeCodeSession(self.root, self.store, self.handler, config=config)
         session.disconnects, session.resets = [], []
         session.on_disconnect = lambda: session.disconnects.append(session.state)
@@ -315,7 +315,7 @@ TOOLS = [{"type": "function", "name": "look", "description": "Read-only view.", 
 CONFIG = {"agent": {"backend": "claude_code", "claude_code": {"upstream": {
               "base_url": "http://127.0.0.1:9", "api_key_env": KEY_ENV}}},
           "model": {"name": "claude-test-model", "effort": "high"},
-          "features": {"self_briefing": False, "visual_review_model": None}}
+          "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False}}
 
 
 def text_result(text, success=True):

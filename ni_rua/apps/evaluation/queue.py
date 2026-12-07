@@ -940,6 +940,7 @@ def project_config_for_runtimes(config_document, schemas, omissions=None):
                     *(f"features.{name}" for name in CATALOGUE_DELIVERY_ABSENT),
                     "model.verbosity",
                     "images.action_feedback_policy",
+                    "images.trim_strategy",
                     "queue.eligible_gpu_indices",
                     "analysis",
                     *(f"features.{name}" for name in MOTION_THRESHOLD_FIELDS),

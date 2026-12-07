@@ -911,7 +911,7 @@
     },
     {
       "name": "geometry_query",
-      "description": "Compute calibrated RGB/proprioception 3D geometry from saved observations (no motion/truth). Prefer triangulate across two calibrated views when matchable; use pixel_plane for known-plane intersections (verify via cross_camera_projections/target_camera_id); use batch (queries=[...]) for 1..32 queries; object_table/scene3d/reanchor_tracks query VGGT/SAM 3D. In this run pixel_plane also accepts plane_source:'vggt', which replaces your plane height with an image-based estimate of the object's centre height at that pixel (alternate: its top); check value.plane_estimate.quality.",
+      "description": "Compute calibrated RGB/proprioception 3D geometry from saved observations (no motion/truth). Prefer triangulate across two calibrated views when matchable; use pixel_plane for known-plane intersections (verify via cross_camera_projections/target_camera_id); use batch (queries=[...]) for 1..32 queries; object_table/scene3d query VGGT/SAM 3D. In this run pixel_plane also accepts plane_source:'vggt', which replaces your plane height with an image-based estimate of the object's centre height at that pixel (alternate: its top); check value.plane_estimate.quality.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2340,83 +2340,6 @@
                   "kind",
                   "observation_id"
                 ],
-                "additionalProperties": false
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "const": "reanchor_tracks"
-                  },
-                  "observation_id": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "camera_id": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "target_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 32
-                  },
-                  "target_track_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 32
-                  },
-                  "phrases": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 80
-                    },
-                    "minItems": 1,
-                    "maxItems": 16
-                  },
-                  "pos_pixels": {
-                    "type": "array",
-                    "items": {
-                      "type": "array",
-                      "items": {
-                        "type": "number"
-                      },
-                      "minItems": 2,
-                      "maxItems": 2
-                    },
-                    "minItems": 1,
-                    "maxItems": 16
-                  },
-                  "neg_pixels": {
-                    "type": "array",
-                    "items": {
-                      "type": "array",
-                      "items": {
-                        "type": "number"
-                      },
-                      "minItems": 2,
-                      "maxItems": 2
-                    },
-                    "minItems": 1,
-                    "maxItems": 16
-                  },
-                  "reset": {
-                    "type": "boolean",
-                    "default": false
-                  },
-                  "include_overlay": {
-                    "type": "boolean",
-                    "default": false
-                  }
-                },
-                "required": [
-                  "kind",
-                  "observation_id"
-                ],
-                "minProperties": 3,
                 "additionalProperties": false
               },
               {
@@ -5465,7 +5388,7 @@
     },
     {
       "name": "robot_observe",
-      "description": "Capture current permitted RGB, measured joint/EE/gripper state and budgets. image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' (fixed), or 'all'. focus_3d projects target_m (so101_base m) or object_id to native crops returning crop_xywh_px and full_uv = [crop_x + local_u, crop_y + local_v]; manual camera_id + roi/scale is mutually exclusive with focus_3d. summary omits unchanged calibration; detail='full' repeats it. Fixed-camera observations here and in robot_action / robot_wait replies also carry the frame's VGGT-estimated object table (ids o1..oN: centre, top/bottom z, footprint, tilt, support, quality) plus a point-cloud artifact handle for scene3d_helpers, with an id overlay image.",
+      "description": "Capture current permitted RGB, measured joint/EE/gripper state and budgets. image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' (fixed), or 'all'. focus_3d projects target_m (so101_base m) or object_id to native crops returning crop_xywh_px and full_uv = [crop_x + local_u, crop_y + local_v]; manual camera_id + roi/scale is mutually exclusive with focus_3d. summary omits unchanged calibration; detail='full' repeats it. Fixed-camera observations here and in robot_action / robot_wait replies also carry the frame's VGGT-estimated object table (ids o1..oN: centre, top/bottom z, footprint, tilt, support, quality) plus a point-cloud artifact handle for scene3d_helpers; robot_observe adds an id overlay image.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -45,7 +45,7 @@ IDENTITY = dict(run_id="run", episode_id="ep", env_instance_id="env", env_genera
 
 
 def external(document=None, port=0):
-    base = {"agent": {"backend": "external", "external": {"mcp_port": port}}}
+    base = {"agent": {"backend": "external", "external": {"mcp_port": port}}, "features": {"sandbox_enabled": False}}
     from ni_rua.core.config import _merge
     return Config.from_dict(_merge(base, document or {}))
 
@@ -101,6 +101,11 @@ class LaunchGateTests(unittest.TestCase):
 
     def test_interactive_external_launch_passes(self):
         self.assertIsNone(factory.backend_requirements(external()))
+        # Default Config() enables sandbox_enabled=True; external backend must refuse it unless explicitly disabled.
+        self.assertRefused(
+            Config.from_dict({"agent": {"backend": "external", "external": {"mcp_port": 0}}}),
+            "external_backend_cannot_sandbox: NI-RUA does not start the agent",
+        )
 
     def test_refusals(self):
         cases = (

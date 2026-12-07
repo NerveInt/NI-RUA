@@ -364,6 +364,96 @@ class GraspPreview3DTest(unittest.TestCase):
         self.assertEqual(stage_audit["finger_collision_check"], "ok")
         self.assertEqual(stage_audit["colliding_neighbor_ids"], [])
 
+    def test_parse_obb_rows_filters_ungrounded_ghost_rows_while_blocking_real_tabletop_obstacles(self):
+        """回归验证：_parse_obb_rows 依据感知质量契约过滤浮空/超限幽灵行，不触发横向扫掠硬阻断，同时严格保留真实支撑面物体。"""
+        from ni_rua.runtime.actions.grasp_preview_3d import _parse_obb_rows
+
+        mixed_table = dict(
+            columns=COLUMNS,
+            table_z=0.765,
+            rows=[
+                ["o_ok", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "ok"],
+                ["o_med", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "medium"],
+                ["o_low_plain", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low"],
+                ["o_low_conf", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:low_depth_confidence"],
+                ["o_contact_mm", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:contact_mismatch"],
+                ["o_rescaled", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:floating_rescaled_to_table"],
+                ["o_ghost_float", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:floating"],
+                ["o_ghost_multi", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:low_depth_confidence,floating"],
+                ["o_ghost_tall", [0.10, -0.14, 0.960], 1.120, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:height_above_max"],
+                ["o_ghost_both", [0.10, -0.14, 0.960], 1.120, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:floating,height_above_max"],
+                ["o_ghost_nosup", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:no_support_below"],
+            ],
+        )
+        kept_ids = [item["id"] for item in _parse_obb_rows(mixed_table)]
+        self.assertEqual(kept_ids, ["o_ok", "o_med", "o_low_plain", "o_low_conf", "o_contact_mm", "o_rescaled"])
+
+        # 显式 flags 列同样受契约约束
+        flags_table = dict(
+            columns=[*COLUMNS, "flags"],
+            table_z=0.765,
+            rows=[
+                ["o_flag_float", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low", ["floating"]],
+                ["o_flag_tall", [0.10, -0.14, 0.960], 1.120, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low", ["height_above_max"]],
+                ["o_flag_ok", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low", ["low_depth_confidence"]],
+            ],
+        )
+        self.assertEqual([item["id"] for item in _parse_obb_rows(flags_table)], ["o_flag_ok"])
+
+        # 端到端 audit_batch_grasp_3d：同一阻挡几何在浮空/超限幽灵行下不触发 swept_envelope_lateral_collision，
+        # 在真实支撑面物体（含正常 low:low_depth_confidence）下严格触发硬阻断。
+        sweep_action = {
+            "based_on_observation_id": "obs-sweep",
+            "stages": [
+                {
+                    "id": "pick",
+                    "kind": "move",
+                    "arm": "right",
+                    "action": {
+                        "input_grasp_pose": {"position_m": [0.10, -0.28, 0.780], "angles_deg": [0.0, 0.0, 90.0]},
+                        "gripper_events": [{"goal_normalized": 0.0}],
+                    },
+                },
+                {
+                    "id": "low_carry_pass",
+                    "kind": "move",
+                    "arm": "right",
+                    "action": {
+                        "input_grasp_pose": {"position_m": [0.10, 0.00, 0.795], "angles_deg": [0.0, 0.0, 90.0]},
+                        "gripper_events": [],
+                    },
+                },
+            ],
+        }
+        for quality, support, expect_blocked in (
+            ("low:floating", "unknown", False),
+            ("low:floating,low_depth_confidence", "unknown", False),
+            ("low:height_above_max", "table", False),
+            ("low:floating,height_above_max", "unknown", False),
+            ("ok", "table", True),
+            ("medium", "table", True),
+            ("low:low_depth_confidence", "table", True),
+        ):
+            with self.subTest(quality=quality, support=support, expect_blocked=expect_blocked):
+                table = dict(
+                    columns=COLUMNS,
+                    table_z=0.765,
+                    rows=[
+                        ["o_pick", [0.10, -0.28, 0.780], 0.795, 0.765, 0.040, 0.030, 0.0, 88.0, "table", "ok"],
+                        ["o_wall", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, support, quality],
+                    ],
+                )
+                harness = SimpleNamespace(_obs3d_memo=("obs-sweep", {"object_table": (table, None, {})}))
+                review, _ = audit_batch_grasp_3d(harness, sweep_action, "obs-sweep")
+                self.assertIsNotNone(review)
+                codes = [r["code"] for r in review["blocking_risks"]]
+                if expect_blocked:
+                    self.assertIn("swept_envelope_lateral_collision", codes)
+                    self.assertEqual(review["blocking_risks"][0]["object_id"], "o_wall")
+                else:
+                    self.assertNotIn("swept_envelope_lateral_collision", codes)
+                    self.assertEqual(review["blocking_risks"], [])
+
 
 
 if __name__ == "__main__":

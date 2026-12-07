@@ -587,7 +587,7 @@ CLAUDE_KEY_ENV = "NI_RUA_TEST_CLAUDE_UPSTREAM_KEY"
 CLAUDE_CONFIG = {
     "agent": {"backend": "claude_code", "claude_code": {"upstream": {"base_url": "http://127.0.0.1:9", "api_key_env": CLAUDE_KEY_ENV}}},
     "model": {"name": "claude-test-model", "effort": "high"},
-    "features": {"self_briefing": False, "visual_review_model": None},
+    "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False},
 }
 
 
@@ -820,7 +820,7 @@ class OpenCodeSessionBase(unittest.TestCase):
                     },
                 },
                 "model": {"name": OPENCODE_MODEL, "effort": effort},
-                "features": {"self_briefing": False, "visual_review_model": None},
+                "features": {"self_briefing": False, "visual_review_model": None, "sandbox_enabled": False},
             }
         )
 

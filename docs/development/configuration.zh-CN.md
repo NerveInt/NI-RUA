@@ -121,7 +121,7 @@ restored = Config.from_dict(snapshot)
 <a id="code-execution-sandbox"></a>
 ## 代码执行沙箱
 
-`features.sandbox_enabled` 是一个全局布尔开关，在 `Config` 类和 `configs/ni-rua.json` 中均默认为 `false`；显式设为 `true` 即可启用操作系统级隔离。它同时控制各个后端主智能体会话的 Linux bubblewrap 命名空间（Codex 及其原生终端、子智能体、Shell 命令和记忆固化；Claude Code 和 OpenCode 及其原生工具和子智能体）、辅助 Codex 证据智能体的 bubblewrap 命名空间，以及 `program_run` 的 Landlock/seccomp 隔离。其在基准测试中的目的是防止模型读取 RoboDojo / 仿真器源码（防止奖励作弊，即 reward hacking）；公开的 Harness 源码在 `/harness` 路径下保持可读。因此各后端跨 Arm 的 RoboDojo 比对均在开启沙箱的情况下运行；各后端的挂载详情见 [Agent 后端](agent-backends.md#sandbox-featuressandbox_enabled-all-backends)。当设为 `false` 时，NI-RUA 既不探测也不加载这些隔离机制，因此宿主机无需安装 `bwrap`、`libseccomp`，也不要求非特权用户命名空间和 Landlock（标准运行时依赖仍需满足）。
+`features.sandbox_enabled` 是一个全局布尔开关，在 `Config` 类和 `configs/ni-rua.json` 中均默认为 `true`；仅在本地诊断或 `agent.backend=external` 时显式设为 `false` 以禁用操作系统级隔离。它同时控制各个后端主智能体会话的 Linux bubblewrap 命名空间（Codex 及其原生终端、子智能体、Shell 命令和记忆固化；Claude Code 和 OpenCode 及其原生工具和子智能体）、辅助 Codex 证据智能体的 bubblewrap 命名空间，以及 `program_run` 的 Landlock/seccomp 隔离。其在基准测试中的目的是防止模型读取 RoboDojo / 仿真器源码（防止奖励作弊，即 reward hacking）；公开的 Harness 源码在 `/harness` 路径下保持可读。因此各后端跨 Arm 的 RoboDojo 比对均在开启沙箱的情况下运行；各后端的挂载详情见 [Agent 后端](agent-backends.md#sandbox-featuressandbox_enabled-all-backends)。当设为 `false` 时，NI-RUA 既不探测也不加载这些隔离机制，因此宿主机无需安装 `bwrap`、`libseccomp`，也不要求非特权用户命名空间和 Landlock（标准运行时依赖仍需满足）。
 
 例如，将以下内容保存为 `configs/no-sandbox.json`，以便在本地诊断运行中关闭沙箱：
 
@@ -144,7 +144,7 @@ mamba run -n ni-rua python -m ni_rua.apps.gateway --config configs/no-sandbox.js
 
 禁用沙箱时，公开 Harness 源码的只读副本存放在 `<run>/private/actor-source`，而不是绑定挂载在 `/harness`。`sandbox_enabled` 设置会持久化保存在生效配置快照中；修改磁盘上的配置文件绝不会热切换正在运行的实验或已冻结的队列。拒绝跨不同沙箱模式恢复会话（请启动新运行），缺少隔离标记的历史完全访问权限会话亦不可就地迁移。
 
-下文的隔离、挂载与受控网络规则在显式启用 `features.sandbox_enabled=true` 时生效。在 `CodexSession._prepare()` 期间，`Harness` 在 Linux bubblewrap 沙箱内启动整个原生 Codex app-server。隔离的 mount、PID、IPC 和网络命名空间覆盖主线程、子智能体、Shell 工具和记忆固化，在当前用户的 UID/GID 下运行，并清除所有 Linux capabilities。`bwrap`、`sudo` 和 `setpriv` 从当前 `PATH` 和平台默认 `PATH` 中自动发现。NI-RUA 优先使用非特权用户命名空间；仅在宿主机内核禁用非特权用户命名空间时，才回退到使用 `sudo -n` 创建命名空间并立即通过 `setpriv` 放弃特权。若沙箱初始化失败，启动过程会直接中止，绝不静默回退到未沙箱化的宿主机执行。启动门禁（`factory.backend_requirements`）对 `codex`、`claude_code` 和 `opencode` 一视同仁地接受沙箱；若宿主机缺少 bubblewrap，则会在会话启动时、原生智能体进程创建前被拒绝（Codex 报错 `codex_sandbox_wrap_not_found_on_path_or_os_defpath`，Claude Code 和 OpenCode 报错 `agent_sandbox_bubblewrap_not_found_on_path_or_os_defpath`）。在网关用户拥有附加组的宿主机上，非特权路径无法在用户命名空间内丢弃这些附加组，因此也会采用有 root 权限的 `sudo -n` 回退。
+下文的隔离、挂载与受控网络规则在 `features.sandbox_enabled=true`（默认）时生效。在 `CodexSession._prepare()` 期间，`Harness` 在 Linux bubblewrap 沙箱内启动整个原生 Codex app-server。隔离的 mount、PID、IPC 和网络命名空间覆盖主线程、子智能体、Shell 工具和记忆固化，在当前用户的 UID/GID 下运行，并清除所有 Linux capabilities。`bwrap`、`sudo` 和 `setpriv` 从当前 `PATH` 和平台默认 `PATH` 中自动发现。NI-RUA 优先使用非特权用户命名空间；仅在宿主机内核禁用非特权用户命名空间时，才回退到使用 `sudo -n` 创建命名空间并立即通过 `setpriv` 放弃特权。若沙箱初始化失败，启动过程会直接中止，绝不静默回退到未沙箱化的宿主机执行。启动门禁（`factory.backend_requirements`）对 `codex`、`claude_code` 和 `opencode` 一视同仁地接受沙箱；若宿主机缺少 bubblewrap，则会在会话启动时、原生智能体进程创建前被拒绝（Codex 报错 `codex_sandbox_wrap_not_found_on_path_or_os_defpath`，Claude Code 和 OpenCode 报错 `agent_sandbox_bubblewrap_not_found_on_path_or_os_defpath`）。在网关用户拥有附加组的宿主机上，非特权路径无法在用户命名空间内丢弃这些附加组，因此也会采用有 root 权限的 `sudo -n` 回退。
 
 运行目录、源码快照路径和原生 Codex 二进制文件分别从运行配置、已安装的 `ni_rua` 包以及锁定的 `openai-codex-cli-bin` 包中解析，不硬编码用户名、检出路径或 Conda 安装目录。IPC 套接字使用 `XDG_RUNTIME_DIR`（未设置时使用 Python 的平台临时目录）；运行时目录必须由当前用户拥有、权限为 `0700`，且路径足够短以符合 Unix 域套接字限制（Linux 上 107 字节，macOS 上 103 字节）。若缺少 `XDG_RUNTIME_DIR` 且平台临时目录过长（例如 macOS 上带有 8 位以上 UID 的每用户目录），Codex 会改用 `/tmp/ni-rua-ipc-<uid>`，并具有相同的归属和 `0700` 检查；显式设置但过长的 `XDG_RUNTIME_DIR` 会被直接拒绝（`codex_ipc_path_too_long`）。系统 `python3` 从平台默认 `PATH` 发现，其标准库路径从此解释器查询，所需的 ELF 共享库通过 `ldd` 解析——NI-RUA 绝不会将整个 `/usr`、Conda 环境或宿主机的 `site-packages` / `dist-packages` 整体挂载进去。诸如 `/harness`、`/tmp` 和 `/usr/bin` 之类的路径均指沙箱内部的挂载点，而非宿主机配置路径。
 
@@ -195,7 +195,7 @@ fast_mode = false
 
 | 字段 | 新运行默认值 | 受控行为 |
 | --- | --- | --- |
-| `features.sandbox_enabled` | `false` | 全局开关，控制主智能体（所有后端）、辅助 Codex 证据智能体的 bubblewrap 命名空间，以及 `program_run` 的 Landlock/seccomp 隔离（仅在显式设为 `true` 时启用）。为 `false` 时，代码以启动用户的宿主机文件/网络权限运行，同时保留应用层工具校验、动作审查和预算；详见[代码执行沙箱](#code-execution-sandbox)。 |
+| `features.sandbox_enabled` | `true` | 全局开关，控制主智能体（所有后端）、辅助 Codex 证据智能体的 bubblewrap 命名空间，以及 `program_run` 的 Landlock/seccomp 隔离（默认启用；本地诊断或 `agent.backend=external` 时显式设为 `false`）。为 `false` 时，代码以启动用户的宿主机文件/网络权限运行，同时保留应用层工具校验、动作审查和预算；详见[代码执行沙箱](#code-execution-sandbox)。 |
 | `features.observation_profile` | `rgb_proprio_calibrated_v1` | 允许 RGB 图像、本体状态、精确相机/机器人标定以及公开机器人模型。亦支持旧版 `rgb_proprio_v1`，而启用原生深度采集和数值深度工具则需显式指定 `rgbd_proprio_calibrated_v1`。 |
 | `features.motion_review` | `true` | 启用建议性动作预览、缓存计划执行以及可选的抓取规划/记忆工具；数值风险诊断不会阻断执行。在未标定的旧版观测配置下会自动禁用。 |
 | `features.default_task_notes` | `true` | 向新基准测试运行注入带版本的操作经验笔记；禁用时仍可使用自定义 `run.task_notes`，非基准冒烟测试不会注入默认笔记。 |
@@ -450,7 +450,8 @@ mamba run -n ni-rua python -m ni_rua.apps.gateway --benchmark --task arrange_lar
 | `action_feedback_policy` | `all` | 动作后自动观测图像策略（`'all'`, `'on_anomaly'`, `'none'`, `'focus_roi'`, `'head_only'`, `'adaptive'`；CLI `--action-image-feedback-policy`）。在默认的 `all` 下，动作后观测交付更新后的相机视图；当设为 `'on_anomaly'` 时，带有有效 3D 感知的干净 `completed` 动作省略例行传感器图像，改用 `object_table`、`object_state_delta` 和 4D `process_trajectory`，仅在阶段停止/失败、`slip_detected=true` 或 3D 感知不可用时自动附带诊断图像；显式的 `robot_observe` 调用继续遵循 `feedback_policy` 或调用方的 `image_delivery`。 |
 | `reuse_exact_images` | `true` | 在单个发往上游的模型请求内部复用字节完全相同的图像，不合并不同 `detail` 级别或修改压缩请求。 |
 | `trim_max_inline_images` | `60` | 当启用 `trim_oversized_requests` 时，内联图像数量超过此阈值的发往上游请求会使用相同的“保留头尾、替换中间”窗口修剪至上限的大约 $2/3$（默认 40 张图像），从而保持在典型的 64 张供应商限制之内。设为 `0` 可禁用基于数量的修剪；非零值必须至少为 `24`。 |
-| `trim_oversized_requests` | `true` | 当发往上游的 `/responses` 请求体超过 4.5 MB 时，`ModelRequestProxy` 保留初始和最新的图像，同时用带有 `observation_id` 的文本占位符替换中间轮次的图像（每个原生压缩周期最多触发一次），并在上游返回 `image_compression_failed` 时进一步修剪后重试。设为 `false` 则原样转发完整的 Codex 历史记录而不对 `image_compression_failed` 进行重试。独立于 `features.lean_projection` 运作；详见 [图像管线](image-pipeline.md)。 |
+| `trim_oversized_requests` | `true` | 当发往上游的 `/responses` 请求体超过 4.5 MB 时，`ModelRequestProxy` 按 `images.trim_strategy` 策略裁剪历史内联图像并用带有 `observation_id` 的文本占位符替换（每个原生压缩周期最多触发一次），并在上游返回 `image_compression_failed` 时进一步修剪后重试。设为 `false` 则原样转发完整的 Codex 历史记录而不对 `image_compression_failed` 进行重试。独立于 `features.lean_projection` 运作；详见 [图像管线](image-pipeline.md)。 |
+| `trim_strategy` | `legacy_window` | 中继图像裁剪策略（`'legacy_window'` 或 `'fixed_block'`；CLI `--image-trim-strategy`）。默认 `'legacy_window'` 保留开局首图与最新图像并替换中间轮次图像；`'fixed_block'` 按固定块大小单调替换最旧前缀 `[0, watermark)`，供追加式前缀消融对比。 |
 
 历史遗留的 `configs/images.json`、`NI_RUA_IMAGE_CONFIG` 和 `NI_RUA_IMAGE_SETTINGS` 继续作为兼容输入获得支持，其中统一配置的 `images` 节点优先级最高。相机分辨率、相机顺序、仿真采样率和动作时序属于固定的协议属性而非图像压缩设置，因此像素坐标契约保持不变。
 
@@ -461,7 +462,7 @@ mamba run -n ni-rua python -m ni_rua.apps.gateway --benchmark --task arrange_lar
 
 每个清单用例可包含一个可选的非空字符串 `experiment_condition` 来标注其实验分组；该字段严格保存在队列清单和 `state.json` 中供实验库分组使用，绝不会传给网关命令行参数、运行时配置或模型上下文。
 
-在预检（preflight）期间，队列会对每个目标冻结运行时检出中的 `ni_rua/core/config.py` 进行静态语法解析，而不执行目标代码。经过审计的向后兼容差异——即较旧的冻结代码库早于新增配置字段（`features.sandbox_enabled`、`robotic_view`、`stereo_guide`、`lean_compact`、`queue.eligible_gpu_indices`、运动阈值字段、外部感知字段以及 `analysis` 节点）的情况——会自动处理：当这些字段等于其当前类的默认值（例如 `sandbox_enabled=false` 或 `eligible_gpu_indices=null`）时，逐用例启动快照会省略未知的键，并在 `config.json` 内部的 `manifest.config_compatibility` 中记录该投影。若任何新字段被设置为非默认值，或检测到未经审计的 Schema 差异，队列会在 GPU 准入前拒绝该清单。队列清单保留完整的统一配置快照，OOM 恢复亦验证完全相同的兼容性投影。
+在预检（preflight）期间，队列会对每个目标冻结运行时检出中的 `ni_rua/core/config.py` 进行静态语法解析，而不执行目标代码。经过审计的向后兼容差异——即较旧的冻结代码库早于新增配置字段（`features.sandbox_enabled`、`robotic_view`、`stereo_guide`、`lean_compact`、`queue.eligible_gpu_indices`、运动阈值字段、外部感知字段以及 `analysis` 节点）的情况——会自动处理：当这些字段等于其当前类的默认值（例如 `sandbox_enabled=true` 或 `eligible_gpu_indices=null`）时，逐用例启动快照会省略未知的键，并在 `config.json` 内部的 `manifest.config_compatibility` 中记录该投影。若任何新字段被设置为非默认值，或检测到未经审计的 Schema 差异，队列会在 GPU 准入前拒绝该清单。队列清单保留完整的统一配置快照，OOM 恢复亦验证完全相同的兼容性投影。
 
 | 配置字段 | 默认值 | 用途 |
 | --- | --- | --- |

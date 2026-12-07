@@ -236,15 +236,17 @@ class OpenCodeReplyBudgetTests(unittest.TestCase):
 
 
 class ImagePolicyAndOverlayDefaultsTests(unittest.TestCase):
-    def test_ni_rua_json_and_config_defaults_use_adaptive_overlay_and_high_quality_webp(self) -> None:
+    def test_ni_rua_json_and_config_defaults_use_all_policy_no_action_overlay_and_high_quality_webp(self) -> None:
         raw_prod = json.loads((REPO_ROOT / "configs" / "ni-rua.json").read_text(encoding="utf-8"))
         raw_example = json.loads((REPO_ROOT / "configs" / "ni-rua.example.json").read_text(encoding="utf-8"))
         raw_libero = json.loads((REPO_ROOT / "configs" / "libero.example.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(raw_prod["images"]["action_feedback_policy"], "adaptive")
-        self.assertIs(raw_prod["features"]["obs3d_action_overlay"], True)
-        self.assertEqual(raw_example["images"]["action_feedback_policy"], "adaptive")
-        self.assertIs(raw_example["features"]["obs3d_action_overlay"], True)
+        self.assertEqual(raw_prod["images"]["action_feedback_policy"], "all")
+        self.assertEqual(raw_prod["images"]["trim_strategy"], "legacy_window")
+        self.assertIs(raw_prod["features"]["obs3d_action_overlay"], False)
+        self.assertEqual(raw_example["images"]["action_feedback_policy"], "all")
+        self.assertEqual(raw_example["images"]["trim_strategy"], "legacy_window")
+        self.assertIs(raw_example["features"]["obs3d_action_overlay"], False)
         self.assertEqual(raw_example["images"]["transport_format"], "webp")
         self.assertEqual(raw_example["images"]["webp_quality"], 85)
         self.assertEqual(raw_libero["images"]["action_feedback_policy"], "adaptive")
@@ -252,9 +254,10 @@ class ImagePolicyAndOverlayDefaultsTests(unittest.TestCase):
         cfg_default = Config()
         cfg_loaded = Config.load(environ={})
         for cfg in (cfg_default, cfg_loaded):
-            self.assertEqual(cfg.images.action_feedback_policy, "adaptive")
+            self.assertEqual(cfg.images.action_feedback_policy, "all")
             self.assertEqual(cfg.images.feedback_policy, "all")
-            self.assertTrue(cfg.features.obs3d_action_overlay)
+            self.assertEqual(cfg.images.trim_strategy, "legacy_window")
+            self.assertFalse(cfg.features.obs3d_action_overlay)
             self.assertEqual(cfg.images.transport_format, "webp")
             self.assertEqual(cfg.images.webp_quality, 85)
             self.assertGreaterEqual(cfg.images.webp_quality, 80)
@@ -310,7 +313,8 @@ class ImageTransportCompressionAndAdaptiveTests(unittest.TestCase):
         harness = self.h
         harness.geometry.camera = Mock(return_value={})
         self.assertEqual(harness.image_settings["feedback_policy"], "all")
-        self.assertEqual(harness.image_settings["action_feedback_policy"], "adaptive")
+        self.assertEqual(harness.image_settings["action_feedback_policy"], "all")
+        harness.image_settings["action_feedback_policy"] = "adaptive"
 
         # Initial explicit observation delivers all 3 views as WebP and seeds adaptive baselines.
         first = harness.observe()

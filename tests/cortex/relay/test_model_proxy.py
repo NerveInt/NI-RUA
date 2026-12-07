@@ -1499,30 +1499,44 @@ class ModelProxyTest(unittest.TestCase):
             for i in range(14):
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
 
-            # At step 15 (16th step, raw > 4.5MB): fixed-block append-only prefix trim triggers once
+            # At step 15 (16th step, raw > 4.5MB): default legacy_window trims middle images while keeping opening and latest steps
             trigger_idx = next(i for i, item in enumerate(sent) if item[4] > 0)
             _, fw_bytes, trig_input, start_idx, wm = sent[trigger_idx]
-            self.assertEqual(start_idx, 0)
-            self.assertGreater(wm, 0)
-            self.assertEqual(wm % IMAGE_TRIM_BLOCK_SIZE, 0)
+            self.assertGreater(start_idx, 0)
+            self.assertGreater(wm, start_idx)
             self.assertLessEqual(fw_bytes, 2_400_000)
-            # Omitted oldest-block images carry exact observation_id and camera recovery labels
+            # Opening observation images are retained and omitted middle images carry exact observation_id/camera labels
+            self.assertEqual(trig_input[1]['output'][1]['type'], 'input_image')
             trig_json = json.dumps(trig_input)
             self.assertIn("observation_id=obs_", trig_json)
             self.assertIn("camera=cam_head", trig_json)
             self.assertIn("history_view_observation(observation_id='obs_", trig_json)
-            # Subsequent steps after trigger keep the exact same (0, wm) and extend the prefix byte-for-byte
+            # Subsequent steps after trigger keep the exact same (start_idx, wm) and extend the prefix byte-for-byte
             for i in range(trigger_idx, len(sent) - 1):
-                self.assertEqual((sent[i + 1][3], sent[i + 1][4]), (0, wm))
+                self.assertEqual((sent[i + 1][3], sent[i + 1][4]), (start_idx, wm))
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
-            # Exactly one rewrite is recorded, with fixed-block metadata.
+            # Exactly one rewrite is recorded.
             trimmed = [e for e in proxy.events if e['kind'] == 'model_images_trimmed']
             self.assertEqual(len(trimmed), 1)
             self.assertEqual(trimmed[0]['reason'], 'body_bytes')
-            self.assertEqual((trimmed[0]['window_start'], trimmed[0]['window_end']), (0, wm))
+            self.assertEqual((trimmed[0]['window_start'], trimmed[0]['window_end']), (start_idx, wm))
             self.assertEqual(trimmed[0]['previous_window'], [0, 0])
-            self.assertEqual(trimmed[0]['blocks_trimmed'], wm // IMAGE_TRIM_BLOCK_SIZE)
-            self.assertEqual(trimmed[0]['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
+
+        # Explicit fixed_block strategy preserves append-only prefix [0, wm) aligned to IMAGE_TRIM_BLOCK_SIZE.
+        with ModelRequestProxy(
+            self.upstream, image_reuse=True, image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK
+        ) as fb_proxy:
+            fb_state = {'identity': {'native_thread_id': 'thread-45mb-fb'}}
+            fb_req = {'model': 'fixture', 'input': list(steps)}
+            fb_raw = json.dumps(fb_req, separators=(',', ':')).encode()
+            _, fb_body = fb_proxy._prepare_responses_body(fb_state, fb_req, fb_raw)
+            self.assertLessEqual(len(fb_body), 2_400_000)
+            fb_trimmed = [e for e in fb_proxy.events if e['kind'] == 'model_images_trimmed']
+            self.assertEqual(len(fb_trimmed), 1)
+            self.assertEqual(fb_trimmed[0]['window_start'], 0)
+            self.assertEqual(fb_trimmed[0]['window_end'] % IMAGE_TRIM_BLOCK_SIZE, 0)
+            self.assertEqual(fb_trimmed[0]['blocks_trimmed'], fb_trimmed[0]['window_end'] // IMAGE_TRIM_BLOCK_SIZE)
+            self.assertEqual(fb_trimmed[0]['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
 
 
     def test_oversized_request_trim_switch_off_forwards_native_history_unchanged(self):
@@ -1745,13 +1759,11 @@ class ModelProxyTest(unittest.TestCase):
             self.assertEqual((event['reason'], event['images_total']), ('image_count', 63))
             self.assertLessEqual(event['images_forwarded'], 40)
             start, end = event['window_start'], event['window_end']
-            self.assertEqual(start, 0)
-            self.assertGreater(end, 0)
-            self.assertEqual(end % IMAGE_TRIM_BLOCK_SIZE, 0)
+            self.assertGreater(start, 0)
+            self.assertGreater(end, start)
             self.assertLessEqual(end, 63 - IMAGE_TRIM_MIN_KEEP_LATEST)
-            self.assertEqual(event['blocks_trimmed'], end // IMAGE_TRIM_BLOCK_SIZE)
-            self.assertEqual(event['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
             trigger = sent[20][2]
+            self.assertEqual(trigger[1]['output'][1]['type'], 'input_image')
             text = json.dumps(trigger)
             self.assertIn("history_view_observation(observation_id='obs_", text)
             self.assertIn('camera=cam_left', text)
@@ -1759,9 +1771,32 @@ class ModelProxyTest(unittest.TestCase):
             for i in range(20, len(sent) - 1):
                 self.assertEqual(sent[i + 1][2][:len(sent[i][2])], sent[i][2])
 
+        # Explicit fixed_block strategy trims from index 0 in IMAGE_TRIM_BLOCK_SIZE increments.
+        with ModelRequestProxy(
+            self.upstream,
+            image_reuse=True,
+            max_inline_images=60,
+            image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        ) as fb_proxy:
+            fb_req = self.image_steps(21)
+            fb_raw = json.dumps(fb_req, separators=(',', ':')).encode()
+            fb_out, _ = fb_proxy._prepare_responses_body({'identity': {'native_thread_id': 'thread-count-fb'}}, fb_req, fb_raw)
+            self.assertLessEqual(len(ModelRequestProxy._inline_image_locations(fb_out)), 40)
+            fb_trimmed = self.kinds(fb_proxy, 'model_images_trimmed')
+            self.assertEqual(len(fb_trimmed), 1)
+            self.assertEqual(fb_trimmed[0]['window_start'], 0)
+            self.assertEqual(fb_trimmed[0]['window_end'] % IMAGE_TRIM_BLOCK_SIZE, 0)
+            self.assertEqual(fb_trimmed[0]['blocks_trimmed'], fb_trimmed[0]['window_end'] // IMAGE_TRIM_BLOCK_SIZE)
+            self.assertEqual(fb_trimmed[0]['trim_strategy'], IMAGE_TRIM_STRATEGY_FIXED_BLOCK)
+
     def test_fixed_block_append_only_multi_round_trim_preserves_prefix_bytes_and_latest_images(self):
-        # 连续多轮触发裁剪时，已裁剪块前缀保持字节级不变，最新观测图与关键文本完整保留
-        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as proxy:
+        # 显式启用 fixed_block 时，连续多轮触发裁剪保持已裁剪块前缀字节级不变，最新观测图与关键文本完整保留
+        with ModelRequestProxy(
+            self.upstream,
+            max_inline_images=24,
+            image_trim_block_size=4,
+            image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        ) as proxy:
             state = {'identity': {'native_thread_id': 'thread-multi-block'}}
             items = []
             round_snapshots = []
@@ -1813,16 +1848,21 @@ class ModelProxyTest(unittest.TestCase):
         # 确定性：相同输入历史在全新实例上产生字节级完全一致的输出
         final_req = {'model': 'fixture', 'input': list(items)}
         final_raw = json.dumps(final_req, separators=(',', ':')).encode()
-        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as p1, \
-                ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_block_size=4) as p2:
+        with ModelRequestProxy(
+            self.upstream, max_inline_images=24, image_trim_block_size=4, image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK
+        ) as p1, ModelRequestProxy(
+            self.upstream, max_inline_images=24, image_trim_block_size=4, image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK
+        ) as p2:
             _, b1 = p1._prepare_responses_body({'identity': {'native_thread_id': 't1'}}, final_req, final_raw)
             _, b2 = p2._prepare_responses_body({'identity': {'native_thread_id': 't2'}}, final_req, final_raw)
             self.assertEqual(b1, b2)
 
-        # 旧版滑窗实现保留可回退，且非法参数立即报错
-        with ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_strategy=IMAGE_TRIM_STRATEGY_LEGACY_WINDOW) as legacy:
+        # 默认策略为 legacy_window（中段滑窗），且非法参数立即报错
+        with ModelRequestProxy(self.upstream, max_inline_images=24) as legacy:
+            self.assertEqual(legacy.image_trim_strategy, IMAGE_TRIM_STRATEGY_LEGACY_WINDOW)
             out_legacy, _ = legacy._prepare_responses_body({'identity': {'native_thread_id': 't-leg'}}, final_req, final_raw)
             self.assertLessEqual(len(ModelRequestProxy._inline_image_locations(out_legacy)), 24)
+            self.assertGreater(legacy._image_trim_starts['t-leg'], 0)
         with self.assertRaises(ValueError):
             ModelRequestProxy(self.upstream, image_trim_block_size=0)
         with self.assertRaises(ValueError):
@@ -2213,7 +2253,13 @@ class ProxyImageReuseTests(unittest.TestCase):
             ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_target_images=4)
 
         def run_sequence(**proxy_kwargs):
-            with ModelRequestProxy(self.upstream, max_inline_images=36, image_trim_block_size=4, **proxy_kwargs) as proxy:
+            with ModelRequestProxy(
+                self.upstream,
+                max_inline_images=36,
+                image_trim_block_size=4,
+                image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+                **proxy_kwargs,
+            ) as proxy:
                 state = {"identity": {"native_thread_id": "thread-stride"}}
                 for steps in range(1, 31):  # 30 steps * 3 images = 90 images
                     req = ModelProxyTest.image_steps(steps, payload=40)

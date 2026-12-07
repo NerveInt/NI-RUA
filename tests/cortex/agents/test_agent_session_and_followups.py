@@ -521,18 +521,28 @@ class CodexProtocolMembersTests(StoreCase):
             cli=dict(version=CODEX_CLI_VERSION, executable='/fixture/codex', sha256=None),
             wire_api='openai_responses', upstream_provider='openai', model_configured=session.model,
             effort=session.effort, native_effort=dict(model_reasoning_effort=session.effort),
-            isolation='disabled', counting=MODEL_COMPLETION_COUNTING, context_delivery='delta',
+            isolation='bubblewrap_namespaces_package_egress_v1', counting=MODEL_COMPLETION_COUNTING,
+            context_delivery='delta',
             tool_transport=dict(kind='codex_dynamic_tools', tool_name_prefix='', deferred_tools='none',
                                 deferred_namespace=DYNAMIC_TOOL_NAMESPACE),
             prompt_channel=dict(instructions_channel='developer_instructions', native_base_prompt='preserved'),
-            # The host-repository boundary switches the launch applies (review 30 D1, change 2): no AGENTS.md from
-            # above the actor directory, and no git discovery of the host repository (no remote URL / commit to the
-            # provider). Recorded with the run directory as the "<run>" placeholder.
-            native_settings=dict(config=['project_root_markers = []'], env=dict(GIT_CEILING_DIRECTORIES='<run>')),
+            native_settings=dict(config=['project_root_markers = []'], env={}),
             evidence_client='codex_agent', capabilities=CodexSession.capabilities.to_dict()))
         session.deferred_tools = frozenset({'fixture'})
         self.assertEqual(session.provenance()['tool_transport']['deferred_tools'], 'native_namespace')
         self.assertEqual(json.loads(json.dumps(block)), block)
+        # Unsandboxed sessions record isolation='disabled' and GIT_CEILING_DIRECTORIES='<run>'.
+        unsandboxed = CodexSession(
+            self.root / 'run-unsandboxed', self.store, lambda params: {},
+            config=Config.from_dict({'model': {'codex_home': str(self.root / 'codex-home')},
+                                     'features': {'sandbox_enabled': False}}),
+        )
+        self.addCleanup(unsandboxed.close)
+        unsandboxed.cli_executable, unsandboxed.provider = Path('/fixture/codex'), 'openai'
+        ub = unsandboxed.provenance()
+        self.assertEqual(ub['isolation'], 'disabled')
+        self.assertEqual(ub['native_settings'], dict(config=['project_root_markers = []'],
+                                                     env=dict(GIT_CEILING_DIRECTORIES='<run>')))
 
     def test_effort_and_model_setters_keep_attribute_semantics(self):
         session = self.session()

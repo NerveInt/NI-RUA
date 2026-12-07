@@ -1017,15 +1017,7 @@ class RobotInformationStartupTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(robot.observations, capture_count)
                 self.assertEqual(robot.executions, 0)
                 self.assertTrue(behavior.startswith(TASK_INSTRUCTIONS))
-                expected_execution = INSTRUCTIONS.replace(
-                    "Use native shell and file tools for computation, files and memory inside your sandbox.\n"
-                    "Read the public Harness implementation under /harness. Install Python packages with python3 -m pip;\n"
-                    "packages and working files stay in your sandbox. Web search and general network access are unavailable.\n",
-                    "Use native shell and file tools for computation, files and memory in your working directory.\n"
-                    f"Read the public Harness implementation under {workbench.root / 'private' / 'actor-source'}.\n"
-                    "Code runs without OS sandbox isolation. Web search is disabled.\n",
-                )
-                self.assertLess(behavior.index(PLANNING_INSTRUCTIONS), behavior.index(expected_execution))
+                self.assertLess(behavior.index(PLANNING_INSTRUCTIONS), behavior.index(INSTRUCTIONS))
                 self.assertEqual(behavior.count(PLANNING_INSTRUCTIONS), 1)
                 prompt = workbench.session.run_turn.call_args.args[0]
                 self.assertTrue(prompt.endswith("\nTask notes:\nKeep task notes last."))

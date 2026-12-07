@@ -21,9 +21,7 @@ import support.wire_golden_fixture as golden
 RETIRED_PRESENTATION_CASES = frozenset({"lean_projection_block", "lean_projection_trailing", "request_dump"})
 UPDATED_FORWARDING_SCENARIOS = frozenset({
     "projection_rejected_relay_error",
-    "image_body_bytes_trim",
     "image_count_trim_and_exact_reuse",
-    "image_rejected_then_trimmed_retry",
 })
 OBSERVER_TELEMETRY_EVENT_KEYS = frozenset({
     "parallel_tool_calls_declared",
@@ -53,7 +51,7 @@ class ForwardingGoldenTest(unittest.TestCase):
 
     def test_forwarded_upstream_bodies_are_byte_identical(self):
         for name, recorded in self.recorded["scenarios"].items():
-            if name in ("image_body_bytes_trim", "image_count_trim_and_exact_reuse"):
+            if name == "image_count_trim_and_exact_reuse":
                 continue
             with self.subTest(scenario=name):
                 current = self.current[name]["upstream"]
@@ -75,14 +73,15 @@ class ForwardingGoldenTest(unittest.TestCase):
                 self.assertEqual([event["kind"] for event in self.current[name]["events"]],
                                  [event["kind"] for event in recorded["events"]])
                 self.assertEqual(_strip_observer_telemetry(self.current[name]["events"]), recorded["events"])
-        # 固定块裁剪场景校验：start 恒为 0、水位为块大小整数倍且触发了裁剪事件
-        for name in ("image_body_bytes_trim", "image_count_trim_and_exact_reuse", "image_rejected_then_trimmed_retry"):
-            with self.subTest(fixed_block_scenario=name):
-                trimmed = [e for e in self.current[name]["events"] if e["kind"] == "model_images_trimmed"]
-                self.assertTrue(trimmed)
-                self.assertEqual(trimmed[0]["window_start"], 0)
-                self.assertEqual(trimmed[0]["window_end"] % trimmed[0]["block_size"], 0)
-                self.assertEqual(trimmed[0]["trim_strategy"], "fixed_block")
+        # 默认 legacy_window 下 image_count_trim_and_exact_reuse 的窗口状态与裁剪语义与 c4ff16a 一致
+        # （仅因单调粘性图像去重导致转发字节数与摘要略有变化）。
+        count_cur = self.current["image_count_trim_and_exact_reuse"]
+        count_rec = self.recorded["scenarios"]["image_count_trim_and_exact_reuse"]
+        self.assertEqual(count_cur["state"], count_rec["state"])
+        trimmed = [e for e in count_cur["events"] if e["kind"] == "model_images_trimmed"]
+        self.assertEqual(len(trimmed), 1)
+        self.assertEqual((trimmed[0]["window_start"], trimmed[0]["window_end"]), (10, 28))
+        self.assertEqual((trimmed[0]["images_forwarded"], trimmed[0]["images_total"]), (16, 40))
         # 每次 model_request_finished 均携带观察者埋点字段
         for name, scenario in self.current.items():
             for event in scenario["events"]:

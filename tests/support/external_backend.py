@@ -43,7 +43,7 @@ def _robot(embodiment, root, config):
     return golden._so101_robot_class()(config=config, run_dir=root / "run" / "private" / "robot")
 
 
-EXTERNAL = {"agent": {"backend": "external", "external": {"mcp_port": 0}}}
+EXTERNAL = {"agent": {"backend": "external", "external": {"mcp_port": 0}}, "features": {"sandbox_enabled": False}}
 
 
 class ExternalRun:

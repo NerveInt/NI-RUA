@@ -1,7 +1,7 @@
 {
   "version": 2,
   "features": {
-    "sandbox_enabled": false,
+    "sandbox_enabled": true,
     "observation_profile": "rgb_proprio_calibrated_v1",
     "depth_skills": false,
     "depth_auto_feedback": false,
@@ -54,11 +54,11 @@
     "scene3d_z_below_m": 0.05,
     "object_table_observe": true,
     "scene3d_observe": true,
-    "persistent_object_tracking": true,
+    "persistent_object_tracking": false,
     "multiview_scene3d": false,
     "obs3d_timeout_s": 60.0,
-    "obs3d_max_objects": 20,
-    "obs3d_action_overlay": true,
+    "obs3d_max_objects": 10,
+    "obs3d_action_overlay": false,
     "obs3d_min_above_m": 0.002,
     "obs3d_min_relief_m": 0.002,
     "obs3d_relief_sigma_multiplier": 1.75,
@@ -66,7 +66,7 @@
     "obs3d_suppress_non_fixture_color_submasks": true,
     "obs3d_control_element_min_collar_step_m": 0.0015,
     "pose_skill": false,
-    "held_perception": true,
+    "held_perception": false,
     "runtime_inactivity_timeout_s": 1800.0,
     "model_generation_inactivity_timeout_s": 14400.0,
     "opencode_output_limit_ceiling_tokens": 256000,
@@ -84,7 +84,8 @@
     "reply_compact_encoding": true
   },
   "images": {
-    "action_feedback_policy": "adaptive"
+    "action_feedback_policy": "all",
+    "trim_strategy": "legacy_window"
   },
   "model": {
     "name": "gpt-6.1-sol",

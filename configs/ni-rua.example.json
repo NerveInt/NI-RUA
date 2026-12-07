@@ -22,7 +22,7 @@
     "task_notes_source": null
   },
   "features": {
-    "sandbox_enabled": false,
+    "sandbox_enabled": true,
     "observation_profile": "rgb_proprio_calibrated_v1",
     "depth_skills": false,
     "depth_auto_feedback": false,
@@ -78,8 +78,8 @@
     "persistent_object_tracking": false,
     "multiview_scene3d": false,
     "obs3d_timeout_s": 60.0,
-    "obs3d_max_objects": 20,
-    "obs3d_action_overlay": true,
+    "obs3d_max_objects": 10,
+    "obs3d_action_overlay": false,
     "obs3d_min_above_m": 0.002,
     "obs3d_min_relief_m": 0.002,
     "obs3d_relief_sigma_multiplier": 1.75,
@@ -133,7 +133,7 @@
   },
   "images": {
     "feedback_policy": "all",
-    "action_feedback_policy": "adaptive",
+    "action_feedback_policy": "all",
     "transport_format": "webp",
     "webp_quality": 85,
     "webp_method": 4,
@@ -141,7 +141,8 @@
     "storage_jpeg_quality": 95,
     "reuse_exact_images": true,
     "trim_oversized_requests": true,
-    "trim_max_inline_images": 60
+    "trim_max_inline_images": 60,
+    "trim_strategy": "legacy_window"
   },
   "library": {
     "root": "~/exp/ni-rua",

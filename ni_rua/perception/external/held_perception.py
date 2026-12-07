@@ -1,4 +1,4 @@
-"""features.held_perception (on by default with external_perception): FK robot pixel mask and a kinematic held-object row in object tables.
+"""features.held_perception (opt-in, off by default): FK robot pixel mask and a kinematic held-object row in object tables.
 
 With the switch on, every object_table request (geometry_query kind object_table and the attached obs3d table) changes
 in two ways; everything else (service call, table-plane scale of table objects, columns, ids, overlay) is unchanged.

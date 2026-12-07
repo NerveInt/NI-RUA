@@ -996,6 +996,7 @@ class CodexProviderTest(unittest.TestCase):
                 self.assertIsNone(session.account_control, "API key mode does not need ChatGPT account discovery")
                 self.assertFalse(factory.call_args.kwargs["image_reuse"])
                 self.assertTrue(factory.call_args.kwargs["image_trim"])
+                self.assertEqual(factory.call_args.kwargs["image_trim_strategy"], "legacy_window")
                 self.assertEqual(factory.call_args.kwargs["request_projection"], session._present_model_request)
                 self.assertEqual(factory.call_args.kwargs["request_context"], session._task_decision_context)
                 self.assertFalse(store.read_state("runtime", "model_image_policy")["enabled"])
@@ -1068,7 +1069,9 @@ class CodexProviderTest(unittest.TestCase):
                 self.assertTrue(store.read_state("runtime", "image_settings")["reuse_exact_images"])
                 policy = store.read_state("runtime", "model_image_policy")
                 self.assertEqual(policy, dict(enabled=True, policy="exact_image_part_current_request_v1",
-                                              compaction="unchanged", oversized_trim=True, max_inline_images=60))
+                                              compaction="unchanged", oversized_trim=True, max_inline_images=60,
+                                              trim_strategy="legacy_window"))
+                self.assertEqual(factory.call_args.kwargs["image_trim_strategy"], "legacy_window")
                 self.assertEqual(factory.call_args.kwargs["max_inline_images"], 60)
                 self.assertEqual(factory.call_args.kwargs["transport_recovery"]["max_rounds"], 10)
                 self.assertEqual(factory.call_args.kwargs["recovery_gate"](), "recovery_gate_unavailable")
@@ -1113,6 +1116,35 @@ class CodexProviderTest(unittest.TestCase):
         finally:
             session.close()
             store.close()
+
+    def test_images_trim_strategy_flows_from_config_to_codex_model_proxy(self):
+        (self.source / "config.toml").write_text(
+            'model_provider = "local"\n[model_providers.local]\nbase_url = "https://local.example.invalid/v1"\n'
+        )
+        self.auth({"auth_mode": "api_key", "OPENAI_API_KEY": "synthetic-key"})
+        for strategy in ("legacy_window", "fixed_block"):
+            with self.subTest(trim_strategy=strategy):
+                store = Store(
+                    self.root / f"run-{strategy}",
+                    dict(run_id=f"trim-{strategy}", episode_id="episode", env_instance_id="environment", env_generation=1),
+                )
+                config = Config.from_dict({
+                    "model": {"codex_home": str(self.source)},
+                    "features": {"sandbox_enabled": False},
+                    "images": {"trim_strategy": strategy},
+                })
+                session = CodexSession(store.root, store, lambda value: {}, config=config)
+                relay = mock.MagicMock(base_url="http://127.0.0.1:54321")
+                relay.start.return_value = relay
+                try:
+                    with mock.patch("ni_rua.cortex.agents.codex.session.ModelRequestProxy", return_value=relay) as factory:
+                        session._prepare()
+                    self.assertEqual(factory.call_args.kwargs["image_trim_strategy"], strategy)
+                    self.assertEqual(store.read_state("runtime", "image_settings")["trim_strategy"], strategy)
+                    self.assertEqual(store.read_state("runtime", "model_image_policy")["trim_strategy"], strategy)
+                finally:
+                    session.close()
+                    store.close()
 
 if __name__ == "__main__":
     unittest.main()

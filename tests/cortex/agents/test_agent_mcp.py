@@ -1069,7 +1069,7 @@ class EmittedOrderBridgeTests(Case):
         proxy = session._start_relay("http://127.0.0.1:9", upstream_auth_headers={"x-api-key": "k"},
                                      request_projection=lambda request: request, default_thread_id="thread-1",
                                      image_settings=dict(reuse_exact_images=False, trim_oversized_requests=False,
-                                                         trim_max_inline_images=0))
+                                                         trim_max_inline_images=0, trim_strategy="legacy_window"))
         self.addCleanup(proxy.close)
         self.assertEqual(proxy.on_tool_calls, session._model_tool_calls)
 
@@ -1577,7 +1577,8 @@ class RelayAndCloseTests(Case):
         session = self.session()
         self.store.set_state("runtime", "model_requests", dict(counting=GENERATION_COUNTING, completed_calls=170,
                                                                transport_recovery=dict(policy=None)))
-        settings = dict(reuse_exact_images=False, trim_oversized_requests=True, trim_max_inline_images=0)
+        settings = dict(reuse_exact_images=False, trim_oversized_requests=True, trim_max_inline_images=0,
+                        trim_strategy="legacy_window")
         proxy = session._start_relay("http://127.0.0.1:9", upstream_auth_headers={"x-api-key": "host-secret"},
                                      request_projection=lambda request: request, default_thread_id="thread-1",
                                      image_settings=settings)
@@ -1585,8 +1586,34 @@ class RelayAndCloseTests(Case):
         self.assertIs(session.model_proxy, proxy)
         self.assertEqual((proxy.max_requests, proxy.default_thread_id, proxy.wire.name), (10, "thread-1",
                                                                                           "anthropic_messages"))
+        self.assertEqual(proxy.image_trim_strategy, "legacy_window")
         self.assertTrue(proxy.base_url.startswith("http://127.0.0.1:"))
-        self.assertEqual(self.store.read_state("runtime", "model_image_policy")["oversized_trim"], True)
+        policy = self.store.read_state("runtime", "model_image_policy")
+        self.assertEqual(policy["oversized_trim"], True)
+        self.assertEqual(policy["trim_strategy"], "legacy_window")
+
+        # 端到端校验 ImagesConfig.trim_strategy 经 store_image_settings 透传至 MCP 会话的 ModelRequestProxy
+        from ni_rua.core.config import Config
+        from ni_rua.core.storage.images import store_image_settings
+
+        fixed_dir = self.root / "fixed-trim"
+        fixed_store = Store(fixed_dir, dict(IDENTITY))
+        self.addCleanup(fixed_store.close)
+        fixed_cfg = Config.from_dict({"images": {"trim_strategy": "fixed_block"}})
+        fixed_session = self.session()
+        fixed_session.store = fixed_store
+        fixed_session.private = fixed_dir / "private"
+        fixed_session.private.mkdir(parents=True, exist_ok=True)
+        fixed_proxy = fixed_session._start_relay(
+            "http://127.0.0.1:9",
+            upstream_auth_headers={"x-api-key": "host-secret"},
+            request_projection=lambda request: request,
+            default_thread_id="thread-fixed",
+            image_settings=store_image_settings(fixed_store, fixed_cfg.images.to_dict()),
+        )
+        self.addCleanup(fixed_proxy.close)
+        self.assertEqual(fixed_proxy.image_trim_strategy, "fixed_block")
+        self.assertEqual(fixed_store.read_state("runtime", "model_image_policy")["trim_strategy"], "fixed_block")
 
 
 class DeltaLeaseAndSettlementTests(Case):

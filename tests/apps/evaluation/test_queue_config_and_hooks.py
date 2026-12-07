@@ -136,11 +136,11 @@ class QueueConfigTests(unittest.TestCase):
         omissions = []
         projected = queue.project_config_for_runtimes(current, schema, omissions)
         self.assertNotIn("sandbox_enabled", projected["features"])
-        self.assertEqual(omissions, [{"key": "features.sandbox_enabled", "value": False,
+        self.assertEqual(omissions, [{"key": "features.sandbox_enabled", "value": True,
                                       "reason": "target_schema_omits_default"}])
 
     def test_old_runtime_schema_rejects_explicit_sandbox_disable(self):
-        current = self.config.with_overrides({"features": {"sandbox_enabled": True}}).to_dict()
+        current = self.config.with_overrides({"features": {"sandbox_enabled": False}}).to_dict()
         feature_fields = set(current["features"]) - {"sandbox_enabled"}
         class_name = lambda key: "".join(part.capitalize() for part in key.split("_")) + "Config"
         schema = [{"Config": set(current), "FeaturesConfig": feature_fields,
@@ -155,6 +155,20 @@ class QueueConfigTests(unittest.TestCase):
         projected = queue.project_config_for_runtimes(current, schema)
         self.assertIs(projected["features"]["sandbox_enabled"], False)
 
+        # 旧运行时缺少 images.trim_strategy 时：默认 legacy_window 安全省略，显式 fixed_block 闭合拒绝
+        legacy_img_schema = {name: set(fields) for name, fields in schema[0].items()}
+        legacy_img_schema["ImagesConfig"].remove("trim_strategy")
+        omissions = []
+        proj_default = queue.project_config_for_runtimes(Config().to_dict(), [legacy_img_schema], omissions)
+        self.assertNotIn("trim_strategy", proj_default["images"])
+        self.assertEqual(omissions, [{"key": "images.trim_strategy", "value": "legacy_window",
+                                      "reason": "target_schema_omits_default"}])
+        with self.assertRaisesRegex(ValueError, "unified_config_incompatible:images.trim_strategy"):
+            queue.project_config_for_runtimes(
+                Config.from_dict({"images": {"trim_strategy": "fixed_block"}}).to_dict(),
+                [legacy_img_schema],
+            )
+
     def test_unreviewed_schema_drift_fails_closed_even_at_default(self):
         current = Config().to_dict()
         schema = queue.runtime_config_schema(REPO_ROOT)
@@ -167,8 +181,8 @@ class QueueConfigTests(unittest.TestCase):
         config_dir = REPO_ROOT / "ni_rua/core/config"
         source = "\n".join(p.read_text() for p in sorted(config_dir.glob("*.py")))
         (Path(self.case["cwd"]) / "ni_rua/core/config.py").write_text(
-            source.replace("    sandbox_enabled: bool = False\n", ""))
-        config = Config.from_dict({"features": {"sandbox_enabled": True}})
+            source.replace("    sandbox_enabled: bool = True\n", ""))
+        config = Config.from_dict({"features": {"sandbox_enabled": False}})
         manifest = queue.configured_manifest({"cases": [self.case]}, config)
         output = self.root / "incompatible"
         with patch.object(queue, "sample_gpus") as sample, patch.object(queue.subprocess, "Popen") as launch, \
@@ -182,7 +196,7 @@ class QueueConfigTests(unittest.TestCase):
         config_dir = REPO_ROOT / "ni_rua/core/config"
         source = "\n".join(p.read_text() for p in sorted(config_dir.glob("*.py")))
         (Path(self.case["cwd"]) / "ni_rua/core/config.py").write_text(
-            source.replace("    sandbox_enabled: bool = False\n", ""))
+            source.replace("    sandbox_enabled: bool = True\n", ""))
         config = Config()
         manifest = queue.configured_manifest({"cases": [self.case]}, config)
         schema = queue.runtime_config_schema(self.case["cwd"])
@@ -193,7 +207,7 @@ class QueueConfigTests(unittest.TestCase):
                  "status": "not_started", "logical_task_id": "compat-recovery",
                  "retry_command_template": queue.command(self.case, 0, config_path=snapshot)}
         manifest["config_compatibility"] = {"status": "projected",
-            "omitted_defaults": [{"key": "features.sandbox_enabled", "value": False,
+            "omitted_defaults": [{"key": "features.sandbox_enabled", "value": True,
                                   "reason": "target_schema_omits_default"}],
             "target_checkouts": [self.case["cwd"]]}
         with patch.object(queue, "sample_gpus", return_value={"gpus": [], "error": None}):
