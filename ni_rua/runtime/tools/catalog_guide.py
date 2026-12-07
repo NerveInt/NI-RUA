@@ -144,8 +144,10 @@ COLD_NO_SHELL_GIST_HEADER = (_COLD_MARK + 'fields: type, bounds and the descript
                              'a field whose line is cut or that has nested fields.')
 COLD_LINE_HEADER = (_COLD_MARK + 'fields (gist; full spec and nested fields in {name} by field path):')
 COLD_FORMS_HEADER = _COLD_MARK + 'forms of {path} (full rules in {name}): {forms}.'
+#: 保留历史冷字段摘要截断长度，供旧检查点 --resume 复原历史 tools_digest。
+_LEGACY_GIST_LIMIT = 100
 #: Longest gist of a cold field's help, in characters.
-GIST_LIMIT = 100
+GIST_LIMIT = 80
 #: A field line is shared between tools only when its text after the path has at least this many characters.
 SHARED_MIN = 60
 SHARED_TEXT = 'same as in {tool}'
@@ -161,7 +163,8 @@ class UnsupportedSchema(ValueError):
 # Evidence: 327 Full-47 baseline episodes of gpt-6.1-sol on the ARX-X5 (2026-11-19). A field is listed here when
 # fewer than 5% of those episodes used it and it is not one of the per-stage tolerance, compliance and guard controls
 # (those stay described whatever their use). The per-field counts are recorded with the experiment.
-_COLD_ROBOT_ACTION = frozenset({
+# 保留历史冷字段白名单，供旧归档检查点 --resume 在同构 Schema 下无冲突复原历史 tools_digest。
+_COLD_ROBOT_ACTION_LEGACY = frozenset({
     # batch-wide defaults, inspection, obstacle review and bookkeeping fields
     'action_id', 'allow_approach_tilt', 'allow_jaw_symmetry', 'auto_execute_if_clean', 'camera_id',
     'carry_slip_guard', 'carry_slip_scope', 'checkpoint_after_gripper', 'clearance_height_m', 'clearance_preset',
@@ -182,6 +185,15 @@ _COLD_ROBOT_ACTION = frozenset({
     'stages[].max_upward_dz_m', 'stages[].min_aperture_m', 'stages[].orientation_tolerance_rad',
     'stages[].position_tolerance_m', 'stages[].slip_consecutive_steps', 'stages[].speed_preset',
     'stages[].speed_scale', 'stages[].stall_guard_preset', 'stages[].tolerance_preset',
+})
+# 将低频可选大对象、计划续行与模板微调字段纳入冷区（保留冷区 gist 与完整 tool_reference.md，零字段删除）。
+_COLD_ROBOT_ACTION = _COLD_ROBOT_ACTION_LEGACY | frozenset({
+    'expected_cursor', 'expected_revision', 'plan_update', 'post_measure', 'reachability_probe',
+    'source_plan_id', 'stage_defaults', 'stage_overrides', 'start_from_stage_id', 'visual_guard',
+    'stages[].camera_id', 'stages[].hover_dz_m', 'stages[].lift_dz_m',
+    'stages[].pose_alternatives', 'stages[].preserve_held_yaw', 'stages[].release_clearance_m',
+    'stages[].standoff_m', 'stages[].target_ref.anchor', 'stages[].target_ref.approach_axis_world',
+    'stages[].target_ref.closing_axis_world', 'stages[].target_ref.offset_m',
 })
 # geometry_query request kinds used by fewer than 5% of those episodes; a request field is cold when every kind
 # that declares it is listed here.
@@ -874,7 +886,16 @@ def _grep_example(path):
     return path.replace('[', '\\[').replace(']', '\\]')
 
 
-def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True, strip_schema_descriptions=True):
+def with_guide(
+    item,
+    profile,
+    robot=EVIDENCE_ROBOT,
+    *,
+    allow_shell=True,
+    strip_schema_descriptions=True,
+    cold_override=None,
+    gist_limit=GIST_LIMIT,
+):
     """Append the guide of ``item['inputSchema']`` to ``item['description']`` (``compact_v1`` or a ``LAYERS`` profile).
 
     ``robot``: the run's robot model; layered profiles apply cold-field compaction across all valid embodiments.
@@ -883,7 +904,7 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True, strip_s
     caching the full schema for ``reference_document``). Raises ``UnsupportedSchema`` without changing ``item``."""
     layer = LAYERS.get(profile)
     raw_schema = _restore_full_schema(item['inputSchema'])
-    cold = cold_fields(item['name'], robot) if layer else None
+    cold = (cold_override if cold_override is not None else cold_fields(item['name'], robot)) if layer else None
     lines, cold_entries, cold_form_items, notes = _render(
         raw_schema, cold, cold_forms(item['name'], robot) if layer else None, layer)
     text = ''
@@ -899,7 +920,7 @@ def with_guide(item, profile, robot=EVIDENCE_ROBOT, *, allow_shell=True, strip_s
             header = COLD_LINE_HEADER
         text += '\n' + header.format(name=REFERENCE_NAME, example=_grep_example(cold_entries[0][0]))
         for path, head, body in cold_entries:
-            start = gist(body)[0] if body else ''
+            start = gist(body, limit=gist_limit)[0] if body else ''
             text += '\n' + path + ':' + (' ' + head if head else '') + (' -- ' + start if start else '')
     elif cold_entries:
         header = COLD_HEADER if allow_shell else COLD_NO_SHELL_HEADER
@@ -972,6 +993,47 @@ def on_demand_index(tools):
             sentence = (tool.get('description') or '').split('\n', 1)[0].split('. ', 1)[0].rstrip('.')
             rows.append(f'- {tool["name"]}: {sentence}.')
     return ON_DEMAND_HEADER + '\n' + '\n'.join(rows) + '\n' if rows else None
+
+
+def rerender_with_cold_robot_action(
+    tools,
+    *,
+    profile,
+    robot=EVIDENCE_ROBOT,
+    cold_robot_action=_COLD_ROBOT_ACTION_LEGACY,
+    gist_limit=_LEGACY_GIST_LIMIT,
+    allow_shell=True,
+):
+    """以指定冷字段集合与摘要长度无副作用重渲染分层目录，供旧归档检查点 --resume 复原历史 tools_digest。"""
+    layer = LAYERS.get(profile)
+    if layer is None or not _has_evidence(robot):
+        return deepcopy(tools)
+    cold_pred = lambda path, forms: _listed(path, cold_robot_action)
+    rendered = []
+    for item in tools:
+        desc = item.get('description')
+        if not isinstance(desc, str) or ('\n' + _INTRO) not in desc:
+            rendered.append(deepcopy(item))
+            continue
+        head, _, _ = desc.partition('\n' + _INTRO)
+        raw_schema = _restore_full_schema(item['inputSchema'])
+        strip_desc = raw_schema != item['inputSchema']
+        rebuilt = dict(deepcopy(item), description=head, inputSchema=deepcopy(raw_schema))
+        override = cold_pred if item.get('name') == 'robot_action' else None
+        try:
+            with_guide(
+                rebuilt,
+                profile,
+                robot=robot,
+                allow_shell=allow_shell,
+                strip_schema_descriptions=strip_desc,
+                cold_override=override,
+                gist_limit=gist_limit,
+            )
+            rendered.append(rebuilt)
+        except UnsupportedSchema:
+            rendered.append(deepcopy(item))
+    return share_lines(rendered) if layer['shared'] else rendered
 
 
 from ...core.schema_guide import strip_guided_schema_descriptions  # noqa: F401

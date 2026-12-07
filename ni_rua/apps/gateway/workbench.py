@@ -1,6 +1,7 @@
 """Loopback workbench, persistent SSE, read-only PTY, and run supervision."""
 
 import asyncio
+from copy import deepcopy
 import json
 import secrets
 import subprocess
@@ -422,6 +423,7 @@ class Workbench:
         self.harness.visual_rollout_tracker_factory = default_visual_rollout_tracker_factory
         self.harness.shared_program_runtime = shared_program_runtime
         self.embodiment = self.harness.embodiment
+        self._resume_actor_tools = None
         if resume: self.harness.accepting=True  # Fresh environment generation; old unknown receipts remain immutable.
         self.session = create_session(self.config, self.root, self.store, self.harness.handle_tool,
                                       price_card=price_card, task_planning=self.harness.task_planning)
@@ -944,9 +946,31 @@ class Workbench:
             # type and bounds only (catalog_guide.reference_document), readable in the actor's working directory.
             from ...runtime.tools.builtins import catalog_profile_of
             from ...runtime.tools.catalog_guide import LAYERS, REFERENCE_NAME, on_demand_index, reference_document
+            actor_tools = self.actor_tools()
+            catalog_for_reference = actor_tools
+            if self.resume and (self.previous_agent or {}).get("thread_id"):
+                resolved_tools = self._resolve_resume_actor_tools(
+                    actor_tools, robot_model_id=embodiment.robot_model_id
+                )
+                if resolved_tools is not actor_tools:
+                    self._resume_actor_tools = resolved_tools
+                    actor_tools = resolved_tools
+                    if isinstance(self.harness, Harness) and self.harness.resolved_contract is not None:
+                        from ...core.specs.run_contract import compute_tools_sha256, resolve_run_contract
+                        rc = self.harness.resolved_contract
+                        resumed_sha = compute_tools_sha256(actor_tools)
+                        if resumed_sha != rc.tools_sha256:
+                            self.harness.resolved_contract = resolve_run_contract(
+                                embodiment=rc.embodiment,
+                                backend=rc.backend,
+                                scene=rc.scene,
+                                supervision=rc.supervision,
+                                tools_sha256=resumed_sha,
+                            )
             layer = LAYERS.get(catalog_profile_of(self.config))
             if layer is not None:
-                reference = reference_document(self.actor_tools(), embodiment.robot_model_id)
+                # 始终基于当前完整 Schema 缓存生成 tool_reference.md，避免从历史 JSON 快照恢复时遗失字段帮助文本。
+                reference = reference_document(catalog_for_reference, embodiment.robot_model_id)
                 if reference is not None and not self._write_actor_file(REFERENCE_NAME, reference):
                     # The descriptions name this file; a session without a working directory must not start with them.
                     raise ValueError("tool_reference_requires_actor_directory")
@@ -954,18 +978,21 @@ class Workbench:
                 show_index = (layer["index"] and self.harness.deferred_tool_loading) or getattr(
                     self.harness, "require_tool_search_unlock", False
                 )
-                index = on_demand_index(self.actor_tools()) if show_index else None
+                index = on_demand_index(actor_tools) if show_index else None
                 if index is not None:
                     instructions += "\n\n" + index
             elif getattr(self.harness, "require_tool_search_unlock", False):
-                index = on_demand_index(self.actor_tools())
+                index = on_demand_index(actor_tools)
                 if index is not None:
                     instructions += "\n\n" + index
             # A recorded identity without a thread (empty native record) starts a fresh thread, as before.
             if self.resume and (self.previous_agent or {}).get("thread_id"):
-                self.harness.thread_id = await asyncio.to_thread(self.session.start, self.actor_tools(), instructions, self.previous_agent["thread_id"])
+                self.harness.thread_id = await asyncio.to_thread(self.session.start, actor_tools, instructions, self.previous_agent["thread_id"])
+                if self.store.read_state("runtime", "actor_tools_snapshot") is None:
+                    self._save_actor_tools_snapshot(actor_tools)
             else:
-                self.harness.thread_id = await asyncio.to_thread(self.session.start, self.actor_tools(), instructions)
+                self.harness.thread_id = await asyncio.to_thread(self.session.start, actor_tools, instructions)
+                self._save_actor_tools_snapshot(actor_tools)
             self.harness.model_proxy = getattr(self.session, "model_proxy", None)
             # Forced full delivery (design §4.3) for a backend that cannot yet prove what its model still holds;
             # read after start() so a session may settle its delivery mode while starting. Codex: "delta".
@@ -1195,7 +1222,65 @@ class Workbench:
         (directory / name).write_text(text, encoding="utf-8")
         return True
 
+    def _save_actor_tools_snapshot(self, tools):
+        """持久化本次运行实际发布的 actor_tools 快照，供后续跨版本 --resume 保持 tools_digest 一致。"""
+        tools_digest = digest(tools)
+        ref = self.store.put_artifact(
+            canonical(tools).encode("utf-8"),
+            "actor_tools_snapshot",
+            "application/json",
+            "observer",
+        )
+        self.store.set_state(
+            "runtime",
+            "actor_tools_snapshot",
+            {
+                "tools_digest": tools_digest,
+                "artifact_ref": ref,
+                "tool_keys": [[item.get("name"), bool(item.get("deferLoading"))] for item in tools],
+            },
+        )
+
+    def _resolve_resume_actor_tools(self, tools, *, robot_model_id):
+        """旧检查点 --resume 兼容：仅在工具成员与 deferLoading 完全一致且 SHA-256 精确命中历史记录时复原。"""
+        previous_digest = (self.previous_agent or {}).get("tools_digest")
+        if not self.resume or not previous_digest or digest(tools) == previous_digest:
+            return tools
+        current_keys = [(item.get("name"), bool(item.get("deferLoading"))) for item in tools]
+
+        # 1) 优先复用归档启动时记录的精确 actor_tools 快照（严禁掩盖增删工具或 deferLoading 变更）
+        snap = self.store.read_state("runtime", "actor_tools_snapshot")
+        if isinstance(snap, dict) and snap.get("tools_digest") == previous_digest:
+            recorded_keys = [(name, bool(deferred)) for name, deferred in snap.get("tool_keys", ())]
+            ref = snap.get("artifact_ref")
+            if recorded_keys == current_keys and isinstance(ref, str):
+                _, archived_bytes = self.store.resolve_artifact(ref, allowed_scopes=("observer",))
+                archived_tools = json.loads(archived_bytes.decode("utf-8"))
+                archived_keys = [(item.get("name"), bool(item.get("deferLoading"))) for item in archived_tools]
+                if archived_keys == current_keys and digest(archived_tools) == previous_digest:
+                    return archived_tools
+
+        # 2) 无快照的旧分层检查点：按历史冷字段白名单确定性重渲染，精确命中原 tools_digest 时复原
+        from ...runtime.tools.builtins import catalog_profile_of
+        from ...runtime.tools.catalog_guide import LAYERS, rerender_with_cold_robot_action
+
+        profile = catalog_profile_of(self.config)
+        if profile in LAYERS:
+            allow_shell = self._backend_kind() != EXTERNAL_BACKEND
+            for shell_flag in dict.fromkeys((allow_shell, True, False)):
+                candidate = rerender_with_cold_robot_action(
+                    tools,
+                    profile=profile,
+                    robot=robot_model_id,
+                    allow_shell=shell_flag,
+                )
+                if digest(candidate) == previous_digest:
+                    return candidate
+        return tools
+
     def actor_tools(self):
+        if getattr(self, '_resume_actor_tools', None) is not None:
+            return deepcopy(self._resume_actor_tools)
         if hasattr(self, 'harness'):
             return self.harness.tool_registry.catalog(self.harness, role='actor')
         from types import SimpleNamespace

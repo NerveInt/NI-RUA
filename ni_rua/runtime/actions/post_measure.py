@@ -110,7 +110,7 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                         "track": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "Optional tracked object short_id/row id in terminal object_table (e.g. 'o3'); mutually exclusive with roi.",
+                            "description": "Optional tracked object short_id/row id from the terminal tracked-object table (e.g. 'o3'); mutually exclusive with roi.",
                         },
                         "camera_id": {
                             "type": "string",
@@ -145,7 +145,7 @@ def post_measure_schema(profile: Any = None) -> dict[str, Any]:
                         "track": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "Tracked object short_id/row id in terminal object_table (required, e.g. 'o3').",
+                            "description": "Tracked object short_id/row id from the terminal tracked-object table (required, e.g. 'o3').",
                         },
                         "cameras": {
                             "type": "array",

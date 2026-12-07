@@ -955,19 +955,31 @@ class ObservationPipeline:
             },
             {**correlation, "observation_id": bundle["observation_id"]},
         )
-        if epoch is not None and (baselines or failed_baseline_cameras):
-            h.decision_context.commit_delivered_views(epoch, baselines, failed_baseline_cameras)
-        if projection is not None:
+        # 在同一投递提交屏障内仅读取一次上下文纪元快照，避免视图基线与元数据提交双读竞态
+        need_view_commit = epoch is not None and bool(baselines or failed_baseline_cameras)
+        now_epoch = None
+        epoch_read_failed = False
+        if need_view_commit or projection is not None:
             try:
                 now_epoch = h.decision_context.live_context_epoch()
-                committed = (
-                    not h.decision_context.context_epoch_volatile
-                    and now_epoch == epoch
-                    and h.decision_context.metadata_delivery.commit(projection)
-                )
             except Exception:
+                epoch_read_failed = True
+        if need_view_commit and not epoch_read_failed and not h.decision_context.context_epoch_volatile and now_epoch == epoch:
+            h.decision_context.commit_delivered_views(epoch, baselines, failed_baseline_cameras)
+        if projection is not None:
+            if epoch_read_failed:
                 h.decision_context.reset_metadata_delivery()
                 committed = False
+            else:
+                try:
+                    committed = (
+                        not h.decision_context.context_epoch_volatile
+                        and now_epoch == epoch
+                        and h.decision_context.metadata_delivery.commit(projection)
+                    )
+                except Exception:
+                    h.decision_context.reset_metadata_delivery()
+                    committed = False
             if not committed:
                 content[0] = StructuredText(inline_metadata, projection="observation")
         return content if structured else wire_content(content)

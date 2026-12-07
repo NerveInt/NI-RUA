@@ -578,6 +578,79 @@ class Turn0PromptPruningTests(unittest.TestCase):
         self.assertEqual(operation_notes(ARX_X5_PROFILE), OPERATION_NOTES)
         self.assertEqual(operation_notes(None), OPERATION_NOTES)
 
+    def test_legacy_checkpoint_resume_preserves_tools_digest_and_rejects_real_conflicts(self) -> None:
+        """旧检查点 --resume 兼容：验证历史冷字段布局与归档快照可无冲突复原 tools_digest，同时真实工具变更仍被拦截。"""
+        import tempfile
+        from types import SimpleNamespace
+        from ni_rua.apps.gateway.workbench import Workbench
+        from ni_rua.core.contracts import digest
+        from ni_rua.core.storage.store import Store
+        from ni_rua.runtime.tools.catalog_guide import rerender_with_cold_robot_action
+
+        cfg = Config.load(environ={})
+        emb = libero_franka_panda_profile()
+        f = cfg.features
+        current_tools = share_lines(
+            public_definitions(
+                profile=emb,
+                vggt_height=f.vggt_height_mode,
+                object_table=f.object_table,
+                scene3d=f.scene3d,
+                observe3d=(f.object_table_observe, f.scene3d_observe, f.obs3d_action_overlay),
+                pose_skill=f.pose_skill,
+                reanchor_tracks=f.persistent_object_tracking,
+                context_delivery="delta",
+                catalog_profile="layered_v3",
+                allow_shell=True,
+                strip_schema_descriptions=True,
+            )
+        )
+        legacy_tools = rerender_with_cold_robot_action(
+            current_tools,
+            profile="layered_v3",
+            robot=emb.robot_model_id,
+            allow_shell=True,
+        )
+        self.assertNotEqual(digest(current_tools), digest(legacy_tools))
+        self.assertEqual([t["name"] for t in legacy_tools], [t["name"] for t in current_tools])
+
+        tmp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        identity = {"run_id": "resume-compat", "episode_id": "ep1", "env_instance_id": "env1", "env_generation": 1}
+        store = Store(Path(tmp_dir) / "store", identity)
+        self.addCleanup(store.close)
+
+        wb = SimpleNamespace(
+            resume=True,
+            config=cfg,
+            store=store,
+            previous_agent={"tools_digest": digest(legacy_tools)},
+            _backend_kind=lambda: "codex",
+        )
+        # 1) 无快照的旧 layered_v3 归档：按历史冷字段白名单确定性重渲染命中原 tools_digest
+        restored_legacy = Workbench._resolve_resume_actor_tools(wb, current_tools, robot_model_id=emb.robot_model_id)
+        self.assertEqual(digest(restored_legacy), digest(legacy_tools))
+
+        # 2) 已持久化快照的归档（即便未来文案/字段压缩再次变更）：同成员+同 deferLoading 精确复原
+        archived_variant = copy.deepcopy(current_tools)
+        archived_variant[0]["description"] += " [historical prose]"
+        wb_save = SimpleNamespace(store=store)
+        Workbench._save_actor_tools_snapshot(wb_save, archived_variant)
+        wb.previous_agent = {"tools_digest": digest(archived_variant)}
+        restored_snap = Workbench._resolve_resume_actor_tools(wb, current_tools, robot_model_id=emb.robot_model_id)
+        self.assertEqual(digest(restored_snap), digest(archived_variant))
+
+        # 3) 真实冲突（修改 deferLoading 或禁用工具）：严禁掩盖，原样返回 current_tools 交由 session.start 拒签
+        mutated_defer = copy.deepcopy(current_tools)
+        mutated_defer[0]["deferLoading"] = not bool(mutated_defer[0].get("deferLoading"))
+        unresolved_defer = Workbench._resolve_resume_actor_tools(wb, mutated_defer, robot_model_id=emb.robot_model_id)
+        self.assertEqual(digest(unresolved_defer), digest(mutated_defer))
+        self.assertNotEqual(digest(unresolved_defer), digest(archived_variant))
+
+        mutated_disabled = current_tools[1:]
+        unresolved_disabled = Workbench._resolve_resume_actor_tools(wb, mutated_disabled, robot_model_id=emb.robot_model_id)
+        self.assertEqual(digest(unresolved_disabled), digest(mutated_disabled))
+        self.assertNotEqual(digest(unresolved_disabled), digest(archived_variant))
+
 
 if __name__ == "__main__":
     unittest.main()

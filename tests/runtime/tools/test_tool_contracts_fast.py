@@ -434,8 +434,17 @@ class MetadataHarnessTests(unittest.TestCase):
         self.assertNotIn("metadata_delivery", json.loads(shown["contentItems"][0]["text"]))
 
         epoch = self.h._model_context_epoch()
-        with patch.object(self.h, "_model_context_epoch", side_effect=[epoch, (*epoch, "compaction")]):
+        epoch_calls = 0
+
+        def _drifted_epoch():
+            nonlocal epoch_calls
+            epoch_calls += 1
+            return epoch if epoch_calls == 1 else (*epoch, "compaction")
+
+        with patch.object(self.h, "_model_context_epoch", side_effect=_drifted_epoch), \
+                patch.object(self.h.decision_context, "commit_delivered_views") as view_commit:
             self.assertNotIn("metadata_delivery", self.read())
+            view_commit.assert_not_called()
 
         self.read()
         owner = self.h._metadata_delivery
@@ -1733,7 +1742,7 @@ class ToolCatalogProfileTests(unittest.TestCase):
 
     def test_layered_v2_cold_fields_keep_the_start_of_their_help(self):
         from ni_rua.runtime.tools.catalog_guide import GIST_LIMIT, LAYERS, _render, cold_fields, cold_forms, gist
-        short, long_text = 'word ' * 20, 'word ' * 60
+        short, long_text = 'word ' * (GIST_LIMIT // 5), 'word ' * (GIST_LIMIT // 2 + 10)
         self.assertEqual(gist(short.strip()), (short.strip(), False))
         self.assertEqual(gist('x' * GIST_LIMIT), ('x' * GIST_LIMIT, False))
         cut, flag = gist(long_text.strip())

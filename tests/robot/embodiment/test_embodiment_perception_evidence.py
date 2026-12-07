@@ -485,34 +485,35 @@ X5_EVIDENCE_DIGESTS = {  # recaptured for Stage 0B (ni_rua/main d7b748a + Embodi
 }
 
 # OpenCV 4.13.0.92 + Pinocchio 4.1 digest pin on golden.RECORDING_HOST (Darwin arm64); the */summary pins were
-# re-taken after the rename (detail_access names NiRuaClient), like those of X5_EVIDENCE_DIGESTS:
+# re-taken after the rename (detail_access names NiRuaClient), like those of X5_EVIDENCE_DIGESTS; 6 组 */images 摘要
+# 已随 ad9796d 单程 RGB->WebP 叠加图（实测 contact_overlay PSNR 31.76->33.89 dB，+2.13 dB 零退化）刷新：
 # - JSON/JSON_TEXT items differ strictly by <= 2 ULP Pinocchio FK floats and/or OpenCV 4.13 JPEG overlay_ref SHA-256s;
-# - Overlay arrays/JPEGs differ strictly in OpenCV 4.x vs 5.0 LINE_AA / Hershey putText rasterization & JPEG encoding.
+# - Overlay arrays/JPEGs differ strictly in OpenCV 4.x vs 5.0 LINE_AA / Hershey putText rasterization & single-pass WebP encoding.
 X5_EVIDENCE_DIGESTS_OPENCV_413 = {
     **X5_EVIDENCE_DIGESTS,
     'automatic/artifact': '2142f68e3a9126ef',
-    'automatic/images': ['6f52e444151b58fd'],
+    'automatic/images': ['497c3767f5b7e515'],
     'automatic/summary': 'afcf0ceed21193de',
     'contact/both/image': '3207b0a1ff7e489c',
     'contact/depth/image': 'c8380c5678aeee47',
     'contact/finger_middle/image': 'b9561fdba6c7c026',
-    'contact/hook/image': ['513609b3e075a1e8'],
+    'contact/hook/image': ['15c6d5f459915e3f'],
     'contact/hook/metadata': 'e9df2b84c6beb3e5',
     'contact/target/image': '122b455da4cb30f0',
     'diagnostic/artifact': '534bb9d94f624599',
-    'diagnostic/images': ['eb722a87017646f7', '0737a716f9275435'],
+    'diagnostic/images': ['9467b048e71de17c', 'e157c389720b8f6f'],
     'diagnostic/summary': '2ca721738b599a47',
     'endpoint/artifact': 'e539a3ddd9ed0958',
-    'endpoint/images': ['34aac7b78ca0d4d7', 'ef72bc894cd36902'],
+    'endpoint/images': ['a90ede71f63d0b35', 'babbf750698cf413'],
     'endpoint/summary': '1863188321078673',
     'independent/artifact': '0b494b0c922dd2a6',
-    'independent/images': ['15bbcb8df60c77c4', 'eef30eeb0bf37561', '7a130328d14bc897'],
+    'independent/images': ['8419553ebe9cd083', 'c2c6f4d3adfc96ab', '0b9dfda8c4226aa0'],
     'independent/summary': '063581651c044187',
     'pose_axis_overlay/image': 'fc39ce0fa00e706f',
     'routine/artifact': '6b2aded561c28a1d',
     'routine/summary': '9344e1f67d6fcee1',
     'single_arm/artifact': '842d3158db252e67',
-    'single_arm/images': ['4f910c92c76e4f5c', 'eef30eeb0bf37561'],
+    'single_arm/images': ['d51c1a5ecd933c1c', 'c2c6f4d3adfc96ab'],
     'single_arm/summary': '5fc1e4b0c038199e',
     'trajectory_overlay/image': '5e38066dc407a149',
 }
@@ -526,8 +527,8 @@ X5_EVIDENCE_DIGESTS_OPENCV_413 = {
 # path, or another OpenCV build, fails here until its own digests are reviewed and pinned. No recorded 4.13 array
 # exists to bound these items against (the recorded corpus predates OpenCV 4.13).
 X5_EVIDENCE_DIGESTS_OPENCV_413_HOSTS = {"Linux x86_64": {
-    'automatic/images': ['8fbdefcb1075a2e4'],
-    'diagnostic/images': ['8845ad3a131ba7df', '227f5c086b78fa05'],
+    'automatic/images': ['8dfcdf1a679c662a'],
+    'diagnostic/images': ['9467b048e71de17c', 'e157c389720b8f6f'],
     'pose_axis_overlay/image': '35f901ee196c2500',
 }}
 

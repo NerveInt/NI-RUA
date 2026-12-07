@@ -1194,15 +1194,16 @@ def _build(profile, contract):
         **deepcopy(split_schema),
         **({'max_upward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_UPWARD_DZ_M}} if vertical else {}),
         **({'max_downward_dz_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_DOWNWARD_DZ_M}} if downward else {}),
-        **({'compliance': {'type': 'object'}} if has_compliance else {}),
+        **({'compliance': {}} if has_compliance else {}),
         **({'compliance_preset': {'type': 'string', 'minLength': 1}} if has_batch_compliance_preset else {}),
         **({'stall_guard_preset': {'type': 'string', 'minLength': 1},
             'max_tracking_divergence_m': {'type': 'number', 'minimum': _num(divergence_low), 'maximum': _num(divergence_high)}}
            if 'stall_guard' in supports else {}),
         **deepcopy(correction_schema),
         'timeout_s': {'type': 'number', 'minimum': .1, 'maximum': _num(profile.max_timeout_s)},
-        **({'settle': {'type': 'object'}} if 'settle' in supports else {}),
-        **({'obstacles': {'type': 'array', 'maxItems': 40, 'items': {'type': 'object'}}} if proxies or world else {}),
+        **({'settle': {}} if 'settle' in supports else {}),
+        **({'obstacles': {'type': 'array', 'maxItems': 40, 'items': dict(_BOX,
+            properties=dict(_BOX['properties'], id={'type': 'string', 'minLength': 1, 'maxLength': 160}))}} if proxies or world else {}),
         **({'obstacle_object_ids': {'type': 'array', 'maxItems': 40, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 80}}}
            if 'obstacle_object_ids' in supports else {}),
         **({'obstacle_policy': {'type': 'string', 'minLength': 1},
@@ -1212,11 +1213,12 @@ def _build(profile, contract):
             'target_exemption_radius_m': {'type': 'number', 'minimum': 0, 'maximum': 0.15}} if proxies else {}),
         **({'clearance_preset': {'type': 'string', 'minLength': 1},
             'clearance_height_m': {'type': 'number', 'minimum': 0, 'maximum': 0.25}} if 'clearance' in supports else {}),
-        **({'held_objects': {'type': 'object'},
-            'held_object': {'type': 'object'},
-            'contact_entity_id': {'type':'string'},
-            'initial_contact': {'type': 'object'},
-            'placement_contact': {'type': 'object'}} if proxies else {}),
+        # 完整类型与子字段由下方 allOf（batch_detail_props / required 分支）权威校验；顶层仅占位以守住 Codex 0.160 5000B 预算。
+        **({'held_objects': {},
+            'held_object': {},
+            'contact_entity_id': {'type': 'string'},
+            'initial_contact': {},
+            'placement_contact': {}} if proxies else {}),
         **({'held_object': deepcopy(_BOX)} if world else {}),
         'camera_id': {'type': 'string'}, 'detail': {'type': 'string', 'minLength': 1},
         'native_steps': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': INSPECT_STEP_LIMIT},
@@ -1225,10 +1227,10 @@ def _build(profile, contract):
         'carry_slip_guard': {'type': 'boolean'},
         'carry_slip_scope': {'type': 'string', 'minLength': 1},
         'slip_consecutive_steps': {'type': 'integer', 'minimum': 1, 'maximum': 50},
-        'stage_defaults': {'type': 'object'},
-        'post_measure': {'type': 'array', 'items': {'type': 'object'}, 'maxItems': 4},
-        'reachability_probe': {'type': 'object'},
-        'visual_guard': {'type': 'object'}}
+        'stage_defaults': {},
+        'post_measure': {},
+        'reachability_probe': {},
+        'visual_guard': {}}
     full_stage_defaults_schema = stage_defaults_schema(stage_schemas, stage_field_help, arms)
     full_post_measure_schema = post_measure_schema(profile)
     full_reachability_probe_schema = reachability_probe_schema(frame)
@@ -1402,9 +1404,6 @@ def _build(profile, contract):
         'post_measure': full_post_measure_schema,
         'reachability_probe': full_reachability_probe_schema,
         'visual_guard': _visual_guard_schema(description=action_field_help['visual_guard']),
-        **({'obstacles': {'type': 'array', 'maxItems': 40, 'description': action_field_help['obstacles'],
-            'items': dict(_BOX, properties=dict(_BOX['properties'], id={'type': 'string', 'minLength': 1, 'maxLength': 160}))}}
-           if proxies or world else {}),
     }
     if has_compliance:
         batch_detail_props['compliance'] = dict(
@@ -1424,7 +1423,7 @@ def _build(profile, contract):
     )
     if proxies or world:
         boxes_to_describe = [
-            batch_detail_props['obstacles']['items'],
+            properties['obstacles']['items'],
             *held_objects_props.values(),
             proxy_held_object if proxies else properties['held_object'],
         ]

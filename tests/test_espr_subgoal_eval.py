@@ -214,6 +214,11 @@ class LiberoEsprSubgoalEvaluationTests(unittest.TestCase):
                     "workspace_bounds_ok": True,
                     "necessity_consistent": True,
                     "scoring_mode": "multi_goal_discrete",
+                    "process_telemetry": {
+                        "version": "proc_tel.v1",
+                        "applicable": False,
+                        "reason": "not_atomic_single_clause",
+                    },
                 },
             )
 
@@ -290,6 +295,11 @@ class LiberoEsprSubgoalEvaluationTests(unittest.TestCase):
                     "workspace_bounds_ok": True,
                     "necessity_consistent": True,
                     "scoring_mode": "multi_goal_discrete",
+                    "process_telemetry": {
+                        "version": "proc_tel.v1",
+                        "applicable": False,
+                        "reason": "not_atomic_single_clause",
+                    },
                 },
             )
 
