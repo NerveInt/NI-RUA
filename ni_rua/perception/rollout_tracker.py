@@ -1752,6 +1752,7 @@ class VisualRolloutTracker:
         self._prev_monotonic_s: float | None = None
         self._prev_step: int | None = None
         self._worker_errors: int = 0
+        self._l1_push_errors: int = 0
         self._guard_cursor: dict[str, int] = {}
         self._l1_push_cursor: dict[str, int] = {}
         self._l1_snapshot_callback: Callable[[dict[str, Any]], None] | None = None
@@ -1995,7 +1996,11 @@ class VisualRolloutTracker:
                 for r in new_rows:
                     fresh_samples.append(self._format_guard_sample(tid, r, eff_hz=eff_hz, ts_by_idx=ts_by_idx))
         if fresh_samples:
-            cb({"effective_hz": eff_hz, "samples": fresh_samples})
+            try:
+                cb({"effective_hz": eff_hz, "samples": fresh_samples})
+            except Exception:
+                with self._lock:
+                    self._l1_push_errors += 1
 
     def _compute_l1_snapshot(self) -> tuple[list[AlignedVisualSample], dict[str, Any]]:
         with self._lock:

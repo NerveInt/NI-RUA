@@ -3852,8 +3852,9 @@ class StageBoundaryGateAndAsyncFKEvidenceTests(unittest.TestCase):
         # 边界处理器在 finally 必须重置为 None
         self.assertIsNone(robot.boundary_handler)
         self.assertEqual(robot.handler_history, [True, False])
-        # L1 帧回调已推送至 push_visual_guard_snapshot 且 WorkerVisualSnapshotStore 可直接消费
+        # L1 帧回调已推送至 push_visual_guard_snapshot（附带当前 action_id）且 WorkerVisualSnapshotStore 可直接消费
         self.assertGreaterEqual(len(robot.pushed_snapshots), 1)
+        self.assertEqual(robot.pushed_snapshots[0].get("action_id"), json.loads(wire_ok["contentItems"][0]["text"])["action_id"])
         vg_samples = robot.worker_snapshot_store.sample_visual_guard("o3")
         self.assertIsNotNone(vg_samples)
         self.assertEqual(vg_samples[0]["target_id"], "o3")
@@ -3928,6 +3929,160 @@ class StageBoundaryGateAndAsyncFKEvidenceTests(unittest.TestCase):
             robot.boundary_responses[header_stop["action_id"]].stop_reason,
             "continue_if_visual_measurement_unavailable",
         )
+
+    def test_verifier_integration_fixes_cross_action_snapshot_isolation_preview_fk_cleanup_and_l1_nan_guard(self):
+        """复审回归：验证跨动作视觉快照隔离、_preview 异常不泄 FK 线程、以及 L1 回调异常与 NaN 隔离。"""
+        import tempfile
+        import time
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ni_rua.core.config import Config
+        from ni_rua.core.storage.store import Store
+        from ni_rua.perception.rollout_tracker import VisualFramePacket, VisualRolloutTracker
+        from ni_rua.robot.ipc.process import WorkerProcess
+        from ni_rua.robot.ipc.protocol import WorkerVisualSnapshotStore
+        from ni_rua.robot.motion.visual_guard import VisualGuardMonitor, VisualGuardSpec, poll_visual_guard_source
+        from ni_rua.runtime.actions.unified_actions import _fk_tasks, _preview
+        from ni_rua.runtime.harness import Harness
+        from support.fixture_robot import FixtureRobot
+        from support.motion_fixtures import dual_arm_capabilities
+        from support.tool_fixture import install_registry
+
+        # 1) 跨动作 WorkerVisualSnapshotStore 隔离：动作 1 样本与退出后迟到帧绝不污染动作 2 的 visual_guard，reset 彻底清空
+        vg_store = WorkerVisualSnapshotStore()
+        vg_store.begin_execute("act-1")
+        vg_store.ingest({
+            "action_id": "act-1",
+            "effective_hz": 5.0,
+            "samples": [
+                {"target_id": "o3", "obj_logit": -3.0, "clock_sync": "matched", "frame_index": 1, "stage_id": "approach_act1"},
+                {"target_id": "o3", "obj_logit": -3.2, "clock_sync": "matched", "frame_index": 2, "stage_id": "approach_act1"},
+                {"target_id": "o3", "obj_logit": -3.5, "clock_sync": "matched", "frame_index": 3, "stage_id": "approach_act1"},
+            ],
+        })
+        vg_store.end_execute()
+        # 动作 1 退出后的在途迟到帧（无论在动作 2 启动前还是启动后到达）必须被丢弃
+        vg_store.ingest({
+            "action_id": "act-1",
+            "effective_hz": 5.0,
+            "samples": [{"target_id": "o3", "obj_logit": -4.0, "clock_sync": "matched", "frame_index": 4, "stage_id": "approach_act1"}],
+        })
+        vg_store.begin_execute("act-2")
+        vg_store.ingest({
+            "action_id": "act-1",
+            "effective_hz": 5.0,
+            "samples": [{"target_id": "o3", "obj_logit": -4.5, "clock_sync": "matched", "frame_index": 5, "stage_id": "approach_act1"}],
+        })
+        vg_store.ingest({
+            "effective_hz": 5.0,
+            "samples": [{"target_id": "o3", "obj_logit": -4.5, "clock_sync": "matched", "frame_index": 6, "stage_id": "untagged"}],
+        })
+        spec = VisualGuardSpec.from_mapping({
+            "mode": "co_motion_loss",
+            "target_id": "o3",
+            "min_obj_logit": 0.0,
+            "consecutive_frames": 2,
+        })
+        mon = VisualGuardMonitor(spec)
+        stale_polled = poll_visual_guard_source(vg_store, spec, stage_id="lift_act2", step_index=1)
+        self.assertEqual(stale_polled, [])
+        self.assertFalse(mon.triggered)
+        # 归属 act-2 的实时帧正常入队与消费
+        vg_store.ingest({
+            "action_id": "act-2",
+            "effective_hz": 5.0,
+            "samples": [{"target_id": "o3", "obj_logit": 2.5, "clock_sync": "matched", "frame_index": 1, "stage_id": "lift_act2"}],
+        })
+        fresh_polled = poll_visual_guard_source(vg_store, spec, stage_id="lift_act2", step_index=2)
+        self.assertEqual(len(fresh_polled), 1)
+        self.assertEqual(fresh_polled[0]["stage_id"], "lift_act2")
+        vg_store.reset()
+        self.assertIsNone(vg_store.sample_visual_guard("o3"))
+        self.assertIsNone(vg_store.visual_guard_effective_hz())
+
+        # 2) _preview(..., defer_fk_persist=True) 中途抛错：必须在返回前 join 后台 FK 线程，绝不孤儿化或触发 StoreClosed
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = {"run_id": "fk-err", "episode_id": "ep-fk-err", "env_instance_id": "env-fk", "env_generation": 1}
+        store = Store(tmp_dir / "store", identity)
+        self.addCleanup(store.close)
+        cfg = Config.load(environ={}).with_overrides({"features": {"external_perception": False, "persistent_object_tracking": False}})
+
+        class _PreviewRobot(FixtureRobot):
+            def __init__(self, root_dir: Path):
+                super().__init__(root_dir, identity)
+                self.adapter, _, _ = preview_adapter()
+                jaws(self.adapter)
+
+            def start(self):
+                return {**super().start(), **dual_arm_capabilities()}
+
+            def observe(self):
+                return dict(
+                    super().observe(),
+                    camera_calibration=dict(reference_frame_id="env_origin", cameras={}),
+                    camera_pose_sample=dict(cameras={}),
+                    robot_model=dict(base_link="base", joints=[]),
+                )
+
+            def preview_batch(self, action):
+                return self.adapter.preview_batch(action)
+
+        robot = _PreviewRobot(tmp_dir / "robot")
+        harness = Harness(store, robot, config=cfg)
+        install_registry(harness, cfg)
+        harness.start()
+        obs = harness.observe({"tool_call_id": "obs-fk"})
+        pose_a = periodic_pose([-0.125, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        orig_put = store.put_artifact
+
+        def _slow_put(data, kind, mime_type, access_scope="actor"):
+            if kind == "candidate_trajectory":
+                time.sleep(0.15)
+            return orig_put(data, kind, mime_type, access_scope)
+
+        with patch.object(store, "put_artifact", side_effect=_slow_put), \
+             patch("ni_rua.runtime.actions.action_state_ledger.attach_preview_ledger", side_effect=RuntimeError("boom-ledger")):
+            with self.assertRaisesRegex(RuntimeError, "boom-ledger"):
+                _preview(
+                    harness,
+                    {
+                        "observation_id": obs["observation_id"],
+                        "stages": [{"id": "s1", "kind": "move", "arm": "left", **pose_a}],
+                    },
+                    {"tool_call_id": "c-fk-err"},
+                    render_overlay=False,
+                    defer_fk_persist=True,
+                )
+        alive_fk = [t for t in threading.enumerate() if t.name == "fk-evidence-persist" and t.is_alive()]
+        self.assertEqual(alive_fk, [])
+        self.assertEqual(_fk_tasks(harness), {})
+        store.close()
+        self.assertEqual(getattr(store, "refused_after_close", {}), {})
+
+        # 3) _emit_l1_snapshot 回调异常隔离（同步与异步均不击穿主采集或污染 _worker_errors）+ _send_best_effort 遇 NaN 返回 False
+        track_hit = lambda _pkt: [{"track_id": "o3", "mask_box_xyxy": [10.0, 10.0, 40.0, 40.0], "centroid_xy": [25.0, 25.0], "area_px": 900.0, "object_score_logit": 2.0}]
+        vt_sync = VisualRolloutTracker(camera_id="cam_head", held_track_by_arm={"left": "o3"}, track_step_fn=track_hit, async_worker=False)
+        vt_sync.set_l1_snapshot_callback(lambda _snap: (_ for _ in ()).throw(RuntimeError("push-failed")))
+        self.assertTrue(vt_sync.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, executed_step=1)))
+        self.assertEqual(vt_sync._l1_push_errors, 1)
+        self.assertEqual(vt_sync._worker_errors, 0)
+        vt_sync.close()
+
+        vt_async = VisualRolloutTracker(camera_id="cam_head", held_track_by_arm={"left": "o3"}, track_step_fn=track_hit, async_worker=True)
+        self.addCleanup(vt_async.close)
+        vt_async.set_l1_snapshot_callback(lambda _snap: (_ for _ in ()).throw(RuntimeError("push-failed-async")))
+        self.assertTrue(vt_async.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, executed_step=1, must_deliver=True)))
+        vt_async.flush(timeout_s=2.0)
+        self.assertEqual(vt_async._l1_push_errors, 1)
+        self.assertEqual(vt_async._worker_errors, 0)
+
+        wp = WorkerProcess(tmp_dir / "wp-nan")
+        wp.process = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 999))
+        self.assertFalse(wp._send_best_effort({"op": "visual_guard_snapshot", "payload": {"bad": float("nan")}}, deadline=time.monotonic() + 1.0))
+        self.assertFalse(wp._send_best_effort({"op": "visual_guard_snapshot", "payload": {"bad": float("inf")}}, deadline=time.monotonic() + 1.0))
+        self.assertIsNone(wp.failure)
 
 
 if __name__ == "__main__":

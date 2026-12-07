@@ -49,11 +49,68 @@ class WorkerVisualSnapshotStore:
         self._cursors: dict[str, int] = {}
         self._seq: int = 0
         self._effective_hz: float | None = None
+        self._active_action_id: str | None = None
+        self._closed_action_ids: deque[str] = deque(maxlen=256)
+        self._closed_action_set: set[str] = set()
+
+    def _clear_locked(self) -> None:
+        self._samples.clear()
+        self._cursors.clear()
+        self._effective_hz = None
+
+    def _mark_closed_locked(self, action_id: str | None) -> None:
+        if not action_id or action_id in self._closed_action_set:
+            return
+        if len(self._closed_action_ids) == self._closed_action_ids.maxlen:
+            evicted = self._closed_action_ids.popleft()
+            self._closed_action_set.discard(evicted)
+        self._closed_action_ids.append(action_id)
+        self._closed_action_set.add(action_id)
+
+    def begin_execute(self, action_id: str | None = None) -> None:
+        """进入新一轮动作执行：清理跨动作遗留样本与游标，仅保留已归属当前 ``action_id`` 的预达样本。"""
+        aid = action_id.strip() if isinstance(action_id, str) and action_id.strip() else None
+        with self._lock:
+            if self._active_action_id is not None and self._active_action_id != aid:
+                self._mark_closed_locked(self._active_action_id)
+            self._active_action_id = aid
+            if aid is not None:
+                if aid in self._closed_action_set:
+                    self._closed_action_set.discard(aid)
+                    self._closed_action_ids = deque(
+                        (x for x in self._closed_action_ids if x != aid),
+                        maxlen=self._closed_action_ids.maxlen,
+                    )
+                kept: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
+                for tid, buf in self._samples.items():
+                    matched = [(seq, s) for seq, s in buf if s.get("action_id") == aid]
+                    if matched:
+                        kept[tid] = deque(matched, maxlen=self._max_samples)
+                self._samples = kept
+                self._cursors.clear()
+                if not kept:
+                    self._effective_hz = None
+
+    def end_execute(self) -> None:
+        """结束当前动作执行：清空缓冲与游标，并封存已结束的 ``action_id`` 以丢弃在途迟到帧。"""
+        with self._lock:
+            self._mark_closed_locked(self._active_action_id)
+            self._active_action_id = None
+            self._clear_locked()
+
+    def reset(self) -> None:
+        """环境重置时清空全部视觉快照缓冲与游标，防止跨回合污染。"""
+        with self._lock:
+            self._mark_closed_locked(self._active_action_id)
+            self._active_action_id = None
+            self._clear_locked()
 
     def ingest(self, payload: Mapping[str, Any]) -> None:
-        """从 Host 推送的只读快照消息更新本地目标追踪队列。"""
+        """从 Host 推送的只读快照消息更新本地目标追踪队列（严格按 ``action_id`` 隔离过期与迟到帧）。"""
         if not isinstance(payload, Mapping):
             return
+        raw_aid = payload.get("action_id")
+        payload_aid = raw_aid.strip() if isinstance(raw_aid, str) and raw_aid.strip() else None
         raw_hz = payload.get("effective_hz")
         hz_val = (
             float(raw_hz)
@@ -73,15 +130,27 @@ class WorkerVisualSnapshotStore:
             items.append(payload)
 
         with self._lock:
+            if payload_aid is not None and payload_aid in self._closed_action_set:
+                return
+            if self._active_action_id is not None and payload_aid != self._active_action_id:
+                return
             if hz_val is not None:
                 self._effective_hz = hz_val
             for item in items:
                 raw_tid = item.get("target_id", item.get("track_id"))
                 if not isinstance(raw_tid, str) or not raw_tid.strip():
                     continue
+                raw_item_aid = item.get("action_id")
+                item_aid = raw_item_aid.strip() if isinstance(raw_item_aid, str) and raw_item_aid.strip() else payload_aid
+                if item_aid is not None and item_aid in self._closed_action_set:
+                    continue
+                if self._active_action_id is not None and item_aid != self._active_action_id:
+                    continue
                 tid = raw_tid.strip()
                 sample = dict(item)
                 sample["target_id"] = tid
+                if item_aid is not None:
+                    sample["action_id"] = item_aid
                 item_hz = sample.get("effective_hz")
                 if isinstance(item_hz, (int, float)) and not isinstance(item_hz, bool) and math.isfinite(float(item_hz)) and float(item_hz) >= 0.0:
                     self._effective_hz = float(item_hz)
@@ -463,6 +532,7 @@ def serve_worker(
             elif operation == "reach_batch" and hasattr(adapter, "reach_batch"):
                 result = adapter.reach_batch(payload if payload is not None else {})
             elif operation == "reset" and hasattr(adapter, "reset"):
+                visual_snapshots.reset()
                 result = adapter.reset(**(payload or {}))
             elif operation == "evaluate" and hasattr(adapter, "evaluate"):
                 result = adapter.evaluate(**(payload or {}))
@@ -500,6 +570,8 @@ def serve_worker(
             elif operation == "execute":
                 with lock:
                     cancellation = cancellations.setdefault(request_id, threading.Event())
+                exec_action_id = payload.get("action_id") if isinstance(payload, Mapping) else None
+                visual_snapshots.begin_execute(exec_action_id)
                 boundary_bridge.begin_execute(request_id, cancellation)
                 try:
                     result = adapter.execute(
@@ -508,6 +580,7 @@ def serve_worker(
                         cancellation,
                     )
                 finally:
+                    visual_snapshots.end_execute()
                     boundary_bridge.end_execute()
                     with lock:
                         cancellations.pop(request_id, None)

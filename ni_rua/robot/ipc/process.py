@@ -390,10 +390,10 @@ class WorkerProcess:
         expected_generation: int | None = None,
     ) -> bool:
         """向存活子进程 stdin 尽力发送下行控制帧（0 字节未写出时静默返回 False，半帧写出必故障隔离）。"""
-        data = memoryview((json.dumps(message, allow_nan=False) + "\n").encode())
         acquired = False
         written = 0
         try:
+            data = memoryview((json.dumps(message, allow_nan=False) + "\n").encode())
             acquired = self.write_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
             if not acquired:
                 return False
@@ -419,7 +419,7 @@ class WorkerProcess:
                             self._fail("robot status unknown: partial worker stdin frame write deadline; do not replay action")
                         return False
             return True
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             if written > 0:
                 self._fail(f"robot status unknown: partial worker stdin frame write error: {error}")
             return False

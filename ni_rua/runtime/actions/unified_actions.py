@@ -3079,113 +3079,122 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
             reference = None
         else:
             reference = harness.store.put_artifact(canonical(trajectory).encode(), 'candidate_trajectory', 'application/json')
-        profile = embodiment_of(harness)
-        trajectory_summary = _summarize_candidate_trajectory(trajectory, action, raw, profile=profile)
-        if render_overlay:
-            obs_cameras = {c.get('camera_id') for c in (observation.get('cameras') or []) if isinstance(c, dict)}
-            # The embodiment's overview camera (X5 cam_head, SO-101 fixed) when this observation has it, else the
-            # observation's first camera (a backend without the profile hook reports the default robot's camera).
-            overview = profile.overview_camera
-            default_cam = overview if overview in obs_cameras else next(iter(sorted(obs_cameras - {None})), overview)
-            metadata, images = _trajectory_image(harness, trajectory, resolved_args.get('camera_id') or default_cam)
-        else:
-            skip_reason = (
-                'image_delivery_suppressed'
-                if resolved_args.get('image_delivery') == 'none'
-                else f"{resolved_args.get('mode', 'preflight')}_zero_image_mode"
-            )
-            metadata, images = dict(status='skipped', reason=skip_reason, candidate_label=short), []
-        summary = {key: deepcopy(value) for key,value in raw.items() if key != 'plan_id'}
-        if isinstance(summary.get('stage_costs'), dict):
-            for _sc in summary['stage_costs'].values():
-                if isinstance(_sc, dict):
-                    _sc.pop('effective_tolerances', None)
-        if grasp_3d_review is not None:
-            summary['grasp_3d_review'] = grasp_3d_review
-        # A collision-world robot (SO-101 with its IK service) states what obstacle_object_ids did beyond copying a
-        # row: ids it skipped (with the reason) and the size rules that changed a box (scene_obstacles.ROW_*).
-        if (row_boxes and isinstance(summary.get('path_check'), dict)
-                and 'collision_world' in embodiment_of(harness).supports):
-            summary['path_check']['object_row_boxes'] = deepcopy(row_boxes)
-        if 'motion_safety_checks' in summary:
-            checks = summary.pop('motion_safety_checks')
-            safety_ref = harness.store.put_artifact(canonical(checks).encode(), 'batch_motion_safety', 'application/json')
-            summary['motion_safety'] = dict(details_ref=safety_ref, checked_stages=len(checks),
-                enabled=any(check['enabled'] for check in checks),
-                status='reject' if any(check['status']=='reject' for check in checks) else 'pass',
-                checks=[dict(stage_id=check['stage_id'], status=check['status'], start_state_source=check['start_state_source']) for check in checks])
-        summary['effective_tolerances'] = effective_tolerances
-        if 'visual_guard' in action and 'effective_visual_guard' not in summary:
-            from .visual_guard import validate_visual_guard
-            summary['effective_visual_guard'] = validate_visual_guard(action['visual_guard'])
-        blocking_risks, advisory_notes = _collect_plan_risks_and_notes(summary, args=resolved_args, harness=harness)
-        unarmed_carry_slip = (
-            (continuation_of is not None or repair_report is not None)
-            and action.get('carry_slip_guard') is True
-            and not _has_closing_jaw_stage(action)
-        )
-        if unarmed_carry_slip:
-            advisory_notes.append(
-                dict(
-                    code='carry_slip_guard_not_armed_without_closing_jaw',
-                    message=(
-                        'Batch carry_slip_guard=true was inherited across continuation/repair, and remaining stages '
-                        'have no closing jaw stage (goal_normalized < 0.5), so per-step carry-slip monitoring is not pre-armed.'
-                    ),
+        fk_handed_off = False
+        try:
+            profile = embodiment_of(harness)
+            trajectory_summary = _summarize_candidate_trajectory(trajectory, action, raw, profile=profile)
+            if render_overlay:
+                obs_cameras = {c.get('camera_id') for c in (observation.get('cameras') or []) if isinstance(c, dict)}
+                # The embodiment's overview camera (X5 cam_head, SO-101 fixed) when this observation has it, else the
+                # observation's first camera (a backend without the profile hook reports the default robot's camera).
+                overview = profile.overview_camera
+                default_cam = overview if overview in obs_cameras else next(iter(sorted(obs_cameras - {None})), overview)
+                metadata, images = _trajectory_image(harness, trajectory, resolved_args.get('camera_id') or default_cam)
+            else:
+                skip_reason = (
+                    'image_delivery_suppressed'
+                    if resolved_args.get('image_delivery') == 'none'
+                    else f"{resolved_args.get('mode', 'preflight')}_zero_image_mode"
                 )
+                metadata, images = dict(status='skipped', reason=skip_reason, candidate_label=short), []
+            summary = {key: deepcopy(value) for key,value in raw.items() if key != 'plan_id'}
+            if isinstance(summary.get('stage_costs'), dict):
+                for _sc in summary['stage_costs'].values():
+                    if isinstance(_sc, dict):
+                        _sc.pop('effective_tolerances', None)
+            if grasp_3d_review is not None:
+                summary['grasp_3d_review'] = grasp_3d_review
+            # A collision-world robot (SO-101 with its IK service) states what obstacle_object_ids did beyond copying a
+            # row: ids it skipped (with the reason) and the size rules that changed a box (scene_obstacles.ROW_*).
+            if (row_boxes and isinstance(summary.get('path_check'), dict)
+                    and 'collision_world' in embodiment_of(harness).supports):
+                summary['path_check']['object_row_boxes'] = deepcopy(row_boxes)
+            if 'motion_safety_checks' in summary:
+                checks = summary.pop('motion_safety_checks')
+                safety_ref = harness.store.put_artifact(canonical(checks).encode(), 'batch_motion_safety', 'application/json')
+                summary['motion_safety'] = dict(details_ref=safety_ref, checked_stages=len(checks),
+                    enabled=any(check['enabled'] for check in checks),
+                    status='reject' if any(check['status']=='reject' for check in checks) else 'pass',
+                    checks=[dict(stage_id=check['stage_id'], status=check['status'], start_state_source=check['start_state_source']) for check in checks])
+            summary['effective_tolerances'] = effective_tolerances
+            if 'visual_guard' in action and 'effective_visual_guard' not in summary:
+                from .visual_guard import validate_visual_guard
+                summary['effective_visual_guard'] = validate_visual_guard(action['visual_guard'])
+            blocking_risks, advisory_notes = _collect_plan_risks_and_notes(summary, args=resolved_args, harness=harness)
+            unarmed_carry_slip = (
+                (continuation_of is not None or repair_report is not None)
+                and action.get('carry_slip_guard') is True
+                and not _has_closing_jaw_stage(action)
             )
-        summary.update(
-            plan_id=short,
-            observation_id=resolved_args['observation_id'],
-            trajectory_ref=reference,
-            trajectory_overlay=metadata,
-            blocking_risks=blocking_risks,
-            advisory_notes=advisory_notes,
-            trajectory_summary=trajectory_summary,
-            action_budget=harness.action_budget(),
-            executed_batch_native_steps=0,
-            plan_revision=0,
-            next_action=dict(mode='execute', plan_id=short, expected_cursor=0, expected_revision=0),
-        )
-        if unarmed_carry_slip:
-            summary['carry_slip_guard_armed'] = False
-        if continuation_of is not None:
-            cont_copy = deepcopy(continuation_of)
             if unarmed_carry_slip:
-                cont_copy['carry_slip_guard_armed'] = False
-            summary['continuation_of'] = cont_copy
-        if isinstance(repair_report, dict) and repair_report.get('re_executed_stage_ids'):
-            summary['re_executed_stage_ids'] = deepcopy(repair_report['re_executed_stage_ids'])
-        if settle is not None:
-            summary['settle'] = deepcopy(settle)
-            summary['additional_settle_budget'] = dict(max_native_steps=settle['max_native_steps'],
-                timing='Only after the complete batch finishes, never at an observation checkpoint.',
-                semantics='Additional bounded measured-RGB settling requests; separate from cached motion rows and their cost.')
-        from .action_state_ledger import attach_preview_ledger
-        summary = attach_preview_ledger(harness, action, summary)
-        attach_pose_alternatives_report(summary, pose_report)
-        record = dict(identity=deepcopy(harness.identity), action=action, native_plan_id=raw['plan_id'],
-            source_args=deepcopy(resolved_args),
-            source_stages=deepcopy(resolved_args['stages']), raw_stages=deepcopy(resolved_args['stages']),
-            completed_stage_ids=[],
-            remaining_stage_ids=[s['id'] for s in resolved_args['stages']], failed_stage_id=None,
-            executable=True, continuation_of=continuation_of,
-            pose_alternatives_report=deepcopy(pose_report),
-            post_measure=deepcopy(post_measure_specs),
-            summary=summary, trajectory_ref=reference, settle=settle)
-        _records(harness)[short] = record
-        if fk_task is not None:
-            _fk_tasks(harness)[short] = {'fk_evidence_task': fk_task, 'correlation': correlation}
-        from ...core.config import motion_thresholds
-        cache_limit = int(motion_thresholds(harness)['batch_plan_cache_size'])
-        while len(_records(harness)) > cache_limit:
-            evicted_id = next(iter(_records(harness)))
-            _finalize_deferred_fk_evidence(harness, evicted_id)
-            _records(harness).pop(evicted_id, None)
-        if fk_task is None:
-            harness.store.save('unified_action_plan', short, record)
-            harness.store.event('action.batch_preview', summary, correlation, world_kind='internal')
-        return summary, images
+                advisory_notes.append(
+                    dict(
+                        code='carry_slip_guard_not_armed_without_closing_jaw',
+                        message=(
+                            'Batch carry_slip_guard=true was inherited across continuation/repair, and remaining stages '
+                            'have no closing jaw stage (goal_normalized < 0.5), so per-step carry-slip monitoring is not pre-armed.'
+                        ),
+                    )
+                )
+            summary.update(
+                plan_id=short,
+                observation_id=resolved_args['observation_id'],
+                trajectory_ref=reference,
+                trajectory_overlay=metadata,
+                blocking_risks=blocking_risks,
+                advisory_notes=advisory_notes,
+                trajectory_summary=trajectory_summary,
+                action_budget=harness.action_budget(),
+                executed_batch_native_steps=0,
+                plan_revision=0,
+                next_action=dict(mode='execute', plan_id=short, expected_cursor=0, expected_revision=0),
+            )
+            if unarmed_carry_slip:
+                summary['carry_slip_guard_armed'] = False
+            if continuation_of is not None:
+                cont_copy = deepcopy(continuation_of)
+                if unarmed_carry_slip:
+                    cont_copy['carry_slip_guard_armed'] = False
+                summary['continuation_of'] = cont_copy
+            if isinstance(repair_report, dict) and repair_report.get('re_executed_stage_ids'):
+                summary['re_executed_stage_ids'] = deepcopy(repair_report['re_executed_stage_ids'])
+            if settle is not None:
+                summary['settle'] = deepcopy(settle)
+                summary['additional_settle_budget'] = dict(max_native_steps=settle['max_native_steps'],
+                    timing='Only after the complete batch finishes, never at an observation checkpoint.',
+                    semantics='Additional bounded measured-RGB settling requests; separate from cached motion rows and their cost.')
+            from .action_state_ledger import attach_preview_ledger
+            summary = attach_preview_ledger(harness, action, summary)
+            attach_pose_alternatives_report(summary, pose_report)
+            record = dict(identity=deepcopy(harness.identity), action=action, native_plan_id=raw['plan_id'],
+                source_args=deepcopy(resolved_args),
+                source_stages=deepcopy(resolved_args['stages']), raw_stages=deepcopy(resolved_args['stages']),
+                completed_stage_ids=[],
+                remaining_stage_ids=[s['id'] for s in resolved_args['stages']], failed_stage_id=None,
+                executable=True, continuation_of=continuation_of,
+                pose_alternatives_report=deepcopy(pose_report),
+                post_measure=deepcopy(post_measure_specs),
+                summary=summary, trajectory_ref=reference, settle=settle)
+            _records(harness)[short] = record
+            if fk_task is not None:
+                _fk_tasks(harness)[short] = {'fk_evidence_task': fk_task, 'correlation': correlation}
+            from ...core.config import motion_thresholds
+            cache_limit = int(motion_thresholds(harness)['batch_plan_cache_size'])
+            while len(_records(harness)) > cache_limit:
+                evicted_id = next(iter(_records(harness)))
+                _finalize_deferred_fk_evidence(harness, evicted_id)
+                _records(harness).pop(evicted_id, None)
+            if fk_task is None:
+                harness.store.save('unified_action_plan', short, record)
+                harness.store.event('action.batch_preview', summary, correlation, world_kind='internal')
+            fk_handed_off = True
+            return summary, images
+        except BaseException:
+            # 异常退出前显式汇合尚未交接的后台 FK 线程，杜绝孤儿线程与 StoreClosed 竞态
+            if fk_task is not None and not fk_handed_off:
+                _fk_tasks(harness).pop(short, None)
+                fk_task.join(timeout_s=10.0, raise_on_error=False)
+            raise
 
 
 def _reach_stage_fields(profile):

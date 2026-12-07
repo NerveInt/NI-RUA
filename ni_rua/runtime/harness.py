@@ -1013,7 +1013,14 @@ class Harness:
                         )
                         boundary_handler_bound = True
                     if rollout_tracker is not None and callable(push_vg_snapshot):
-                        rollout_tracker.set_l1_snapshot_callback(push_vg_snapshot)
+                        # 推送快照严格绑定当前 action_id，配合 WorkerVisualSnapshotStore 杜绝跨动作与迟到帧污染
+                        def _push_scoped_vg_snapshot(snapshot, _push=push_vg_snapshot, _aid=action_id):
+                            payload = dict(snapshot)
+                            if _aid:
+                                payload["action_id"] = _aid
+                            _push(payload)
+
+                        rollout_tracker.set_l1_snapshot_callback(_push_scoped_vg_snapshot)
                         l1_callback_bound = True
                     raw_receipt = self.robot.execute(action, progress_callback=progress, cancel_flag=self.cancel)
                 finally:
