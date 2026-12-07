@@ -493,7 +493,7 @@ def resolve_object_target(runtime, bundle: dict, object_id: str) -> dict:
         if object_table_on and obs3d._head_camera(bundle, ot_cam_id) is not None:
             features = getattr(getattr(runtime, "config", None), "features", None)
             timeout_s = float(getattr(features, "obs3d_timeout_s", 10.0))
-            max_objects = int(getattr(features, "obs3d_max_objects", 20))
+            max_objects = int(getattr(features, "obs3d_max_objects", 10))
             table, overlay, result = obs3d._object_table(runtime, obs_id, timeout_s, max_objects, camera_id=ot_cam_id)
             if isinstance(table, dict) and isinstance(table.get("rows"), list):
                 obs3d._remember(runtime, obs_id, "object_table", (table, overlay, result), bundle=bundle)

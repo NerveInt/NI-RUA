@@ -1,4 +1,4 @@
-"""Regression tests for B4 (single-arm obs3d guidance), B5 (unsuppressed handles & thin plates), and C3 (obs3d_max_objects=20)."""
+"""Regression tests for B4 (single-arm obs3d guidance), B5 (unsuppressed handles & thin plates), C3 (obs3d_max_objects=10 + truncated_count), and geom_3d_fallback gating."""
 
 from __future__ import annotations
 
@@ -121,12 +121,12 @@ class TestB5HandlesAndThinPlateRetention(unittest.TestCase):
         self.assertEqual(decal_reason, "not_above_support")
 
 
-class TestC3Obs3dMaxObjects20(unittest.TestCase):
-    def test_config_and_obs3d_request_default_max_objects_20_and_reports_truncated_count(self) -> None:
+class TestC3Obs3dMaxObjects10(unittest.TestCase):
+    def test_config_and_obs3d_request_default_max_objects_10_and_reports_truncated_count(self) -> None:
         cfg_default = Config()
         cfg_loaded = Config.load(environ={}, ignore_local=True)
-        self.assertEqual(cfg_default.features.obs3d_max_objects, 20)
-        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 20)
+        self.assertEqual(cfg_default.features.obs3d_max_objects, 10)
+        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 10)
 
         captured_reqs: list[dict] = []
 
@@ -192,8 +192,8 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                         identity=dict(IDENTITY),
                         embodiment=ARX_X5_PROFILE,
                     )
-                    # 默认 obs3d_max_objects=20：15 个候选零截断，不注入 truncated_count
-                    table, _overlay, _raw = obs3d._object_table(
+                    # 默认 obs3d_max_objects=10：15 个候选截断 5 个，表顶层与 spatial_meta 均透明透出 truncated_count=5
+                    table_10, _overlay_10, _raw_10 = obs3d._object_table(
                         runtime,
                         bundle["observation_id"],
                         5.0,
@@ -201,23 +201,23 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                         camera_id="cam_head",
                     )
                     self.assertEqual(len(captured_reqs), 1)
-                    self.assertEqual(captured_reqs[0]["max_objects"], 20)
-                    self.assertEqual(len(table["rows"]), 15)
-                    self.assertNotIn("truncated_count", table)
-                    self.assertNotIn("truncated_count", table.get("spatial_meta") or {})
-                    # 显式收紧上限至 10 时截断 5 个物体，表顶层与 spatial_meta 均透明透出 truncated_count=5
-                    table_10, _overlay_10, _raw_10 = obs3d._object_table(
-                        runtime,
-                        bundle["observation_id"],
-                        5.0,
-                        10,
-                        camera_id="cam_head",
-                    )
-                    self.assertEqual(len(captured_reqs), 2)
-                    self.assertEqual(captured_reqs[1]["max_objects"], 10)
+                    self.assertEqual(captured_reqs[0]["max_objects"], 10)
                     self.assertEqual(len(table_10["rows"]), 10)
                     self.assertEqual(table_10["truncated_count"], 5)
                     self.assertEqual(table_10["spatial_meta"]["truncated_count"], 5)
+                    # 显式放宽上限至 20 时 15 个候选零截断，不注入 truncated_count
+                    table_20, _overlay_20, _raw_20 = obs3d._object_table(
+                        runtime,
+                        bundle["observation_id"],
+                        5.0,
+                        20,
+                        camera_id="cam_head",
+                    )
+                    self.assertEqual(len(captured_reqs), 2)
+                    self.assertEqual(captured_reqs[1]["max_objects"], 20)
+                    self.assertEqual(len(table_20["rows"]), 15)
+                    self.assertNotIn("truncated_count", table_20)
+                    self.assertNotIn("truncated_count", table_20.get("spatial_meta") or {})
                 finally:
                     store.close()
         finally:
@@ -335,8 +335,30 @@ class TestGeom3dFallbackZeroDetection(unittest.TestCase):
                 self.assertLessEqual(float(obj["track_conf"]), 0.45)
                 self.assertEqual(obj["track_status"], "geom_fallback")
                 self.assertTrue(obj["quality"] == "geom_3d_fallback" or "geom_3d_fallback" in obj["flags"])
-                # 确认检出的两个物体均在桌面高度附近，绝无半空机械臂幽灵
+                # 确认检出的两个物体均在桌面高度附近，绝无半空机械臂幽灵，且跳过凹腔与凸包切片展开
                 self.assertLess(obj["top_z_m"], support_z + 0.10)
+                self.assertEqual(obj["cavity_depth_m"], 0.0)
+                self.assertEqual(obj["surface_slices_m"], [])
+            self.assertTrue(ans_fb["params"]["allow_geom_fallback"])
+
+            # 1b) allow_geom_fallback=False 时（动作后回执路径）：即使 SAM 3.1 返回 0 实例也严格不触发几何兜底
+            ans_no_fb = vggt_svc.object_table(
+                {
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "robot_segments_m": segments,
+                    "robot_radius_m": 0.06,
+                    "max_objects": 10,
+                    "allow_geom_fallback": False,
+                }
+            )
+            self.assertEqual(ans_no_fb["status"], "ok")
+            self.assertEqual(ans_no_fb["objects"], [])
+            self.assertNotIn("geom_fallback", ans_no_fb)
+            self.assertNotIn("geom_3d_fallback", ans_no_fb["backend"])
+            self.assertFalse(ans_no_fb["params"]["allow_geom_fallback"])
 
             # 2) max_objects=1 时截断 1 个物体，透明透出 truncated_count=1
             ans_trunc = vggt_svc.object_table(
@@ -394,6 +416,128 @@ class TestGeom3dFallbackZeroDetection(unittest.TestCase):
             vggt_svc.OT["seg_backend"] = orig_mode
             with vggt_svc.CLOCK:
                 vggt_svc.CACHE.pop(key, None)
+
+    def test_obs3d_gates_allow_geom_fallback_by_reply_and_omits_grasp_hints(self) -> None:
+        """端到端回归：动作回执传 allow_geom_fallback=False；显式观测与 object_table_query 传 True 且兜底行零 grasp_hints。"""
+        from ni_rua.perception.external import object_table as ot_mod
+
+        captured_reqs: list[dict] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_reqs.append(body)
+                allow_fb = bool(body.get("allow_geom_fallback", True))
+                if allow_fb:
+                    objs = [
+                        {
+                            **fake_object((0.20, -0.10, 0.04), 0.08, 0.0, label=(100, 120)),
+                            "source": "geom_3d_fallback",
+                            "quality": "geom_3d_fallback",
+                            "track_status": "geom_fallback",
+                            "track_conf": 0.35,
+                            "flags": [],
+                            "width_m": 0.03,
+                            "length_m": 0.12,
+                        }
+                    ]
+                    resp = {
+                        "status": "ok",
+                        "version": "object-table-v5-hp1",
+                        "backend": "sam31_text:object+geom_3d_fallback",
+                        "support_z_m": body["support_z_m"],
+                        "objects": objs,
+                        "geom_fallback": {"triggered": True, "source": "geom_3d_fallback", "n_candidates": 1, "n_accepted": 1},
+                        "requested": [],
+                        "omitted": 0,
+                        "timing": {"total_s": 0.01},
+                    }
+                else:
+                    resp = {
+                        "status": "ok",
+                        "version": "object-table-v5-hp1",
+                        "backend": "sam31_text:object",
+                        "support_z_m": body["support_z_m"],
+                        "objects": [],
+                        "requested": [],
+                        "omitted": 0,
+                        "timing": {"total_s": 0.01},
+                    }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                return None
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        store = Store(tmp, IDENTITY)
+        self.addCleanup(store.close)
+        scene = SceneStore(Path(tmp) / "scene", store.resolve_artifact, store.put_artifact)
+        bundle, _images = two_camera_observation(store)
+        scene.import_observation(bundle)
+        feats = Config.from_dict(
+            {
+                "features": {
+                    "external_perception": True,
+                    "object_table": True,
+                    "object_table_observe": True,
+                    "scene3d_observe": False,
+                    "persistent_object_tracking": False,
+                    "vggt_endpoint": f"http://127.0.0.1:{srv.server_address[1]}",
+                    "vggt_support_z_m": 0.0,
+                }
+            }
+        ).features
+        runtime = SimpleNamespace(
+            config=SimpleNamespace(features=feats),
+            features=feats,
+            store=store,
+            scene=scene,
+            image_settings=None,
+            identity=dict(IDENTITY),
+            embodiment=ARX_X5_PROFILE,
+        )
+
+        # 1) 动作后附着观测（reply="action"）必须传 allow_geom_fallback=False，返回空表零噪声
+        act_parts = obs3d.attachments(runtime, bundle, {"tool_call_id": "tc-act"}, reply="action")
+        self.assertEqual(len(captured_reqs), 1)
+        self.assertIs(captured_reqs[0]["allow_geom_fallback"], False)
+        act_table = act_parts[0].value["object_table"]
+        self.assertEqual(act_table["rows"], [])
+        self.assertNotIn("geom_fallback", act_table)
+        self.assertNotIn("grasp_hints", act_table)
+
+        # 2) 同帧随后显式 robot_observe（reply="observe"）面对动作回执 0 行空表须重算并传 allow_geom_fallback=True，
+        #    返回精简 3D 定位行但严禁产出冗长 grasp_hints
+        obs_parts = obs3d.attachments(runtime, bundle, {"tool_call_id": "tc-obs"}, reply="observe")
+        self.assertEqual(len(captured_reqs), 2)
+        self.assertIs(captured_reqs[1]["allow_geom_fallback"], True)
+        obs_table = obs_parts[0].value["object_table"]
+        self.assertEqual(len(obs_table["rows"]), 1)
+        self.assertEqual(obs_table["rows"][0][9], "geom_3d_fallback")
+        self.assertEqual(obs_table["geom_fallback"]["source"], "geom_3d_fallback")
+        self.assertNotIn("grasp_hints", obs_table)
+
+        # 3) 再次显式 observe 同帧命中缓存，零重复请求
+        obs3d.attachments(runtime, bundle, {"tool_call_id": "tc-obs-2"}, reply="observe")
+        self.assertEqual(len(captured_reqs), 2)
+
+        # 4) 直接按需 object_table_query 默认传 allow_geom_fallback=True 且同样跳过 geom_3d_fallback 行 grasp_hints
+        q_res, _ = ot_mod.object_table_query(runtime, {"kind": "object_table", "observation_id": bundle["observation_id"]})
+        self.assertEqual(len(captured_reqs), 3)
+        self.assertIs(captured_reqs[2]["allow_geom_fallback"], True)
+        self.assertEqual(q_res["value"]["grasp_hints"], {})
+        self.assertEqual(len(q_res["value"]["rows"]), 1)
 
 
 def _encode_rgb_b64(img_rgb: np.ndarray) -> str:

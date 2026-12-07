@@ -136,6 +136,43 @@ def _entry_object_labels(entry) -> tuple[str, ...]:
     labels = result.get("object_labels") if isinstance(result, dict) else None
     return tuple(labels) if isinstance(labels, (list, tuple)) else ()
 
+
+def _can_reuse_object_table_entry(entry, current_labels: tuple[str, ...], allow_geom_fallback: bool) -> bool:
+    """判定已缓存的同帧 object_table 是否可直接复用；显式观测遇动作回执缓存的 0 检出空表时须重算以允许几何兜底。"""
+    if _entry_object_labels(entry) != current_labels:
+        return False
+    if not allow_geom_fallback:
+        return True
+    table = entry[0] if isinstance(entry, tuple) and len(entry) >= 1 else None
+    result = entry[2] if isinstance(entry, tuple) and len(entry) == 3 else None
+    cached_allow = result.get("allow_geom_fallback") if isinstance(result, dict) else None
+    if cached_allow is None and isinstance(result, dict):
+        cached_allow = (result.get("diagnostics") or {}).get("allow_geom_fallback")
+    if cached_allow is False and isinstance(table, dict) and not (table.get("rows") or []):
+        return False
+    return True
+
+
+def _geom_fallback_row_ids(table: dict) -> set[str]:
+    """提取物体表中按质量标记标为 `geom_3d_fallback` 的粗几何兜底行 ID 集合。"""
+    if not isinstance(table, dict):
+        return set()
+    cols = list(table.get("columns") or ())
+    if "id" not in cols or "quality" not in cols:
+        return set()
+    id_idx = cols.index("id")
+    q_idx = cols.index("quality")
+    out: set[str] = set()
+    for raw in table.get("rows") or ():
+        if not isinstance(raw, (list, tuple)) or len(raw) <= max(id_idx, q_idx):
+            continue
+        q = raw[q_idx]
+        if isinstance(q, str):
+            tail = q.partition(":")[2] if ":" in q else q
+            if any(tok.strip() == "geom_3d_fallback" for tok in tail.split(",")):
+                out.add(str(raw[id_idx]))
+    return out
+
 _OBJECT_TABLE_NOTE = ("{camera} camera, VGGT monocular-depth estimates in {frame_id} m (not measurements); "
                       "{id_scope}{overlay}; low:<flags> = implausible depth")
 _NOTE_IDS_PER_OBS = "ids are per observation"
@@ -580,6 +617,7 @@ def _object_table(
     targets=(),
     on_before_send=None,
     priority="normal",
+    allow_geom_fallback=True,
 ):
     from .object_table import object_table_query
     cam_id = camera_id or camera_of(runtime)
@@ -598,9 +636,11 @@ def _object_table(
         slack_s=slack_s,
         on_before_send=on_before_send,
         priority=priority,
+        allow_geom_fallback=allow_geom_fallback,
     )
     if isinstance(result, dict):
         result["object_labels"] = list(labels)   # memo reuse key: a table is reused only for the same labels
+        result["allow_geom_fallback"] = bool(allow_geom_fallback)
     value = result.get("value") if result.get("status") == "conditional" else None
     if not isinstance(value, dict):
         return "unavailable: " + short_reason(result.get("reason")), None, result
@@ -718,6 +758,14 @@ def inline_object_table_view(table):
     if not isinstance(table, dict):
         return table
     projected = {k: v for k, v in table.items() if k not in ("surface_slices_m", "support_surfaces")}
+    if isinstance(projected.get("grasp_hints"), dict):
+        gfb_ids = _geom_fallback_row_ids(table)
+        if gfb_ids:
+            filtered_hints = {oid: hint for oid, hint in projected["grasp_hints"].items() if oid not in gfb_ids}
+            if filtered_hints:
+                projected["grasp_hints"] = filtered_hints
+            else:
+                projected.pop("grasp_hints", None)
     tz = table.get("table_z") if table.get("table_z") is not None else table.get("support_z_m")
     raw_surfaces = table.get("support_surfaces")
     if isinstance(raw_surfaces, (list, tuple)) and raw_surfaces:
@@ -733,11 +781,15 @@ def attached_table_view(value):
     if isinstance(value.get("track_meta"), dict):
         shown["track_meta"] = value["track_meta"]
     if value.get("grasp_hints"):
-        # 内联观测只附带无偏客观几何属性（pad_z_m / across_yaw_deg 双候选 / cavity_depth_m），剥离无臂无点云的中心钦定抓取点 safe_grasp_pose
-        shown["grasp_hints"] = {
+        gfb_ids = _geom_fallback_row_ids(value)
+        # 内联观测只附带无偏客观几何属性（pad_z_m / across_yaw_deg 双候选 / cavity_depth_m），剥离无臂无点云的中心钦定抓取点 safe_grasp_pose，并跳过低置信 geom_3d_fallback 行
+        filtered_hints = {
             oid: ({k: v for k, v in hint.items() if k != "safe_grasp_pose"} if isinstance(hint, dict) else hint)
             for oid, hint in value["grasp_hints"].items()
+            if oid not in gfb_ids
         }
+        if filtered_hints:
+            shown["grasp_hints"] = filtered_hints
     if value.get("spatial_meta"):
         shown["spatial_meta"] = value["spatial_meta"]
     if value.get("support_surfaces") is not None:
@@ -1437,6 +1489,7 @@ def attachments(
     timeout_s = float(getattr(features, "obs3d_timeout_s", 10.0))
     observation_id = bundle["observation_id"]
     req_priority = PRIORITY_TERMINAL if reply == "action" else PRIORITY_NORMAL
+    allow_geom_fallback = reply == "observe"
     raw_vggt_ep = getattr(features, "vggt_endpoint", None)
     routed_ep = runtime_endpoint(runtime) if raw_vggt_ep else None
     ep_pool = service_endpoints(raw_vggt_ep) if raw_vggt_ep else ()
@@ -1481,7 +1534,9 @@ def attachments(
         if object_table_on:
             t0 = _monotonic()
             current_labels = object_labels(runtime)
-            reused = "object_table" in memo and _entry_object_labels(memo["object_table"]) == current_labels
+            reused = "object_table" in memo and _can_reuse_object_table_entry(
+                memo["object_table"], current_labels, allow_geom_fallback
+            )
             if reused:
                 ot_dispatched.set()
                 table, overlay, result = memo["object_table"]
@@ -1492,7 +1547,7 @@ def attachments(
             else:
                 try:
                     table, overlay, result = _object_table(runtime, observation_id, timeout_s,
-                                                           int(getattr(features, "obs3d_max_objects", 20)),
+                                                           int(getattr(features, "obs3d_max_objects", 10)),
                                                            camera_id=cam_id,
                                                            targets=attached_targets(
                                                                embodiment_of(runtime),
@@ -1501,7 +1556,8 @@ def attachments(
                                                                 if isinstance(c, dict)],
                                                            ),
                                                            on_before_send=ot_dispatched.set,
-                                                           priority=req_priority)
+                                                           priority=req_priority,
+                                                           allow_geom_fallback=allow_geom_fallback)
                     ot_dispatched.set()
                 except Exception as error:  # an optional attachment never hides the observation
                     ot_dispatched.set()

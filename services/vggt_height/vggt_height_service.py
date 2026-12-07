@@ -995,7 +995,7 @@ def pick_mask(masks, iou, u, v):
 
 # ------------------------------------------------------------------ object table (NI-RUA features.object_table)
 # POST /object_table {image_b64, K, T_world_camera, support_z_m, pixels?, robot_segments_m?, max_objects?,
-#                     max_object_height_m?, params?, timeout_s?}
+#                     max_object_height_m?, allow_geom_fallback?, params?, timeout_s?}
 # Automatic SAM 2.1 masks (point-prompt grid restricted to pixels whose VGGT point lies above the support plane)
 # -> drop support / background / robot masks -> per mask VGGT points -> centre, top, bottom, footprint (PCA yaw,
 # length, width), principal-axis tilt, support relation, depth confidence, plausibility flags. No names, no truth.
@@ -1508,6 +1508,8 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
     cfg = dict(OT, **{k: v for k, v in (req.get("params") or {}).items() if k in OT})
     max_objects = int(req.get("max_objects", 20))
     max_h = float(req.get("max_object_height_m", cfg["max_object_height"]))
+    raw_allow_gfb = req.get("allow_geom_fallback")
+    allow_geom_fallback = True if raw_allow_gfb is None else bool(raw_allow_gfb)
     segments = [np.asarray(s, float).reshape(2, 3) for s in req.get("robot_segments_m") or []]
     radius = float(req.get("robot_radius_m", cfg["robot_radius"]))
     exclude = [[int(v) for v in b] for b in req.get("exclude_boxes_px") or []]
@@ -2055,9 +2057,15 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
             filtered_chosen.append(cand_a)
         chosen = filtered_chosen
 
-    # 仅当常规 SAM 3.1 最终产生 0 个有效物体时触发纯 3D 几何前景兜底（已有 >=1 个有效物体时零触发、零开销）
+    # 仅当显式允许兜底（allow_geom_fallback=True）且常规 SAM 3.1 最终产生 0 个有效物体时触发纯 3D 几何前景兜底（已有 >=1 个有效物体或动作后回执零触发、零开销）
     geom_fallback_meta = None
-    if len(chosen) == 0 and bool(auto_phrase) and cfg["seg_backend"] == "sam31" and bool(cfg.get("geom_fallback", True)):
+    if (
+        len(chosen) == 0
+        and allow_geom_fallback
+        and bool(auto_phrase)
+        and cfg["seg_backend"] == "sam31"
+        and bool(cfg.get("geom_fallback", True))
+    ):
         geom_cands, geom_meta = _geom_3d_foreground_fallback(
             rec,
             support_z=support_z,
@@ -2322,21 +2330,25 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                 and c["contact_gap_m"] < -cfg["contact_margin"]):
             flags.append("contact_mismatch")
 
-        cavity_depth_m = (
-            float(pre_cav)
-            if pre_cav is not None
-            else compute_cavity_depth(
-                rec["X"],
-                rec["conf"],
-                rec["conf_p10"],
-                mask,
-                cam_origin=cam_origin,
-                depth_scale=1.0,
-            )
-        )
-        surface_slices_m = compute_surface_slices(clean_pts, max_slices=3, max_vertices=12) if clean_pts is not None else []
-
         is_geom_fallback = c.get("source") == "geom_3d_fallback"
+        if is_geom_fallback:
+            # 低置信纯几何兜底块仅提供精简 3D 定位，跳过凹腔与凸包切片展开（下游同步跳过 grasp_hints）
+            cavity_depth_m = 0.0
+            surface_slices_m = []
+        else:
+            cavity_depth_m = (
+                float(pre_cav)
+                if pre_cav is not None
+                else compute_cavity_depth(
+                    rec["X"],
+                    rec["conf"],
+                    rec["conf_p10"],
+                    mask,
+                    cam_origin=cam_origin,
+                    depth_scale=1.0,
+                )
+            )
+            surface_slices_m = compute_surface_slices(clean_pts, max_slices=3, max_vertices=12) if clean_pts is not None else []
         if persistent_ids:
             t_num = int(c.pop("track_num"))
             t_id = str(c.pop("track_id"))
@@ -2468,7 +2480,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                 **({"truncated_count": int(omitted)} if omitted > 0 else {}),
                 dropped=dict(dropped),
                 rejected=dict(reject), n_prompts=len(grid), n_candidates=n_cands,
-                params=dict(cfg, max_objects=max_objects, max_object_height=max_h),
+                params=dict(cfg, max_objects=max_objects, max_object_height=max_h, allow_geom_fallback=allow_geom_fallback),
                 backend=backend, labels=label_report, **({"generic": generic_report} if generic_report else {}),
                 **({"geom_fallback": geom_fallback_meta} if geom_fallback_meta else {}),
                 **({"backend_error": diag_err} if diag_err else {}),

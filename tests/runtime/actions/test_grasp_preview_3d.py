@@ -143,6 +143,14 @@ class GraspPreview3DTest(unittest.TestCase):
         review_held, _ = audit_batch_grasp_3d(harness_held, good_action, "obs-1")
         self.assertEqual(review_held["status"], "aligned")
         self.assertEqual(review_held["stages"][0]["matched_object_id"], "o1")
+        # 低置信纯几何兜底行（source/quality/flags 标注 geom_3d_fallback）严禁生成冗长 grasp_hints
+        fallback_objects = [
+            dict(centre_m=[0.10, -0.20, 0.780], top_z_m=0.792, bottom_z_m=0.765, length_m=0.140, width_m=0.025, yaw_deg=30.0, source="geom_3d_fallback", quality="geom_3d_fallback"),
+            dict(centre_m=[0.20, -0.20, 0.780], top_z_m=0.792, bottom_z_m=0.765, length_m=0.120, width_m=0.120, yaw_deg=0.0, quality="low", flags=["geom_3d_fallback", "low_depth_confidence"]),
+            dict(centre_m=[-0.10, -0.20, 0.780], top_z_m=0.792, bottom_z_m=0.765, length_m=0.050, width_m=0.040, yaw_deg=0.0, quality="ok"),
+        ]
+        fb_hints = grasp_hints_from(fallback_objects, support_z_m=0.765)
+        self.assertEqual(list(fb_hints.keys()), ["o3"])
 
     def test_draw_object_long_axis_overlay_renders_on_panel(self):
         camera = dict(
@@ -383,6 +391,8 @@ class GraspPreview3DTest(unittest.TestCase):
                 ["o_ghost_tall", [0.10, -0.14, 0.960], 1.120, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:height_above_max"],
                 ["o_ghost_both", [0.10, -0.14, 0.960], 1.120, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:floating,height_above_max"],
                 ["o_ghost_nosup", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low:no_support_below"],
+                ["o_gfb_plain", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "geom_3d_fallback"],
+                ["o_gfb_low", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low:geom_3d_fallback,low_depth_confidence"],
             ],
         )
         kept_ids = [item["id"] for item in _parse_obb_rows(mixed_table)]
@@ -395,6 +405,7 @@ class GraspPreview3DTest(unittest.TestCase):
             rows=[
                 ["o_flag_float", [0.10, -0.14, 0.830], 0.890, 0.810, 0.120, 0.040, 0.0, 88.0, "unknown", "low", ["floating"]],
                 ["o_flag_tall", [0.10, -0.14, 0.960], 1.120, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low", ["height_above_max"]],
+                ["o_flag_gfb", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low", ["geom_3d_fallback"]],
                 ["o_flag_ok", [0.10, -0.14, 0.830], 0.890, 0.765, 0.120, 0.040, 0.0, 88.0, "table", "low", ["low_depth_confidence"]],
             ],
         )
@@ -430,6 +441,8 @@ class GraspPreview3DTest(unittest.TestCase):
             ("low:floating,low_depth_confidence", "unknown", False),
             ("low:height_above_max", "table", False),
             ("low:floating,height_above_max", "unknown", False),
+            ("geom_3d_fallback", "table", False),
+            ("low:geom_3d_fallback,low_depth_confidence", "table", False),
             ("ok", "table", True),
             ("medium", "table", True),
             ("low:low_depth_confidence", "table", True),
@@ -447,12 +460,18 @@ class GraspPreview3DTest(unittest.TestCase):
                 review, _ = audit_batch_grasp_3d(harness, sweep_action, "obs-sweep")
                 self.assertIsNotNone(review)
                 codes = [r["code"] for r in review["blocking_risks"]]
+                advisory_codes = [n["code"] for n in review["advisory_notes"]]
                 if expect_blocked:
                     self.assertIn("swept_envelope_lateral_collision", codes)
                     self.assertEqual(review["blocking_risks"][0]["object_id"], "o_wall")
+                    self.assertIn("warn_transport_collision", advisory_codes)
                 else:
                     self.assertNotIn("swept_envelope_lateral_collision", codes)
                     self.assertEqual(review["blocking_risks"], [])
+                    if "geom_3d_fallback" in quality:
+                        # 未验证纯几何兜底行同时过滤出默认 warn_transport_collision 与邻物碰撞告警
+                        self.assertNotIn("warn_transport_collision", advisory_codes)
+                        self.assertNotIn("warn_finger_collides_neighbor", advisory_codes)
 
 
 

@@ -431,7 +431,7 @@ class FeaturesConfig(Section):
     persistent_object_tracking: bool = option(False, cli=True, queue_case=True)
     multiview_scene3d: bool = option(False, cli=True, queue_case=True)
     obs3d_timeout_s: float = option(60.0, minimum=1.0, maximum=120.0, cli=True, queue_case=True)
-    obs3d_max_objects: int = option(20, minimum=1, maximum=40, cli=True, queue_case=True)
+    obs3d_max_objects: int = option(10, minimum=1, maximum=40, cli=True, queue_case=True)
     obs3d_action_overlay: bool = option(False, cli=True, queue_case=True)
     obs3d_min_above_m: float = option(
         0.002, minimum=0.0, maximum=0.05, cli=True, queue_case=True,

@@ -1325,6 +1325,23 @@ def jaw_line_hints(yaw_deg, length_m, width_m, jaw_grasp):
     return lines
 
 
+def is_geom_fallback_item(item) -> bool:
+    """判定对象字典（服务端对象或按列映射的物体表行）是否为低置信纯 3D 几何兜底行。"""
+    if not isinstance(item, dict):
+        return False
+    if item.get("source") == "geom_3d_fallback" or item.get("track_status") == "geom_fallback":
+        return True
+    raw_flags = item.get("flags")
+    if isinstance(raw_flags, (list, tuple, set, frozenset)) and "geom_3d_fallback" in raw_flags:
+        return True
+    quality = item.get("quality")
+    if isinstance(quality, str):
+        tail = quality.partition(":")[2] if ":" in quality else quality
+        if any(tok.strip() == "geom_3d_fallback" for tok in tail.split(",")):
+            return True
+    return False
+
+
 def grasp_hints_from(
     objects,
     support_z_m=None,
@@ -1336,8 +1353,9 @@ def grasp_hints_from(
 ):
     """为每个识别到的物体预计算零回合税抓取几何提示（仅对水平细长可抓单体输出 across_yaw_deg 及平躺立起 3D 姿态）。
 
-    Per object id (rows of held objects and rows without numeric yaw / width / length get none), computed from the
-    table row and ``profile`` (the run's EmbodimentProfile; None = the default ARX-X5 robot):
+    Per object id (rows of held objects, low-confidence ``geom_3d_fallback`` rows, and rows without numeric yaw /
+    width / length get none), computed from the table row and ``profile`` (the run's EmbodimentProfile; None = the
+    default ARX-X5 robot):
 
     * ``opening_check`` (``ok`` | ``tight`` | ``too_wide``): visible width against ``gripper.full_open_aperture_m``
       (m); ``tight`` within ``OPENING_TIGHT_MARGIN_M`` (0.010 m) of it. A ``too_wide`` row gets ``elongated: false``
@@ -1368,6 +1386,8 @@ def grasp_hints_from(
     for index, item in enumerate(objects):
         oid = _object_id(item, index)
         if str(item.get("support") or "").startswith("held_") or item.get("quality") == "held_fk_depth":
+            continue
+        if is_geom_fallback_item(item):
             continue
         if (
             not isinstance(item.get("yaw_deg"), (int, float))
@@ -1713,7 +1733,7 @@ def attached_table(runtime, observation_id):
     return _attached_table(runtime, observation_id)
 
 
-def _target_view_objects(runtime, request, target_id, labels, timeout_s, max_objects, slack_s):
+def _target_view_objects(runtime, request, target_id, labels, timeout_s, max_objects, slack_s, *, allow_geom_fallback=True):
     """(rows, origin) of the object table of camera ``target_id`` for the request's observation."""
     from .obs3d import _memo
     from ..world_model import get_world_observation
@@ -1732,7 +1752,7 @@ def _target_view_objects(runtime, request, target_id, labels, timeout_s, max_obj
     if labels:
         query["labels"] = list(labels)
     result, _ = object_table_query(runtime, query, timeout_s=timeout_s, max_objects=max_objects, slack_s=slack_s,
-                                   track_held=False)
+                                   track_held=False, allow_geom_fallback=allow_geom_fallback)
     if result.get("status") != "conditional":
         raise ServiceError(str(result.get("reason") or "object_table_unavailable")[:120])
     return (result.get("diagnostics") or {}).get("objects") or [], "computed"
@@ -1825,6 +1845,8 @@ def _try_reuse_historical_snapshot(
     max_objects_eff: int,
     include_overlay: bool,
     started: float,
+    *,
+    allow_geom_fallback: bool = True,
 ):
     """历史默认 `object_table` 查询优先命中观测快照，零 RPC 且绝不触碰持久 `/track` 会话。"""
     if request.get("pixels") or request.get("target_camera_ids") or request.get("query_intent") is not None:
@@ -1844,6 +1866,11 @@ def _try_reuse_historical_snapshot(
     if cached_labels != req_labels:
         return None
     cached_rows = cached_val.get("rows") or []
+    cached_allow_gfb = cached_res.get("allow_geom_fallback")
+    if cached_allow_gfb is None:
+        cached_allow_gfb = (cached_res.get("diagnostics") or {}).get("allow_geom_fallback")
+    if allow_geom_fallback and cached_allow_gfb is False and not cached_rows:
+        return None
     cached_omitted = int(cached_val.get("omitted") or 0)
     if cached_omitted > 0 and max_objects_eff > len(cached_rows):
         return None
@@ -1872,10 +1899,13 @@ def object_table_query(
     on_before_send=None,
     track_held=True,
     priority=None,
+    allow_geom_fallback=True,
 ):
     """Returns (result, overlays) where overlays is a list of (camera_id, encoded JPEG bytes, original rgb_ref).
 
     timeout_s / max_objects default to features.vggt_timeout_s / object_table_max_objects (obs3d passes its own).
+    ``allow_geom_fallback`` (default ``True``): forwarded to ``/object_table`` to permit 3D geometric foreground
+    fallback on zero SAM 3.1 detections; post-action ``obs3d`` attachments pass ``False``.
     ``track_held`` (features.held_perception only): True (default) for a table the model receives (geometry_query,
     the obs3d attachment): held perception keeps it as a candidate pre-grasp table and numbers it (``object table
     #<n>`` in held-row notes). False for a table the model never receives (the cross-view check's target-camera
@@ -1932,6 +1962,7 @@ def object_table_query(
                 max_objects_eff,
                 include_overlay,
                 started,
+                allow_geom_fallback=bool(allow_geom_fallback),
             )
             if snap is not None:
                 _notify_before_send()
@@ -1966,7 +1997,9 @@ def object_table_query(
                     pixel_domain=pixel_domain,
                     robot_segments_m=segments, robot_radius_m=LINK_RADIUS_M,
                     max_objects=max_objects_eff,
-                    max_object_height_m=float(features.object_table_max_height_m), timeout_s=limit,
+                    max_object_height_m=float(features.object_table_max_height_m),
+                    allow_geom_fallback=bool(allow_geom_fallback),
+                    timeout_s=limit,
                     params={
                         "min_above": float(getattr(features, "obs3d_min_above_m", 0.002)),
                         "min_relief": float(getattr(features, "obs3d_min_relief_m", 0.002)),
@@ -2314,7 +2347,8 @@ def object_table_query(
             t0 = time.monotonic()
             try:
                 rows_dst, origin = _target_view_objects(runtime, request, target_id, labels, limit,
-                                                        body["max_objects"], slack_s)
+                                                        body["max_objects"], slack_s,
+                                                        allow_geom_fallback=bool(allow_geom_fallback))
                 pairs = []
                 matched, unmatched, skipped = cross_view_rows(camera, objects, target, rows_dst, pairs_out=pairs)
                 if CONTACT_TOP_TAG in profile.supports:
@@ -2380,6 +2414,7 @@ def object_table_query(
                                  queue_wait_s=round(float(queue_wait_s), 4) if _finite_num(queue_wait_s) else None,
                                  service_timing=svc_timing, dropped=answer.get("dropped"),
                                  writer_mode=writer_mode, pixel_domain=pixel_domain,
+                                 allow_geom_fallback=bool(allow_geom_fallback),
                                  n_prompts=answer.get("n_prompts"), robot_segments=len(segments),
                                  support_fit=answer.get("support_fit"), scale=_r(answer.get("scale")),
                                  objects=diagnostics_objects)

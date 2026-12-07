@@ -207,6 +207,7 @@ class Obs3dCheck(unittest.TestCase):
         self.assertEqual(image_shape(images[0])[:2], frame.shape[:2])
         self.assertEqual([path for path, _ in fake.requests], ["/object_table"])
         sent = fake.requests[0][1]
+        self.assertIs(sent["allow_geom_fallback"], True)
         self.assertEqual(base64.b64decode(sent["image_b64"]), self.images["cam_head"])
         self.assertEqual(sent["max_objects"], 10)
         self.assertNotIn("labels", sent); self.assertNotIn("pixels", sent)
@@ -339,6 +340,7 @@ class Obs3dCheck(unittest.TestCase):
         self.assertEqual(value["scene3d"]["table_z"], TABLE)
         self.assertNotIn("endpoint", value["scene3d"])
         self.assertEqual([path for path, _ in fake.requests], ["/object_table"])
+        self.assertIs(fake.requests[0][1]["allow_geom_fallback"], True)
         # 首次点云查询透明水合 /points 一次并落盘，二次查询零重复 HTTP
         q_res, q_data = scene3d.scene3d_query(
             rt,
@@ -483,6 +485,7 @@ class Obs3dCheck(unittest.TestCase):
             self.assertEqual(response.content[-1].value, values[0])
             self.assertEqual(response.data["receipt"]["result_observation_id"], self.bundle["observation_id"])
             self.assertEqual([path for path, _ in fake.requests], ["/object_table"])
+            self.assertIs(fake.requests[0][1]["allow_geom_fallback"], False)
             bodies = [json.loads(body) for body, in self.artifacts.db.execute("SELECT body FROM events")]
             self.assertIn('"reply": "action"', json.dumps([b for b in bodies if "obs3d_attached" in json.dumps(b)][-1]))
 
@@ -533,6 +536,7 @@ class Obs3dCheck(unittest.TestCase):
                                        for value in values]
         self.assertEqual(without_note(observe_values), without_note(action_values))  # same rows, same scene3d handle
         self.assertEqual([path for path, _ in fake.requests], ["/object_table"])  # zero eager /points; single /object_table reused
+        self.assertIs(fake.requests[0][1]["allow_geom_fallback"], False)
 
     def test_object_table_note_follows_the_delivered_overlay(self):
         """The note's overlay clause is present exactly when this reply carries the overlay image: not for a default

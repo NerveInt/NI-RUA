@@ -782,13 +782,20 @@ def _distal_fingertip_support_clearance(
     return None, min_tip_z, None
 
 
-# 感知明确标注未接地或超出高度上限的浮空/背景幽灵行不得作为横向扫掠硬阻断墙（零坐标魔法数）。
-_UNGROUNDED_OBB_QUALITY_FLAGS: frozenset[str] = frozenset({"floating", "height_above_max", "no_support_below"})
+# 感知明确标注未接地、超出高度上限的浮空/背景幽灵行，以及未经 SAM 语义验证的低置信纯几何兜底行，
+# 不得作为横向扫掠硬阻断墙（零坐标魔法数）。
+_UNGROUNDED_OBB_QUALITY_FLAGS: frozenset[str] = frozenset(
+    {"floating", "height_above_max", "no_support_below", "geom_3d_fallback"}
+)
+# 未经 SAM 语义验证的纯 3D 几何兜底行不参与默认碰撞告警（warn_transport_collision / warn_finger_collides_neighbor）。
+_UNVERIFIED_COLLISION_QUALITY_FLAGS: frozenset[str] = frozenset({"geom_3d_fallback"})
 
 
 def _row_quality_flags(row: dict) -> set[str]:
-    """提取物体表行中感知输出的质量标记集合（兼容 `quality='low:f1,f2'` 与显式 `flags` 列表）。"""
+    """提取物体表行中感知输出的质量标记集合（兼容 `quality='low:f1,f2'`、显式 `flags` 列表与 `source`）。"""
     flags: set[str] = set()
+    if row.get("source") == "geom_3d_fallback":
+        flags.add("geom_3d_fallback")
     raw_flags = row.get("flags")
     if isinstance(raw_flags, (list, tuple, set, frozenset)):
         for item in raw_flags:
@@ -802,6 +809,22 @@ def _row_quality_flags(row: dict) -> set[str]:
             if tok:
                 flags.add(tok)
     return flags
+
+
+def _unverified_collision_row_ids(table: dict) -> set[str]:
+    """返回按感知质量标记标为未验证纯几何兜底行（`geom_3d_fallback`）的对象 ID 集合。"""
+    columns = list(table.get("columns") or [])
+    out: set[str] = set()
+    for raw in table.get("rows") or []:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+            continue
+        row = dict(zip(columns, raw))
+        oid = str(row.get("id") or "")
+        if not oid or oid == "table":
+            continue
+        if _row_quality_flags(row) & _UNVERIFIED_COLLISION_QUALITY_FLAGS:
+            out.add(oid)
+    return out
 
 
 def _parse_obb_rows(table: dict) -> list[dict]:
@@ -1135,7 +1158,11 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
         world_obs=world_obs,
         profile=profile,
     )
-    sim_report = vf.simulate_stages(sim_stages)
+    unverified_collision_ids = _unverified_collision_row_ids(table)
+    sim_report = vf.simulate_stages(
+        sim_stages,
+        ignore_object_ids=unverified_collision_ids or None,
+    )
     stage_audits, targets_3d, warnings = [], [], []
     blocking_risks: list[dict] = _evaluate_swept_envelope_hard_hazards(
         sim_stages, table, vf, closed_empty_arms, profile=profile
@@ -1353,7 +1380,11 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
             contact_region=item.get("contact_region", "pad_center"),
             contact_depth_m=item.get("contact_depth_m"),
         )
-        colliding_neighbors = grasp_eval.get("colliding_neighbor_ids") or []
+        colliding_neighbors = [
+            nid
+            for nid in (grasp_eval.get("colliding_neighbor_ids") or [])
+            if nid not in unverified_collision_ids
+        ]
         neighbor_clearance = grasp_eval.get("neighbor_clearance_m")
         finger_collision_status = "ok"
         if colliding_neighbors and isinstance(neighbor_clearance, (int, float)) and neighbor_clearance < -0.005:
@@ -1447,9 +1478,11 @@ def audit_batch_grasp_3d(harness, action, observation_id=None, stage_plans=None,
     for sr in sim_report.get("stage_reports") or []:
         sid = str(sr.get("stage_id", ""))
         held_ghost = stage_held_oid.get(sid)
-        col_objs = [o for o in (sr.get("colliding_objects") or []) if o != held_ghost]
+        excluded_col = unverified_collision_ids | ({held_ghost} if held_ghost else set())
+        raw_col_objs = sr.get("colliding_objects") or []
+        col_objs = [o for o in raw_col_objs if o not in excluded_col]
         obj_clr_map = sr.get("min_clearance_by_object_m") or {}
-        if held_ghost and held_ghost in (sr.get("colliding_objects") or []):
+        if any(o in excluded_col for o in raw_col_objs):
             rem_clrs = [float(obj_clr_map[o]) for o in col_objs if isinstance(obj_clr_map.get(o), (int, float))]
             if "table" in col_objs and isinstance(sr.get("path_clearance_m"), (int, float)):
                 rem_clrs.append(float(sr["path_clearance_m"]))
