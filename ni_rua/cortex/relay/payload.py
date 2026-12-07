@@ -8,16 +8,23 @@ import math
 import re
 from typing import NamedTuple
 
+from ...core.presentation.image_reuse import (
+    StickyImageReuseLog,
+    responses_image_slots,
+    reuse_exact_images_with_trim,
+)
 from ..session.wire.openai_responses import OpenAIResponsesWire
 from .continuity import HELPER as HELPER_CALL, MAIN as MAIN_CALL, SUBAGENT as SUBAGENT_CALL, is_helper_request
 from .guard import ContinuityAdmission
 from .image_trim import (
     IMAGE_TRIM_BLOCK_SIZE,
+    IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS,
     IMAGE_TRIM_MIN_KEEP_LATEST,
     IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
     IMAGE_TRIM_STRATEGY_LEGACY_WINDOW,
     advance_fixed_block_watermark,
     force_advance_fixed_block_watermark,
+    resolve_trim_target_images,
 )
 
 PROVIDER_CONTEXT_EDIT = "provider_context_edit"
@@ -226,6 +233,7 @@ class PayloadMixin:
             thread_id = identity.get("native_thread_id") or ""
             self._image_trim_watermarks.pop(thread_id, None)
             self._image_trim_starts.pop(thread_id, None)
+            self._image_reuse_logs.pop(thread_id, None)
             self._record("model_context_discontinuity", **identity, reason=reason)
         callback = self.on_context_discontinuity
         if callback is None:
@@ -348,18 +356,63 @@ class PayloadMixin:
             retry_index=retry_index,
         )
 
+    def _make_image_renderer(self, wire, base_request, base_body, sticky_log):
+        """构造单次请求内的图像裁剪+单调去重渲染器，延迟记录待提交的粘性日志快照。"""
+        label_cache = {}
+        last_meta = {"re_inlined": 0, "snapshot": None}
+        locate = getattr(wire, "image_slots", responses_image_slots)
+
+        def _trim_placeholder(inline_idx):
+            labels = label_cache.get("labels")
+            if labels is None:
+                labels = [entry[2] for entry in wire.image_locations(base_request, include_labels=True)]
+                label_cache["labels"] = labels
+            obs_id, cam_id = labels[inline_idx]
+            return wire.placeholder_part(wire.omitted_image_text(obs_id, cam_id))
+
+        def render(s_idx, wm):
+            if self.image_reuse:
+                working, image_stats, re_inlined, snapshot = reuse_exact_images_with_trim(
+                    base_request,
+                    trim_start=s_idx,
+                    trim_end=wm,
+                    trim_placeholder_fn=_trim_placeholder,
+                    locate=locate,
+                    text_part=wire.placeholder_part,
+                    sticky_log=sticky_log,
+                )
+                last_meta["re_inlined"] = re_inlined
+                last_meta["snapshot"] = snapshot
+            else:
+                working = base_request
+                if wm > s_idx:
+                    working, _ = wire.trim_image_range(working, s_idx, wm)
+                image_stats = None
+                last_meta["re_inlined"] = 0
+                last_meta["snapshot"] = None
+            if working is base_request:
+                encoded = base_body
+            else:
+                encoded = json.dumps(working, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+            return working, encoded, image_stats
+
+        return render, last_meta
+
     def _prepare_responses_body_fixed_block(self, state, base_request, base_body, *, force_advance=False, retry_index=0):
         """固定块边界追加式图像裁剪：仅整块替换最旧完整块 `[0, watermark)`，保持已裁剪前缀字节级不变。"""
         wire = self.wire
         identity = state["identity"]
         thread_key = identity.get("native_thread_id") or ""
         block_size = getattr(self, "image_trim_block_size", IMAGE_TRIM_BLOCK_SIZE)
+        min_stride_blocks = getattr(self, "image_trim_min_stride_blocks", IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS)
         locations = wire.image_locations(base_request)
         total_images = len(locations)
         with self.lock:
             watermark, last_total = self._image_trim_watermarks.get(thread_key, (0, 0))
+            sticky_log = self._image_reuse_logs.setdefault(thread_key, StickyImageReuseLog())
             if total_images < last_total or watermark > total_images:
                 watermark = 0
+                sticky_log.reset()
             previous_wm = watermark
             if force_advance and total_images > 0:
                 watermark = force_advance_fixed_block_watermark(
@@ -370,23 +423,15 @@ class PayloadMixin:
                     retry_index=retry_index,
                 )
 
-        def render(s_idx, wm):
-            working = base_request
-            if wm > s_idx:
-                working, _ = wire.trim_image_range(working, s_idx, wm)
-            image_stats = None
-            if self.image_reuse:
-                rewritten, image_stats = wire.reuse_exact_images(working)
-                if image_stats["replaced"]:
-                    working = rewritten
-            if wm <= s_idx and not (image_stats and image_stats["replaced"]):
-                encoded = base_body
-            else:
-                encoded = json.dumps(working, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-            return working, encoded, image_stats
+        render, render_meta = self._make_image_renderer(wire, base_request, base_body, sticky_log)
 
         working, encoded, image_stats = render(0, watermark)
         limit = self.max_inline_images
+        target_images = resolve_trim_target_images(
+            limit,
+            target_images=getattr(self, "image_trim_target_images", None),
+            min_keep_latest=IMAGE_TRIM_MIN_KEEP_LATEST,
+        )
 
         def image_count(request):
             return len(wire.image_locations(request))
@@ -406,15 +451,18 @@ class PayloadMixin:
                 bytes_over=bytes_over,
                 count_over=count_over,
                 target_bytes=wire.trim_target_bytes,
-                target_images=limit * 2 // 3,
+                target_images=target_images,
                 working=working,
                 encoded=encoded,
                 image_stats=image_stats,
+                min_stride_blocks=min_stride_blocks,
             )
 
         with self.lock:
             self._image_trim_watermarks[thread_key] = (watermark, total_images)
             self._image_trim_starts[thread_key] = 0
+            if self.image_reuse:
+                sticky_log.commit(render_meta["snapshot"])
 
         blocks_trimmed = (watermark + block_size - 1) // block_size if watermark > 0 else 0
         previous_blocks = (previous_wm + block_size - 1) // block_size if previous_wm > 0 else 0
@@ -426,6 +474,7 @@ class PayloadMixin:
             "image_trim_blocks_trimmed": blocks_trimmed,
             "image_trim_blocks_added": blocks_added,
             "image_trim_block_size": block_size,
+            "image_reuse_re_inlined": render_meta["re_inlined"],
         }
         if watermark != previous_wm:
             self._record(
@@ -444,11 +493,14 @@ class PayloadMixin:
                 original_body_bytes=len(base_body),
                 forwarded_body_bytes=len(encoded),
             )
-        if not force_advance and image_stats and image_stats["replaced"]:
+        if not force_advance and image_stats and (image_stats["replaced"] or render_meta["re_inlined"]):
+            reuse_fields = dict(image_stats)
+            if render_meta["re_inlined"]:
+                reuse_fields["re_inlined"] = render_meta["re_inlined"]
             self._record(
                 "model_images_reused",
                 **identity,
-                **image_stats,
+                **reuse_fields,
                 original_body_bytes=len(base_body),
                 forwarded_body_bytes=len(encoded),
                 forwarded_body_sha256=hashlib.sha256(encoded).hexdigest(),
@@ -465,30 +517,24 @@ class PayloadMixin:
         with self.lock:
             watermark, last_total = self._image_trim_watermarks.get(thread_key, (0, 0))
             start_idx = self._image_trim_starts.get(thread_key, 0)
+            sticky_log = self._image_reuse_logs.setdefault(thread_key, StickyImageReuseLog())
             if total_images < last_total or watermark > total_images or start_idx > watermark:
                 start_idx, watermark = 0, 0
+                sticky_log.reset()
             previous = (start_idx, watermark)
             if force_advance and total_images > 0:
                 keep = max(8, 16 - retry_index * 4)
                 watermark = min(total_images, max(watermark + 4, total_images - keep))
 
-        def render(s_idx, wm):
-            working = base_request
-            if wm > s_idx:
-                working, _ = wire.trim_image_range(working, s_idx, wm)
-            image_stats = None
-            if self.image_reuse:
-                rewritten, image_stats = wire.reuse_exact_images(working)
-                if image_stats["replaced"]:
-                    working = rewritten
-            if wm <= s_idx and not (image_stats and image_stats["replaced"]):
-                encoded = base_body
-            else:
-                encoded = json.dumps(working, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-            return working, encoded, image_stats
+        render, render_meta = self._make_image_renderer(wire, base_request, base_body, sticky_log)
 
         working, encoded, image_stats = render(start_idx, watermark)
         limit = self.max_inline_images
+        target_images = resolve_trim_target_images(
+            limit,
+            target_images=getattr(self, "image_trim_target_images", None),
+            min_keep_latest=IMAGE_TRIM_MIN_KEEP_LATEST,
+        )
 
         def image_count(request):
             return len(wire.image_locations(request))
@@ -498,7 +544,6 @@ class PayloadMixin:
         reason = "body_bytes_and_image_count" if bytes_over and count_over else "image_count" if count_over else "body_bytes"
         if self.image_trim and (bytes_over or count_over) and total_images > 8:
             target_bytes = wire.trim_target_bytes
-            target_images = limit * 2 // 3
             tail_candidates = [b for b in step_boundaries if b <= total_images - 12]
             new_wm = max(watermark, tail_candidates[-1] if tail_candidates else max(0, total_images - 12))
             if watermark == 0 and new_wm > 0:
@@ -531,11 +576,14 @@ class PayloadMixin:
         with self.lock:
             self._image_trim_watermarks[thread_key] = (watermark, total_images)
             self._image_trim_starts[thread_key] = start_idx
+            if self.image_reuse:
+                sticky_log.commit(render_meta["snapshot"])
         state["image_trim_telemetry"] = {
             "image_trim_triggered": (start_idx, watermark) != previous,
             "image_trim_blocks_trimmed": max(0, watermark - start_idx),
             "image_trim_blocks_added": 0,
             "image_trim_block_size": 1,
+            "image_reuse_re_inlined": render_meta["re_inlined"],
         }
         if (start_idx, watermark) != previous:
             self._record(
@@ -550,11 +598,14 @@ class PayloadMixin:
                 original_body_bytes=len(base_body),
                 forwarded_body_bytes=len(encoded),
             )
-        if not force_advance and image_stats and image_stats["replaced"]:
+        if not force_advance and image_stats and (image_stats["replaced"] or render_meta["re_inlined"]):
+            reuse_fields = dict(image_stats)
+            if render_meta["re_inlined"]:
+                reuse_fields["re_inlined"] = render_meta["re_inlined"]
             self._record(
                 "model_images_reused",
                 **identity,
-                **image_stats,
+                **reuse_fields,
                 original_body_bytes=len(base_body),
                 forwarded_body_bytes=len(encoded),
                 forwarded_body_sha256=hashlib.sha256(encoded).hexdigest(),

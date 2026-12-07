@@ -30,6 +30,19 @@ def _omit_image_storage_metadata(value):
         value.pop(key, None)
 
 
+def _omit_internal_arm_geometry(metadata):
+    """从面向模型的展示副本中剥离仅供宿主感知管线消费的连杆胶囊段，避免上下文膨胀。"""
+    robot_state = metadata.get("robot_state")
+    if not isinstance(robot_state, dict):
+        return
+    arms = robot_state.get("arms")
+    if not isinstance(arms, dict):
+        return
+    for arm_state in arms.values():
+        if isinstance(arm_state, dict):
+            arm_state.pop("link_segments_m", None)
+
+
 def lean_observation(metadata):
     """Omit routine storage metadata, preserving exact measurements and semantics.
 
@@ -41,6 +54,7 @@ def lean_observation(metadata):
     result = deepcopy(metadata)
     if not isinstance(result, dict):
         return result
+    _omit_internal_arm_geometry(result)
     bundle = result.get("bundle")
     if isinstance(bundle, dict):
         if isinstance(result.get("robot_state"), dict):
@@ -97,6 +111,8 @@ def lean_v2_display(value, *, tool=None, top=True):
                     and all(map(_raw_frame_id, item))):
                 continue
             if key == "camera_pose_diagnostics" and item == {}:
+                continue
+            if key == "link_segments_m":
                 continue
             if top and tool in {"program_run", "program_status"} and key in _PROGRAM_DESCRIPTION_PROSE:
                 continue
@@ -238,6 +254,7 @@ reconstruction/crop metadata remain available, with only finite float rounding.
     result = deepcopy(metadata)
     if not isinstance(result, dict):
         return _round_finite_floats(result)
+    _omit_internal_arm_geometry(result)
     bundle = result.get("bundle")
     if isinstance(bundle, dict):
         bundle = _without(bundle, _OBSERVATION_BUNDLE_OMIT)

@@ -1690,5 +1690,303 @@ class RoboDojoAsyncProgressEmitterTests(unittest.TestCase):
         self.assertEqual(stats["errors_total"], 0)
 
 
+class RoboDojoStepCacheLinkSegmentsAndFastCloseTests(unittest.TestCase):
+    """S0 Worker 回归测试：同一步 before=observe 缓存复用、FK link_segments_m 一致性及快速安全退场。"""
+
+    def _build_cache_adapter(self, root: Path):
+        import numpy as np
+        from ni_rua.core.observation_policy import ACTOR_PROFILE
+        from ni_rua.core.storage.images import image_settings
+        from ni_rua.robot.backends.robodojo.robot_worker import RoboDojoAdapter
+
+        adapter = object.__new__(RoboDojoAdapter)
+        adapter.np = np
+        adapter.directory = root / "worker"
+        adapter.directory.mkdir(parents=True, exist_ok=True)
+        adapter.observation_profile = ACTOR_PROFILE
+        adapter.robot_description = SimpleNamespace(
+            frame_id="env_origin", tcp_config_id="arx-x5-link6-v1", robot_model_id="arx-x5"
+        )
+        adapter.image_settings = image_settings({})
+        adapter.legacy_png_ipc = False
+        adapter.recording = False
+        adapter.recorded_frames = []
+        adapter._step_capture_cache = None
+        adapter.control_step = 70
+        adapter.episode_index = 0
+        adapter.env_generation = 1
+        adapter.seed = 0
+        adapter.layout_id = 0
+        adapter.camera_calibration = None
+        adapter.robot_model = None
+        adapter.versions = {}
+        adapter.scene_truth = None
+
+        counters = {"render": 0, "get_obs": 0, "state": 0}
+        color = np.full((24, 32, 3), 123, dtype=np.uint8)
+
+        def render_for_capture():
+            counters["render"] += 1
+
+        def get_obs(_indices):
+            counters["get_obs"] += 1
+            return [{"instruction": "test", "vision": {"cam_head": {"color": color}, "cam_wrist": {"color": color}}}]
+
+        adapter.obs = SimpleNamespace(render_for_capture=render_for_capture, get_obs=get_obs)
+        adapter.env = SimpleNamespace(
+            dt=0.004,
+            sim=SimpleNamespace(sim=SimpleNamespace(current_time=0.28)),
+            camera_manager=SimpleNamespace(camera_names=[["cam_head", "cam_wrist"]]),
+        )
+
+        def live_state():
+            counters["state"] += 1
+            return {
+                "arms": {},
+                "frame_id": "env_origin",
+                "tcp_config_id": "arx-x5-link6-v1",
+                "sim_step": adapter.control_step,
+                "step_domain": "adapter_control_step",
+                "data_origin": "robodojo_runtime",
+            }
+
+        adapter.state = live_state
+        return adapter, counters
+
+    def test_formal_terminal_observe_caches_for_next_before_observe_and_invalidates_strictly(self):
+        from ni_rua.core.storage.images import camera_path, encode_image
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        adapter, counters = self._build_cache_adapter(root)
+        with patch("ni_rua.robot.backends.robodojo.robot_worker.encode_image", wraps=encode_image) as spy_enc:
+            # 1) 正式终态采集（video_only=False）写入 _step_capture_cache
+            terminal_obs = adapter.observe()
+            self.assertEqual(counters["render"], 1)
+            self.assertEqual(counters["get_obs"], 1)
+            self.assertEqual(counters["state"], 1)
+            self.assertEqual(spy_enc.call_count, 2)
+
+            # 2) 下一动作 before=observe 在同一暂停步命中缓存：零重渲染、零重编码，仍读实时本体并建独立观测记录
+            before_obs = adapter.observe()
+            self.assertEqual(counters["render"], 1)
+            self.assertEqual(counters["get_obs"], 1)
+            self.assertEqual(counters["state"], 2)
+            self.assertEqual(spy_enc.call_count, 2)
+            self.assertNotEqual(before_obs["raw_observation_id"], terminal_obs["raw_observation_id"])
+            for cam in before_obs["cameras"]:
+                self.assertTrue(camera_path(cam).is_file())
+
+            # 3) 物理步进 / 显式失效 / episode_generation 变更 / 相机配置变更均立即失效缓存
+            adapter._invalidate_step_capture_cache()
+            adapter.observe()
+            self.assertEqual(counters["render"], 2)
+
+            adapter.env_generation += 1
+            adapter.observe()
+            self.assertEqual(counters["render"], 3)
+
+            adapter.env.camera_manager.camera_names = [["cam_head"]]
+            adapter.observe()
+            self.assertEqual(counters["render"], 4)
+
+            adapter.control_step += 5
+            adapter.observe()
+            self.assertEqual(counters["render"], 5)
+
+    def test_state_reports_fk_link_segments_matching_object_table_and_policy_projection(self):
+        import math
+        import time
+        import numpy as np
+        from ni_rua.core.observation_policy import ACTOR_PROFILE, LEGACY_ACTOR_PROFILE, actor_robot_state
+        from ni_rua.core.presentation.actor_payload import compact_observation, lean_observation, lean_v2_display
+        from ni_rua.perception.rollout_tracker import compute_arm_overlap_frac, proprio_sample_from_robot_state
+        from ni_rua.robot.backends.robodojo.robot_worker import RoboDojoAdapter
+        from ni_rua.robot.model.geometry import fk as geometry_fk
+
+        def _t(xyz):
+            m = np.eye(4, dtype=np.float64)
+            m[:3, 3] = xyz
+            return m.tolist()
+
+        # 构造含 revolute / fixed / prismatic / mimic 的多连杆清单，并以 link6 匹配 ARX-X5 mask_segment
+        robot_model = {
+            "base_link": "base_link",
+            "source_sha256": "synthetic-urdf-sha",
+            "T_world_base": _t([0.1, 0.2, 0.75]),
+            "joints": [
+                {"name": "joint1", "type": "revolute", "parent": "base_link", "child": "link1",
+                 "T_parent_joint": _t([0.0, 0.0, 0.08]), "axis": [0.0, 0.0, 1.0]},
+                {"name": "joint2", "type": "revolute", "parent": "link1", "child": "link2",
+                 "T_parent_joint": _t([0.22, 0.0, 0.05]), "axis": [0.0, 1.0, 0.0]},
+                {"name": "joint3", "type": "revolute", "parent": "link2", "child": "link6",
+                 "T_parent_joint": _t([0.20, 0.0, 0.0]), "axis": [1.0, 0.0, 0.0]},
+                {"name": "joint7", "type": "prismatic", "parent": "link6", "child": "link7",
+                 "T_parent_joint": _t([0.09, 0.01, 0.0]), "axis": [0.0, 1.0, 0.0]},
+                {"name": "joint8", "type": "prismatic", "parent": "link6", "child": "link8",
+                 "T_parent_joint": _t([0.09, -0.01, 0.0]), "axis": [0.0, -1.0, 0.0],
+                 "mimic": {"joint": "joint7", "multiplier": 1.0, "offset": 0.0}},
+            ],
+        }
+        q_rad = [0.35, -0.4, 0.25]
+        ee_pos = [0.02, 0.02]
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self._arr = np.asarray(arr, dtype=np.float64)
+            def cpu(self):
+                return self
+            def tolist(self):
+                return self._arr.tolist()
+
+        class _FakeJointVel:
+            def __getitem__(self, _idx):
+                return _FakeTensor([0.0, 0.0, 0.0])
+
+        fake_robot_entry = SimpleNamespace(
+            type="target",
+            arm_name="left_arm",
+            arm_joint_indices=slice(0, 3),
+            arm_joints_name=["joint1", "joint2", "joint3"],
+            gripper_name="left_gripper",
+            gripper_joints_name=["joint7", "joint8"],
+            gripper_scale=(0.0, 0.044),
+            gripper_move={"sign": 1},
+        )
+        fake_key = SimpleNamespace(data=SimpleNamespace(joint_vel=_FakeJointVel()))
+        fake_robot_mgr = SimpleNamespace(
+            robot_list=[fake_robot_entry],
+            robot_key=[fake_key],
+            get_real_endpose=lambda _r, _idx: [np.array([0.45, 0.2, 0.85, 1.0, 0.0, 0.0, 0.0])],
+            get_joint=lambda _r, _idx: [np.array(q_rad)],
+            get_end_effector_real_val=lambda _r, _idx: [np.array(ee_pos)],
+            process_name=lambda n: n,
+            control_manager=SimpleNamespace(prev_control=[{"left_gripper": {"position": [0.044]}}]),
+        )
+
+        adapter = object.__new__(RoboDojoAdapter)
+        adapter.np = np
+        adapter.robot = fake_robot_mgr
+        adapter.robot_model = robot_model
+        adapter.camera_calibration = None
+        adapter.robot_description = SimpleNamespace(
+            frame_id="env_origin", tcp_config_id="arx-x5-link6-v1", robot_model_id="arx-x5"
+        )
+        adapter.goals = {"left": 1.0, "right": 1.0}
+        adapter.control_step = 12
+
+        t0 = time.perf_counter()
+        raw_state = adapter.state()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # 第二次热缓存耗时稳定在毫秒以内（纯矩阵 FK）
+        t1 = time.perf_counter()
+        raw_state = adapter.state()
+        hot_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(hot_ms, 5.0, f"hot FK too slow: {hot_ms:.3f}ms (cold {elapsed_ms:.3f}ms)")
+
+        segs = raw_state["arms"]["left"]["link_segments_m"]
+        self.assertGreaterEqual(len(segs), 5)
+
+        # 与 geometry.fk + object_table.robot_segments 逐段严格比对几何一致（误差 < 1e-9 m）
+        ref_poses = geometry_fk(
+            robot_model,
+            {"joint_names": ["joint1", "joint2", "joint3", "joint7", "joint8"],
+             "q_rad": [*q_rad, *ee_pos], "source_kind": "measurement"},
+        )
+        ref_segs = []
+        for j in robot_model["joints"]:
+            p, c = ref_poses[j["parent"]][:3, 3], ref_poses[j["child"]][:3, 3]
+            if np.linalg.norm(p - c) > 1e-4:
+                ref_segs.append([p.tolist(), c.tolist()])
+        link6 = ref_poses["link6"]
+        ref_segs.append([link6[:3, 3].tolist(), (link6[:3, 3] + link6[:3, :3] @ np.array([0.19, 0.0, 0.0])).tolist()])
+        self.assertEqual(len(segs), len(ref_segs))
+        for actual, expected in zip(segs, ref_segs):
+            self.assertLess(float(np.max(np.abs(np.asarray(actual) - np.asarray(expected)))), 1e-9)
+
+        # actor_robot_state：标定 profile 放行保留，legacy profile 剔除，非法值报错
+        projected_cal = actor_robot_state(raw_state, ACTOR_PROFILE)
+        self.assertEqual(projected_cal["arms"]["left"]["link_segments_m"], segs)
+        projected_legacy = actor_robot_state(raw_state, LEGACY_ACTOR_PROFILE)
+        self.assertNotIn("link_segments_m", projected_legacy["arms"]["left"])
+        bad_state = deepcopy(raw_state)
+        bad_state["arms"]["left"]["link_segments_m"] = [[[0.0, 0.0, math.nan], [0.1, 0.0, 0.0]]]
+        with self.assertRaisesRegex(ValueError, "invalid_link_segments_m"):
+            actor_robot_state(bad_state, ACTOR_PROFILE)
+
+        # 模型可见展示层剥离 link_segments_m（避免 LLM 上下文膨胀），原存储状态不变
+        meta = {"bundle": {"observation_id": "obs_1"}, "robot_state": projected_cal}
+        self.assertNotIn("link_segments_m", lean_observation(meta)["robot_state"]["arms"]["left"])
+        self.assertNotIn("link_segments_m", lean_v2_display(meta)["robot_state"]["arms"]["left"])
+        self.assertNotIn("link_segments_m", compact_observation(meta)["robot_state"]["arms"]["left"])
+        self.assertIn("link_segments_m", projected_cal["arms"]["left"])
+
+        # 与 SAM 3.1 rollout_tracker 端到端衔接：能真实算出非零 arm_overlap_frac
+        prop = proprio_sample_from_robot_state(projected_cal)
+        K = np.array([[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
+        T_world_cam = np.eye(4, dtype=np.float64)
+        # 相机位于 z=1.6 俯视 link6 区域
+        T_world_cam[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+        T_world_cam[:3, 3] = np.array([link6[0, 3], link6[1, 3], link6[2, 3] + 0.8])
+        overlap = compute_arm_overlap_frac(
+            (300.0, 220.0, 340.0, 260.0),
+            prop.arms["left"]["link_segments_m"],
+            K,
+            T_world_cam,
+            image_size_wh=(640, 480),
+        )
+        self.assertGreater(overlap, 0.5)
+
+    def test_close_fast_exits_real_simulation_app_and_honors_full_unload_opt_in(self):
+        from ni_rua.robot.backends.robodojo.robot_worker import RoboDojoAdapter
+
+        events = []
+        stage_closed = []
+        slow_close_calls = []
+        adapter = object.__new__(RoboDojoAdapter)
+        adapter.env = SimpleNamespace(close=lambda: events.append("env_closed"))
+        adapter.app = SimpleNamespace(
+            config={"fast_shutdown": False},
+            context=SimpleNamespace(
+                can_close_stage=lambda: True,
+                close_stage=lambda: stage_closed.append("stage_closed"),
+            ),
+            _app=SimpleNamespace(shutdown_and_release_framework=lambda: slow_close_calls.append("slow")),
+            _exiting=False,
+            close=lambda: slow_close_calls.append("app_close"),
+        )
+        progress_updates = []
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NI_RUA_ROBODOJO_FULL_APP_UNLOAD", None)
+            adapter.close(progress_updates.append)
+        self.assertEqual(events, ["env_closed"])
+        self.assertEqual(stage_closed, ["stage_closed"])
+        self.assertEqual(slow_close_calls, [])
+        self.assertTrue(adapter.app._exiting)
+        self.assertEqual(
+            progress_updates,
+            [
+                {"phase": "environment_closed"},
+                {"phase": "application_close_started", "fast_shutdown": True},
+                {"phase": "application_closed"},
+            ],
+        )
+
+        # 显式开启 NI_RUA_ROBODOJO_FULL_APP_UNLOAD=1 回退完整 app.close()
+        progress_full = []
+        with patch.dict(os.environ, {"NI_RUA_ROBODOJO_FULL_APP_UNLOAD": "1"}):
+            adapter.close(progress_full.append)
+        self.assertEqual(slow_close_calls, ["app_close"])
+        self.assertEqual(progress_full[1], {"phase": "application_close_started", "fast_shutdown": False})
+
+        # unittest.mock.Mock 不含真实实例属性 `_app`，必须照常走 app.close() 不误判
+        mock_adapter = object.__new__(RoboDojoAdapter)
+        mock_adapter.env = SimpleNamespace(close=lambda: None)
+        mock_adapter.app = Mock(config={"fast_shutdown": False})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NI_RUA_ROBODOJO_FULL_APP_UNLOAD", None)
+            mock_adapter.close()
+        mock_adapter.app.close.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

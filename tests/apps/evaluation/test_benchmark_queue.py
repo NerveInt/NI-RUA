@@ -1806,5 +1806,212 @@ if lease: lease.close()
         self.assertIsNone(cleanup.targets[2]["fd"])
         self.assertEqual(len(cleanup.errors), 1)
 
+    def test_bounded_video_export_pool_releases_gpu_slot_immediately_and_drains_on_finish(self):
+        # 队列移交模式：网关退出且 GPU 租约释放后立即把槽位让给下一局，视频编码在独立有界 CPU 池并发完成并在收尾如实汇总
+        from ni_rua.apps.evaluation.video_export import (
+            VIDEO_EXPORT_QUEUE_HANDOFF_ENV,
+            BoundedVideoExportPool,
+            spawn_async_video_encode,
+        )
+        from ni_rua.core.config import DEFAULT_SUBPROCESS_THREAD_ENV
+
+        cases = [
+            {**self.case, "run_dir": str(self.root / f"vid-case-{i}"), "title": f"vid-{i}"}
+            for i in range(3)
+        ]
+        gateway_envs = []
+        case_launch_snapshot = []
+        video_popen_calls = []
+        video_procs = {}
+
+        class _FakeVideoProc:
+            def __init__(self, idx, run_dir, fail=False):
+                self.pid = 70000 + idx
+                self.idx = idx
+                self.run_dir = Path(run_dir)
+                self.fail = fail
+                self._done = False
+                self._rc = None
+
+            def complete(self):
+                self._done = True
+                if self.fail:
+                    self._rc = 1
+                    st = {
+                        "audience": "observer_only",
+                        "status": "failed",
+                        "async": True,
+                        "job_path": str(self.run_dir / "video_job.json"),
+                        "artifact_complete_at": None,
+                        "error": "RuntimeError: synthetic ffmpeg failure",
+                    }
+                    (self.run_dir / "video_export_status.json").write_text(json.dumps(st))
+                    s = json.loads((self.run_dir / "summary.json").read_text())
+                    s["artifact_complete_at"] = None
+                    s["video_export"] = st
+                    (self.run_dir / "summary.json").write_text(json.dumps(s))
+                else:
+                    self._rc = 0
+                    ts = f"2026-12-07T06:00:0{self.idx}Z"
+                    st = {
+                        "audience": "observer_only",
+                        "status": "completed",
+                        "async": True,
+                        "job_path": str(self.run_dir / "video_job.json"),
+                        "artifact_complete_at": ts,
+                    }
+                    (self.run_dir / "video_export_status.json").write_text(json.dumps(st))
+                    s = json.loads((self.run_dir / "summary.json").read_text())
+                    s["artifact_complete_at"] = ts
+                    s["video_export"] = st
+                    (self.run_dir / "summary.json").write_text(json.dumps(s))
+
+            def poll(self):
+                return self._rc if self._done else None
+
+        def fake_video_popen(cmd, **kwargs):
+            run_dir = Path(cmd[cmd.index("--run-dir") + 1])
+            idx = int(run_dir.name.rsplit("-", 1)[1])
+            proc = _FakeVideoProc(idx, run_dir, fail=(idx == 1))
+            video_popen_calls.append((cmd, kwargs))
+            video_procs[idx] = proc
+            return proc
+
+        def fake_gateway_launch(args, **kwargs):
+            gateway_envs.append(dict(kwargs["env"]))
+            run_dir = Path(args[args.index("--run-dir") + 1])
+            idx = int(run_dir.name.rsplit("-", 1)[1])
+            # 记录此时在途视频进程：若 idx==1 启动时 case 0 的视频仍在跑，证明 GPU 槽位未等待视频编码即已释放
+            running_videos = [k for k, p in video_procs.items() if p.poll() is None]
+            case_launch_snapshot.append((idx, running_videos))
+            run_dir.mkdir(parents=True, exist_ok=True)
+            job_path = run_dir / "video_job.json"
+            job_path.write_text("{}")
+            summary = {
+                "status": "completed",
+                "primary_outcome": "scored_success",
+                "task_success": True,
+                "normalized_score": 1.0,
+                "artifact_complete_at": None,
+                "cleanup_status": "completed",
+                "cleanup": {"robot": {"pid": 50000 + idx, "process_exit_confirmed": True, "native_close_acknowledged": True}},
+            }
+            (run_dir / "summary.json").write_text(json.dumps(summary))
+            # 模拟网关 supervisor 调 spawn_async_video_encode：在队列移交环境变量下不直起无界进程，只落盘移交清单
+            with mock.patch.dict(os.environ, {VIDEO_EXPORT_QUEUE_HANDOFF_ENV: kwargs["env"][VIDEO_EXPORT_QUEUE_HANDOFF_ENV]}):
+                handoff = spawn_async_video_encode(job_path, run_dir, {"run_id": f"r-{idx}"})
+            self.assertTrue(handoff["deferred_to_pool"])
+            self.assertIsNone(handoff["pid"])
+            return mock.Mock(pid=60000 + idx, returncode=0, poll=mock.Mock(return_value=0))
+
+        # 在 drain 轮询期间分步完成视频导出子进程，检验有界并发上限（max_workers=2）与队列收尾等待
+        orig_drain = BoundedVideoExportPool.drain
+
+        def stepped_drain(pool_self, **kwargs):
+            # 此时 case 0 与 case 1 正在跑（max_workers=2），case 2 排队中
+            self.assertLessEqual(pool_self.peak_running, 2)
+            for p in list(video_procs.values()):
+                p.complete()
+            res1 = pool_self.poll()
+            # 释放 2 个槽位后，排队中的 case 2 立即启动并完成
+            self.assertIn(2, video_procs)
+            video_procs[2].complete()
+            return res1 + orig_drain(pool_self, **kwargs)
+
+        def make_pool(*, max_workers=None, **kwargs):
+            return BoundedVideoExportPool(max_workers=max_workers, popen_fn=fake_video_popen, **kwargs)
+
+        output = self.root / "video-pool-queue"
+        sample = observation(free=30000)
+        with mock.patch.object(queue, "sample_gpus", return_value=sample), \
+             mock.patch.object(queue, "cgroup_pids_headroom", return_value=50000), \
+             mock.patch.object(queue, "COMPLETION_CHECK_INTERVAL_S", 0.01), \
+             mock.patch.object(queue.subprocess, "Popen", side_effect=fake_gateway_launch), \
+             mock.patch.object(queue, "BoundedVideoExportPool", side_effect=make_pool), \
+             mock.patch.object(BoundedVideoExportPool, "drain", stepped_drain):
+            rc = queue.run_queue(
+                {"cases": cases, "max_parallel": 1, "video_export_max_workers": 2},
+                output,
+            )
+
+        self.assertEqual(rc, 0)
+        # 1) 网关均收到移交环境变量
+        self.assertEqual(len(gateway_envs), 3)
+        for env in gateway_envs:
+            self.assertEqual(env[VIDEO_EXPORT_QUEUE_HANDOFF_ENV], "1")
+        # 2) Case 1 与 Case 2 在前序视频尚未完成时即获得释放的唯一 GPU 槽位
+        self.assertEqual(case_launch_snapshot[0], (0, []))
+        self.assertEqual(case_launch_snapshot[1], (1, [0]))
+        self.assertEqual(case_launch_snapshot[2], (2, [0, 1]))
+        # 3) 视频导出进程均注入线程限流、禁用 GPU 且 close_fds=True（零 GPU 租约 fd 继承）
+        self.assertEqual(len(video_popen_calls), 3)
+        for _cmd, kwargs in video_popen_calls:
+            self.assertTrue(kwargs["close_fds"])
+            self.assertNotIn("pass_fds", kwargs)
+            self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")
+            for k, v in DEFAULT_SUBPROCESS_THREAD_ENV.items():
+                self.assertEqual(kwargs["env"][k], v)
+        # 4) state.json 与单局 summary 如实记录池汇总与成败（失败局绝不伪造 artifact_complete_at）
+        state = json.loads((output / "state.json").read_text())
+        self.assertEqual(state["status"], "finished")
+        self.assertEqual(state["video_export_pool"]["max_workers"], 2)
+        self.assertEqual(state["video_export_pool"]["submitted"], 3)
+        self.assertEqual(state["video_export_pool"]["completed"], 2)
+        self.assertEqual(state["video_export_pool"]["failed"], 1)
+        self.assertEqual(state["video_export_pool"]["peak_running"], 2)
+        self.assertEqual(state["cases"][0]["video_export"]["status"], "completed")
+        self.assertIsNotNone(state["cases"][0]["summary"]["artifact_complete_at"])
+        self.assertEqual(state["cases"][1]["video_export"]["status"], "failed")
+        self.assertIsNone(state["cases"][1]["summary"]["artifact_complete_at"])
+        self.assertEqual(state["cases"][2]["video_export"]["status"], "completed")
+
+    def test_video_pool_gate_rejects_unconfirmed_cleanup_and_cancels_pending_on_interrupt(self):
+        from ni_rua.apps.evaluation.episode import episode_ready_for_video_pool
+        from ni_rua.apps.evaluation.video_export import BoundedVideoExportPool
+
+        handoff = {"job_path": "/tmp/v.json", "run_dir": "/tmp/r"}
+        self.assertFalse(episode_ready_for_video_pool(None, {"process_exit_confirmed": True}, handoff))
+        self.assertFalse(episode_ready_for_video_pool({"cleanup_status": "failed"}, {"process_exit_confirmed": True}, handoff))
+        self.assertFalse(episode_ready_for_video_pool({"cleanup_status": "completed"}, {"worker_exit_confirmed": False}, handoff))
+        self.assertFalse(episode_ready_for_video_pool(
+            {"cleanup_status": "completed", "cleanup": {"robot": {"process_exit_confirmed": False}}},
+            {},
+            handoff,
+        ))
+        self.assertTrue(episode_ready_for_video_pool(
+            {"cleanup_status": "completed", "cleanup": {"robot": {"process_exit_confirmed": True}}},
+            {"process_exit_confirmed": True, "worker_exit_confirmed": True},
+            handoff,
+        ))
+
+        # 验证 interrupt 收尾时排队未启动视频作业被诚实标为 cancelled 且 artifact_complete_at=None
+        r0 = self.root / "pool-cancel-0"
+        r1 = self.root / "pool-cancel-1"
+        for d in (r0, r1):
+            d.mkdir()
+            (d / "summary.json").write_text(json.dumps({"artifact_complete_at": None, "video_export": {"status": "queued"}}))
+        running_proc = mock.Mock(pid=88001)
+        running_proc.poll.return_value = 0
+
+        def ok_popen(cmd, **_kwargs):
+            run_dir = Path(cmd[cmd.index("--run-dir") + 1])
+            (run_dir / "video_export_status.json").write_text(json.dumps({
+                "status": "completed", "artifact_complete_at": "2026-12-07T06:10:00Z"
+            }))
+            return running_proc
+
+        pool = BoundedVideoExportPool(max_workers=1, popen_fn=ok_popen)
+        pool.submit(0, job_path=r0 / "job.json", run_dir=r0, identity={"run_id": "0"})
+        pool.submit(1, job_path=r1 / "job.json", run_dir=r1, identity={"run_id": "1"})
+        results = pool.drain(cancel_pending=True, running_timeout_s=5.0)
+        by_case = {r["case_index"]: r for r in results}
+        self.assertEqual(by_case[0]["status"], "completed")
+        self.assertEqual(by_case[1]["status"], "cancelled")
+        self.assertIsNone(by_case[1]["artifact_complete_at"])
+        self.assertEqual(pool.snapshot()["cancelled"], 1)
+        summary_1 = json.loads((r1 / "summary.json").read_text())
+        self.assertEqual(summary_1["video_export"]["status"], "cancelled")
+        self.assertIsNone(summary_1["artifact_complete_at"])
+
 
 if __name__ == "__main__": unittest.main()

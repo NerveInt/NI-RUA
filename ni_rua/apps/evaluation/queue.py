@@ -41,8 +41,15 @@ from ni_rua.core.observation_policy import has_calibration
 from ni_rua.apps.library.experiments import atomic_json
 from ni_rua.apps.evaluation.provenance import CHECKOUT_LAYOUTS, bind_sources, checkout_environment, checkout_layout, verify_source
 
+from .episode import episode_ready_for_video_pool
 from .retry import (retry_policy, retry_delay, retry_run_dir, logical_id,
                     oom_evidence, cleanup_confirmed, logical_tasks, recover_oom, recovered_command)
+from .video_export import (
+    BoundedVideoExportPool,
+    VIDEO_EXPORT_QUEUE_HANDOFF_ENV,
+    load_video_export_handoff,
+    resolve_video_export_max_workers,
+)
 
 
 def eligible_gpu_sample(sample, indices):
@@ -1008,6 +1015,7 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
     eligible_indices = manifest.get("eligible_gpu_indices")
     eligible_gpu_sample({"gpus": []}, eligible_indices)
     if type(max_parallel) is not int or max_parallel < 1: raise ValueError("max_parallel must be a positive integer")
+    video_export_max_workers = resolve_video_export_max_workers(manifest.get("video_export_max_workers"))
     memory_mib = manifest.get("memory_per_case_mib", CASE_MEMORY_MIB)
     headroom_mib = manifest.get("gpu_headroom_mib", GPU_HEADROOM_MIB)
     for name, value, minimum in (("memory_per_case_mib", memory_mib, 1), ("gpu_headroom_mib", headroom_mib, 0)):
@@ -1163,6 +1171,41 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
         return value
 
     active = {}
+    video_pool = BoundedVideoExportPool(max_workers=video_export_max_workers)
+
+    def apply_video_export_results(results):
+        """将独立 CPU 视频导出池的终态结果回填至队列 state 与事件流。"""
+        if not results:
+            return
+        for res in results:
+            entry = state["cases"][res["case_index"]]
+            entry["video_export"] = dict(res["video_export"])
+            run_dir = Path(entry["case"]["run_dir"])
+            try:
+                refreshed = json.loads((run_dir / "summary.json").read_text())
+                if isinstance(refreshed, dict):
+                    entry["summary"] = refreshed
+                    entry["effective_summary"] = load_effective_summary(run_dir, summary=refreshed)
+            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                pass
+            state["video_export_pool"] = video_pool.snapshot()
+            event_kind = (
+                "case_video_export_completed"
+                if res["status"] == "completed"
+                else "case_video_export_cancelled"
+                if res["status"] == "cancelled"
+                else "case_video_export_failed"
+            )
+            record(
+                event_kind,
+                case_index=res["case_index"],
+                job_path=res["job_path"],
+                status=res["status"],
+                artifact_complete_at=res["artifact_complete_at"],
+                elapsed_s=res["elapsed_s"],
+                error=res["error"],
+                pool=state["video_export_pool"],
+            )
 
     def next_ready():
         return next((item for item in pending if ready_at[item] <= time.monotonic()), None)
@@ -1253,12 +1296,44 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
         retry_after_finish(index)
         record("case_stop_unconfirmed" if uncertain else "case_exited", case_index=index,
                returncode=entry["returncode"], summary=entry["summary"])
+        # 原生评分封存、仿真退出确认且 GPU 租约释放后，再将视频编码移交至独立有界 CPU 导出池
+        if not uncertain:
+            try:
+                handoff = load_video_export_handoff(Path(entry["case"]["run_dir"]))
+            except (OSError, ValueError) as error:
+                entry["video_export"] = {
+                    "audience": "observer_only",
+                    "status": "failed",
+                    "async": True,
+                    "deferred_to_pool": True,
+                    "artifact_complete_at": None,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+                record("case_video_export_failed", case_index=index, status="failed", error=entry["video_export"]["error"])
+                handoff = None
+            if handoff is not None and episode_ready_for_video_pool(summary, report, handoff):
+                queued = video_pool.submit(
+                    index,
+                    job_path=handoff["job_path"],
+                    run_dir=handoff["run_dir"],
+                    identity=handoff.get("identity") or {},
+                )
+                entry["video_export"] = dict(queued)
+                state["video_export_pool"] = video_pool.snapshot()
+                record(
+                    "case_video_export_queued",
+                    case_index=index,
+                    job_path=handoff["job_path"],
+                    pool=state["video_export_pool"],
+                )
+                apply_video_export_results(video_pool.poll())
 
     default_launch_cap = QueueConfig().max_parallel
     initial_budget = max(INITIAL_LAUNCH_LIMIT, max_parallel) if INITIAL_LAUNCH_LIMIT >= default_launch_cap else INITIAL_LAUNCH_LIMIT
     periodic_budget = max(WINDOW_LAUNCH_LIMIT, max_parallel) if WINDOW_LAUNCH_LIMIT >= default_launch_cap else WINDOW_LAUNCH_LIMIT
     index, next_sample, next_admission, deadline = 0, 0, 0, None
     window_budget, window_launched = initial_budget, 0
+    loop_completed_cleanly = False
     try:
         record("queue_started")
         for warning in warnings:
@@ -1270,6 +1345,8 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
                     deadline = None
                     finish(running)
                     completed_count += 1
+            if video_pool.has_work():
+                apply_video_export_results(video_pool.poll())
             completed = completed_count > 0
             if completed:
                 window_launched = max(0, window_launched - completed_count)
@@ -1350,6 +1427,7 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
                             launch_env = checkout_environment(environment, checkout_layout(case["cwd"]))
                             for thread_key, thread_val in DEFAULT_SUBPROCESS_THREAD_ENV.items():
                                 launch_env.setdefault(thread_key, thread_val)
+                            launch_env.setdefault(VIDEO_EXPORT_QUEUE_HANDOFF_ENV, "1")
                             with (output / f"case-{index:03d}.log").open("x") as log:
                                 process = subprocess.Popen(args, cwd=case["cwd"], stdout=log, stderr=subprocess.STDOUT,
                                                            start_new_session=True, pass_fds=lock.filenos(),
@@ -1378,7 +1456,7 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
             elif pending:
                 wake_at.append(min(ready_at[item] for item in pending))
             stop.wait(COMPLETION_CHECK_INTERVAL_S if active else max(0, min(wake_at) - time.monotonic()))
-        if state["status"] == "running": state["status"] = "finished"
+        loop_completed_cleanly = state["status"] == "running"
     except (Exception, KeyboardInterrupt) as error:
         stop.set()
         state.update(status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed", error=f"{type(error).__name__}: {error}")
@@ -1453,6 +1531,22 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
                 if entry["status"] == "not_started":
                     entry.setdefault("not_started_reason", state["status"])
                     if stop.is_set() and entry.get("retry_status") == "pending": entry["retry_status"] = "cancelled"
+            # 队列收尾前等待独立有界 CPU 视频导出池完成并在汇总中如实记录导出状态
+            if video_pool.submitted > 0:
+                try:
+                    drained = video_pool.drain(
+                        cancel_pending=stop.is_set(),
+                        running_timeout_s=30.0 if stop.is_set() else None,
+                        stop_event=stop,
+                    )
+                    apply_video_export_results(drained)
+                    state["video_export_pool"] = video_pool.snapshot()
+                except Exception as error:
+                    cleanup_failed(error)
+            if stop.is_set() and state["status"] == "running":
+                state["status"] = "interrupted"
+            if loop_completed_cleanly and state["status"] == "running":
+                state["status"] = "finished"
             try: record("queue_finished", status=state["status"])
             except Exception as error: cleanup_failed(error)
             # A broken events stream may still permit the atomic state snapshot.

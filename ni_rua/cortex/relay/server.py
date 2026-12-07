@@ -39,9 +39,12 @@ if __package__:
     )
     from .image_trim import (
         IMAGE_TRIM_BLOCK_SIZE,
+        IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS,
+        IMAGE_TRIM_MIN_KEEP_LATEST,
         IMAGE_TRIM_STRATEGIES,
         IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
         extract_parallel_tool_calls_declared,
+        resolve_trim_target_images,
     )
     from .payload import (
         ACTOR_UPSTREAM,
@@ -79,9 +82,12 @@ else:  # ``--http-worker`` runs this file as a script: import adapters from this
     )
     from ni_rua.cortex.relay.image_trim import (
         IMAGE_TRIM_BLOCK_SIZE,
+        IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS,
+        IMAGE_TRIM_MIN_KEEP_LATEST,
         IMAGE_TRIM_STRATEGIES,
         IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
         extract_parallel_tool_calls_declared,
+        resolve_trim_target_images,
     )
     from ni_rua.cortex.relay.payload import (
         ACTOR_UPSTREAM,
@@ -315,6 +321,8 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         image_trim=True,
         image_trim_block_size=IMAGE_TRIM_BLOCK_SIZE,
         image_trim_strategy=IMAGE_TRIM_STRATEGY_FIXED_BLOCK,
+        image_trim_min_stride_blocks=IMAGE_TRIM_DEFAULT_MIN_STRIDE_BLOCKS,
+        image_trim_target_images=None,
         request_projection=None,
         upstream_auth_headers=None,
         request_context=None,
@@ -377,9 +385,22 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         if image_trim_strategy not in IMAGE_TRIM_STRATEGIES:
             raise ValueError("model_proxy_invalid_image_trim_strategy")
         self.image_trim_strategy = image_trim_strategy
+        if type(image_trim_min_stride_blocks) is not int or image_trim_min_stride_blocks < 1:
+            raise ValueError("model_proxy_invalid_image_trim_min_stride_blocks")
+        self.image_trim_min_stride_blocks = image_trim_min_stride_blocks
         if type(max_inline_images) is not int or not (max_inline_images == 0 or max_inline_images >= MIN_TRIM_IMAGE_LIMIT):
             raise ValueError("model_proxy_invalid_inline_image_limit")
         self.max_inline_images = max_inline_images
+        if image_trim_target_images is not None:
+            if max_inline_images:
+                resolve_trim_target_images(
+                    max_inline_images,
+                    target_images=image_trim_target_images,
+                    min_keep_latest=IMAGE_TRIM_MIN_KEEP_LATEST,
+                )
+            elif type(image_trim_target_images) is not int or image_trim_target_images < IMAGE_TRIM_MIN_KEEP_LATEST:
+                raise ValueError("model_proxy_invalid_image_trim_target_images")
+        self.image_trim_target_images = image_trim_target_images
         if transport_recovery is not None:
             if not isinstance(transport_recovery, dict) or transport_recovery.keys() != TRANSPORT_RECOVERY_KEYS:
                 raise ValueError("model_proxy_invalid_transport_recovery")
@@ -411,6 +432,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         self.thread_owners, self.cancelled_threads = {}, {}
         self._image_trim_watermarks = {}
         self._image_trim_starts = {}
+        self._image_reuse_logs = {}
         self._runaway_runs = {}
         self._idle_runs = {}
         self._reopenable_threads = set()
@@ -692,10 +714,11 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             stream_end_s = time.monotonic() - started
             if not terminal_seen and response.length not in (None, 0):
                 raise http.client.IncompleteRead(b"", response.length)
+            # 进程内直传原始 bytes，避免无用的数 MB base64 编码与二次解码
             result = dict(
                 status=response.status,
                 headers=dict(response.getheaders()),
-                body=base64.b64encode(raw).decode(),
+                body_bytes=bytes(raw),
                 terminal_seen=terminal_seen,
             )
             is_sse = wire.is_event_stream(raw)
@@ -708,7 +731,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             result = dict(
                 error_type=type(error).__name__,
                 phase=phase,
-                body=base64.b64encode(raw).decode(),
+                body_bytes=bytes(raw),
                 status=response.status if response is not None else None,
                 headers=dict(response.getheaders()) if response is not None else {},
             )
@@ -761,6 +784,7 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 thread_id = fields.get("native_thread_id") or ""
                 self._image_trim_watermarks.pop(thread_id, None)
                 self._image_trim_starts.pop(thread_id, None)
+                self._image_reuse_logs.pop(thread_id, None)
             self.events.append(event)
             if self.metrics_path:
                 with self.metrics_path.open("a") as stream:
@@ -998,15 +1022,6 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         identity = dict(**state["identity"], request_index=number, attempt_index=retry_index + 1)
         if moved_images is not None:
             identity["tool_result_images_moved"] = moved_images
-        payload = dict(
-            url=binding.upstream_url + endpoint,
-            body=base64.b64encode(body).decode(),
-            headers=headers,
-            wire=wire.name,
-        )
-        if wire.client != CODEX_PROFILE_NAME:
-            payload["client"] = wire.client
-        serialized = json.dumps(payload)
         started = time.monotonic()
         process = None
         result, phase = None, "worker_initialization"
@@ -1036,6 +1051,16 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                     wire=wire,
                 )
             else:
+                # 仅在独立子进程 --http-worker 回退路径上序列化 JSON/base64，避免污染进程内热路径
+                payload = dict(
+                    url=binding.upstream_url + endpoint,
+                    body=base64.b64encode(body).decode(),
+                    headers=headers,
+                    wire=wire.name,
+                )
+                if wire.client != CODEX_PROFILE_NAME:
+                    payload["client"] = wire.client
+                serialized = json.dumps(payload)
                 process = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), "--http-worker"],
                     stdin=subprocess.PIPE,
@@ -1083,14 +1108,11 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
             if process.returncode != 0 or result is None:
                 raise self.policy.InfrastructureFailure("planner HTTP worker failed", retryable=False)
             response = result["result"]
-            try:
-                _, state["attempt_evidence"], _ = wire.response_evidence(
-                    base64.b64decode(response.get("body", "")),
-                    route,
-                )
-            except (ValueError, EOFError, TypeError, AttributeError):
-                pass
-            raw = base64.b64decode(response["body"])
+            raw = response.get("body_bytes")
+            if raw is None:
+                raw = base64.b64decode(response["body"])
+            elif isinstance(raw, bytearray):
+                raw = bytes(raw)
             status = response.get("status")
             if status is not None and status >= 400:
                 state["provider_explicit_error"] = True
@@ -1108,6 +1130,10 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
                 state["failure_evidence"] = dict(http_status=status, **state["attempt_evidence"]["response_error"])
                 raise wire.classify_http_failure(status, response["headers"], error_body, policy=self.policy)
             if response.get("error_type"):
+                try:
+                    _, state["attempt_evidence"], _ = wire.response_evidence(raw, route)
+                except (ValueError, EOFError, TypeError, AttributeError):
+                    pass
                 phase = response.get("phase", phase)
                 connect_failure = phase == "connecting_upstream"
                 state["failure_evidence"] = dict(

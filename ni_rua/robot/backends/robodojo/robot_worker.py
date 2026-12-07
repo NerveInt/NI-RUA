@@ -233,8 +233,10 @@ class RoboDojoAdapter:
         self.eef_gripper_dwell_step = min(self.gripper_step_limit, 0.18)
         native_step = self.env.step
         def tracked_step(env_idx_list, decimation=1):
+            self._invalidate_step_capture_cache()
             result = native_step(env_idx_list, decimation=decimation)
             self.control_step += decimation
+            self._invalidate_step_capture_cache()
             if self.dispatch_log is not None:
                 self.dispatch_log.append({"sim_step": self.control_step, "commands": {
                     name: {kind: np.asarray(value).tolist() for kind, value in command.items()}
@@ -392,6 +394,7 @@ class RoboDojoAdapter:
             return ()
 
     def _initialize_evaluator(self):
+        self._invalidate_step_capture_cache()
         # EvalEnv.reset already reset and initialized RewardManager. Register the
         # task predicates exactly where native run_eval would register them.
         self.env.run_reward()
@@ -508,6 +511,7 @@ class RoboDojoAdapter:
             timeline.append(entry)
 
     def reset(self, seed=0, layout_id=0):
+        self._invalidate_step_capture_cache()
         raise ValueError("native_reset_requires_fresh_worker_use_RobotBackend_reset")
 
     def episode_terminal(self):
@@ -515,7 +519,11 @@ class RoboDojoAdapter:
 
     def fast_forward_slice(self, checkpoint_spec):
         from ni_rua.robot.backends.robodojo.native_replay import fast_forward_adapter
-        return fast_forward_adapter(self, checkpoint_spec)
+        self._invalidate_step_capture_cache()
+        try:
+            return fast_forward_adapter(self, checkpoint_spec)
+        finally:
+            self._invalidate_step_capture_cache()
 
     def _matrix(self, pose):
         from transforms3d.quaternions import quat2mat
@@ -736,6 +744,156 @@ class RoboDojoAdapter:
         self.video_export = manifest
         return manifest
 
+    def _compiled_fk_spec(self):
+        """缓存预解析的 URDF 关节链与夹爪胶囊段规格，保证单臂 FK 耗时 <0.1ms。"""
+        model = getattr(self, "robot_model", None)
+        if not isinstance(model, dict) or not model.get("joints"):
+            return None
+        cache_key = (id(model), model.get("source_sha256"))
+        cached = getattr(self, "_fk_spec_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        np = self.np
+        compiled_joints = []
+        for joint in model["joints"]:
+            kind = str(joint.get("type", "fixed"))
+            origin = np.asarray(joint["T_parent_joint"], dtype=np.float64)
+            axis = np.asarray(joint.get("axis", (1.0, 0.0, 0.0)), dtype=np.float64)
+            norm = float(np.linalg.norm(axis))
+            unit_axis = axis / norm if norm > 1e-9 else None
+            mimic = joint.get("mimic")
+            compiled_joints.append((
+                kind,
+                str(joint["name"]),
+                str(joint["parent"]),
+                str(joint["child"]),
+                origin,
+                unit_axis,
+                str(mimic["joint"]) if isinstance(mimic, dict) else None,
+                float(mimic.get("multiplier", 1.0)) if isinstance(mimic, dict) else 1.0,
+                float(mimic.get("offset", 0.0)) if isinstance(mimic, dict) else 0.0,
+            ))
+        mask_segment = None
+        robot_model_id = getattr(getattr(self, "robot_description", None), "robot_model_id", None)
+        try:
+            from ni_rua.core.embodiment import default_embodiment
+            mask_segment = default_embodiment(robot_model_id).gripper.mask_segment
+        except Exception:
+            mask_segment = None
+        spec = (str(model.get("base_link", "base")), tuple(compiled_joints), mask_segment)
+        self._fk_spec_cache = (cache_key, spec)
+        return spec
+
+    def _arm_base_transform(self, arm_name, robot, base_link):
+        """解析机械臂基座在环境世界系中的 4x4 刚体变换并按臂与标定版本缓存。"""
+        calibration = getattr(self, "camera_calibration", None)
+        model = getattr(self, "robot_model", None)
+        tf_key = (arm_name, id(calibration), id(model))
+        cache = getattr(self, "_arm_base_transforms", None)
+        if isinstance(cache, dict) and tf_key in cache:
+            return cache[tf_key]
+        np = self.np
+        base_tf = None
+        if isinstance(calibration, dict) and isinstance(calibration.get("cameras"), dict):
+            for cam in calibration["cameras"].values():
+                if isinstance(cam, dict) and cam.get("arm") == arm_name and cam.get("T_world_base") is not None:
+                    base_tf = np.asarray(cam["T_world_base"], dtype=np.float64)
+                    break
+        if base_tf is None and hasattr(getattr(self, "robot", None), "get_link_pose"):
+            try:
+                base_tf = self._matrix(self.robot.get_link_pose(robot, base_link, [0], is_relative=True)[0])
+            except Exception:
+                base_tf = None
+        if base_tf is None:
+            if isinstance(model, dict) and model.get("T_world_base") is not None:
+                base_tf = np.asarray(model["T_world_base"], dtype=np.float64)
+        if base_tf is not None:
+            if not isinstance(cache, dict):
+                cache = {}
+                self._arm_base_transforms = cache
+            cache[tf_key] = base_tf
+        return base_tf
+
+    def _compute_arm_link_segments_m(self, arm_name, robot, joint_names, q_rad, gripper_joint_names, ee_pos):
+        """纯矩阵正运动学计算单臂连杆与夹爪胶囊段（与 object_table.robot_segments 几何一致）。"""
+        spec = self._compiled_fk_spec()
+        if spec is None:
+            return None
+        base_link, compiled_joints, mask_segment = spec
+        base_tf = self._arm_base_transform(arm_name, robot, base_link)
+        if base_tf is None:
+            return None
+        np = self.np
+        positions = {str(k): float(v) for k, v in zip(joint_names, q_rad)}
+        for g_name, g_pos in zip(gripper_joint_names, ee_pos):
+            positions.setdefault(str(g_name), float(g_pos))
+
+        poses = {base_link: base_tf}
+        for kind, name, parent, child, origin, unit_axis, mimic_joint, mimic_mult, mimic_offset in compiled_joints:
+            parent_pose = poses.get(parent)
+            if parent_pose is None:
+                continue
+            if kind == "fixed":
+                poses[child] = parent_pose @ origin
+                continue
+            if kind not in ("revolute", "continuous", "prismatic") or unit_axis is None:
+                continue
+            if mimic_joint is not None:
+                if mimic_joint not in positions:
+                    continue
+                val = positions[mimic_joint] * mimic_mult + mimic_offset
+            else:
+                if name not in positions:
+                    continue
+                val = positions[name]
+            motion = np.eye(4, dtype=np.float64)
+            if kind in ("revolute", "continuous"):
+                c = math.cos(val)
+                s = math.sin(val)
+                t = 1.0 - c
+                ux, uy, uz = float(unit_axis[0]), float(unit_axis[1]), float(unit_axis[2])
+                motion[0, 0] = c + ux * ux * t
+                motion[0, 1] = ux * uy * t - uz * s
+                motion[0, 2] = ux * uz * t + uy * s
+                motion[1, 0] = uy * ux * t + uz * s
+                motion[1, 1] = c + uy * uy * t
+                motion[1, 2] = uy * uz * t - ux * s
+                motion[2, 0] = uz * ux * t - uy * s
+                motion[2, 1] = uz * uy * t + ux * s
+                motion[2, 2] = c + uz * uz * t
+            else:
+                motion[:3, 3] = unit_axis * val
+            poses[child] = parent_pose @ origin @ motion
+
+        segments = []
+        seen = set()
+        for _, _, parent, child, *_ in compiled_joints:
+            p_pose, c_pose = poses.get(parent), poses.get(child)
+            if p_pose is None or c_pose is None:
+                continue
+            p_pos, c_pos = p_pose[:3, 3], c_pose[:3, 3]
+            if float(np.linalg.norm(p_pos - c_pos)) > 1e-4:
+                key = (
+                    round(float(p_pos[0]), 4), round(float(p_pos[1]), 4), round(float(p_pos[2]), 4),
+                    round(float(c_pos[0]), 4), round(float(c_pos[1]), 4), round(float(c_pos[2]), 4),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    segments.append([p_pos.tolist(), c_pos.tolist()])
+        if mask_segment is not None and mask_segment.link in poses:
+            pose = poses[mask_segment.link]
+            reach = float(mask_segment.length_m) * np.asarray(mask_segment.axis_local, dtype=np.float64)
+            origin_pt = pose[:3, 3]
+            tip_pt = origin_pt + pose[:3, :3] @ reach
+            key = (
+                round(float(origin_pt[0]), 4), round(float(origin_pt[1]), 4), round(float(origin_pt[2]), 4),
+                round(float(tip_pt[0]), 4), round(float(tip_pt[1]), 4), round(float(tip_pt[2]), 4),
+            )
+            if key not in seen:
+                seen.add(key)
+                segments.append([origin_pt.tolist(), tip_pt.tolist()])
+        return segments
+
     def state(self):
         arms = {}
         for robot in self.robot.robot_list:
@@ -758,15 +916,23 @@ class RoboDojoAdapter:
             command = self.robot.control_manager.prev_control[0][gripper_key]["position"][0]
             lower, upper = robot.gripper_scale
             normalized = (command - lower) / (upper - lower) if robot.gripper_move["sign"] == 1 else (upper - command) / (upper - lower)
-            arms[name] = {"joint_names": list(robot.arm_joints_name), "q_rad": q_rad,
+            joint_names = list(robot.arm_joints_name)
+            gripper_joint_names = list(robot.gripper_joints_name)
+            arm_entry = {"joint_names": joint_names, "q_rad": q_rad,
                 "qdot_rad_s": qdot_rad_s, "source_kind": "measurement",
                 "ee_pose": {"position_m": pose[:3], "quaternion_xyzw": qxyzw.tolist(), "frame_id": self.robot_description.frame_id,
                             "tcp_config_id": self.robot_description.tcp_config_id, "source_kind": "measurement"},
                 "gripper": {"goal_normalized": self.goals[name], "goal_source_kind": "command",
                     "command_normalized": float(normalized), "command_source_kind": "command",
-                    "joint_names": list(robot.gripper_joints_name),
+                    "joint_names": gripper_joint_names,
                     "position_m": ee_pos, "position_source_kind": "measurement",
                     "contact_feedback": None, "contact_feedback_reason": "no contact sensor exposed"}}
+            link_segments = self._compute_arm_link_segments_m(
+                name, robot, joint_names, q_rad, gripper_joint_names, ee_pos
+            )
+            if link_segments:
+                arm_entry["link_segments_m"] = link_segments
+            arms[name] = arm_entry
         return {"arms": arms, "frame_id": self.robot_description.frame_id, "tcp_config_id": self.robot_description.tcp_config_id,
                 "sim_step": self.control_step, "step_domain": "adapter_control_step"}
 
@@ -778,25 +944,69 @@ class RoboDojoAdapter:
         except OSError:
             target.write_bytes(source.read_bytes())
 
+    def _invalidate_step_capture_cache(self):
+        """任何物理步进、重置或重放前立即失效同一步采集缓存，严禁跨步复用。"""
+        self._step_capture_cache = None
+
+    def _step_capture_key(self, legacy_png: bool):
+        """构造严格的同一步采集缓存索引：(episode/env_generation, control_step, sim_time, camera_config)。"""
+        env = getattr(self, "env", None)
+        sim_obj = getattr(getattr(env, "sim", None), "sim", None)
+        raw_sim_time = getattr(sim_obj, "current_time", None)
+        sim_time_s = float(raw_sim_time) if isinstance(raw_sim_time, (int, float)) else None
+        cam_mgr = getattr(env, "camera_manager", None)
+        cam_names = None
+        if cam_mgr is not None:
+            names_list = getattr(cam_mgr, "camera_names", None)
+            if isinstance(names_list, (list, tuple)) and names_list:
+                cam_names = tuple(names_list[0])
+        img_cfg = getattr(self, "image_settings", None)
+        img_cfg_key = (
+            tuple(sorted((k, v) for k, v in img_cfg.items() if isinstance(v, (str, int, float, bool, type(None)))))
+            if isinstance(img_cfg, dict)
+            else None
+        )
+        cal = getattr(self, "camera_calibration", None)
+        cal_key = id(cal) if cal is not None else None
+        episode_gen_key = (
+            getattr(self, "episode_index", 0),
+            getattr(self, "env_generation", 0),
+            getattr(self, "seed", None),
+            getattr(self, "layout_id", None),
+        )
+        camera_config_key = (
+            getattr(self, "observation_profile", None),
+            bool(legacy_png),
+            img_cfg_key,
+            cam_names,
+            cal_key,
+        )
+        return (episode_gen_key, self.control_step, sim_time_s, camera_config_key)
+
     def _reusable_step_capture(self, legacy_png: bool):
-        """判断当前仿真步是否存在可复用的已渲染相机缓冲与图像文件。"""
+        """判断当前暂停仿真步是否存在可复用的已渲染相机缓冲与图像文件。"""
         cache = getattr(self, "_step_capture_cache", None)
-        if (cache is None or cache["sim_step"] != self.control_step
-                or cache["legacy_png_ipc"] != legacy_png
-                or cache["obs_source"] is not self.obs
-                or cache["get_obs_fn"] != self.obs.get_obs):
+        if (
+            cache is None
+            or cache.get("cache_key") != self._step_capture_key(legacy_png)
+            or cache.get("obs_source") is not self.obs
+            or cache.get("get_obs_fn") != self.obs.get_obs
+            or cache.get("env_source") is not getattr(self, "env", None)
+        ):
             return None
         if not all(camera_path(item).is_file() for item in cache["cameras"]):
             return None
         return cache
 
     def _cache_step_capture(self, raw, cameras, legacy_png: bool):
-        """记录当前仿真步的渲染输出与已落盘相机元数据，供同一步后续观测复用。"""
+        """记录当前暂停仿真步的渲染输出与已落盘相机元数据，供同一步后续观测与动作前 before=observe 复用。"""
         self._step_capture_cache = {
             "sim_step": self.control_step,
+            "cache_key": self._step_capture_key(legacy_png),
             "legacy_png_ipc": legacy_png,
             "obs_source": self.obs,
             "get_obs_fn": self.obs.get_obs,
+            "env_source": getattr(self, "env", None),
             "raw": raw,
             "cameras": [dict(item) for item in cameras],
         }
@@ -852,8 +1062,8 @@ class RoboDojoAdapter:
                 camera = manager.cameras[0][manager.camera_names[0].index(camera_id)]
                 cameras[-1].update(save_depth_capture(directory / f"{camera_id}.depth.npz", values["depth"],
                                                       (height, width), camera.get_clipping_range()))
-        if video_only or getattr(self, "_cache_next_observe", False) or cached is not None:
-            self._cache_step_capture(raw, cameras, legacy_png)
+        # 仿真暂停且本次正式/录屏采集完成后即写入同一步缓存，供下一动作 before=observe 零重渲染复用
+        self._cache_step_capture(raw, cameras, legacy_png)
         raw_state = self.state()
         observation = {"raw_observation_id": observation_id, "data_origin": "robodojo_runtime", "world_kind": "observed",
                 "observation_profile": self.observation_profile, "robot_model_id": self.robot_description.robot_model_id, "cameras": cameras,
@@ -899,6 +1109,7 @@ class RoboDojoAdapter:
         # objects, evaluator success or the simulator's collision state.
         if hasattr(self, "native_actions_dispatched"):
             self.native_actions_dispatched += 1
+        self._invalidate_step_capture_cache()
         self.env.take_action(action)
         self.goals = {
             "left": float(self.np.clip(row[left_slot.jaw], 0, 1)) if left_slot.jaw is not None else 1.0,
@@ -2378,17 +2589,61 @@ class RoboDojoAdapter:
                     receipt.setdefault("trace_projection_error", str(err))
         return receipt
 
+    def _supports_fast_app_exit(self):
+        """判断 self.app 是否为真实 Isaac SimulationApp 且未强制要求逐扩展慢卸载。"""
+        if os.environ.get("NI_RUA_ROBODOJO_FULL_APP_UNLOAD") == "1":
+            return False
+        app = getattr(self, "app", None)
+        if app is None:
+            return False
+        # 真实 SimulationApp 在实例字典中持有 `_app`，避免误命中 unittest.mock.Mock 惰性属性
+        raw_kit_app = vars(app).get("_app") if hasattr(app, "__dict__") else None
+        if raw_kit_app is None:
+            return False
+        context = getattr(app, "context", None)
+        return context is not None and callable(getattr(context, "close_stage", None))
+
+    def _fast_close_simulation_app(self):
+        """对真实 Isaac SimulationApp 停 Replicator 并关 Stage，跳过 69s 逐扩展卸载（随后 protocol.py 发完 ACK 即 os._exit(0)）。"""
+        if not self._supports_fast_app_exit():
+            return False
+        app = self.app
+        try:
+            import omni.replicator.core as rep
+
+            if rep.orchestrator.get_status() not in (
+                rep.orchestrator.Status.STOPPED,
+                rep.orchestrator.Status.STOPPING,
+            ):
+                rep.orchestrator.stop()
+            rep.orchestrator.set_capture_on_play(False)
+        except Exception:
+            pass
+        context = app.context
+        can_close = getattr(context, "can_close_stage", None)
+        if not callable(can_close) or can_close():
+            context.close_stage()
+        try:
+            app._exiting = True
+        except Exception:
+            pass
+        return True
+
     def close(self, progress=None):
         progress = progress or (lambda value: None)
         try:
             self.env.close()
             progress({"phase": "environment_closed"})
         finally:
+            fast_exit = self._supports_fast_app_exit()
             try:
-                progress({"phase": "application_close_started",
-                          "fast_shutdown": getattr(self.app, "config", {}).get("fast_shutdown")})
+                progress({
+                    "phase": "application_close_started",
+                    "fast_shutdown": True if fast_exit else getattr(self.app, "config", {}).get("fast_shutdown"),
+                })
             finally:
-                self.app.close()
+                if not self._fast_close_simulation_app():
+                    self.app.close()
             progress({"phase": "application_closed"})
 
 

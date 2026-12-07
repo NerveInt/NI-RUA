@@ -2124,5 +2124,110 @@ class ProxyImageReuseTests(unittest.TestCase):
         self.assertEqual(sum(event["kind"] == "model_images_reused" for event in proxy.events), 1)
         self.assertEqual(sum(event["kind"] == "model_request_retry" for event in proxy.events), 1)
 
+    def test_inprocess_http_skips_base64_and_json_worker_payload_encoding(self):
+        # 进程内 _inprocess_http 路径严禁再对请求/响应做无用 base64 编解码
+        import ni_rua.cortex.relay.server as relay_server
+
+        payload = json.dumps({
+            "model": "fixture",
+            "stream": True,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "x" * 16384}]}],
+        }).encode()
+        with mock.patch.object(relay_server.base64, "b64encode", wraps=relay_server.base64.b64encode) as enc_spy, \
+             mock.patch.object(relay_server.base64, "b64decode", wraps=relay_server.base64.b64decode) as dec_spy:
+            with ModelRequestProxy(self.upstream, max_requests=4) as proxy:
+                raw_ok = self.request(proxy, payload)
+                self.assertIn(b"response.completed", raw_ok)
+                self.script = ["503", "complete"]
+                with mock.patch.object(proxy.policy, "_retry_delay_seconds", return_value=0.001):
+                    raw_retry = self.request(proxy, payload)
+                self.assertIn(b"response.completed", raw_retry)
+        self.assertEqual(enc_spy.call_count, 0)
+        self.assertEqual(dec_spy.call_count, 0)
+
+    def test_image_reuse_monotonic_anchor_no_drift_and_same_request_re_inline_on_trim(self):
+        # 水印推进裁掉前置原图后：
+        # 1) 指向存活原图的重复占位符锚点字节级不变（无编号漂移）；
+        # 2) 指向被裁原图的最早存活重复位在同一请求内自动重内联，后续同像素改为指向该新锚点（零悬空引用）。
+        def img(tag):
+            return {"type": "input_image", "image_url": f"data:image/webp;base64,{tag}" + ("Z" * 120)}
+
+        # 槽位 0..9：0=A, 1=B, 2=C, 3=D, 4=E, 5=F, 6=A(dup 0), 7=E(dup 4), 8=A(dup 0), 9=E(dup 4)
+        tags = ["A", "B", "C", "D", "E", "F", "A", "E", "A", "E"]
+        items_t1 = [{"type": "message", "role": "user", "content": [img(t)]} for t in tags]
+        req_t1 = {"model": "fixture", "input": items_t1}
+        raw_t1 = json.dumps(req_t1, separators=(",", ":")).encode()
+
+        with ModelRequestProxy(self.upstream, image_reuse=True, image_trim_block_size=4) as proxy:
+            state = {"identity": {"native_thread_id": "thread-anchor"}}
+            out_t1, _ = proxy._prepare_responses_body(state, req_t1, raw_t1)
+            self.assertEqual(out_t1["input"][0]["content"][0]["type"], "input_image")
+            self.assertEqual(out_t1["input"][4]["content"][0]["type"], "input_image")
+            self.assertEqual(out_t1["input"][6]["content"][0]["type"], "input_text")
+            self.assertIn("image 1", out_t1["input"][6]["content"][0]["text"])
+            slot7_t1_text = out_t1["input"][7]["content"][0]["text"]
+            slot9_t1_text = out_t1["input"][9]["content"][0]["text"]
+            self.assertIn("image 5", slot7_t1_text)
+            self.assertEqual(slot7_t1_text, slot9_t1_text)
+            self.assertEqual(state["image_trim_telemetry"]["image_reuse_re_inlined"], 0)
+
+            # 推进水印至 4（裁掉槽位 0..3）：槽位 6 的 A 自动重内联，槽位 7/9 的 E 占位符与 T1 字节完全一致
+            items_t2 = items_t1 + [
+                {"type": "message", "role": "user", "content": [img(f"N{k}")]} for k in range(10)
+            ]
+            req_t2 = {"model": "fixture", "input": items_t2}
+            raw_t2 = json.dumps(req_t2, separators=(",", ":")).encode()
+            out_t2, _ = proxy._prepare_responses_body(state, req_t2, raw_t2, force_advance=True, retry_index=0)
+            self.assertEqual(proxy._image_trim_watermarks["thread-anchor"], (4, 20))
+            self.assertEqual([item["content"][0]["type"] for item in out_t2["input"][:4]], ["input_text"] * 4)
+            # 原槽位 0 被裁，最早存活的槽位 6 在同请求内恢复为真实 input_image
+            self.assertEqual(out_t2["input"][6]["content"][0]["type"], "input_image")
+            self.assertEqual(out_t2["input"][6]["content"][0]["image_url"], img("A")["image_url"])
+            # 槽位 8 改为指向重内联后的锚点 image 7（绝不悬空指向被裁的 image 1）
+            self.assertEqual(out_t2["input"][8]["content"][0]["type"], "input_text")
+            self.assertIn("image 7", out_t2["input"][8]["content"][0]["text"])
+            self.assertNotIn("image 1", out_t2["input"][8]["content"][0]["text"])
+            # 指向存活槽位 4 的槽位 7 与 9 保持字节级零漂移
+            self.assertEqual(out_t2["input"][7]["content"][0]["text"], slot7_t1_text)
+            self.assertEqual(out_t2["input"][9]["content"][0]["text"], slot9_t1_text)
+            self.assertEqual(state["image_trim_telemetry"]["image_reuse_re_inlined"], 1)
+
+            # 下一轮追加新图（水印不动）：前缀 [:20] 字节级 100% 一致且不再重复计数 re_inlined
+            items_t3 = items_t2 + [{"type": "message", "role": "user", "content": [img("A")]}]
+            req_t3 = {"model": "fixture", "input": items_t3}
+            raw_t3 = json.dumps(req_t3, separators=(",", ":")).encode()
+            out_t3, _ = proxy._prepare_responses_body(state, req_t3, raw_t3)
+            self.assertEqual(out_t3["input"][:20], out_t2["input"][:20])
+            self.assertIn("image 7", out_t3["input"][20]["content"][0]["text"])
+            self.assertEqual(state["image_trim_telemetry"]["image_reuse_re_inlined"], 0)
+
+    def test_image_trim_configurable_stride_blocks_and_target_images_reduces_repeat_busts(self):
+        # 增大单次裁剪步幅/降低目标张数可显著减少长对话内的重复裁剪击穿次数，非法参数立即报错
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, image_trim_min_stride_blocks=0)
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, image_trim_min_stride_blocks=True)
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_target_images=24)
+        with self.assertRaises(ValueError):
+            ModelRequestProxy(self.upstream, max_inline_images=24, image_trim_target_images=4)
+
+        def run_sequence(**proxy_kwargs):
+            with ModelRequestProxy(self.upstream, max_inline_images=36, image_trim_block_size=4, **proxy_kwargs) as proxy:
+                state = {"identity": {"native_thread_id": "thread-stride"}}
+                for steps in range(1, 31):  # 30 steps * 3 images = 90 images
+                    req = ModelProxyTest.image_steps(steps, payload=40)
+                    raw = json.dumps(req, separators=(",", ":")).encode()
+                    out, body = proxy._prepare_responses_body(state, req, raw)
+                    self.assertLessEqual(len(ModelRequestProxy._inline_image_locations(out)), 36)
+                    if steps <= 12:
+                        self.assertIs(body, raw)
+                return [e for e in proxy.events if e["kind"] == "model_images_trimmed"]
+
+        default_trims = run_sequence()
+        wider_stride_trims = run_sequence(image_trim_min_stride_blocks=7, image_trim_target_images=12)
+        self.assertGreater(len(default_trims), len(wider_stride_trims))
+        self.assertGreaterEqual(wider_stride_trims[0]["blocks_trimmed"], 7)
+
 if __name__ == "__main__":
     unittest.main()

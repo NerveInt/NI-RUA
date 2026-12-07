@@ -387,8 +387,47 @@ def episode_summary(store, identity, session, harness, *, benchmark, final_statu
         result[key] = None
     if video_export is not None:
         result["video_export"] = dict(video_export)
+        if result["video_export"].get("status") in {"pending", "queued", "running", "failed", "cancelled"}:
+            result["artifact_complete_at"] = None
     result.update(observer_summary(store, identity, final_status))
     return classify_episode_result(result, final_status)
+
+
+def episode_ready_for_video_pool(summary, queue_cleanup=None, handoff=None):
+    """校验单局是否满足移交独立 CPU 视频导出池的硬前置：评分封存、仿真关闭确认且 GPU/PID 已释放。"""
+    if not isinstance(summary, dict):
+        return False
+    if summary.get("cleanup_status") in {"failed", "unknown"}:
+        return False
+    if isinstance(queue_cleanup, dict):
+        if queue_cleanup.get("gateway_exit_confirmed") is False:
+            return False
+        if queue_cleanup.get("process_exit_confirmed") is False:
+            return False
+        if queue_cleanup.get("worker_exit_confirmed") is False:
+            return False
+    cleanup = summary.get("cleanup")
+    robot_cleanup = cleanup.get("robot") if isinstance(cleanup, dict) else None
+    if isinstance(robot_cleanup, dict):
+        if robot_cleanup.get("process_exit_confirmed") is False:
+            return False
+        if (
+            robot_cleanup.get("pid") is not None
+            and robot_cleanup.get("process_exit_confirmed") is not True
+            and not (isinstance(queue_cleanup, dict) and queue_cleanup.get("worker_exit_confirmed") is True)
+        ):
+            return False
+    if isinstance(handoff, dict):
+        job_path = handoff.get("job_path")
+        return isinstance(job_path, str) and bool(job_path.strip())
+    video_export = summary.get("video_export")
+    if not isinstance(video_export, dict):
+        return False
+    return (
+        video_export.get("status") in {"queued", "pending"}
+        and isinstance(video_export.get("job_path"), str)
+        and bool(video_export["job_path"].strip())
+    )
 
 def record_evaluation(store, identity, result):
     evidence = {**identity, "result": result}

@@ -167,12 +167,27 @@ def actor_robot_state(value, profile=ACTOR_PROFILE, *, arms=None):
     if not isinstance(result.get("arms"), dict) or set(result["arms"]) - allowed_arms:
         raise ValueError("invalid_actor_robot_arms")
     for name, state in result["arms"].items():
-        state = fields(state, ("joint_names", "q_rad", "qdot_rad_s", "source_kind", "ee_pose", "gripper"))
+        state = fields(
+            state,
+            ("joint_names", "q_rad", "qdot_rad_s", "source_kind", "ee_pose", "gripper", "link_segments_m"),
+        )
         if profile == LEGACY_ACTOR_PROFILE:
             state.pop("qdot_rad_s", None)
             state.pop("joint_names", None)
-        elif "qdot_rad_s" in state:
-            finite_vector(state["qdot_rad_s"], len(state.get("q_rad", [])), "qdot_rad_s")
+            state.pop("link_segments_m", None)
+        else:
+            if "qdot_rad_s" in state:
+                finite_vector(state["qdot_rad_s"], len(state.get("q_rad", [])), "qdot_rad_s")
+            if "link_segments_m" in state:
+                # 标定 profile 允许附带公共 URDF 正运动学连杆胶囊段，严格校验有限 3D 端点对
+                segments = state["link_segments_m"]
+                if not isinstance(segments, list):
+                    raise ValueError("invalid_link_segments_m")
+                for seg in segments:
+                    if not isinstance(seg, list) or len(seg) != 2:
+                        raise ValueError("invalid_link_segments_m")
+                    finite_vector(seg[0], 3, "link_segments_m")
+                    finite_vector(seg[1], 3, "link_segments_m")
         if "q_rad" in state:
             finite_vector(state["q_rad"], len(state["q_rad"]), "q_rad")
         pose = fields(state.get("ee_pose", {}), ("position_m", "quaternion_xyzw", "frame_id", "tcp_config_id", "source_kind"))
