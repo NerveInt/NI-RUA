@@ -208,15 +208,15 @@ def _hydrate_scene3d_via_client(
     camera_id: str | None = None,
     client=None,
 ) -> Cloud:
-    """经 `NiRuaClient` 按需调用 `geometry_query(kind='scene3d')` 水合点云并按 `(pid, obs_id, cam_id)` 缓存。"""
+    """经 `NiRuaClient` 按需调用 `geometry_query(kind='scene3d')` 水合点云并按通道键与 `(obs_id, cam_id)` 缓存。"""
     if not isinstance(observation_id, str) or not observation_id:
         raise CloudNotLoadedError(f"scene3d_hydration_failed: invalid observation_id={observation_id!r}")
     cam_key = camera_id if isinstance(camera_id, str) and camera_id else None
-    pid = os.getpid()
-    cache_key = (pid, observation_id, cam_key)
+    eff_client = _get_default_client() if client is None else client
+    client_token = _default_client_token(type(eff_client)) if client is None else None
+    cache_key = (client_token, observation_id, cam_key)
     if client is None and cache_key in _SCENE3D_CLOUD_CACHE:
         return _SCENE3D_CLOUD_CACHE[cache_key]
-    eff_client = _get_default_client() if client is None else client
     req = {"kind": "scene3d", "observation_id": observation_id}
     if cam_key is not None:
         req["camera_id"] = cam_key
@@ -226,7 +226,7 @@ def _hydrate_scene3d_via_client(
             f"scene3d_hydration_failed: geometry_query unsuccessful for observation_id={observation_id!r}"
         )
     data = resp.get("data")
-    if not isinstance(data, dict) or data.get("status") != "supported":
+    if not isinstance(data, dict) or data.get("status") not in ("conditional", "supported"):
         raise CloudNotLoadedError(
             f"scene3d_hydration_failed: unsupported scene3d status for observation_id={observation_id!r}"
         )
@@ -242,7 +242,7 @@ def _hydrate_scene3d_via_client(
         _SCENE3D_CLOUD_CACHE[cache_key] = cloud
         resolved_cam = val.get("camera_id")
         if isinstance(resolved_cam, str) and resolved_cam:
-            _SCENE3D_CLOUD_CACHE[(pid, observation_id, resolved_cam)] = cloud
+            _SCENE3D_CLOUD_CACHE[(client_token, observation_id, resolved_cam)] = cloud
     return cloud
 
 

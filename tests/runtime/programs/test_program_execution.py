@@ -1082,12 +1082,12 @@ print(json.dumps(denied))
                 if obs_id == 'obs_1':
                     val = {'artifact': art_obs1, 'camera_id': cam_id, 'points': 16, 'table_z': 0.765}
                     return ToolResponse([dict(type='inputText', text='{}')],
-                                        data=dict(status='supported', frame_id='env_origin', value=val),
+                                        data=dict(status='conditional', frame_id='env_origin', value=val),
                                         kind='geometry')
                 if obs_id == 'obs_2':
                     val = {'artifact': art_obs2, 'camera_id': cam_id, 'points': 24, 'table_z': 0.765}
                     return ToolResponse([dict(type='inputText', text='{}')],
-                                        data=dict(status='supported', frame_id='env_origin', value=val),
+                                        data=dict(status='conditional', frame_id='env_origin', value=val),
                                         kind='geometry')
                 return ToolResponse([dict(type='inputText', text='{}')],
                                     data=dict(status='unsupported', reason='unknown_observation'),
