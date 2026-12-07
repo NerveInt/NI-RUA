@@ -26,6 +26,7 @@ Network: the namespace has no network interfaces besides loopback.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import importlib.machinery
 import importlib.util
@@ -137,6 +138,8 @@ ACTOR_ISOLATION = "bubblewrap_namespaces_package_egress_v1"
 INBOUND_SOCKET_DIR = "/run/ni-rua-inbound"
 # 沙盒内只读预装科学计算包的固定挂载根目录（隔离宿主机路径，避免暴露 $HOME）。
 SANDBOX_PYTHON_PACKAGES_DIR = Path("/opt/ni-rua-py")
+# 挂载到沙盒系统 Python dist/site-packages 目录的只读 `.pth` 文件名（抵抗 `PYTHONPATH` 覆写）。
+SANDBOX_PYTHON_PTH_NAME = "ni_rua_py.pth"
 # 白名单预装包及其 manylinux 同级动态库目录（仅在 ABI 与依赖完全匹配时只读挂载）。
 _PREBUILT_PYTHON_PACKAGES = (
     ("numpy", ("numpy.libs",)),
@@ -162,6 +165,36 @@ def _cached_python_extension_suffix(python_path: str, mtime_ns: int, size: int) 
         return None
     suffix = result.stdout.strip()
     return suffix if suffix.startswith(".") and suffix.endswith(".so") else None
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_python_pth_site_dir(python_path: str, mtime_ns: int, size: int) -> Path | None:
+    """探测沙盒系统 python3 用于挂载只读 `.pth` 的系统 dist/site-packages 目录（避开 purelib/platlib）。"""
+    del mtime_ns, size
+    try:
+        result = subprocess.run(
+            [
+                python_path, "-I", "-S", "-c",
+                "import json, site, sysconfig; "
+                "print(json.dumps([site.getsitepackages(), "
+                "[sysconfig.get_path('purelib'), sysconfig.get_path('platlib')]]))",
+            ],
+            capture_output=True, text=True, timeout=5, check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    site_dirs, pure_plat = json.loads(result.stdout)
+    excluded = {p for p in pure_plat if p}
+    for entry in site_dirs:
+        if not entry or entry in excluded:
+            continue
+        path = Path(entry)
+        if path.is_absolute() and ".." not in path.parts:
+            return path
+    return None
 
 
 def _scan_package_elf_objects(root: Path) -> tuple[bool, list[Path]]:
@@ -455,6 +488,7 @@ class AgentSandbox:
         self.owner_accept_stop = threading.Event()
         self.mounts = ()
         self.prebuilt_python_mounts = ()
+        self.prebuilt_python_pth_mount = None
         self.prepared = False
 
     def _accept_owner_connections(self):
@@ -498,6 +532,12 @@ class AgentSandbox:
         return _cached_prebuilt_python_mounts(
             str(python_runtime), st.st_mtime_ns, st.st_size, sys.executable, system_targets
         )
+
+    @classmethod
+    def _prebuilt_python_pth_site_dir(cls, python_runtime: Path) -> Path | None:
+        """解析沙盒系统 python3 用于只读挂载 `.pth` 的系统 dist/site-packages 目录。"""
+        st = python_runtime.stat()
+        return _cached_python_pth_site_dir(str(python_runtime), st.st_mtime_ns, st.st_size)
 
     @staticmethod
     def _probe_user_namespace(bwrap, python, uid, gid, runtime_mounts=None):
@@ -670,6 +710,18 @@ class AgentSandbox:
                 else ()
             )
             mounts.extend((source, target, True) for source, target in prebuilt_python_mounts)
+            if prebuilt_python_mounts:
+                pth_site_dir = self._prebuilt_python_pth_site_dir(self.python_runtime)
+                if pth_site_dir is not None:
+                    pth_file = self.private_root / SANDBOX_PYTHON_PTH_NAME
+                    if pth_file.is_symlink() or pth_file.is_dir():
+                        raise ValueError(error + "_python_pth_must_be_regular_file")
+                    pth_file.unlink(missing_ok=True)
+                    pth_target = pth_site_dir / SANDBOX_PYTHON_PTH_NAME
+                    self.prebuilt_python_pth_mount = (pth_file, pth_target)
+                    pth_file.write_text(f"{SANDBOX_PYTHON_PACKAGES_DIR}\n", encoding="utf-8")
+                    pth_file.chmod(0o444)
+                    mounts.append((pth_file, pth_target, True))
             mounts.extend((source, target, True) for source, target in self.read_paths)
             destinations = [target for _, target, _ in mounts]
             parents = set()
@@ -758,4 +810,7 @@ class AgentSandbox:
         if self.inbound_ports:
             try: (self.ipc / "inbound").rmdir()
             except OSError: pass
+        if self.prebuilt_python_pth_mount is not None:
+            self.prebuilt_python_pth_mount[0].unlink(missing_ok=True)
+            self.prebuilt_python_pth_mount = None
         self.prepared = False

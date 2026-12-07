@@ -295,6 +295,93 @@ class CodexSandboxTests(unittest.TestCase):
             finally:
                 sandbox_no_pkg.close()
 
+    def test_sandbox_pth_preserves_numpy_and_scipy_across_pythonpath_overrides(self):
+        """回归测试：只读 `.pth` 永久注册 `/opt/ni-rua-py`，抵抗 `PYTHONPATH=/tmp`、空串及取消设置，且维持只读与隔离边界。"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            actor, home, ipc, private = (root / name for name in ("actor", "codex", "ipc", "private"))
+            for path in (actor, home, ipc, private):
+                path.mkdir(mode=0o700)
+            sandbox = CodexSandbox(private, ipc, actor, home, self._python(), packages=True)
+            prefix, env = sandbox.prepare()
+            try:
+                self.assertIsNotNone(sandbox.prebuilt_python_pth_mount, "同 ABI 宿主机应挂载只读 .pth 文件")
+                pth_host, pth_target = sandbox.prebuilt_python_pth_mount
+                self.assertEqual(pth_host.read_text(encoding="utf-8"), "/opt/ni-rua-py\n")
+                self.assertEqual(pth_target.name, "ni_rua_py.pth")
+                self.assertIn("/opt/ni-rua-py", env.get("PYTHONPATH", "").split(os.pathsep))
+
+                def run_shell(script):
+                    return subprocess.run(
+                        prefix + ["/bin/bash", "-lc", script],
+                        env={**os.environ, **env}, capture_output=True, text=True, timeout=15,
+                    )
+
+                res_ver = run_shell(
+                    'PYTHONPATH=/tmp python3 -c "import numpy as np, scipy; print(np.__version__, scipy.__version__)"'
+                )
+                self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
+                self.assertEqual(len(res_ver.stdout.strip().split()), 2, res_ver.stdout)
+
+                override_probe = (
+                    "printf 'PROBE_VAL = 99\\n' > /tmp/tmp_pth_override_mod.py && "
+                    "PYTHONPATH=/tmp python - <<'PY'\n"
+                    "import errno, os, sysconfig, numpy as np, scipy, tmp_pth_override_mod\n"
+                    "from pathlib import Path\n"
+                    "assert tmp_pth_override_mod.PROBE_VAL == 99\n"
+                    "assert np.__file__.startswith('/opt/ni-rua-py/numpy/'), np.__file__\n"
+                    "assert scipy.__file__.startswith('/opt/ni-rua-py/scipy/'), scipy.__file__\n"
+                    f"assert not Path({str(Path.home())!r}).exists()\n"
+                    "pkg_dirs = [Path(sysconfig.get_path(n)) for n in ('purelib', 'platlib')]\n"
+                    "assert not any(p.exists() for p in pkg_dirs), pkg_dirs\n"
+                    f"pth = Path({str(pth_target)!r})\n"
+                    "assert sorted(os.listdir(pth.parent)) == ['ni_rua_py.pth'], os.listdir(pth.parent)\n"
+                    "assert pth.read_text(encoding='utf-8') == '/opt/ni-rua-py\\n'\n"
+                    "for target in (Path(np.__file__), pth):\n"
+                    "    try:\n"
+                    "        target.write_text('x', encoding='utf-8')\n"
+                    "        raise AssertionError(f'expected read-only: {target}')\n"
+                    "    except OSError as exc:\n"
+                    "        assert exc.errno == errno.EROFS, (target, exc)\n"
+                    "try:\n"
+                    "    (pth.parent / 'injected.pth').write_text('/tmp\\n', encoding='utf-8')\n"
+                    "    raise AssertionError('site dir must not be writable')\n"
+                    "except OSError as exc:\n"
+                    "    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc\n"
+                    "PY"
+                )
+                res_override = run_shell(override_probe)
+                self.assertEqual(res_override.returncode, 0, res_override.stderr)
+
+                for script in (
+                    'PYTHONPATH="" python3 -c "import numpy as np, scipy; assert np.__file__.startswith(\'/opt/ni-rua-py/numpy/\')"',
+                    'env -u PYTHONPATH python3 -c "import numpy as np, scipy; assert np.__file__.startswith(\'/opt/ni-rua-py/numpy/\')"',
+                ):
+                    with self.subTest(script=script):
+                        res = run_shell(script)
+                        self.assertEqual(res.returncode, 0, res.stderr)
+            finally:
+                sandbox.close()
+
+            self.assertIsNone(sandbox.prebuilt_python_pth_mount)
+            self.assertFalse(pth_host.exists())
+
+            sandbox_no_pkg = CodexSandbox(private, ipc, actor, home, self._python(), packages=False)
+            prefix_no_pkg, env_no_pkg = sandbox_no_pkg.prepare()
+            try:
+                self.assertIsNone(sandbox_no_pkg.prebuilt_python_pth_mount)
+                res_no_pth = subprocess.run(
+                    prefix_no_pkg + [
+                        "python3", "-c",
+                        f"from pathlib import Path; p = Path({str(pth_target)!r}); "
+                        "assert not p.exists() and not p.parent.exists()",
+                    ],
+                    env={**os.environ, **env_no_pkg}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(res_no_pth.returncode, 0, res_no_pth.stderr)
+            finally:
+                sandbox_no_pkg.close()
+
     def test_host_environment_is_cleared_before_namespace_processes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); actor, home, ipc, private = (root / name for name in ("actor", "codex", "ipc", "private"))
