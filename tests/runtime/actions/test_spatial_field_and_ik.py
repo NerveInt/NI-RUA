@@ -2276,8 +2276,18 @@ print(json.dumps({{
             self.assertEqual(single["reachable"], batch_res[idx]["reachable"])
             self.assertEqual(single["reason"], batch_res[idx]["reason"])
 
-        # 2) 广播、空批量、超规范角混入、几何臂展剪枝、夹爪对称与 flange 模式
+        # 2) 广播、空批量、非法 pose_kind / 空非空长度错配报错、超规范角混入、几何臂展剪枝、夹爪对称与 flange 模式
         self.assertEqual(s3.check_reachability_batch("right", [], []), [])
+        for bad_kw in (
+            dict(arm="right", positions_m=[], angles_deg=[], pose_kind="bogus"),
+            dict(arm="right", positions_m=[[0.22, -0.18, 0.85]], angles_deg=[]),
+            dict(arm="right", positions_m=[], angles_deg=[[0.0, 0.0, 0.0]]),
+            dict(arm="right", positions_m=[], angles_deg=[0.0, 0.0, 0.0]),
+            dict(arm="right", positions_m=[[0.22, -0.18, 0.85]], quaternions_xyzw=[], pose_kind="flange"),
+            dict(arm="right", positions_m=[], quaternions_xyzw=[[0.0, 0.0, 0.0, 1.0]], pose_kind="flange"),
+        ):
+            with self.assertRaises(ValueError):
+                ikp.check_poses_reachability_batch(**bad_kw)
         bcast = s3.check_reachability_batch(
             "right",
             [[0.22, -0.18, 0.85], [1.80, -0.18, 0.85]],
@@ -2343,7 +2353,7 @@ print(json.dumps({{
         self.assertIn("reachability", reg)
         self.assertIn("reachable_roll_about_target_axis_deg", reg)
 
-        # 5) 跨本体验证：Franka Panda (7-DoF) 与 SO-101 (5-DoF 不对称夹爪不翻转)
+        # 5) 跨本体验证：Franka Panda (7-DoF，含倾斜位姿 + table_z_m 全连杆桌面净空 FP=0) 与 SO-101 (5-DoF 不对称夹爪不翻转)
         panda_res = s3.check_reachability_batch(
             "arm0",
             [[0.35, 0.0, 0.45], [2.50, 0.0, 0.45]],
@@ -2353,6 +2363,41 @@ print(json.dumps({{
         self.assertEqual(len(panda_res), 2)
         self.assertTrue(panda_res[0]["reachable"])
         self.assertFalse(panda_res[1]["reachable"])
+
+        # Panda 60 个低矮倾斜位姿 + table_z_m=0.25：严格验证 _fk_manifest 全连杆（含 link7/hand/finger/camera）零假阳性
+        panda_ctx = ikp._resolve_ndof_context("arm0", "libero-franka-panda", None)
+        self.assertIsNotNone(panda_ctx)
+        assert panda_ctx is not None
+        panda_twb, _ = ikp._ndof_resolve_base_and_seed(panda_ctx, None, None, None)
+        rng_p = np.random.default_rng(99)
+        p_pos_60 = np.column_stack(
+            [rng_p.uniform(0.28, 0.55, size=60), rng_p.uniform(-0.22, 0.22, size=60), rng_p.uniform(0.26, 0.42, size=60)]
+        )
+        p_ang_60 = np.column_stack(
+            [rng_p.uniform(-55.0, 55.0, size=60), rng_p.uniform(-45.0, 45.0, size=60), rng_p.uniform(-180.0, 180.0, size=60)]
+        )
+        table_z_test = 0.25
+        panda_tbl_res = ikp.check_poses_reachability_batch(
+            "arm0",
+            p_pos_60,
+            p_ang_60,
+            robot_model="libero-franka-panda",
+            table_z_m=table_z_test,
+        )
+        self.assertEqual(len(panda_tbl_res), 60)
+        for rec in panda_tbl_res:
+            if rec["joint_q_rad"] is not None:
+                smap = {jn: float(val) for jn, val in zip(panda_ctx["joint_names"], rec["joint_q_rad"])}
+                poses_full = ikp._fk_manifest(panda_ctx["manifest"], smap, T_world_base=panda_twb, require_source_kind=False)
+                true_tbl_clr = min(
+                    float(mat[2, 3]) - ikp.NDOF_TABLE_LINK_RADIUS_M - table_z_test
+                    for lname, mat in poses_full.items()
+                    if lname != panda_ctx["base_link"]
+                )
+                self.assertAlmostEqual(float(rec["table_clearance_m"]), true_tbl_clr, places=4)
+                if rec["reachable"]:
+                    self.assertGreaterEqual(true_tbl_clr, -1e-5, f"Panda table clearance FP: true={true_tbl_clr}, rec={rec}")
+        self.assertTrue(any(r["reason"] == "arm_body_below_table" for r in panda_tbl_res))
 
         so101_res = s3.check_reachability_batch(
             "right",

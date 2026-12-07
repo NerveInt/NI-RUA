@@ -2054,34 +2054,62 @@ def solve_ik_multi_pose_numpy(
         三元组 ``(q_out_rad, pos_err_m, rot_err_rad)``，形状分别为 ``(M, K, N)``、``(M, K)``、``(M, K)``。
     """
     dof = chain.dof
+    if not (math.isfinite(pos_tol_m) and pos_tol_m >= 0.0) or not (math.isfinite(rot_tol_rad) and rot_tol_rad >= 0.0):
+        raise ValueError("ik_invalid_tolerance")
+    if not (math.isfinite(position_weight) and position_weight >= 0.0) or not (
+        math.isfinite(orientation_weight) and orientation_weight >= 0.0
+    ):
+        raise ValueError("ik_invalid_weight")
+    if not (math.isfinite(damping) and damping > 0.0):
+        raise ValueError("ik_invalid_damping")
+    if isinstance(max_iters, bool) or not isinstance(max_iters, (int, np.integer)) or int(max_iters) < 0:
+        raise ValueError("ik_invalid_max_iterations")
+    eff_iters = int(max_iters)
+    if not (math.isfinite(max_step_rad) and max_step_rad > 0.0):
+        raise ValueError("ik_invalid_max_step_rad")
+
     t_pos_in = np.asarray(target_pos_base_m, dtype=np.float64)
     if t_pos_in.ndim == 1:
         t_pos_in = t_pos_in.reshape(1, 3)
-    if t_pos_in.ndim != 2 or t_pos_in.shape[1] != 3:
-        raise ValueError(f"invalid_target_pos_base_m_shape:{t_pos_in.shape}")
+    if t_pos_in.ndim != 2 or t_pos_in.shape[1] != 3 or not np.isfinite(t_pos_in).all():
+        raise ValueError(f"invalid_target_position_m:shape={t_pos_in.shape}")
     n_poses = t_pos_in.shape[0]
 
     t_rot_in = np.asarray(target_rot_base, dtype=np.float64)
     if t_rot_in.ndim == 2:
         t_rot_in = t_rot_in.reshape(1, 3, 3)
-    if t_rot_in.ndim != 3 or t_rot_in.shape != (n_poses, 3, 3):
-        raise ValueError(f"invalid_target_rot_base_shape:{t_rot_in.shape}_expected_({n_poses},3,3)")
+    if t_rot_in.ndim != 3 or t_rot_in.shape != (n_poses, 3, 3) or not np.isfinite(t_rot_in).all():
+        raise ValueError(f"ik_target_rotation_invalid:shape={t_rot_in.shape}_expected_({n_poses},3,3)")
 
     seeds_arr = np.asarray(seeds_rad, dtype=np.float64)
     if seeds_arr.ndim == 2:
-        if seeds_arr.shape[1] != dof:
-            raise ValueError(f"invalid_seeds_shape:{seeds_arr.shape}_expected_(*,{dof})")
+        if seeds_arr.shape[1] != dof or not np.isfinite(seeds_arr).all():
+            raise ValueError(f"ik_seed_invalid:shape={seeds_arr.shape}_expected_(*,{dof})")
         n_seeds = seeds_arr.shape[0]
         q_flat = np.tile(seeds_arr, (n_poses, 1))
     elif seeds_arr.ndim == 3:
-        if seeds_arr.shape[0] != n_poses or seeds_arr.shape[2] != dof:
-            raise ValueError(f"invalid_seeds_shape:{seeds_arr.shape}_expected_({n_poses},*,{dof})")
+        if seeds_arr.shape[0] != n_poses or seeds_arr.shape[2] != dof or not np.isfinite(seeds_arr).all():
+            raise ValueError(f"ik_seed_invalid:shape={seeds_arr.shape}_expected_({n_poses},*,{dof})")
         n_seeds = seeds_arr.shape[1]
         q_flat = seeds_arr.reshape(n_poses * n_seeds, dof).copy()
     else:
-        raise ValueError(f"invalid_seeds_ndim:{seeds_arr.ndim}")
+        raise ValueError(f"ik_seed_invalid:ndim={seeds_arr.ndim}")
 
     bsz = n_poses * n_seeds
+    ref_flat: np.ndarray | None = None
+    if wrap_ref_rad is not None:
+        ref_arr = np.asarray(wrap_ref_rad, dtype=np.float64)
+        if not np.isfinite(ref_arr).all():
+            raise ValueError("invalid_wrap_ref:non_finite")
+        if ref_arr.ndim == 1 and ref_arr.shape == (dof,):
+            ref_flat = np.broadcast_to(ref_arr.reshape(1, dof), (bsz, dof))
+        elif ref_arr.ndim == 2 and ref_arr.shape == (n_poses, dof):
+            ref_flat = np.repeat(ref_arr, n_seeds, axis=0)
+        elif ref_arr.ndim == 3 and ref_arr.shape == (n_poses, n_seeds, dof):
+            ref_flat = ref_arr.reshape(bsz, dof)
+        else:
+            raise ValueError(f"invalid_wrap_ref_shape:{ref_arr.shape}")
+
     if bsz == 0:
         return (
             np.empty((n_poses, n_seeds, dof), dtype=np.float64),
@@ -2101,8 +2129,8 @@ def solve_ik_multi_pose_numpy(
     pos_err = np.full(bsz, np.inf, dtype=np.float64)
     rot_err = np.full(bsz, np.inf, dtype=np.float64)
     prev_cost = np.full(bsz, np.inf, dtype=np.float64)
-    lam = np.full(bsz, max(float(damping), 1e-6), dtype=np.float64)
-    lam_min = max(float(damping), 1e-6)
+    lam_min = float(damping)
+    lam = np.full(bsz, lam_min, dtype=np.float64)
     diag6 = np.arange(6)
     task_w = np.array(
         [
@@ -2115,8 +2143,7 @@ def solve_ik_multi_pose_numpy(
         ],
         dtype=np.float64,
     )
-    eff_iters = max(1, int(max_iters))
-    step_cap = max(float(max_step_rad), 1e-4)
+    step_cap = float(max_step_rad)
 
     for _ in range(eff_iters):
         idx = np.flatnonzero(active)
@@ -2185,16 +2212,7 @@ def solve_ik_multi_pose_numpy(
         pos_err[rem] = np.linalg.norm(t_pos[rem] - p_rem, axis=-1)
         _, rot_err[rem] = rotation_log_batch(r_rem, t_rot[rem])
 
-    if wrap_ref_rad is not None and np.any(rotary_mask):
-        ref_arr = np.asarray(wrap_ref_rad, dtype=np.float64)
-        if ref_arr.ndim == 1:
-            ref_flat = np.broadcast_to(ref_arr.reshape(1, dof), (bsz, dof))
-        elif ref_arr.ndim == 2 and ref_arr.shape == (n_poses, dof):
-            ref_flat = np.repeat(ref_arr, n_seeds, axis=0)
-        elif ref_arr.ndim == 3 and ref_arr.shape == (n_poses, n_seeds, dof):
-            ref_flat = ref_arr.reshape(bsz, dof)
-        else:
-            raise ValueError(f"invalid_wrap_ref_shape:{ref_arr.shape}")
+    if ref_flat is not None and np.any(rotary_mask):
         wrapped = ref_flat + (((q_flat - ref_flat) + math.pi) % math.tau - math.pi)
         wrap_ok = rotary_mask[None, :] & (wrapped >= lim_lo[None, :]) & (wrapped <= lim_hi[None, :])
         q_flat = np.clip(np.where(wrap_ok, wrapped, q_flat), lim_lo, lim_hi)

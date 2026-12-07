@@ -978,6 +978,37 @@ class KinematicsPinkAndDlsFallbackTests(unittest.TestCase):
         self.assertTrue(np.all(np.any((pe <= 1e-3) & (re <= 1e-2), axis=1)))
         self.assertTrue(np.all(q_sol >= q_lo[None, None, :] - 1e-9))
         self.assertTrue(np.all(q_sol <= q_hi[None, None, :] + 1e-9))
+        # 5) solve_ik_multi_pose_numpy 严格入参校验（NaN/Inf 与非法标量参数立即抛 ValueError，支持 max_iters=0）
+        q0_seed = q_targets[:1].copy()
+        p0_tgt, r0_tgt = t_pos[:1].copy(), t_rot[:1].copy()
+        q_zero, pe_zero, re_zero = kin.solve_ik_multi_pose_numpy(x5, p0_tgt, r0_tgt, q0_seed, max_iters=0)
+        np.testing.assert_allclose(q_zero[0, 0], q0_seed[0], atol=1e-12)
+        self.assertLess(float(pe_zero[0, 0]), 1e-12)
+        self.assertLess(float(re_zero[0, 0]), 1e-12)
+
+        bad_p = p0_tgt.copy(); bad_p[0, 0] = float("nan")
+        bad_r = r0_tgt.copy(); bad_r[0, 0, 0] = float("inf")
+        bad_s = q0_seed.copy(); bad_s[0, 1] = float("nan")
+        bad_w = np.array([0.0, float("nan"), 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        for args_bad, kw_bad in (
+            ((x5, bad_p, r0_tgt, q0_seed), {}),
+            ((x5, p0_tgt, bad_r, q0_seed), {}),
+            ((x5, p0_tgt, r0_tgt, bad_s), {}),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(wrap_ref_rad=bad_w)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(max_step_rad=0.0)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(max_step_rad=-0.1)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(pos_tol_m=-1e-3)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(rot_tol_rad=-1e-2)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(damping=0.0)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(damping=-1e-3)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(max_iters=-1)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(max_iters=True)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(position_weight=-0.5)),
+            ((x5, p0_tgt, r0_tgt, q0_seed), dict(orientation_weight=-0.5)),
+        ):
+            with self.assertRaises(ValueError):
+                kin.solve_ik_multi_pose_numpy(*args_bad, **kw_bad)
+
         # 既有 Pink/DAQP 契约未被破坏
         self.assertEqual(kin.ik_backend(), "pink_daqp")
 

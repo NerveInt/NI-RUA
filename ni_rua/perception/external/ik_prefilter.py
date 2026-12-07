@@ -723,12 +723,17 @@ def _normalize_batch_pose_inputs(
     pose_kind: str,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """校验并广播批量目标位置与姿态数组，返回 ``(pos_arr (M,3), ang_arr (M,3)|None, quat_arr (M,4)|None)``。"""
+    if pose_kind not in ("grasp", "flange"):
+        raise ValueError(f"invalid_pose_kind: {pose_kind!r}; expected 'grasp' or 'flange'")
+
     pos_raw = np.asarray(positions_m, dtype=np.float64)
-    if pos_raw.size == 0:
-        return np.empty((0, 3), dtype=np.float64), (np.empty((0, 3), dtype=np.float64) if pose_kind == "grasp" else None), (
-            np.empty((0, 4), dtype=np.float64) if pose_kind == "flange" else None
-        )
-    if pos_raw.ndim == 1:
+    pos_empty = pos_raw.size == 0
+    if pos_empty:
+        if pos_raw.ndim not in (1, 2) or (pos_raw.ndim == 2 and pos_raw.shape[1] != 3):
+            raise ValueError(f"invalid_positions_m: expected (3,) or (N, 3), got {pos_raw.shape}")
+        pos_is_single = False
+        pos_2d = np.empty((0, 3), dtype=np.float64)
+    elif pos_raw.ndim == 1:
         if pos_raw.shape != (3,):
             raise ValueError(f"invalid_positions_m: expected (3,) or (N, 3), got {pos_raw.shape}")
         pos_is_single = True
@@ -745,8 +750,16 @@ def _normalize_batch_pose_inputs(
         if angles_deg is None:
             raise ValueError("angles_deg is required when pose_kind='grasp'")
         ang_raw = np.asarray(angles_deg, dtype=np.float64)
-        if ang_raw.size == 0:
-            return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), None
+        ang_empty = ang_raw.size == 0
+        if ang_empty:
+            if ang_raw.ndim not in (1, 2) or (ang_raw.ndim == 2 and ang_raw.shape[1] != 3):
+                raise ValueError(f"invalid_angles_deg: expected (3,) or (N, 3), got {ang_raw.shape}")
+            if not pos_empty:
+                raise ValueError(f"positions_angles_length_mismatch: {pos_2d.shape[0]} vs 0")
+            return pos_2d, np.empty((0, 3), dtype=np.float64), None
+        if pos_empty:
+            n_ang = 1 if ang_raw.ndim == 1 else ang_raw.shape[0]
+            raise ValueError(f"positions_angles_length_mismatch: 0 vs {n_ang}")
         if ang_raw.ndim == 1:
             if ang_raw.shape != (3,):
                 raise ValueError(f"invalid_angles_deg: expected (3,) or (N, 3), got {ang_raw.shape}")
@@ -763,32 +776,37 @@ def _normalize_batch_pose_inputs(
             raise ValueError("invalid_angles_deg: non-finite values")
         return pos_2d, ang_2d, None
 
-    if pose_kind == "flange":
-        if quaternions_xyzw is None:
-            raise ValueError("quaternions_xyzw is required when pose_kind='flange'")
-        q_raw = np.asarray(quaternions_xyzw, dtype=np.float64)
-        if q_raw.size == 0:
-            return np.empty((0, 3), dtype=np.float64), None, np.empty((0, 4), dtype=np.float64)
-        if q_raw.ndim == 1:
-            if q_raw.shape != (4,):
-                raise ValueError(f"invalid_quaternions_xyzw: expected (4,) or (N, 4), got {q_raw.shape}")
-            q_2d = np.broadcast_to(q_raw.reshape(1, 4), (pos_2d.shape[0], 4)).copy()
-        elif q_raw.ndim == 2 and q_raw.shape[1] == 4:
-            if pos_is_single:
-                pos_2d = np.broadcast_to(pos_2d, (q_raw.shape[0], 3)).copy()
-            elif q_raw.shape[0] != pos_2d.shape[0]:
-                raise ValueError(f"positions_quaternions_length_mismatch: {pos_2d.shape[0]} vs {q_raw.shape[0]}")
-            q_2d = q_raw
-        else:
+    if quaternions_xyzw is None:
+        raise ValueError("quaternions_xyzw is required when pose_kind='flange'")
+    q_raw = np.asarray(quaternions_xyzw, dtype=np.float64)
+    q_empty = q_raw.size == 0
+    if q_empty:
+        if q_raw.ndim not in (1, 2) or (q_raw.ndim == 2 and q_raw.shape[1] != 4):
             raise ValueError(f"invalid_quaternions_xyzw: expected (4,) or (N, 4), got {q_raw.shape}")
-        if not np.isfinite(q_2d).all():
-            raise ValueError("invalid_quaternions_xyzw: non-finite values")
-        norms = np.linalg.norm(q_2d, axis=1, keepdims=True)
-        if np.any(norms <= 1e-8):
-            raise ValueError("quaternion_xyzw must have non-zero norm")
-        return pos_2d, None, q_2d / norms
-
-    raise ValueError(f"invalid_pose_kind: {pose_kind!r}; expected 'grasp' or 'flange'")
+        if not pos_empty:
+            raise ValueError(f"positions_quaternions_length_mismatch: {pos_2d.shape[0]} vs 0")
+        return pos_2d, None, np.empty((0, 4), dtype=np.float64)
+    if pos_empty:
+        n_q = 1 if q_raw.ndim == 1 else q_raw.shape[0]
+        raise ValueError(f"positions_quaternions_length_mismatch: 0 vs {n_q}")
+    if q_raw.ndim == 1:
+        if q_raw.shape != (4,):
+            raise ValueError(f"invalid_quaternions_xyzw: expected (4,) or (N, 4), got {q_raw.shape}")
+        q_2d = np.broadcast_to(q_raw.reshape(1, 4), (pos_2d.shape[0], 4)).copy()
+    elif q_raw.ndim == 2 and q_raw.shape[1] == 4:
+        if pos_is_single:
+            pos_2d = np.broadcast_to(pos_2d, (q_raw.shape[0], 3)).copy()
+        elif q_raw.shape[0] != pos_2d.shape[0]:
+            raise ValueError(f"positions_quaternions_length_mismatch: {pos_2d.shape[0]} vs {q_raw.shape[0]}")
+        q_2d = q_raw
+    else:
+        raise ValueError(f"invalid_quaternions_xyzw: expected (4,) or (N, 4), got {q_raw.shape}")
+    if not np.isfinite(q_2d).all():
+        raise ValueError("invalid_quaternions_xyzw: non-finite values")
+    norms = np.linalg.norm(q_2d, axis=1, keepdims=True)
+    if np.any(norms <= 1e-8):
+        raise ValueError("quaternion_xyzw must have non-zero norm")
+    return pos_2d, None, q_2d / norms
 
 
 def _check_6r_poses_batch(
@@ -1272,7 +1290,7 @@ def _check_ndof_poses_batch(
     target_travel = np.full(n_targets, np.inf, dtype=np.float64)
     target_feasible = np.zeros(n_targets, dtype=bool)
 
-    def _build_ndof_record(ti: int, q_sol: np.ndarray, pos_b_ach: np.ndarray, rot_b_ach: np.ndarray, orig_b_ach: np.ndarray) -> tuple[dict[str, Any], float, bool]:
+    def _build_ndof_record(ti: int, q_sol: np.ndarray, pos_b_ach: np.ndarray, rot_b_ach: np.ndarray) -> tuple[dict[str, Any], float, bool]:
         r_ach = r_wb @ rot_b_ach
         p_ach = r_wb @ pos_b_ach + p_wb
         pos_err = float(np.linalg.norm(p_ach - flange_w_all[ti]))
@@ -1281,8 +1299,15 @@ def _check_ndof_poses_batch(
         min_margin = float(min(np.min(q_sol - lim_lo), np.min(lim_hi - q_sol)))
         table_clr: float | None = None
         if eff_table_z is not None:
-            orig_w = (orig_b_ach[1:] @ r_wb.T) + p_wb[None, :]
-            table_clr = float(np.min(orig_w[:, 2]) - NDOF_TABLE_LINK_RADIUS_M - eff_table_z)
+            # 与 _check_ndof_pose_reachability 同源：经 _fk_manifest 校验全部子连杆（含末端关节、手掌、指爪与相机连杆）杜绝假阳性
+            state_map = {jn: float(val) for jn, val in zip(ndof_ctx["joint_names"], q_sol)}
+            poses = _fk_manifest(ndof_ctx["manifest"], state_map, T_world_base=t_wb, require_source_kind=False)
+            zs = [
+                float(mat[2, 3]) - NDOF_TABLE_LINK_RADIUS_M
+                for lname, mat in poses.items()
+                if lname != ndof_ctx["base_link"]
+            ]
+            table_clr = float(min(zs) - eff_table_z) if zs else None
         if "rot_tol_rad" in tolerances:
             orient_ok = rot_err <= tolerances["rot_tol_rad"]
         else:
@@ -1322,16 +1347,16 @@ def _check_ndof_poses_batch(
 
     out_idx = np.flatnonzero(~in_sphere)
     if out_idx.size > 0:
-        p_a, r_a, _, orig_a = _fk_batch(k_chain, q_anchor[None, :], prefer_numpy=True)
+        p_a, r_a, _, _ = _fk_batch(k_chain, q_anchor[None, :], prefer_numpy=True)
         for ti in out_idx:
-            rec, tr_v, ok_v = _build_ndof_record(int(ti), q_anchor, p_a[0], r_a[0], orig_a[0])
+            rec, tr_v, ok_v = _build_ndof_record(int(ti), q_anchor, p_a[0], r_a[0])
             target_records[int(ti)] = rec
             target_travel[int(ti)] = tr_v
             target_feasible[int(ti)] = ok_v
 
     in_idx = np.flatnonzero(in_sphere)
     if in_idx.size > 0:
-        def _eval_ndof_pass(t_sub: np.ndarray, s_sub: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        def _eval_ndof_pass(t_sub: np.ndarray, s_sub: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             m_s = t_sub.size
             k_s = s_sub.shape[0]
             q_mk, _, _ = _solve_ik_multi_pose_numpy(
@@ -1345,7 +1370,7 @@ def _check_ndof_poses_batch(
                 max_iters=35,
             )
             q_flat = q_mk.reshape(m_s * k_s, dof)
-            p_c, r_c, _, orig_c = _fk_batch(k_chain, q_flat, prefer_numpy=True)
+            p_c, r_c, _, _ = _fk_batch(k_chain, q_flat, prefer_numpy=True)
             t_pos_rep = np.repeat(pos_b_all[t_sub], k_s, axis=0)
             t_rot_rep = np.repeat(rot_b_all[t_sub], k_s, axis=0)
             pe = np.linalg.norm(t_pos_rep - p_c, axis=1)
@@ -1354,7 +1379,6 @@ def _check_ndof_poses_batch(
                 q_flat.reshape(m_s, k_s, dof),
                 p_c.reshape(m_s, k_s, 3),
                 r_c.reshape(m_s, k_s, 3, 3),
-                orig_c.reshape(m_s, k_s, dof + 1, 3),
                 pe.reshape(m_s, k_s),
                 re.reshape(m_s, k_s),
             )
@@ -1365,7 +1389,7 @@ def _check_ndof_poses_batch(
             ti = int(in_idx[li])
             best_ok: tuple[float, dict[str, Any]] | None = None
             for ki in range(p1[0].shape[1]):
-                rec, tr_v, ok_v = _build_ndof_record(ti, p1[0][li, ki], p1[1][li, ki], p1[2][li, ki], p1[3][li, ki])
+                rec, tr_v, ok_v = _build_ndof_record(ti, p1[0][li, ki], p1[1][li, ki], p1[2][li, ki])
                 if ok_v and (best_ok is None or tr_v < best_ok[0]):
                     best_ok = (tr_v, rec)
             if best_ok is not None:
@@ -1382,12 +1406,11 @@ def _check_ndof_poses_batch(
                 q_all = np.concatenate((p1[0][int(li)], p2[0][ri]), axis=0)
                 p_all = np.concatenate((p1[1][int(li)], p2[1][ri]), axis=0)
                 r_all = np.concatenate((p1[2][int(li)], p2[2][ri]), axis=0)
-                o_all = np.concatenate((p1[3][int(li)], p2[3][ri]), axis=0)
-                pe_all = np.concatenate((p1[4][int(li)], p2[4][ri]), axis=0)
-                re_all = np.concatenate((p1[5][int(li)], p2[5][ri]), axis=0)
+                pe_all = np.concatenate((p1[3][int(li)], p2[3][ri]), axis=0)
+                re_all = np.concatenate((p1[4][int(li)], p2[4][ri]), axis=0)
                 best_ok = None
                 for ki in range(q_all.shape[0]):
-                    rec, tr_v, ok_v = _build_ndof_record(ti, q_all[ki], p_all[ki], r_all[ki], o_all[ki])
+                    rec, tr_v, ok_v = _build_ndof_record(ti, q_all[ki], p_all[ki], r_all[ki])
                     if ok_v and (best_ok is None or tr_v < best_ok[0]):
                         best_ok = (tr_v, rec)
                 if best_ok is not None:
@@ -1396,7 +1419,7 @@ def _check_ndof_poses_batch(
                     target_feasible[ti] = True
                 else:
                     best_k = int(np.argmin(pe_all + 0.20 * re_all))
-                    rec, tr_v, ok_v = _build_ndof_record(ti, q_all[best_k], p_all[best_k], r_all[best_k], o_all[best_k])
+                    rec, tr_v, ok_v = _build_ndof_record(ti, q_all[best_k], p_all[best_k], r_all[best_k])
                     target_records[ti] = rec
                     target_travel[ti] = tr_v
                     target_feasible[ti] = ok_v
