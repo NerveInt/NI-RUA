@@ -23,6 +23,12 @@ from .grip_guard import (
     format_effective_grip_guard,
     jaw_checkpoints,
 )
+from .stage_boundary_gate import (
+    evaluate_stage_boundary_gate,
+    format_continue_if_stop_message,
+    is_stop_confirmed,
+    resolve_stage_continue_if,
+)
 from .visual_guard import (
     VISUAL_GUARD_REASON,
     VisualGuardMonitor,
@@ -334,13 +340,16 @@ def pause_receipt(
     slip_detected_at: Mapping[str, Any] | None = None,
     effective_visual_guard: Mapping[str, Any] | None = None,
     visual_guard: Mapping[str, Any] | None = None,
+    stop_reason: str | None = None,
+    continue_if_gate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a canonical checkpoint-pause receipt update dictionary across all backends.
 
     ``checkpoint_reason_code`` is always populated with a typed machine code:
     ``"observation_checkpoint"``, ``"jaw_checkpoint"``, or the guard's typed code
     (e.g., ``"aperture_below_min_m"``, ``"aperture_above_max_m"``, ``"jaw_not_settled"``,
-    ``"carry_slip_aperture_below_min_m"``, ``"visual_guard_co_motion_loss"``).
+    ``"carry_slip_aperture_below_min_m"``, ``"visual_guard_co_motion_loss"``,
+    ``"continue_if_*"``).
     """
     code = checkpoint_reason_code or checkpoint_reason or "observation_checkpoint"
     payload: dict[str, Any] = {
@@ -356,6 +365,8 @@ def pause_receipt(
         payload["checkpoint_stage_id"] = checkpoint_stage_id
     if checkpoint_reason is not None:
         payload["checkpoint_reason"] = checkpoint_reason
+    if stop_reason is not None:
+        payload["stop_reason"] = stop_reason
     if effective_grip_guard is not None:
         payload["effective_grip_guard"] = deepcopy(dict(effective_grip_guard))
     if slip_detected_at is not None:
@@ -364,6 +375,8 @@ def pause_receipt(
         payload["effective_visual_guard"] = deepcopy(dict(effective_visual_guard))
     if visual_guard is not None:
         payload["visual_guard"] = deepcopy(dict(visual_guard))
+    if continue_if_gate is not None:
+        payload["continue_if_gate"] = deepcopy(dict(continue_if_gate))
     return payload
 
 
@@ -763,6 +776,68 @@ class BatchScheduler:
         )
 
     @staticmethod
+    def record_continue_if_stop(
+        plan: dict[str, Any],
+        receipt: dict[str, Any],
+        stage_results: dict[str, dict[str, Any]],
+        stage_id: str,
+        gate_report: Mapping[str, Any],
+        stop_confirmation: Mapping[str, Any] | None,
+        *,
+        stages: Sequence[Mapping[str, Any]] | None = None,
+        dependencies: Mapping[str, set[str]] | None = None,
+    ) -> None:
+        """记录 ``continue_if`` 阶段边界门未通过时的诚实停机回执（未确认停稳一律报 ``unknown``）。"""
+        report_copy = deepcopy(dict(gate_report))
+        stop_reason = str(report_copy.get("stop_reason") or "continue_if_stopped")
+        confirmed = bool(report_copy.get("stop_confirmed") is True) and is_stop_confirmed(stop_confirmation)
+        stage_res = stage_results[stage_id]
+        stage_res.update(
+            continue_if=deepcopy(report_copy),
+            effective_continue_if=deepcopy(report_copy.get("effective_continue_if") or {}),
+            settle_confirmed=bool(report_copy.get("settle_confirmed", False)),
+            measurement_uncertainty_m=report_copy.get("measurement_uncertainty_m"),
+            stop_reason=stop_reason,
+            stop_confirmed=confirmed,
+        )
+        if stages is not None:
+            skip_dependents(stage_id, stages, dependencies, stage_results=stage_results)
+        if not confirmed:
+            stage_res.update(status="unknown", execution_uncertain=True)
+            plan["status"] = "failed"
+            receipt.update(
+                status="unknown",
+                reason=stop_reason,
+                stop_reason=stop_reason,
+                execution_uncertain=True,
+                stop_confirmed=False,
+                stop_confirmation=stop_confirmation,
+                failed_stage_id=stage_id,
+                continue_if_gate=deepcopy(report_copy),
+            )
+            return
+        stage_res.update(
+            status="paused_at_checkpoint",
+            checkpoint_reason=stop_reason,
+            checkpoint_reason_code=stop_reason,
+        )
+        plan["status"] = "awaiting_observation"
+        message = format_continue_if_stop_message(stage_id, report_copy)
+        receipt.update(
+            pause_receipt(
+                [stage_id],
+                {stage_id: message},
+                stop_confirmation,
+                checkpoint_reason=stop_reason,
+                checkpoint_reason_code=stop_reason,
+                checkpoint_stage_id=stage_id,
+                stop_reason=stop_reason,
+                continue_if_gate=report_copy,
+            )
+        )
+        receipt["stop_confirmed"] = True
+
+    @staticmethod
     def evaluate_post_stage_grip_guard(
         armed_grip_guard: dict[str, Any],
         carry_monitors: dict[str, CarrySlipMonitor],
@@ -1048,6 +1123,59 @@ class BatchScheduler:
                     stop_confirmation=stop_conf,
                 )
                 break
+            ci_spec = resolve_stage_continue_if(stage)
+            if ci_spec is None and record.get("continue_if") is not None:
+                ci_spec = resolve_stage_continue_if({"continue_if": record["continue_if"]})
+            if ci_spec is not None:
+                stop_conf = self.hold()
+                stop_ok = is_stop_confirmed(stop_conf)
+                settled_state = (
+                    self.read_state()
+                    if callable(getattr(self.controller, "read_state", None))
+                    or callable(getattr(self.controller, "state", None))
+                    else {}
+                )
+                ep_err = result.get("endpoint_error") if isinstance(result.get("endpoint_error"), Mapping) else {}
+                seq = int(plan.get("continue_if_seq", 0)) + 1
+                plan["continue_if_seq"] = seq
+                epoch = int(action.get("env_generation", 0)) if type(action.get("env_generation")) is int else 0
+                gate_report = evaluate_stage_boundary_gate(
+                    ci_spec,
+                    action_id=str(action.get("action_id") or plan_id),
+                    stage_id=identifier,
+                    epoch=epoch,
+                    seq=seq,
+                    control_step=int(getattr(self.controller, "control_step", plan.get("cursor", 0))),
+                    stop_confirmed=stop_ok,
+                    robot_state=settled_state if isinstance(settled_state, Mapping) else {},
+                    arm=arm,
+                    measured_aperture_m=facts.get("measured_aperture_m") if isinstance(facts, Mapping) else None,
+                    ee_pos_err_m=ep_err.get("position_error_m"),
+                    ee_ori_err_rad=ep_err.get("orientation_error_rad"),
+                    evaluator=getattr(self.controller, "stage_boundary_evaluator", None),
+                )
+                result.update(
+                    continue_if=deepcopy(gate_report),
+                    effective_continue_if=deepcopy(gate_report["effective_continue_if"]),
+                    settle_confirmed=gate_report["settle_confirmed"],
+                    measurement_uncertainty_m=gate_report["measurement_uncertainty_m"],
+                )
+                if gate_report["decision"] != "proceed":
+                    if remaining:
+                        plan["jaw_pauses"].pop(remaining[0], None)
+                    self.record_continue_if_stop(
+                        plan,
+                        receipt,
+                        results,
+                        identifier,
+                        gate_report,
+                        stop_conf,
+                        stages=action["stages"],
+                    )
+                    if gate_report["stop_confirmed"] and stop_ok:
+                        plan["completed"].append(identifier)
+                        plan["index"] += 1
+                    break
             result["status"] = "completed"
             plan["completed"].append(identifier)
             plan["index"] += 1

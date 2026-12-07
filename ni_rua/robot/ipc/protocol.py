@@ -8,15 +8,19 @@ an action retry.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections import deque
+from collections.abc import Callable, Collection, Mapping, Sequence
 import json
+import math
 import os
 import queue
 import re
 import sys
 import threading
+import time
 import traceback
 from typing import Any
+import uuid
 
 from ...core.tool_errors import (
     INFRASTRUCTURE_DOMAIN_CODES,
@@ -25,10 +29,200 @@ from ...core.tool_errors import (
     ToolInputError,
     extract_domain_code,
 )
+from ..motion.stage_boundary_gate import StageBoundaryRequest, StageBoundaryResponse
 
 WIRE_PREFIX = "NI_RUA_JSON "
+BOUNDARY_GATE_REQUEST_FIELD = "boundary_gate_request"
+BOUNDARY_GATE_REPLY_OP = "boundary_gate_reply"
+VISUAL_GUARD_SNAPSHOT_OP = "visual_guard_snapshot"
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WORKER_INTERNAL_BUG_TYPES: tuple[type[BaseException], ...] = (*INTERNAL_BUG_TYPES, KeyError)
+
+
+class WorkerVisualSnapshotStore:
+    """Worker 侧线程安全只读视觉快照缓存（供 ``visual_guard_source`` 零阻塞读取）。"""
+
+    def __init__(self, *, max_samples_per_target: int = 64) -> None:
+        self._lock = threading.Lock()
+        self._max_samples = max(1, int(max_samples_per_target))
+        self._samples: dict[str, deque[tuple[int, dict[str, Any]]]] = {}
+        self._cursors: dict[str, int] = {}
+        self._seq: int = 0
+        self._effective_hz: float | None = None
+
+    def ingest(self, payload: Mapping[str, Any]) -> None:
+        """从 Host 推送的只读快照消息更新本地目标追踪队列。"""
+        if not isinstance(payload, Mapping):
+            return
+        raw_hz = payload.get("effective_hz")
+        hz_val = (
+            float(raw_hz)
+            if isinstance(raw_hz, (int, float)) and not isinstance(raw_hz, bool) and math.isfinite(float(raw_hz)) and float(raw_hz) >= 0.0
+            else None
+        )
+        items: list[Mapping[str, Any]] = []
+        raw_samples = payload.get("samples")
+        if isinstance(raw_samples, Sequence) and not isinstance(raw_samples, (str, bytes)):
+            items.extend(item for item in raw_samples if isinstance(item, Mapping))
+        raw_targets = payload.get("targets")
+        if isinstance(raw_targets, Mapping):
+            for tid, item in raw_targets.items():
+                if isinstance(item, Mapping):
+                    items.append({"target_id": str(tid), **dict(item)})
+        if not items and (payload.get("target_id") or payload.get("track_id")):
+            items.append(payload)
+
+        with self._lock:
+            if hz_val is not None:
+                self._effective_hz = hz_val
+            for item in items:
+                raw_tid = item.get("target_id", item.get("track_id"))
+                if not isinstance(raw_tid, str) or not raw_tid.strip():
+                    continue
+                tid = raw_tid.strip()
+                sample = dict(item)
+                sample["target_id"] = tid
+                item_hz = sample.get("effective_hz")
+                if isinstance(item_hz, (int, float)) and not isinstance(item_hz, bool) and math.isfinite(float(item_hz)) and float(item_hz) >= 0.0:
+                    self._effective_hz = float(item_hz)
+                elif self._effective_hz is not None and "effective_hz" not in sample:
+                    sample["effective_hz"] = self._effective_hz
+                self._seq += 1
+                buf = self._samples.get(tid)
+                if buf is None:
+                    buf = deque(maxlen=self._max_samples)
+                    self._samples[tid] = buf
+                buf.append((self._seq, sample))
+
+    def sample_visual_guard(
+        self,
+        target_id: str,
+        *,
+        stage_id: str | None = None,
+        step_index: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """对齐 ``VisualGuardMeasurementSource`` 协议：增量返回尚未消费的新视觉样本。"""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            buf = self._samples.get(tid)
+            if not buf:
+                return None
+            cursor = self._cursors.get(tid, 0)
+            fresh = [(seq, dict(sample)) for seq, sample in buf if seq > cursor]
+            if not fresh:
+                return None
+            self._cursors[tid] = fresh[-1][0]
+        out: list[dict[str, Any]] = []
+        for _, sample in fresh:
+            if stage_id is not None and sample.get("stage_id") is None:
+                sample["stage_id"] = stage_id
+            if step_index is not None and sample.get("step_index") is None:
+                sample["step_index"] = step_index
+            out.append(sample)
+        return out
+
+    def visual_guard_effective_hz(self) -> float | None:
+        """返回 Host 最近上报的视觉覆盖率（Hz）。"""
+        with self._lock:
+            return self._effective_hz
+
+    def latest_snapshot(self, target_id: str | None = None) -> dict[str, Any] | None:
+        """只读读取最新视觉快照（不推进 ``sample_visual_guard`` 游标）。"""
+        with self._lock:
+            if target_id is not None:
+                buf = self._samples.get(target_id.strip())
+                return dict(buf[-1][1]) if buf else None
+            return {
+                "targets": {tid: dict(buf[-1][1]) for tid, buf in self._samples.items() if buf},
+                "effective_hz": self._effective_hz,
+            }
+
+
+class WorkerIPCStageBoundaryBridge:
+    """Worker 侧跨进程阶段边界握手桥接器（通过现有 JSONL 通道同步等待 Host 判定）。"""
+
+    def __init__(self, emit: Callable[[dict[str, Any]], None]) -> None:
+        self._emit = emit
+        self._lock = threading.Lock()
+        self._active_request_id: str | None = None
+        self._active_cancel: threading.Event | None = None
+        self._pending: dict[str, tuple[threading.Event, dict[str, Any], str | None]] = {}
+        self._disconnected = False
+
+    def begin_execute(self, request_id: str, cancellation: threading.Event | None) -> None:
+        with self._lock:
+            self._active_request_id = request_id
+            self._active_cancel = cancellation
+
+    def end_execute(self) -> None:
+        with self._lock:
+            self._active_request_id = None
+            self._active_cancel = None
+
+    def deliver_reply(self, gate_request_id: str, response: Any, *, error: str | None = None) -> bool:
+        with self._lock:
+            entry = self._pending.get(gate_request_id)
+            if entry is None:
+                return False
+            event, box, _ = entry
+            if error is not None:
+                box["error"] = error
+            else:
+                box["response"] = response
+            event.set()
+            return True
+
+    def cancel_request(self, target_request_id: str | None) -> None:
+        if not target_request_id:
+            return
+        with self._lock:
+            for event, box, owner_id in self._pending.values():
+                if owner_id == target_request_id and not event.is_set():
+                    box["error"] = "boundary_bridge_cancelled"
+                    event.set()
+
+    def disconnect(self) -> None:
+        with self._lock:
+            self._disconnected = True
+            for event, box, _ in self._pending.values():
+                if not event.is_set():
+                    box["error"] = "boundary_bridge_disconnected"
+                    event.set()
+
+    def evaluate_stage_boundary(self, request: StageBoundaryRequest) -> StageBoundaryResponse:
+        gate_req_id = str(uuid.uuid4())
+        event = threading.Event()
+        box: dict[str, Any] = {}
+        with self._lock:
+            if self._disconnected:
+                raise ConnectionError("boundary_bridge_disconnected")
+            exec_req_id = self._active_request_id
+            cancel_ev = self._active_cancel
+            self._pending[gate_req_id] = (event, box, exec_req_id)
+        try:
+            self._emit({
+                "id": exec_req_id,
+                BOUNDARY_GATE_REQUEST_FIELD: {
+                    "gate_request_id": gate_req_id,
+                    "payload": request.to_dict(),
+                },
+            })
+            deadline = time.monotonic() + max(0.05, float(request.timeout_s))
+            while not event.is_set():
+                if cancel_ev is not None and cancel_ev.is_set():
+                    raise ConnectionError("boundary_bridge_cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("continue_if_boundary_timeout")
+                event.wait(timeout=min(0.05, remaining))
+            if "error" in box:
+                raise ConnectionError(str(box["error"]))
+            return StageBoundaryResponse.from_mapping(box.get("response"))
+        finally:
+            with self._lock:
+                self._pending.pop(gate_req_id, None)
 
 
 def _camel_to_snake(name: str) -> str:
@@ -161,6 +355,8 @@ def serve_worker(
     holder: dict[str, Any] = {}
     preemptive_set = frozenset(preemptive_operator_commands)
     custom_ops = dict(operations) if operations is not None else {}
+    visual_snapshots = WorkerVisualSnapshotStore()
+    boundary_bridge = WorkerIPCStageBoundaryBridge(emit)
 
     def operator_now(request: dict[str, Any]) -> None:
         try:
@@ -181,11 +377,21 @@ def serve_worker(
                 request = json.loads(line)
                 op = request["op"]
                 if op == "cancel":
+                    target_id = request.get("target")
                     with lock:
-                        event = cancellations.get(request.get("target"))
+                        event = cancellations.get(target_id)
                         if event:
                             event.set()
+                    boundary_bridge.cancel_request(target_id)
                     emit({"id": request["id"], "result": {"stop_requested": event is not None, "confirmed": False}})
+                elif op == BOUNDARY_GATE_REPLY_OP:
+                    boundary_bridge.deliver_reply(
+                        str(request.get("gate_request_id") or ""),
+                        request.get("response"),
+                        error=request.get("error"),
+                    )
+                elif op == VISUAL_GUARD_SNAPSHOT_OP:
+                    visual_snapshots.ingest(request.get("payload") or {})
                 elif op == "operator" and (request.get("payload") or {}).get("command") in preemptive_set:
                     threading.Thread(target=operator_now, args=(request,), daemon=True).start()
                 else:
@@ -207,6 +413,7 @@ def serve_worker(
         with lock:
             for event in cancellations.values():
                 event.set()
+        boundary_bridge.disconnect()
         adapter = holder.get("adapter")
         if on_eof is not None and adapter is not None:
             try:
@@ -218,6 +425,17 @@ def serve_worker(
     threading.Thread(target=read_input, daemon=True).start()
     try:
         holder["adapter"] = adapter = adapter_factory(arguments)
+        # 为使用 serve_worker 的全部后端自动挂载只读视觉快照与阶段边界桥接（不覆盖显式注入）
+        if getattr(adapter, "stage_boundary_evaluator", None) is None:
+            try:
+                adapter.stage_boundary_evaluator = boundary_bridge
+            except (AttributeError, TypeError):
+                pass
+        if getattr(adapter, "visual_guard_source", None) is None:
+            try:
+                adapter.visual_guard_source = visual_snapshots
+            except (AttributeError, TypeError):
+                pass
         ready.set()
     except Exception as error:
         traceback.print_exc(file=sys.stderr)
@@ -282,6 +500,7 @@ def serve_worker(
             elif operation == "execute":
                 with lock:
                     cancellation = cancellations.setdefault(request_id, threading.Event())
+                boundary_bridge.begin_execute(request_id, cancellation)
                 try:
                     result = adapter.execute(
                         payload,
@@ -289,6 +508,7 @@ def serve_worker(
                         cancellation,
                     )
                 finally:
+                    boundary_bridge.end_execute()
                     with lock:
                         cancellations.pop(request_id, None)
             elif operation == "close":

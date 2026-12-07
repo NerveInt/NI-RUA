@@ -2429,5 +2429,885 @@ class VisualGuardContractAndExecutionTests(unittest.TestCase):
         self.assertTrue(rcpt["visual_guard"]["triggered"])
 
 
+class StageBoundaryGateAndAsyncFKEvidenceTests(unittest.TestCase):
+    """SAM 3.1 + 本体停稳门控 continue_if、跨进程 IPC 桥接与 S0 异步 FK 落盘契约测试。"""
+
+    def execute_batch(self, adapter, action, plan):
+        return adapter.execute(
+            dict(action, batch_plan_id=plan["plan_id"]),
+            lambda update: None,
+            threading.Event(),
+        )
+
+    def test_continue_if_validation_zero_default_magic_numbers_and_compact_schema(self):
+        import json
+        from ni_rua.core.observation_policy import PRIVILEGED_FIELDS
+        from ni_rua.robot.motion.batch_contract import validate_batch_action
+        from ni_rua.runtime.actions.stage_boundary_gate import (
+            CONTINUE_IF_COLD_FIELD_PATH,
+            ContinueIfSpec,
+            continue_if_cold_gist,
+            continue_if_json_schema,
+            resolve_stage_continue_if,
+            validate_continue_if,
+            validate_stage_continue_if_args,
+        )
+        from ni_rua.runtime.tools import catalog_guide as cg
+
+        # 未传或 None 时阶段边界门严格关闭（零隐藏阈值、零行为改变）
+        self.assertIsNone(resolve_stage_continue_if({}))
+        self.assertIsNone(resolve_stage_continue_if({"continue_if": None}))
+
+        # 拒绝空字典、裸 target_id、缺 target_id、缺 arm_overlap_exempt_gte、非法范围与非法字段
+        bad_specs = (
+            ({}, "invalid_continue_if_empty"),
+            ({"target_id": "o3"}, "invalid_continue_if_visual_predicates"),
+            ({"require_tracked": True}, "invalid_continue_if_target_id"),
+            ({"max_pad_drift_m": 0.02}, "invalid_continue_if_target_id"),
+            (
+                {"target_id": "o3", "require_tracked": True, "occlusion_policy": "exempt_arm_overlap"},
+                "invalid_continue_if_occlusion_policy",
+            ),
+            (
+                {"target_id": "o3", "require_tracked": True, "arm_overlap_exempt_gte": 0.75},
+                "invalid_continue_if_arm_overlap_exempt_gte",
+            ),
+            ({"min_aperture_m": 0.05, "max_aperture_m": 0.02}, "invalid_continue_if_aperture_bounds"),
+            ({"min_aperture_m": True}, "invalid_continue_if_min_aperture_m"),
+            ({"max_ee_pos_err_m": 0.0}, "invalid_continue_if_max_ee_pos_err_m"),
+            ({"max_ee_ori_err_rad": math.nan}, "invalid_continue_if_max_ee_ori_err_rad"),
+            ({"unknown_key": 1}, "invalid_continue_if_fields"),
+            ({"target_id": "o3", "require_tracked": False}, "invalid_continue_if_require_tracked"),
+        )
+        for bad, code in bad_specs:
+            with self.subTest(bad=bad, code=code), self.assertRaisesRegex(ValueError, code):
+                validate_continue_if(bad)
+
+        # observe 阶段严禁配置 continue_if
+        with self.assertRaisesRegex(ValueError, "invalid_continue_if_on_observe_stage"):
+            validate_batch_action(
+                batch([dict(id="obs", kind="observe", reason="look", continue_if={"min_aperture_m": 0.01})])
+            )
+        with self.assertRaisesRegex(ValueError, "invalid_continue_if_on_observe_stage"):
+            validate_stage_continue_if_args(
+                {"stages": [{"id": "obs", "kind": "observe", "reason": "look", "continue_if": {"min_aperture_m": 0.01}}]}
+            )
+
+        # effective_continue_if 100% 忠实于显式入参，不注入任何隐藏默认阈值
+        proprio_only = validate_continue_if({"min_aperture_m": 0.012})
+        self.assertEqual(proprio_only, {"min_aperture_m": 0.012})
+        visual_spec = ContinueIfSpec.from_mapping({
+            "target_id": "o3",
+            "require_tracked": True,
+            "max_pad_drift_m": 0.02,
+        })
+        eff_vis = visual_spec.to_dict()
+        self.assertEqual(eff_vis["target_id"], "o3")
+        self.assertEqual(eff_vis["occlusion_policy"], "stop")
+        self.assertNotIn("min_track_confidence", eff_vis)
+        self.assertNotIn("min_co_moved_frac", eff_vis)
+        self.assertNotIn("arm_overlap_exempt_gte", eff_vis)
+
+        # Schema 紧凑性、无受限特权字段名与 catalog_guide layered_v3 冷区预算核验
+        full_schema = continue_if_json_schema()
+        compact_schema = continue_if_json_schema(compact=True)
+        self.assertLessEqual(len(continue_if_cold_gist()), cg.GIST_LIMIT)
+        self.assertLessEqual(len(json.dumps(compact_schema)), 200)
+        self.assertFalse(PRIVILEGED_FIELDS.intersection(full_schema["properties"].keys()))
+
+        wrapper = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "stages": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "id": {"type": "string", "description": "Stage id."},
+                            "continue_if": full_schema,
+                        },
+                        "required": ["id"],
+                    },
+                    "description": "Stages.",
+                }
+            },
+        }
+        hot_item = cg.with_guide({"name": "robot_action", "description": "Base.", "inputSchema": wrapper}, "compact_v1")
+        self.assertIn("max_joint_speed_rad_s", hot_item["description"])
+        self.assertIn("max_pad_drift_m", hot_item["description"])
+        old_cold = cg._COLD_ROBOT_ACTION
+        cg._COLD_ROBOT_ACTION = old_cold | {CONTINUE_IF_COLD_FIELD_PATH}
+        try:
+            cold_item = cg.with_guide(
+                {"name": "robot_action", "description": "Base.", "inputSchema": wrapper},
+                "layered_v3",
+            )
+        finally:
+            cg._COLD_ROBOT_ACTION = old_cold
+        cold_lines = [line for line in cold_item["description"].splitlines() if "continue_if" in line]
+        self.assertEqual(len(cold_lines), 1)
+        self.assertLessEqual(len(cold_lines[0]), 150)
+
+    def test_continue_if_settle_precondition_and_proprio_predicates_in_batch_motion(self):
+        from ni_rua.core.presentation.feedback_delivery import (
+            execution_unconfirmed,
+            is_requested_checkpoint_receipt,
+        )
+
+        # 1) 未确认停稳 (stop_confirmed=False) 一律诚实报 status="unknown" 且中止后续阶段
+        ad_unconf, _, _ = preview_adapter()
+        jaws(ad_unconf)
+        ad_unconf.last_dispatched_goals["left"] = 1.0
+        ad_unconf.hold = lambda: {"confirmed": False, "status": "unknown"}
+        act_unconf = batch([
+            jaw("close", goal=0.3, continue_if={"min_aperture_m": 0.01}),
+            move("lift", angle=-0.125),
+        ])
+        plan_unconf = ad_unconf.preview_batch(act_unconf)
+        self.assertEqual(plan_unconf["stage_costs"]["close"]["effective_continue_if"], {"min_aperture_m": 0.01})
+        res_unconf = self.execute_batch(ad_unconf, act_unconf, plan_unconf)
+        self.assertEqual(res_unconf["status"], "unknown")
+        self.assertTrue(res_unconf["execution_uncertain"])
+        self.assertIs(res_unconf["stop_confirmed"], False)
+        self.assertEqual(res_unconf["stop_reason"], "continue_if_stop_unconfirmed")
+        self.assertTrue(execution_unconfirmed(res_unconf))
+        self.assertIs(res_unconf["stage_results"]["close"]["settle_confirmed"], False)
+        self.assertEqual(res_unconf["stage_results"]["close"]["continue_if"]["decision"], "stopped")
+        self.assertEqual(res_unconf["stage_results"]["lift"]["status"], "pending")
+        self.assertEqual(res_unconf["stage_results"]["lift"]["completed_steps"], 0)
+
+        # 2) 显式 max_joint_speed_rad_s：缺测 qdot_rad_s -> stopped；超阈 -> stopped；达标 -> proceed 并跑完 lift
+        for qdot_val, expect_status, expect_reason in (
+            (None, "stopped", "continue_if_joint_speed_unavailable"),
+            ([0.01, 0.25, 0.0, 0.0, 0.0, 0.0], "stopped", "continue_if_joint_speed_exceeded"),
+            ([0.01, 0.02, 0.0, 0.0, 0.0, 0.0], "completed", None),
+        ):
+            with self.subTest(qdot_val=qdot_val):
+                ad, _, _ = preview_adapter()
+                jaws(ad)
+                ad.last_dispatched_goals["left"] = 1.0
+                base_state = ad.state
+
+                def state_with_qdot(orig=base_state, qd=qdot_val):
+                    st = orig()
+                    if qd is not None:
+                        st["arms"]["left"]["qdot_rad_s"] = list(qd)
+                    return st
+
+                ad.state = state_with_qdot
+                act = batch([
+                    jaw(
+                        "close",
+                        goal=0.4,
+                        continue_if={
+                            "max_joint_speed_rad_s": 0.05,
+                            "min_aperture_m": 0.01,
+                            "max_aperture_m": 0.06,
+                            "max_ee_pos_err_m": 0.01,
+                            "max_ee_ori_err_rad": 0.05,
+                        },
+                    ),
+                    move("lift", angle=-0.125),
+                ])
+                pl = ad.preview_batch(act)
+                res = self.execute_batch(ad, act, pl)
+                self.assertEqual(res["status"], expect_status)
+                st_close = res["stage_results"]["close"]
+                if expect_status == "stopped":
+                    self.assertTrue(res["stop_confirmed"])
+                    self.assertEqual(res["stop_reason"], expect_reason)
+                    self.assertEqual(res["checkpoint_reason_code"], expect_reason)
+                    self.assertFalse(is_requested_checkpoint_receipt(res))
+                    self.assertIs(st_close["settle_confirmed"], False)
+                    self.assertEqual(st_close["continue_if"]["decision"], "stopped")
+                    self.assertEqual(res["stage_results"]["lift"]["completed_steps"], 0)
+                else:
+                    self.assertIs(st_close["settle_confirmed"], True)
+                    self.assertEqual(st_close["continue_if"]["decision"], "proceed")
+                    self.assertEqual(res["completed_stage_ids"], ["close", "lift"])
+
+        # 3) 本体孔径不达标：停稳已确认，但 min_aperture_m 失败 -> stopped 且不执行 lift
+        ad_ap, _, _ = preview_adapter()
+        jaws(ad_ap)
+        ad_ap.last_dispatched_goals["left"] = 1.0
+        act_ap = batch([
+            jaw("close", goal=0.0, continue_if={"min_aperture_m": 0.015}),
+            move("lift", angle=-0.125),
+        ])
+        pl_ap = ad_ap.preview_batch(act_ap)
+        res_ap = self.execute_batch(ad_ap, act_ap, pl_ap)
+        self.assertEqual(res_ap["status"], "stopped")
+        self.assertEqual(res_ap["stop_reason"], "continue_if_aperture_below_min_m")
+        self.assertTrue(res_ap["stage_results"]["close"]["settle_confirmed"])
+        self.assertEqual(res_ap["stage_results"]["close"]["continue_if"]["measured"]["measured_aperture_m"], 0.0)
+        self.assertEqual(res_ap["stage_results"]["lift"]["completed_steps"], 0)
+
+    def test_continue_if_visual_predicates_occlusion_policy_and_honest_failures(self):
+        from ni_rua.core.observation_policy import reject_privileged
+        from ni_rua.robot.motion.batch_scheduler import BatchScheduler
+        from ni_rua.robot.motion.stage_boundary_gate import (
+            HostStageBoundaryEvaluator,
+            InProcessStageBoundaryBridge,
+            StageBoundaryResponse,
+            VisualBoundaryMeasurement,
+        )
+
+        # 1) 完整 SAM 3.1 视觉谓词通过 -> proceed 并完成后续搬运，回执通过脱敏特权检查
+        ad_ok, _, _ = preview_adapter()
+        jaws(ad_ok)
+        ad_ok.last_dispatched_goals["left"] = 1.0
+        seen_requests = []
+
+        def provider_ok(req):
+            seen_requests.append(req)
+            return VisualBoundaryMeasurement(
+                target_id="o3",
+                tracked=True,
+                visibility="tracked",
+                track_confidence=0.93,
+                co_moved_frac=0.96,
+                pad_drift_m=0.008,
+                target_shift_m=0.011,
+                arm_overlap_frac=0.12,
+                measurement_uncertainty_m=0.004,
+                clock_sync="matched",
+                sample_control_step=req.control_step,
+                geometry_source="sam31_held_fk",
+            )
+
+        ad_ok.stage_boundary_evaluator = InProcessStageBoundaryBridge(HostStageBoundaryEvaluator(provider_ok))
+        ci_cfg = {
+            "min_aperture_m": 0.01,
+            "target_id": "o3",
+            "require_tracked": True,
+            "min_track_confidence": 0.85,
+            "min_co_moved_frac": 0.90,
+            "max_pad_drift_m": 0.015,
+            "max_target_shift_m": 0.020,
+        }
+        act_ok = batch([
+            jaw("close", goal=0.35, continue_if=ci_cfg),
+            move("lift", angle=-0.125),
+        ])
+        pl_ok = ad_ok.preview_batch(act_ok)
+        res_ok = self.execute_batch(ad_ok, act_ok, pl_ok)
+        self.assertEqual(res_ok["status"], "completed")
+        self.assertEqual(res_ok["completed_stage_ids"], ["close", "lift"])
+        self.assertEqual(len(seen_requests), 1)
+        self.assertTrue(seen_requests[0].settle_confirmed)
+        self.assertTrue(seen_requests[0].stop_confirmed)
+        st_ci = res_ok["stage_results"]["close"]["continue_if"]
+        self.assertEqual(st_ci["decision"], "proceed")
+        self.assertEqual(st_ci["measurement_uncertainty_m"], 0.004)
+        self.assertEqual(res_ok["stage_results"]["close"]["measurement_uncertainty_m"], 0.004)
+        self.assertEqual(st_ci["measured"]["pad_drift_m"], 0.008)
+        reject_privileged(res_ok, stage_ids=["close", "lift"])
+
+        # 2) 默认 occlusion_policy="stop"：即便 arm_overlap_frac=0.95 也绝不静默通过
+        ad_occ_stop, _, _ = preview_adapter()
+        jaws(ad_occ_stop)
+        ad_occ_stop.last_dispatched_goals["left"] = 1.0
+        ad_occ_stop.stage_boundary_evaluator = InProcessStageBoundaryBridge(
+            HostStageBoundaryEvaluator(
+                lambda req: {
+                    "target_id": "o3",
+                    "tracked": False,
+                    "visibility": "occluded_by_arm",
+                    "arm_overlap_frac": 0.95,
+                    "measurement_uncertainty_m": 0.012,
+                    "clock_sync": "matched",
+                }
+            )
+        )
+        act_occ_stop = batch([
+            jaw("close", goal=0.35, continue_if={"target_id": "o3", "require_tracked": True}),
+            move("lift", angle=-0.125),
+        ])
+        res_occ_stop = self.execute_batch(ad_occ_stop, act_occ_stop, ad_occ_stop.preview_batch(act_occ_stop))
+        self.assertEqual(res_occ_stop["status"], "stopped")
+        self.assertEqual(res_occ_stop["stop_reason"], "continue_if_visual_target_occluded")
+        self.assertEqual(res_occ_stop["stage_results"]["close"]["measurement_uncertainty_m"], 0.012)
+        self.assertEqual(res_occ_stop["stage_results"]["lift"]["completed_steps"], 0)
+
+        # 3) 显式 occlusion_policy="exempt_arm_overlap" + arm_overlap_exempt_gte=0.75：
+        #    overlap=0.82 -> 显式豁免放行；overlap=0.40 -> 停机；overlap=None -> 停机（绝不假填 0.0）
+        for arm_ov, expect_status, expect_reason, expect_exempt in (
+            (0.82, "completed", None, True),
+            (0.40, "stopped", "continue_if_visual_target_occluded", False),
+            (None, "stopped", "continue_if_arm_overlap_unavailable", False),
+        ):
+            with self.subTest(arm_overlap_frac=arm_ov):
+                ad, _, _ = preview_adapter()
+                jaws(ad)
+                ad.last_dispatched_goals["left"] = 1.0
+                ad.stage_boundary_evaluator = InProcessStageBoundaryBridge(
+                    HostStageBoundaryEvaluator(
+                        lambda req, ov=arm_ov: {
+                            "target_id": "o3",
+                            "tracked": False,
+                            "visibility": "occluded_by_arm",
+                            "arm_overlap_frac": ov,
+                            "measurement_uncertainty_m": 0.009,
+                            "clock_sync": "matched",
+                        }
+                    )
+                )
+                act = batch([
+                    jaw(
+                        "close",
+                        goal=0.35,
+                        continue_if={
+                            "min_aperture_m": 0.01,
+                            "target_id": "o3",
+                            "require_tracked": True,
+                            "occlusion_policy": "exempt_arm_overlap",
+                            "arm_overlap_exempt_gte": 0.75,
+                        },
+                    ),
+                    move("lift", angle=-0.125),
+                ])
+                res = self.execute_batch(ad, act, ad.preview_batch(act))
+                self.assertEqual(res["status"], expect_status)
+                self.assertEqual(res["stage_results"]["close"]["continue_if"]["occlusion_exempted"], expect_exempt)
+                if expect_reason is not None:
+                    self.assertEqual(res["stop_reason"], expect_reason)
+                    self.assertEqual(res["stage_results"]["lift"]["completed_steps"], 0)
+
+        # 4) 缺失测量 / 时钟未对齐 / 漂移超阈 / 信封失配 / 无评估器 / 超时 / 断链 -> 全部诚实停机
+        def _timeout_eval(_req):
+            raise TimeoutError("timed out")
+
+        def _disconnect_eval(_req):
+            raise ConnectionError("broken pipe")
+
+        def _mismatch_eval(req):
+            return StageBoundaryResponse(
+                action_id=req.action_id,
+                stage_id=req.stage_id,
+                epoch=req.epoch,
+                seq=req.seq + 99,
+                decision="proceed",
+            )
+
+        failure_cases = (
+            (None, "continue_if_visual_evaluator_unavailable"),
+            (InProcessStageBoundaryBridge(HostStageBoundaryEvaluator(lambda _r: None)), "continue_if_visual_measurement_unavailable"),
+            (
+                InProcessStageBoundaryBridge(
+                    HostStageBoundaryEvaluator(
+                        lambda _r: {"target_id": "o3", "tracked": True, "pad_drift_m": 0.005, "clock_sync": "skewed"}
+                    )
+                ),
+                "continue_if_visual_clock_unmatched",
+            ),
+            (
+                InProcessStageBoundaryBridge(
+                    HostStageBoundaryEvaluator(
+                        lambda _r: {"target_id": "o3", "tracked": True, "pad_drift_m": 0.031, "clock_sync": "matched"}
+                    )
+                ),
+                "continue_if_pad_drift_exceeded",
+            ),
+            (
+                InProcessStageBoundaryBridge(
+                    HostStageBoundaryEvaluator(
+                        lambda _r: {"target_id": "o3", "tracked": True, "pad_drift_m": None, "clock_sync": "matched"}
+                    )
+                ),
+                "continue_if_pad_drift_unavailable",
+            ),
+            (_mismatch_eval, "continue_if_envelope_mismatch"),
+            (_timeout_eval, "continue_if_boundary_timeout"),
+            (_disconnect_eval, "continue_if_boundary_disconnected"),
+        )
+        for ev_obj, expected_code in failure_cases:
+            with self.subTest(expected_code=expected_code):
+                ad, _, _ = preview_adapter()
+                jaws(ad)
+                ad.last_dispatched_goals["left"] = 1.0
+                ad.stage_boundary_evaluator = ev_obj
+                act = batch([
+                    jaw("close", goal=0.35, continue_if={"target_id": "o3", "max_pad_drift_m": 0.015}),
+                    move("lift", angle=-0.125),
+                ])
+                res = self.execute_batch(ad, act, ad.preview_batch(act))
+                self.assertEqual(res["status"], "stopped")
+                self.assertEqual(res["stop_reason"], expected_code)
+                self.assertEqual(res["checkpoint_reason_code"], expected_code)
+                self.assertEqual(res["stage_results"]["lift"]["completed_steps"], 0)
+
+        # 5) BatchScheduler.run_stage_plan 路径共享同一 continue_if 求值契约
+        class _StageCtrl:
+            def __init__(self, evaluator):
+                self.stage_boundary_evaluator = evaluator
+                self.control_step = 42
+
+            def hold(self):
+                return {"confirmed": True, "settling_steps": 0}
+
+            def read_state(self):
+                return {"arms": {"left": {"q_rad": [0.0] * 6, "qdot_rad_s": [0.0] * 6}}}
+
+        ctrl = _StageCtrl(
+            InProcessStageBoundaryBridge(
+                HostStageBoundaryEvaluator(
+                    lambda _r: {
+                        "target_id": "o3",
+                        "tracked": True,
+                        "target_shift_m": 0.08,
+                        "measurement_uncertainty_m": 0.005,
+                        "clock_sync": "matched",
+                    }
+                )
+            )
+        )
+        sched = BatchScheduler(ctrl)
+        plan_obj = {
+            "order": ["approach", "grasp"],
+            "index": 0,
+            "cursor": 0,
+            "status": "executing",
+            "completed": [],
+            "jaw_pauses": {},
+            "records": {
+                "approach": {"kind": "move", "arm": "left"},
+                "grasp": {"kind": "gripper", "arm": "left"},
+            },
+        }
+        rcpt = {}
+        ran = []
+        sched.run_stage_plan(
+            plan_id="p_ci",
+            plan=plan_obj,
+            action={
+                "action_id": "act-ci-1",
+                "env_generation": 3,
+                "stages": [
+                    {
+                        "id": "approach",
+                        "kind": "move",
+                        "arm": "left",
+                        "continue_if": {"target_id": "o3", "max_target_shift_m": 0.03},
+                    },
+                    {"id": "grasp", "kind": "gripper", "arm": "left"},
+                ],
+            },
+            receipt=rcpt,
+            default_arm="left",
+            failed_reasons=(),
+            on_stage_progress=lambda sid: ran.append(sid),
+            on_pause=lambda *a, **kw: None,
+            on_carry_slip_hold=lambda: ({"confirmed": True}, lambda: None),
+            run_stage=lambda sid, st, rec, res, mon: (True, None, 0.2, 0.2),
+            compute_facts=lambda b, e: {"measured_aperture_m": 0.02, "jaw_delta": 0.0},
+            is_downward_move=lambda rec, b: False,
+            post_grasp_recheck=False,
+            guard_parameters={},
+        )
+        self.assertEqual(ran, ["approach"])
+        self.assertEqual(rcpt["status"], "stopped")
+        self.assertEqual(rcpt["stop_reason"], "continue_if_target_shift_exceeded")
+        self.assertEqual(rcpt["stage_results"]["approach"]["measurement_uncertainty_m"], 0.005)
+        self.assertEqual(rcpt["stage_results"]["grasp"]["status"], "pending")
+
+    def test_cross_process_ipc_boundary_gate_and_visual_guard_snapshot_bridge(self):
+        import os
+        from pathlib import Path
+        import sys
+        import tempfile
+        from ni_rua.robot.ipc.process import WorkerProcess
+        from ni_rua.robot.motion.stage_boundary_gate import (
+            HostStageBoundaryEvaluator,
+            StageBoundaryResponse,
+            VisualBoundaryMeasurement,
+        )
+
+        # 严格 LIFO 清理顺序：先注册 TemporaryDirectory，再注册 WorkerProcess.close 与超时门闩释放
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        slow_release = threading.Event()
+        self.addCleanup(slow_release.set)
+
+        worker_script = tmp_dir / "ipc_boundary_worker.py"
+        worker_script.write_text(
+            "import json, sys, threading\n"
+            "from ni_rua.robot.ipc.protocol import WIRE_PREFIX, serve_worker\n"
+            "from ni_rua.robot.motion.stage_boundary_gate import evaluate_stage_boundary_gate\n"
+            "from ni_rua.robot.motion.visual_guard import VisualGuardMonitor, poll_visual_guard_source, source_effective_hz\n"
+            "\n"
+            "emit_lock = threading.Lock()\n"
+            "def emit(msg):\n"
+            "    with emit_lock:\n"
+            "        print(WIRE_PREFIX + json.dumps(msg, allow_nan=False), flush=True)\n"
+            "\n"
+            "class StubWorkerAdapter:\n"
+            "    def capabilities(self):\n"
+            "        return {'ok': True}\n"
+            "    def execute(self, payload, progress, cancel):\n"
+            "        mode = payload.get('mode', 'boundary')\n"
+            "        if mode == 'visual_guard_snapshot':\n"
+            "            vg_spec = payload['visual_guard']\n"
+            "            mon = VisualGuardMonitor(vg_spec)\n"
+            "            src = getattr(self, 'visual_guard_source', None)\n"
+            "            snap = src.latest_snapshot('o3') if src is not None else None\n"
+            "            for sample in poll_visual_guard_source(src, mon.spec, stage_id='lift', step_index=1):\n"
+            "                mon.observe(sample, stage_id='lift', step_index=1)\n"
+            "            return {'latest': snap, 'visual_guard': mon.finalize(effective_hz=source_effective_hz(src))}\n"
+            "        stage_id = payload['stage_id']\n"
+            "        report = evaluate_stage_boundary_gate(\n"
+            "            payload['continue_if'],\n"
+            "            action_id=payload['action_id'],\n"
+            "            stage_id=stage_id,\n"
+            "            epoch=int(payload['epoch']),\n"
+            "            seq=int(payload['seq']),\n"
+            "            control_step=int(payload['control_step']),\n"
+            "            stop_confirmed=True,\n"
+            "            robot_state={'arms': {'left': {'q_rad': [0.0]*6, 'qdot_rad_s': [0.0]*6}}},\n"
+            "            arm='left',\n"
+            "            measured_aperture_m=0.025,\n"
+            "            evaluator=getattr(self, 'stage_boundary_evaluator', None),\n"
+            "        )\n"
+            "        ran_next = (report['decision'] == 'proceed')\n"
+            "        return {'status': 'completed' if ran_next else 'stopped', 'ran_next': ran_next, 'gate': report}\n"
+            "    def close(self, progress):\n"
+            "        progress({'phase': 'environment_closed'})\n"
+            "        progress({'phase': 'application_close_started', 'fast_shutdown': True})\n"
+            "        progress({'phase': 'application_closed'})\n"
+            "\n"
+            "serve_worker(lambda _args: StubWorkerAdapter(), None, emit)\n",
+            encoding="utf-8",
+        )
+
+        worker = WorkerProcess(tmp_dir / "worker-run")
+        self.addCleanup(worker.close)
+        repo_root = str(Path(__file__).resolve().parents[3])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join([repo_root, env.get("PYTHONPATH", "")]).strip(os.pathsep)
+        caps = worker.start_process([sys.executable, "-u", str(worker_script)], cwd=tmp_dir, environment=env)
+        self.assertEqual(caps, {"ok": True})
+
+        # 1) Host 侧 SAM 3.1 评估器返回 proceed -> 跨进程信封匹配并放行后续阶段
+        host_seen = []
+
+        def _good_provider(req):
+            host_seen.append((req.action_id, req.stage_id, req.epoch, req.seq, req.control_step, req.settle_confirmed))
+            return VisualBoundaryMeasurement(
+                target_id="o3",
+                tracked=True,
+                visibility="tracked",
+                track_confidence=0.92,
+                co_moved_frac=0.95,
+                pad_drift_m=0.006,
+                arm_overlap_frac=0.05,
+                measurement_uncertainty_m=0.003,
+                clock_sync="matched",
+            )
+
+        worker.set_stage_boundary_handler(HostStageBoundaryEvaluator(_good_provider))
+        res_proceed = worker._request(
+            "execute",
+            {
+                "action_id": "act-ipc-1",
+                "stage_id": "close",
+                "epoch": 7,
+                "seq": 1,
+                "control_step": 18,
+                "continue_if": {
+                    "min_aperture_m": 0.01,
+                    "target_id": "o3",
+                    "require_tracked": True,
+                    "min_track_confidence": 0.8,
+                    "max_pad_drift_m": 0.015,
+                },
+            },
+            timeout=10.0,
+        )
+        self.assertEqual(res_proceed["status"], "completed")
+        self.assertTrue(res_proceed["ran_next"])
+        self.assertEqual(res_proceed["gate"]["decision"], "proceed")
+        self.assertEqual(res_proceed["gate"]["measurement_uncertainty_m"], 0.003)
+        self.assertEqual(host_seen, [("act-ipc-1", "close", 7, 1, 18, True)])
+
+        # 2) Host 侧实测漂移超阈 -> 跨进程安全停机，不进入下一阶段
+        worker.set_stage_boundary_handler(
+            HostStageBoundaryEvaluator(
+                lambda _req: VisualBoundaryMeasurement(
+                    target_id="o3",
+                    tracked=True,
+                    visibility="tracked",
+                    pad_drift_m=0.042,
+                    measurement_uncertainty_m=0.005,
+                    clock_sync="matched",
+                )
+            )
+        )
+        res_stop = worker._request(
+            "execute",
+            {
+                "action_id": "act-ipc-2",
+                "stage_id": "lift",
+                "epoch": 7,
+                "seq": 2,
+                "control_step": 25,
+                "continue_if": {"target_id": "o3", "max_pad_drift_m": 0.015},
+            },
+            timeout=10.0,
+        )
+        self.assertEqual(res_stop["status"], "stopped")
+        self.assertFalse(res_stop["ran_next"])
+        self.assertEqual(res_stop["gate"]["stop_reason"], "continue_if_pad_drift_exceeded")
+
+        # 3) 跨进程信封失配（action_id/stage_id/epoch/seq 不一致）-> Worker 诚实拒收并停机
+        worker.set_stage_boundary_handler(
+            lambda req: StageBoundaryResponse(
+                action_id=req.action_id,
+                stage_id="wrong_stage",
+                epoch=req.epoch,
+                seq=req.seq,
+                decision="proceed",
+            )
+        )
+        res_bad_env = worker._request(
+            "execute",
+            {
+                "action_id": "act-ipc-3",
+                "stage_id": "close",
+                "epoch": 7,
+                "seq": 3,
+                "control_step": 30,
+                "continue_if": {"target_id": "o3", "require_tracked": True},
+            },
+            timeout=10.0,
+        )
+        self.assertEqual(res_bad_env["status"], "stopped")
+        self.assertFalse(res_bad_env["ran_next"])
+        self.assertEqual(res_bad_env["gate"]["stop_reason"], "continue_if_envelope_mismatch")
+
+        # 4) 跨进程边界校验超时 -> Worker 严格按 timeout_s 诚实停机
+        def _slow_handler(req):
+            slow_release.wait(timeout=2.0)
+            return StageBoundaryResponse(
+                action_id=req.action_id,
+                stage_id=req.stage_id,
+                epoch=req.epoch,
+                seq=req.seq,
+                decision="proceed",
+            )
+
+        worker.set_stage_boundary_handler(_slow_handler)
+        res_timeout = worker._request(
+            "execute",
+            {
+                "action_id": "act-ipc-4",
+                "stage_id": "close",
+                "epoch": 7,
+                "seq": 4,
+                "control_step": 31,
+                "continue_if": {"target_id": "o3", "require_tracked": True, "timeout_s": 0.12},
+            },
+            timeout=10.0,
+        )
+        slow_release.set()
+        self.assertEqual(res_timeout["status"], "stopped")
+        self.assertFalse(res_timeout["ran_next"])
+        self.assertEqual(res_timeout["gate"]["stop_reason"], "continue_if_boundary_timeout")
+
+        # 5) 跨进程只读 visual_guard_source 快照推送：Host 推送 2 帧漂移样本 -> Worker 子进程实时触发早停
+        pushed = worker.push_visual_guard_snapshot({
+            "effective_hz": 5.0,
+            "samples": [
+                {"target_id": "o3", "ee_drift_px": 30.0, "obj_logit": 2.0, "arm_overlap_frac": 0.1, "clock_sync": "matched", "frame_index": 1},
+                {"target_id": "o3", "ee_drift_px": 36.0, "obj_logit": 1.8, "arm_overlap_frac": 0.1, "clock_sync": "matched", "frame_index": 2},
+            ],
+        })
+        self.assertTrue(pushed)
+        res_vg = worker._request(
+            "execute",
+            {
+                "mode": "visual_guard_snapshot",
+                "visual_guard": {
+                    "mode": "co_motion_loss",
+                    "target_id": "o3",
+                    "max_ee_drift_px": 24.0,
+                    "min_obj_logit": -1.0,
+                    "consecutive_frames": 2,
+                    "ignore_when_arm_overlap_gte": 0.75,
+                    "min_coverage_hz": 2.0,
+                },
+            },
+            timeout=10.0,
+        )
+        self.assertEqual(res_vg["latest"]["frame_index"], 2)
+        self.assertTrue(res_vg["visual_guard"]["triggered"])
+        self.assertEqual(res_vg["visual_guard"]["frames_evaluated"], 2)
+        self.assertEqual(res_vg["visual_guard"]["effective_hz"], 5.0)
+        self.assertEqual(res_vg["visual_guard"]["coverage_status"], "ok")
+
+        # 6) rollout_tracker 适配源与 WorkerIPCStageBoundaryBridge 断链/取消即时唤醒
+        from ni_rua.robot.ipc.protocol import WorkerIPCStageBoundaryBridge
+        from ni_rua.robot.motion.stage_boundary_gate import (
+            StageBoundaryRequest,
+            build_rollout_visual_boundary_provider,
+            evaluate_stage_boundary_gate,
+        )
+
+        class _L1TrackerStub:
+            def _compute_l1_snapshot(self):
+                return (
+                    [object()],
+                    {
+                        "per_track_timeline": {
+                            "o3": [
+                                {
+                                    "visibility": "tracked",
+                                    "object_score_logit": 2.2,
+                                    "pad_drift_m": 0.007,
+                                    "arm_overlap_frac": None,
+                                    "measurement_uncertainty_m": 0.004,
+                                    "clock_sync": "matched",
+                                    "sim_step": 18,
+                                    "observation_id": "obs-18",
+                                }
+                            ]
+                        },
+                        "held_co_motion": {"o3": {"co_moved_frac": 0.94}},
+                    },
+                )
+
+        provider = build_rollout_visual_boundary_provider(_L1TrackerStub())
+        l1_req = StageBoundaryRequest(
+            action_id="act-l1",
+            stage_id="lift",
+            epoch=1,
+            seq=1,
+            control_step=18,
+            settle_confirmed=True,
+            stop_confirmed=True,
+            arm="left",
+            continue_if={"target_id": "o3", "require_tracked": True, "min_co_moved_frac": 0.9, "max_pad_drift_m": 0.015},
+            robot_state={},
+            proprio_measured={},
+        )
+        meas = provider(l1_req)
+        self.assertIsNotNone(meas)
+        self.assertTrue(meas.tracked)
+        self.assertIsNone(meas.arm_overlap_frac)  # 缺失遮挡率绝不伪造为 0.0
+        self.assertEqual(meas.co_moved_frac, 0.94)
+        self.assertAlmostEqual(meas.track_confidence, 1.0 / (1.0 + math.exp(-2.2)), places=5)
+
+        # 模拟断链即时唤醒（绝不死等 timeout_s=5.0）
+        emitted_gate = threading.Event()
+        disc_bridge = WorkerIPCStageBoundaryBridge(lambda _msg: emitted_gate.set())
+        disc_bridge.begin_execute("req-disc", threading.Event())
+        disc_holder = {}
+
+        def _wait_disc():
+            disc_holder["rep"] = evaluate_stage_boundary_gate(
+                {"target_id": "o3", "require_tracked": True, "timeout_s": 5.0},
+                action_id="act-disc",
+                stage_id="close",
+                epoch=1,
+                seq=1,
+                control_step=5,
+                stop_confirmed=True,
+                evaluator=disc_bridge,
+            )
+
+        disc_th = threading.Thread(target=_wait_disc, daemon=True)
+        disc_th.start()
+        self.assertTrue(emitted_gate.wait(timeout=2.0))
+        disc_bridge.disconnect()
+        disc_th.join(timeout=2.0)
+        self.assertFalse(disc_th.is_alive())
+        self.assertEqual(disc_holder["rep"]["decision"], "stopped")
+        self.assertEqual(disc_holder["rep"]["stop_reason"], "continue_if_boundary_disconnected")
+
+    def test_s0_async_fk_evidence_persist_preserves_admission_and_joins_before_receipt(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        from ni_rua.robot.motion.batch_motion import flush_plan_fk_evidence
+
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        writer_started = threading.Event()
+        allow_writer_finish = threading.Event()
+        self.addCleanup(allow_writer_finish.set)
+        written_payloads = []
+
+        adapter, _, _ = preview_adapter()
+        jaws(adapter)
+        adapter.fk_evidence_dir = tmp_dir / "fk-evidence"
+
+        def _gated_writer(payload_bytes: bytes):
+            writer_started.set()
+            allow_writer_finish.wait(timeout=5.0)
+            written_payloads.append(payload_bytes)
+            return "artifact://candidate-fk-1"
+
+        adapter.fk_evidence_writer = _gated_writer
+        self.addCleanup(lambda: flush_plan_fk_evidence(adapter, timeout_s=5.0))
+
+        action = batch([move("lift", angle=-0.20)])
+        plan = adapter.preview_batch(action)
+        # 1) 执行前碰撞准入与 stall_guard 所消费的 FK 必须同步就绪，绝不削弱安全检查
+        self.assertEqual(plan["status"], "planned")
+        self.assertTrue(plan["fk_evidence_async"])
+        self.assertIn("geometry_review", plan)
+        self.assertIn("motion_safety_checks", plan)
+        cached_stage = adapter._batch_plans[plan["plan_id"]]["stages"]["lift"]
+        self.assertTrue(cached_stage.get("planned_positions_m"))
+        self.assertIn("planned_ik_residual_m", cached_stage)
+
+        # 2) 全帧 FK 证据序列化与写入已在后台线程启动，且 preview_batch 无需等待写盘完成即返回
+        self.assertTrue(writer_started.wait(timeout=3.0))
+        self.assertEqual(written_payloads, [])
+
+        # 3) execute_batch 在回执封存前必须通过完成屏障汇合后台落盘线程
+        exec_done = threading.Event()
+        exec_holder = {}
+
+        def _run_exec():
+            exec_holder["receipt"] = self.execute_batch(adapter, action, plan)
+            exec_done.set()
+
+        th = threading.Thread(target=_run_exec, daemon=True)
+        th.start()
+        self.addCleanup(lambda: th.join(timeout=5.0))
+        # 后台写入尚未放行时，execute_batch 不会提前封存返回回执
+        self.assertFalse(exec_done.wait(timeout=0.08))
+        allow_writer_finish.set()
+        self.assertTrue(exec_done.wait(timeout=5.0))
+
+        receipt = exec_holder["receipt"]
+        self.assertEqual(receipt["status"], "completed")
+        persist_info = receipt["fk_evidence_persist"]
+        self.assertEqual(persist_info["status"], "persisted")
+        self.assertEqual(persist_info["artifact_ref"], "artifact://candidate-fk-1")
+        self.assertGreater(persist_info["bytes"], 0)
+        disk_path = Path(persist_info["path"])
+        self.assertTrue(disk_path.is_file())
+        loaded = json.loads(disk_path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["schema_version"], "candidate-trajectory-v1")
+        self.assertEqual(len(written_payloads), 1)
+        self.assertEqual(disk_path.read_bytes(), written_payloads[0])
+
+        # 4) 后台写入失败时，必须如实汇报 fk_evidence_persist.status="failed" 且不破坏已确认物理回执
+        ad_err, _, _ = preview_adapter()
+        jaws(ad_err)
+
+        def _failing_writer(_payload: bytes):
+            raise OSError("disk full")
+
+        ad_err.fk_evidence_writer = _failing_writer
+        self.addCleanup(lambda: flush_plan_fk_evidence(ad_err, timeout_s=5.0))
+        act_err = batch([move("lift", angle=-0.125)])
+        pl_err = ad_err.preview_batch(act_err)
+        rcpt_err = self.execute_batch(ad_err, act_err, pl_err)
+        self.assertEqual(rcpt_err["status"], "completed")
+        self.assertEqual(rcpt_err["fk_evidence_persist"]["status"], "failed")
+        self.assertEqual(rcpt_err["fk_evidence_persist"]["error_type"], "OSError")
+
+
 if __name__ == "__main__":
     unittest.main()

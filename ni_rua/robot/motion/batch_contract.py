@@ -46,6 +46,7 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         validate_grip_squeeze,
     )
     from .motion_safety import JOINT_TRAVEL_FIELDS, extract_joint_travel_options
+    from .stage_boundary_gate import CONTINUE_IF_FIELD, validate_continue_if
     from .visual_guard import VISUAL_GUARD_FIELD, validate_visual_guard
     profile = embodiment_or_default(profile)
     custom = capabilities is not None and not uses_arx_actions(capabilities)
@@ -104,7 +105,7 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
     arms = capability_arms(capabilities, profile)
     ids, dependencies, last, counts = set(), {}, {}, dict.fromkeys(arms, 0)
     stage_allowed = {'id', 'arm', 'kind', 'depends_on', 'action', 'reason', 'checkpoint_after_gripper',
-        'allow_jaw_symmetry', 'allow_approach_tilt', 'allow_contact_ids',
+        'allow_jaw_symmetry', 'allow_approach_tilt', 'allow_contact_ids', CONTINUE_IF_FIELD,
         *GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS} | motion_fields
     if profile.gripper.hold_squeeze is not None:
         # grip_squeeze_rad: a jaw-stage field only on a gripper with a bounded holding squeeze (SO-101).
@@ -142,6 +143,8 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
             counts[side] += 1
         dependencies[identifier] = deps
         if kind == 'observe':
+            if CONTINUE_IF_FIELD in stage and stage[CONTINUE_IF_FIELD] is not None:
+                raise ValueError('invalid_continue_if_on_observe_stage')
             if ('action' in stage or 'checkpoint_after_gripper' in stage or (set(stage) & motion_fields)
                     or any(k in stage for k in (*GRIP_GUARD_FIELDS, *CARRY_SLIP_GUARD_FIELDS, *JOINT_TRAVEL_FIELDS, GRIP_SQUEEZE_FIELD))
                     or not isinstance(stage.get('reason'), str) or not stage['reason'].strip()):
@@ -149,6 +152,8 @@ def validate_batch_action(action, capabilities=None, *, profile=None):
         else:
             if arm is None or 'reason' in stage or not isinstance(stage.get('action'), dict):
                 raise ValueError('batch_command_requires_arm_action')
+            if CONTINUE_IF_FIELD in stage and stage[CONTINUE_IF_FIELD] is not None:
+                validate_continue_if(stage[CONTINUE_IF_FIELD])
             if kind == 'gripper' and (set(stage) & motion_fields):
                 raise ValueError('invalid_batch_stage_fields')
             validate_tolerance_fields(stage, profile=profile)

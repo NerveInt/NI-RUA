@@ -6,6 +6,9 @@ state invalidates that suffix; execution never invokes a planner or resampler.
 """
 from copy import deepcopy
 import math
+import os
+from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -13,6 +16,12 @@ import numpy as np
 
 from .batch_contract import ARMS, validate_batch_action
 from .batch_scheduler import ArmLayout, BatchScheduler, pause_receipt, skip_dependents, summarize_batch
+from .stage_boundary_gate import (
+    evaluate_stage_boundary_gate,
+    format_continue_if_stop_message,
+    is_stop_confirmed,
+    resolve_stage_continue_if,
+)
 from .visual_guard import VisualGuardMonitor, resolve_visual_guard, source_effective_hz
 from ...core.config import motion_thresholds
 from .contact_diagnostics import build_contact_block_summary
@@ -24,7 +33,7 @@ from .contact_reanchor import (
     propagate_contact_hold_and_reanchor,
     sync_reanchor_stage_result,
 )
-from ...core.contracts import digest
+from ...core.contracts import canonical, digest
 from .grip_guard import (
     CARRY_SLIP_GUARD_FIELDS,
     DOWNWARD_MOVE_DZ_M,
@@ -63,6 +72,112 @@ def _layout(adapter):
     if isinstance(explicit, ArmLayout):
         return explicit
     return ArmLayout.from_profile(_embodiment(adapter))
+
+
+class AsyncFKEvidenceTask:
+    """后台线程异步序列化并落盘全帧 FK 轨迹证据的汇合屏障句柄。
+
+    仅将重型全帧 FK 轨迹证据的 ``canonical`` JSON 序列化与磁盘/存储写入移至后台线程，
+    绝不推迟执行前碰撞准入或 ``stall_guard`` 所依赖的内存 FK 计算；调用方须在回执封存前
+    通过 ``join()`` 汇合并核验完成状态。
+    """
+
+    def __init__(self, trajectory, *, writer=None, target_path=None):
+        # 顶层浅拷贝防止调用方在主线程增补 identity/label 时与后台序列化竞态
+        self._snapshot = dict(trajectory)
+        self._writer = writer
+        self._target_path = Path(target_path) if target_path is not None else None
+        self._result = None
+        self._error = None
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='fk-evidence-persist', daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        started = time.monotonic()
+        try:
+            payload = canonical(self._snapshot).encode('utf-8')
+            out = {'status': 'persisted', 'bytes': len(payload)}
+            if self._target_path is not None:
+                self._target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self._target_path.with_name(f'.{self._target_path.name}.{uuid.uuid4().hex}.tmp')
+                try:
+                    tmp_path.write_bytes(payload)
+                    os.replace(tmp_path, self._target_path)
+                except BaseException:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                out['path'] = str(self._target_path)
+            if callable(self._writer):
+                ref = self._writer(payload)
+                if ref is not None:
+                    out['artifact_ref'] = ref
+            out['elapsed_s'] = round(time.monotonic() - started, 5)
+            self._result = out
+        except Exception as error:
+            self._error = error
+        finally:
+            self._snapshot = None
+            self._done.set()
+
+    def done(self):
+        """后台落盘线程是否已结束。"""
+        return self._done.is_set() and not self._thread.is_alive()
+
+    def join(self, timeout_s=10.0, *, raise_on_error=False):
+        """阻塞等待后台全帧 FK 证据落盘完成并返回确定性状态字典。"""
+        self._thread.join(timeout=timeout_s)
+        if self._thread.is_alive():
+            if raise_on_error:
+                raise TimeoutError(f'fk_evidence_persist_timeout:{timeout_s}')
+            return {'status': 'timeout', 'timeout_s': timeout_s}
+        if self._error is not None:
+            if raise_on_error:
+                raise self._error
+            return {
+                'status': 'failed',
+                'error_type': type(self._error).__name__,
+                'message': str(self._error),
+            }
+        return dict(self._result or {'status': 'persisted'})
+
+
+def submit_fk_evidence_persist(trajectory, *, writer=None, target_path=None):
+    """提交全帧 FK 轨迹证据异步序列化与落盘任务，返回 ``AsyncFKEvidenceTask`` 屏障句柄。"""
+    return AsyncFKEvidenceTask(trajectory, writer=writer, target_path=target_path)
+
+
+def join_plan_fk_evidence(cache, *, receipt=None, timeout_s=10.0, raise_on_error=False):
+    """在回执封存或计划淘汰前汇合缓存计划挂载的异步 FK 落盘任务。"""
+    if not isinstance(cache, dict):
+        return None
+    task = cache.get('fk_evidence_task')
+    if task is None:
+        return cache.get('fk_evidence_persist')
+    status = task.join(timeout_s=timeout_s, raise_on_error=raise_on_error)
+    cache['fk_evidence_persist'] = status
+    if receipt is not None:
+        receipt['fk_evidence_persist'] = deepcopy(status)
+    return status
+
+
+def flush_plan_fk_evidence(adapter, plan_id=None, *, timeout_s=10.0, raise_on_error=False):
+    """显式汇合指定计划或适配器全部缓存计划的后台 FK 证据落盘屏障。"""
+    plans = getattr(adapter, '_batch_plans', None)
+    if not isinstance(plans, dict):
+        return {}
+    targets = [plan_id] if plan_id is not None else list(plans.keys())
+    statuses = {}
+    for pid in targets:
+        plan = plans.get(pid)
+        if isinstance(plan, dict):
+            res = join_plan_fk_evidence(plan, timeout_s=timeout_s, raise_on_error=raise_on_error)
+            if res is not None:
+                statuses[pid] = res
+    return statuses
 
 
 def motion_digest(action):
@@ -601,12 +716,14 @@ def preview_batch(adapter, action):
                 arm_is_open = prev_jaw_val >= 0.90 and (start_jaw is None or float(start_jaw) >= 0.90)
                 grip_guard = stage_grip_guard(stage, action, jaw_goal(own), profile=profile)
                 joint_travel_options = extract_joint_travel_options(stage, action) if stage['kind'] == 'move' else {}
+                ci_spec = resolve_stage_continue_if(stage)
                 record = dict(kind=stage['kind'], arm=arm, start=len(rows), expected_start_q=expected_q,
                     expected_start_jaw=start_jaw, action=own, target=deepcopy(targets[arm]),
                     position_tolerance_m=tolerances[arm], orientation_tolerance_rad=orientation_tolerances[arm],
                     source_kind='planned_command_state',
                     checkpoint_after_gripper=stage.get('checkpoint_after_gripper'),
-                    grip_guard=grip_guard, joint_travel_options=joint_travel_options)
+                    grip_guard=grip_guard, joint_travel_options=joint_travel_options,
+                    continue_if=ci_spec.to_dict() if ci_spec is not None else None)
                 if stage['kind'] == 'move':
                     path = own.get('path', {})
                     path_tol_fields = {k: path[k] for k in TOLERANCE_FIELDS if k in path}
@@ -973,7 +1090,21 @@ def preview_batch(adapter, action):
         cache = adapter._batch_plans = {}
     cache_limit = int(base_thresholds.get('batch_plan_cache_size', 16))
     while len(cache) >= cache_limit:
-        cache.pop(next(iter(cache)))
+        evicted = cache.pop(next(iter(cache)))
+        join_plan_fk_evidence(evicted, timeout_s=5.0)
+    fk_writer = getattr(adapter, 'fk_evidence_writer', None)
+    fk_dir = getattr(adapter, 'fk_evidence_dir', None)
+    fk_async_enabled = callable(fk_writer) or fk_dir is not None or bool(getattr(adapter, 'async_fk_evidence', False))
+    fk_target_path = (Path(fk_dir) / f'{identifier}.trajectory.json') if fk_dir is not None else None
+    fk_task = (
+        submit_fk_evidence_persist(
+            full,
+            writer=fk_writer if callable(fk_writer) else None,
+            target_path=fk_target_path,
+        )
+        if fk_async_enabled
+        else None
+    )
     cache[identifier] = dict(action_digest=motion_digest(action), state_binding=binding, cursor=0,
         checkpoint_index=0, revision=0, status='planned', executable=True, rows=rows, contexts=contexts, stages=records,
         source_action=deepcopy({k: v for k, v in action.items() if k != 'stages'}),
@@ -986,6 +1117,7 @@ def preview_batch(adapter, action):
         downward_dz_tolerances=dict.fromkeys(arms_tuple, 0.0),
         post_gripper_rebound_dz_m=dict.fromkeys(arms_tuple, 0.0),
         initial_state=before,
+        **({'fk_evidence_task': fk_task} if fk_task is not None else {}),
         **({'visual_guard': vg_spec.to_dict()} if vg_spec is not None else {}))
     arm_costs = {}
     for arm in arms_tuple:
@@ -1036,6 +1168,8 @@ def preview_batch(adapter, action):
                 **_stage_effective_tolerances(value),
                 **({'effective_grip_guard': format_effective_grip_guard(value['grip_guard'])}
                    if isinstance(value.get('grip_guard'), dict) and 'carry_slip_guard' in value['grip_guard'] else {}),
+                **({'effective_continue_if': deepcopy(value['continue_if'])}
+                   if value.get('continue_if') is not None else {}),
                 **({'planned_ik_residual_m': value['planned_ik_residual_m']} if 'planned_ik_residual_m' in value else {}),
                 **({'jaw_symmetry_resolved': True, 'resolved_angles_deg': value['resolved_angles_deg'],
                     **({'approach_tilt_resolved': True} if value.get('approach_tilt_resolved') else {})}
@@ -1043,9 +1177,16 @@ def preview_batch(adapter, action):
             )
             for key, value in records.items()
         },
-        checkpoints=checkpoints, trajectory_evidence=compact, trajectory_data=full, motion_safety_checks=safety,
+        checkpoints=checkpoints, trajectory_evidence=compact, motion_safety_checks=safety,
         geometry_review=geometry_review,
         execution_semantics='exact cached shared rows; stop on changed state or failed measured checkpoint; no replan')
+    omit_inline_fk = bool(getattr(adapter, 'omit_inline_trajectory_data_when_persisted', False)) and fk_target_path is not None
+    if not omit_inline_fk:
+        planned['trajectory_data'] = full
+    if fk_task is not None:
+        planned['fk_evidence_async'] = True
+        if fk_target_path is not None:
+            planned['trajectory_data_path'] = str(fk_target_path)
     if continuation_of is not None:
         planned['continuation'] = continuation_of
         planned['continuation_of'] = continuation_of
@@ -1340,6 +1481,9 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
             return False, []
         after_state = adapter.state()
         guard_triggered = []
+        continue_if_stops = []
+        boundary_evaluator = getattr(adapter, 'stage_boundary_evaluator', None)
+        boundary_epoch = int(action.get('env_generation', 0)) if type(action.get('env_generation')) is int else 0
         for identifier in finished:
             record = records[identifier]
             arm = record['arm']
@@ -1463,6 +1607,49 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                 results[identifier]['grip_guard'] = guard_eval
             if triggered:
                 guard_triggered.append((identifier, guard_eval))
+            elif record.get('continue_if') is not None:
+                stop_conf = scheduler.hold()
+                stop_ok = is_stop_confirmed(stop_conf)
+                settled_state = adapter.state()
+                ap_val = grip_facts.get('measured_aperture_m') if isinstance(grip_facts, dict) else None
+                if ap_val is None:
+                    ap_val = measured_aperture_m(settled_state, adapter=adapter, arm=arm)
+                ep_err = results[identifier].get('endpoint_error') if isinstance(results[identifier].get('endpoint_error'), dict) else None
+                if ep_err is not None:
+                    ee_pos_err = ep_err.get('position_error_m')
+                    ee_ori_err = ep_err.get('orientation_error_rad')
+                elif record.get('target') and arm in settled_state.get('arms', {}):
+                    ee_pos_err, ee_ori_err = pose_error(
+                        settled_state['arms'][arm]['ee_pose'],
+                        record.get('original_target', record['target']),
+                    )
+                else:
+                    ee_pos_err, ee_ori_err = None, None
+                seq = int(cache.get('continue_if_seq', 0)) + 1
+                cache['continue_if_seq'] = seq
+                gate_report = evaluate_stage_boundary_gate(
+                    record['continue_if'],
+                    action_id=str(action.get('action_id') or action.get('batch_plan_id') or 'batch'),
+                    stage_id=identifier,
+                    epoch=boundary_epoch,
+                    seq=seq,
+                    control_step=int(getattr(adapter, 'control_step', cache['cursor'])),
+                    stop_confirmed=stop_ok,
+                    robot_state=settled_state,
+                    arm=arm,
+                    measured_aperture_m=ap_val,
+                    ee_pos_err_m=ee_pos_err,
+                    ee_ori_err_rad=ee_ori_err,
+                    evaluator=boundary_evaluator,
+                )
+                results[identifier].update(
+                    continue_if=deepcopy(gate_report),
+                    effective_continue_if=deepcopy(gate_report['effective_continue_if']),
+                    settle_confirmed=gate_report['settle_confirmed'],
+                    measurement_uncertainty_m=gate_report['measurement_uncertainty_m'],
+                )
+                if gate_report['decision'] != 'proceed':
+                    continue_if_stops.append((identifier, gate_report, stop_conf))
         if guard_triggered and pause_on_guard:
             for identifier, guard_eval in guard_triggered:
                 results[identifier]['status'] = 'paused_at_checkpoint'
@@ -1489,6 +1676,49 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
             )
             _save_paused_cache_state(stop_conf)
             return False, guard_triggered
+        if continue_if_stops and pause_on_guard:
+            # 优先以未确认停稳事件为准，绝不将 unknown 降级为 stopped
+            continue_if_stops.sort(key=lambda item: bool(item[1].get('stop_confirmed')) and is_stop_confirmed(item[2]))
+            first_id, first_report, first_stop_conf = continue_if_stops[0]
+            first_confirmed = bool(first_report.get('stop_confirmed')) and is_stop_confirmed(first_stop_conf)
+            if not first_confirmed:
+                for sid, rep, sc in continue_if_stops:
+                    if not (bool(rep.get('stop_confirmed')) and is_stop_confirmed(sc)):
+                        cache['completed'].discard(sid)
+            elif cache['checkpoint_index'] < len(cache['checkpoints']) and cache['checkpoints'][cache['checkpoint_index']]['cursor'] == cache['cursor']:
+                marker = cache['checkpoints'][cache['checkpoint_index']]
+                cache['checkpoint_index'] += 1
+                stop_ids = {sid for sid, _, _ in continue_if_stops}
+                for obs_id in marker['stage_ids']:
+                    cache['completed'].add(obs_id)
+                    if obs_id not in stop_ids:
+                        results[obs_id]['status'] = 'completed'
+            BatchScheduler.record_continue_if_stop(
+                cache,
+                receipt,
+                results,
+                first_id,
+                first_report,
+                first_stop_conf,
+                stages=action['stages'],
+            )
+            for extra_id, extra_report, extra_stop_conf in continue_if_stops[1:]:
+                BatchScheduler.record_continue_if_stop(
+                    cache,
+                    {},
+                    results,
+                    extra_id,
+                    extra_report,
+                    extra_stop_conf,
+                    stages=action['stages'],
+                )
+                if first_confirmed and 'checkpoint_stage_ids' in receipt:
+                    if extra_id not in receipt['checkpoint_stage_ids']:
+                        receipt['checkpoint_stage_ids'].append(extra_id)
+                    receipt['checkpoint_reasons'][extra_id] = format_continue_if_stop_message(extra_id, extra_report)
+            if first_confirmed:
+                _save_paused_cache_state(first_stop_conf)
+            return False, continue_if_stops
         return True, guard_triggered
 
     try:
@@ -1925,6 +2155,12 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                 effective_hz=source_effective_hz(vg_source),
             )
             receipt['effective_visual_guard'] = vg_monitor.effective_visual_guard
+        # 回执封存前显式汇合异步全帧 FK 轨迹证据落盘屏障，确保证据落盘无残留
+        join_plan_fk_evidence(
+            cache,
+            receipt=receipt,
+            timeout_s=float(thresholds.get('fk_evidence_join_timeout_s', 10.0)),
+        )
         summarize_batch(
             action['batch_plan_id'],
             cache,

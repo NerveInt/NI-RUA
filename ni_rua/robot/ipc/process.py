@@ -9,7 +9,7 @@ log rules.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
@@ -25,7 +25,13 @@ from ...core.tool_errors import (
     WorkerRemoteError,
     extract_domain_code,
 )
-from .protocol import WIRE_PREFIX
+from ..motion.stage_boundary_gate import StageBoundaryRequest, StageBoundaryResponse
+from .protocol import (
+    BOUNDARY_GATE_REPLY_OP,
+    BOUNDARY_GATE_REQUEST_FIELD,
+    VISUAL_GUARD_SNAPSHOT_OP,
+    WIRE_PREFIX,
+)
 
 _MAX_ORPHANED = 128
 
@@ -145,6 +151,7 @@ class WorkerProcess:
     log_failure_classifier: Callable[[str], str | None] | None = None
     reply_failure_classifier: Callable[[dict[str, Any]], str | None] | None = None
     on_late_reply: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+    stage_boundary_handler: Callable[[StageBoundaryRequest], Any] | None = None
 
     def __init__(
         self,
@@ -153,6 +160,7 @@ class WorkerProcess:
         log_failure_classifier: Callable[[str], str | None] | None = None,
         reply_failure_classifier: Callable[[dict[str, Any]], str | None] | None = None,
         on_late_reply: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        stage_boundary_handler: Callable[[StageBoundaryRequest], Any] | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         if log_failure_classifier is not None:
@@ -161,6 +169,8 @@ class WorkerProcess:
             self.reply_failure_classifier = reply_failure_classifier
         if on_late_reply is not None:
             self.on_late_reply = on_late_reply
+        if stage_boundary_handler is not None:
+            self.stage_boundary_handler = stage_boundary_handler
         self.process: subprocess.Popen[str] | None = None
         self.pending: dict[str, tuple[threading.Event, dict[str, Any], Callable[[Any], None] | None]] = {}
         self.orphaned: dict[str, dict[str, Any]] = {}
@@ -249,6 +259,22 @@ class WorkerProcess:
                 message = json.loads(line[len(WIRE_PREFIX):])
             except ValueError:
                 log.write(line)
+                continue
+            if BOUNDARY_GATE_REQUEST_FIELD in message:
+                self.last_activity_at = time.monotonic()
+                gate_req = message.get(BOUNDARY_GATE_REQUEST_FIELD)
+                if isinstance(gate_req, dict) and isinstance(gate_req.get("gate_request_id"), str):
+                    threading.Thread(
+                        target=self._dispatch_boundary_gate_request,
+                        args=(
+                            gate_req["gate_request_id"],
+                            gate_req.get("payload"),
+                            process,
+                            log,
+                            generation,
+                        ),
+                        daemon=True,
+                    ).start()
                 continue
             req_id = message.get("id")
             orphan = None
@@ -354,6 +380,136 @@ class WorkerProcess:
         finally:
             if acquired:
                 self.write_lock.release()
+
+    def _send_best_effort(
+        self,
+        message: dict[str, Any],
+        *,
+        deadline: float,
+        expected_process: Any = None,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """向存活子进程 stdin 尽力发送下行控制帧（不因写锁争用或关闭竞态污染 self.failure）。"""
+        data = memoryview((json.dumps(message, allow_nan=False) + "\n").encode())
+        acquired = False
+        try:
+            acquired = self.write_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            if not acquired:
+                return False
+            proc = self.process
+            if proc is None or proc.stdin is None or self.failure:
+                return False
+            if expected_process is not None and (proc is not expected_process or self._process_generation != expected_generation):
+                return False
+            descriptor = proc.stdin.fileno()
+            os.set_blocking(descriptor, False)
+            while data:
+                try:
+                    data = data[os.write(descriptor, data):]
+                except BlockingIOError:
+                    pass
+                if data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([], [descriptor], [], remaining)[1]:
+                        return False
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            if acquired:
+                self.write_lock.release()
+
+    def set_stage_boundary_handler(self, handler: Callable[[StageBoundaryRequest], Any] | None) -> None:
+        """注册或清除 Host 侧阶段边界 ``continue_if`` 评估回调。"""
+        self.stage_boundary_handler = handler
+
+    def push_visual_guard_snapshot(self, snapshot: Mapping[str, Any], *, timeout: float = 0.5) -> bool:
+        """向 Worker 推送只读 SAM 3.1 视觉快照，供 Worker 侧 ``visual_guard_source`` 非阻塞消费。"""
+        if not isinstance(snapshot, Mapping):
+            raise TypeError("visual_guard snapshot must be a mapping")
+        return self._send_best_effort(
+            {
+                "id": str(uuid.uuid4()),
+                "op": VISUAL_GUARD_SNAPSHOT_OP,
+                "payload": dict(snapshot),
+            },
+            deadline=time.monotonic() + max(0.05, float(timeout)),
+        )
+
+    def _dispatch_boundary_gate_request(
+        self,
+        gate_request_id: str,
+        payload: Any,
+        process: Any,
+        log: Any,
+        generation: int,
+    ) -> None:
+        """在独立线程中调用 Host 评估器并向 Worker 回送带同组信封签名的判定响应。"""
+        req: StageBoundaryRequest | None = None
+        try:
+            req = StageBoundaryRequest.from_mapping(payload)
+            handler = self.stage_boundary_handler
+            if handler is None:
+                resp_dict = StageBoundaryResponse(
+                    action_id=req.action_id,
+                    stage_id=req.stage_id,
+                    epoch=req.epoch,
+                    seq=req.seq,
+                    decision="stopped",
+                    stop_reason="continue_if_visual_evaluator_unavailable",
+                    failed_predicates=({
+                        "predicate": "visual_evaluator",
+                        "limit": req.continue_if.get("target_id"),
+                        "measured": None,
+                        "unit": "bridge",
+                        "reason": "continue_if_visual_evaluator_unavailable",
+                    },),
+                ).to_dict()
+            else:
+                eval_fn = getattr(handler, "evaluate_stage_boundary", None)
+                raw_resp = eval_fn(req) if callable(eval_fn) else handler(req)
+                if isinstance(raw_resp, StageBoundaryResponse):
+                    resp_dict = raw_resp.to_dict()
+                elif isinstance(raw_resp, Mapping):
+                    resp_dict = dict(raw_resp)
+                else:
+                    raise TypeError("stage_boundary_handler must return StageBoundaryResponse or mapping")
+        except Exception as error:
+            if log is not None:
+                try:
+                    log.write(f"stage boundary handler failed: {type(error).__name__}: {error}\n")
+                except OSError:
+                    pass
+            if req is not None:
+                resp_dict = StageBoundaryResponse(
+                    action_id=req.action_id,
+                    stage_id=req.stage_id,
+                    epoch=req.epoch,
+                    seq=req.seq,
+                    decision="stopped",
+                    stop_reason="continue_if_visual_evaluator_error",
+                    failed_predicates=({
+                        "predicate": "visual_evaluator",
+                        "limit": "ok",
+                        "measured": type(error).__name__,
+                        "unit": "error",
+                        "reason": "continue_if_visual_evaluator_error",
+                    },),
+                ).to_dict()
+            else:
+                resp_dict = {"error": f"invalid_boundary_request:{type(error).__name__}"}
+        reply_timeout = max(0.5, float(req.timeout_s) if req is not None else 2.0)
+        self._send_best_effort(
+            {
+                "id": str(uuid.uuid4()),
+                "op": BOUNDARY_GATE_REPLY_OP,
+                "gate_request_id": gate_request_id,
+                "response": resp_dict,
+            },
+            deadline=time.monotonic() + reply_timeout,
+            expected_process=process,
+            expected_generation=generation,
+        )
 
     def _request(self, operation: str, payload: Any = None, timeout: float = 180, progress=None, cancel=None) -> Any:
         deadline = time.monotonic() + timeout
