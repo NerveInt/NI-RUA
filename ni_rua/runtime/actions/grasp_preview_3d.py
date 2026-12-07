@@ -1045,6 +1045,7 @@ def _evaluate_swept_envelope_hard_hazards(
                                 xy_penetration_m=round(max_pen_xy, 4),
                                 below_top_z_m=round(max_below_top_z, 4),
                                 object_top_z_m=round(obb["top_z"], 4),
+                                suggested_clearance_z_m=round(obb["top_z"] + thresh_z, 4),
                                 message=msg,
                             )
                         )

@@ -1811,6 +1811,32 @@ class ToolCatalogProfileTests(unittest.TestCase):
         self.assertGreater(omitted_total, 0)
         self.assertEqual(set(COLD_FORMS), {'geometry_query'})
 
+    def test_reference_document_appends_single_source_sandbox_helpers(self):
+        import inspect
+        from ni_rua.perception.external import scene3d_helpers
+        from ni_rua.runtime.programs.ni_rua_client import NiRuaClient
+        from ni_rua.runtime.tools.catalog_guide import reference_document
+
+        catalog = public_definitions(**ARX_VARIANTS['perception_enabled'], catalog_profile='layered_v3')
+        doc = reference_document(catalog, 'arx-x5')
+        self.assertIsNotNone(doc)
+        self.assertIn('## Program sandbox helpers (ni_rua_client & scene3d_helpers)', doc)
+        # 验证 NiRuaClient 关键签名与真实源码 inspect.signature 同源
+        for method_name in ('call', 'action', 'observe', 'read_outcome', 'ensure_completed', 'artifact'):
+            sig = str(inspect.signature(getattr(NiRuaClient, method_name)))
+            if sig.startswith('(self, '):
+                sig = '(' + sig[7:]
+            elif sig == '(self)':
+                sig = '()'
+            self.assertIn(f'`NiRuaClient.{method_name}{sig}`', doc)
+        # 验证 scene3d_helpers 完整 API 条目与 api_for(True) 同源一致
+        for entry in scene3d_helpers.api_for(True):
+            self.assertIn(f'- `{entry}`', doc)
+        # 剔除 program_run 时不附带沙盒速查节
+        no_prog_doc = reference_document([item for item in catalog if item['name'] != 'program_run'], 'arx-x5')
+        self.assertIsNotNone(no_prog_doc)
+        self.assertNotIn('## Program sandbox helpers', no_prog_doc)
+
     def test_share_lines_references_only_earlier_loaded_tools_with_identical_lines(self):
         from ni_rua.runtime.tools.catalog_guide import share_lines
         references = 0

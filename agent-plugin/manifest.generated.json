@@ -3710,7 +3710,22 @@
                           "additionalProperties": false,
                           "minProperties": 1,
                           "properties": {
+                            "group": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 64
+                            },
                             "position_offset_m": {
+                              "type": "array",
+                              "items": {
+                                "type": "number",
+                                "minimum": -0.5,
+                                "maximum": 0.5
+                              },
+                              "minItems": 3,
+                              "maxItems": 3
+                            },
+                            "delta_position_m": {
                               "type": "array",
                               "items": {
                                 "type": "number",
@@ -3780,6 +3795,22 @@
                               "not": {
                                 "required": [
                                   "position_offset_m",
+                                  "delta_position_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "position_offset_m",
+                                  "position_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "delta_position_m",
                                   "position_m"
                                 ]
                               }
@@ -3812,6 +3843,14 @@
                               "not": {
                                 "required": [
                                   "position_offset_m",
+                                  "grasp_centre_m"
+                                ]
+                              }
+                            },
+                            {
+                              "not": {
+                                "required": [
+                                  "delta_position_m",
                                   "grasp_centre_m"
                                 ]
                               }

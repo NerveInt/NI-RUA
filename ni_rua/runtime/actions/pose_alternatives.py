@@ -27,7 +27,15 @@ DEFAULT_PITCH_RANGE_DEG = (-30.0, 30.0)
 DEFAULT_PITCH_STEP_DEG = 15.0
 
 _OFFSET_POS_FIELD = "position_offset_m"
+_DELTA_POS_FIELD = "delta_position_m"
+_OFFSET_POS_FIELDS = (_OFFSET_POS_FIELD, _DELTA_POS_FIELD)
 _OFFSET_ANGLE_FIELDS = ("pitch_offset_deg", "roll_offset_deg", "yaw_offset_deg")
+_GROUP_FIELD = "group"
+_APPROACH_TILT_FIELD = "approach_tilt_deg"
+_JAW_SYMMETRY_FIELD = "allow_jaw_symmetry"
+_DEFAULT_ANCHORED_PITCH_DELTAS_DEG = (-30.0, -15.0, 0.0, 15.0, 30.0)
+_DEFAULT_ANCHORED_YAW_DELTAS_DEG = (0.0, 180.0, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0)
+_DEFAULT_APPROACH_TILT_PROBES_DEG = (-45.0, -30.0, -15.0, 15.0, 30.0, 45.0)
 _GRASP_POSE_FIELDS = ("grasp_position_m", "angles_deg", "contact_region", "contact_depth_m")
 _TCP_POSE_FIELDS = ("position_m", "quaternion_xyzw")
 _JAW_CENTRE_POSE_FIELDS = (
@@ -37,6 +45,34 @@ _JAW_CENTRE_POSE_FIELDS = (
     "grasp_depth_m",
     "fixed_jaw_yaw_deg",
 )
+
+
+def _apply_closing_axis_tilt_deg(angles_deg: list[float], tilt_deg: float) -> list[float]:
+    """绕夹爪局部闭合轴 ``Y_local=(0,1,0)`` 倾斜 ``tilt_deg``（单位 ``deg``），保持接触中心与指间闭合线不变。
+
+    与 ``ToolFrameBasis.compose_candidate_pose`` 保持同源旋转代数：``q_cand = q_0 * q_tilt(Y_local)``。
+    """
+    from ...core.pose_math import angles_deg_to_quat_wxyz, quat_wxyz_to_angles_deg
+
+    q0 = angles_deg_to_quat_wxyz(float(angles_deg[0]), float(angles_deg[1]), float(angles_deg[2]))
+    half = 0.5 * math.radians(float(tilt_deg))
+    c, s = math.cos(half), math.sin(half)
+    # 右乘局部闭合轴 Y_local=(0,1,0) 的单位四元数 [c, 0, s, 0]（wxyz）
+    w0, x0, y0, z0 = float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3])
+    q_cand = np.array(
+        [
+            w0 * c - y0 * s,
+            x0 * c - z0 * s,
+            y0 * c + w0 * s,
+            z0 * c + x0 * s,
+        ],
+        dtype=np.float64,
+    )
+    p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(q_cand)
+    r_round = round(float(r_deg), 4) + 0.0
+    if not (-90.0 <= r_round <= 90.0):
+        raise ValueError("pose_alternative_roll_out_of_bounds")
+    return [wrap_deg_principal(p_deg), r_round, wrap_deg_principal(y_deg)]
 
 
 def wrap_deg_principal(angle_deg: float) -> float:
@@ -146,7 +182,23 @@ def pose_alternatives_schema(
     }
 
     item_props: dict[str, Any] = {
+        _GROUP_FIELD: {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": (
+                "Optional coupling group label (e.g. 'pick'); stages sharing a group advance synchronously "
+                "to the same alternative index when any stage in the group fails planning or swept-collision review."
+            ),
+        },
         "position_offset_m": offset_vec3,
+        _DELTA_POS_FIELD: {
+            "type": "array",
+            "items": {"type": "number", "minimum": -0.5, "maximum": 0.5},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": f"Relative position offset [dx,dy,dz] in {frame} m ([-0.5,0.5] each); alias of position_offset_m, exclusive with explicit position.",
+        },
         "yaw_offset_deg": {
             "type": "number",
             "minimum": -180,
@@ -175,7 +227,9 @@ def pose_alternatives_schema(
         ),
     }
     exclusions = [
+        _exclusive_fields("position_offset_m", _DELTA_POS_FIELD),
         _exclusive_fields("position_offset_m", "position_m"),
+        _exclusive_fields(_DELTA_POS_FIELD, "position_m"),
         _exclusive_fields("quaternion_xyzw", "yaw_offset_deg"),
         _exclusive_fields("quaternion_xyzw", "pitch_offset_deg"),
         _exclusive_fields("quaternion_xyzw", "roll_offset_deg"),
@@ -202,13 +256,27 @@ def pose_alternatives_schema(
                 "(bounds [-180,180], [-90,90], [-180,180]; pitch and yaw wrapped into principal branch [-180, 180) deg)."
             ),
         }
+        item_props[_APPROACH_TILT_FIELD] = {
+            "type": "number",
+            "minimum": -90,
+            "maximum": 90,
+            "description": (
+                "Tilt angle in deg [-90,90] about local gripper closing axis (Y_local) from primary pose, "
+                "keeping contact center and jaw line fixed (resolves wrist self-collision); combinable with yaw_offset_deg."
+            ),
+        }
         exclusions.extend([
             _exclusive_fields("position_offset_m", "grasp_position_m"),
+            _exclusive_fields(_DELTA_POS_FIELD, "grasp_position_m"),
             _exclusive_fields("grasp_position_m", "position_m"),
             _exclusive_fields("angles_deg", "quaternion_xyzw"),
             _exclusive_fields("angles_deg", "yaw_offset_deg"),
             _exclusive_fields("angles_deg", "pitch_offset_deg"),
             _exclusive_fields("angles_deg", "roll_offset_deg"),
+            _exclusive_fields(_APPROACH_TILT_FIELD, "angles_deg"),
+            _exclusive_fields(_APPROACH_TILT_FIELD, "quaternion_xyzw"),
+            _exclusive_fields(_APPROACH_TILT_FIELD, "pitch_offset_deg"),
+            _exclusive_fields(_APPROACH_TILT_FIELD, "roll_offset_deg"),
         ])
         if sections and cs is not None:
             section_names = [name for name, _ in cs.presets_m]
@@ -224,6 +292,12 @@ def pose_alternatives_schema(
                 "description": f"Optional contact depth override from pad_center in metres [{cs.min_depth_m}, {cs.max_depth_m}].",
             }
             exclusions.append(_exclusive_fields("contact_region", "contact_depth_m"))
+
+    if has_jaw_symmetry:
+        item_props[_JAW_SYMMETRY_FIELD] = {
+            "type": "boolean",
+            "description": "Optional per-alternative flag to enable 180 deg parallel-jaw symmetry search on this candidate (default false).",
+        }
 
     if jaw_grasp is not None:
         item_props["grasp_centre_m"] = dict(
@@ -253,6 +327,7 @@ def pose_alternatives_schema(
         }
         exclusions.extend([
             _exclusive_fields("position_offset_m", "grasp_centre_m"),
+            _exclusive_fields(_DELTA_POS_FIELD, "grasp_centre_m"),
             _exclusive_fields("grasp_centre_m", "position_m"),
             _exclusive_fields("fixed_jaw_yaw_deg", "quaternion_xyzw"),
             _exclusive_fields("fixed_jaw_yaw_deg", "yaw_offset_deg"),
@@ -261,15 +336,16 @@ def pose_alternatives_schema(
         ])
 
     example = (
-        '[{"angles_deg":[-15,0,-60]},{"yaw_offset_deg":180},{"position_offset_m":[0,0,0.01]}]'
+        '[{"group":"pick","approach_tilt_deg":25},{"group":"pick","delta_position_m":[0,0,0.03],"yaw_offset_deg":180}]'
         if grasp_angles
-        else '[{"yaw_offset_deg":90},{"yaw_offset_deg":180},{"position_offset_m":[0,0,0.01]}]'
+        else '[{"group":"pick","yaw_offset_deg":90},{"delta_position_m":[0,0,0.03]}]'
     )
     sym_clause = (
-        " (implicit allow_jaw_symmetry twin search is suppressed unless you explicitly set allow_jaw_symmetry=true)."
+        " (allow_jaw_symmetry defaults false unless set on batch/stage/alt)."
         if has_jaw_symmetry
         else "."
     )
+    hint_fields = "group, approach_tilt_deg; " if grasp_angles else "group syncs stages; "
     return {
         "type": "array",
         "minItems": 1,
@@ -282,9 +358,9 @@ def pose_alternatives_schema(
             "allOf": exclusions,
         },
         "description": (
-            f"Move only: ordered list of 1..{MAX_POSE_ALTERNATIVES} alternative poses/offsets (deg in [-180,180)/[-pi,pi) rad, m in {frame}; default omitted). "
-            "Tries primary (0) then alternatives in order, adopting first feasible clean candidate (never searches outside list" + sym_clause
-            + " Reports effective_pose_index and pose_alternatives_report. Ex: " + example + "."
+            f"Move: 1..{MAX_POSE_ALTERNATIVES} alt poses ({hint_fields}deg/m); tries 0..K on reject. "
+            f"Coordinates in {frame} m, deg wrapped to [-180,180); covers planning & swept-collision" + sym_clause
+            + " Reports effective_pose_index & pose_alternatives_report. Ex: " + example + "."
         ),
     }
 
@@ -298,8 +374,8 @@ def reachability_probe_schema(frame: str) -> dict[str, Any]:
             "enabled": {
                 "type": "boolean",
                 "description": (
-                    "Whether to attach the advisory yaw x pitch batch IK reachability_grid inside failure_feedback "
-                    "when planning fails with reason='path_infeasible'. Default true; set false to omit."
+                    "Attach advisory IK reachability_grid in failure_feedback on reason='path_infeasible' "
+                    "(default true; set false to omit)."
                 ),
             },
             "yaw_range_deg": {
@@ -308,16 +384,15 @@ def reachability_probe_schema(frame: str) -> dict[str, Any]:
                 "minItems": 2,
                 "maxItems": 2,
                 "description": (
-                    "Inclusive [min_deg, max_deg] yaw sweep bounds in degrees within [-180, 180] "
-                    "(min_deg <= max_deg; full [-180, 180] deduplicates +180 into principal branch [-180, 180)). "
-                    "Default [-180, 180]."
+                    "Optional inclusive [min_deg, max_deg] yaw sweep bounds in [-180, 180] deg; "
+                    "omitted anchors on failed stage yaw_0 +/- [0,45,90,135,180] deg."
                 ),
             },
             "yaw_step_deg": {
                 "type": "number",
                 "minimum": 10,
                 "maximum": 180,
-                "description": "Yaw grid step in degrees [10, 180], default 45 deg (8 yaw samples over [-180, 180)).",
+                "description": "Yaw step in deg [10, 180] when yaw_range_deg is set (default 45 deg).",
             },
             "pitch_range_deg": {
                 "type": "array",
@@ -325,30 +400,27 @@ def reachability_probe_schema(frame: str) -> dict[str, Any]:
                 "minItems": 2,
                 "maxItems": 2,
                 "description": (
-                    "Inclusive [min_deg, max_deg] pitch sweep bounds in degrees within [-90, 90] "
-                    "(min_deg <= max_deg). Default [-30, 30]."
+                    "Optional inclusive [min_deg, max_deg] pitch sweep bounds in [-90, 90] deg; "
+                    "omitted anchors on failed stage pitch_0 +/- [0,15,30] deg."
                 ),
             },
             "pitch_step_deg": {
                 "type": "number",
                 "minimum": 5,
                 "maximum": 90,
-                "description": "Pitch grid step in degrees [5, 90], default 15 deg (5 pitch samples over [-30, 30]).",
+                "description": "Pitch step in deg [5, 90] when pitch_range_deg is set (default 15 deg).",
             },
             "roll_deg": {
                 "type": "number",
                 "minimum": -90,
                 "maximum": 90,
                 "description": (
-                    "Fixed roll angle in degrees [-90, 90] held constant across the yaw x pitch probe grid; "
-                    "default inherits the failed stage's requested roll_deg (or 0 deg)."
+                    "Fixed roll in deg [-90, 90] across probe grid; default inherits failed stage roll_deg (or 0)."
                 ),
             },
         },
         "description": (
-            f"Optional controls for advisory yaw x pitch batch IK reachability_grid ({frame} m) attached to failure_feedback "
-            f"ONLY on reason='path_infeasible' (default enabled=true, yaw [-180,180] step 45 deg, pitch [-30,30] step 15 deg, max {MAX_REACHABILITY_GRID_CELLS} cells). "
-            'Ex: {"yaw_range_deg":[-180,180],"yaw_step_deg":30,"pitch_range_deg":[-30,15],"pitch_step_deg":15}.'
+            f"Advisory IK grid on path_infeasible (default true, {frame} m)."
         ),
     }
 
@@ -436,7 +508,7 @@ def resolve_reachability_probe_config(probe: Any) -> dict[str, Any]:
     }
 
 
-def _pose_summary(stage: Mapping[str, Any]) -> dict[str, Any]:
+def _pose_summary(stage: Mapping[str, Any], *, include_jaw_symmetry: bool = False) -> dict[str, Any]:
     """提取阶段当前的公开位姿字段作为透明回执记录。"""
     keys = (
         "grasp_position_m",
@@ -451,7 +523,20 @@ def _pose_summary(stage: Mapping[str, Any]) -> dict[str, Any]:
         "grasp_depth_m",
         "fixed_jaw_yaw_deg",
     )
-    return {k: deepcopy(stage[k]) for k in keys if k in stage}
+    out = {k: deepcopy(stage[k]) for k in keys if k in stage}
+    if include_jaw_symmetry and _JAW_SYMMETRY_FIELD in stage:
+        out[_JAW_SYMMETRY_FIELD] = bool(stage[_JAW_SYMMETRY_FIELD])
+    return out
+
+
+def _alt_group(alt: Mapping[str, Any] | None) -> str | None:
+    """读取备选项的可选耦合组标签 ``group``；非法类型或空串立即抛 ValueError。"""
+    if not isinstance(alt, Mapping) or _GROUP_FIELD not in alt:
+        return None
+    grp = alt[_GROUP_FIELD]
+    if not isinstance(grp, str) or not (1 <= len(grp) <= 64):
+        raise ValueError("invalid_pose_alternative_group")
+    return grp
 
 
 def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -461,6 +546,16 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
         return base, _pose_summary(base)
     if not isinstance(alt, Mapping) or not alt:
         raise ValueError("invalid_pose_alternative")
+
+    # 校验可选耦合组标签（仅用于规划期同步切换，不写入下发阶段）
+    _alt_group(alt)
+
+    # 校验可选显式平行夹爪对称翻转开关（默认保持关闭，绝不暗自搜索）
+    has_explicit_sym = _JAW_SYMMETRY_FIELD in alt
+    if has_explicit_sym:
+        if not isinstance(alt[_JAW_SYMMETRY_FIELD], bool):
+            raise ValueError("invalid_pose_alternative_allow_jaw_symmetry")
+        base[_JAW_SYMMETRY_FIELD] = alt[_JAW_SYMMETRY_FIELD]
 
     has_grasp = "grasp_position_m" in base or "angles_deg" in base
     has_jaw_centre = "grasp_centre_m" in base
@@ -480,7 +575,7 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
             base.pop(key, None)
         base["position_m"] = _finite_vec(alt["position_m"], 3, "position_m")
         base["quaternion_xyzw"] = _finite_vec(alt["quaternion_xyzw"], 4, "quaternion_xyzw")
-        return base, _pose_summary(base)
+        return base, _pose_summary(base, include_jaw_symmetry=has_explicit_sym)
 
     if alt_has_grasp and has_tcp and not has_jaw_centre:
         if not ("grasp_position_m" in alt and "angles_deg" in alt):
@@ -488,11 +583,15 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
         for key in _TCP_POSE_FIELDS:
             base.pop(key, None)
 
-    # 2. 位置覆写或相对位移偏移
-    if _OFFSET_POS_FIELD in alt:
+    # 2. 位置覆写或相对位移偏移（支持 position_offset_m 与 delta_position_m，二者互斥）
+    present_pos_offsets = [k for k in _OFFSET_POS_FIELDS if k in alt]
+    if len(present_pos_offsets) > 1:
+        raise ValueError("pose_alternative_conflicting_position_fields")
+    if present_pos_offsets:
+        offset_key = present_pos_offsets[0]
         if any(k in alt for k in ("grasp_position_m", "position_m", "grasp_centre_m")):
             raise ValueError("pose_alternative_conflicting_position_fields")
-        delta = _finite_vec(alt[_OFFSET_POS_FIELD], 3, _OFFSET_POS_FIELD)
+        delta = _finite_vec(alt[offset_key], 3, offset_key)
         if any(abs(v) > 0.5 + 1e-9 for v in delta):
             raise ValueError("pose_alternative_offset_out_of_bounds")
         pos_key = "grasp_position_m" if "grasp_position_m" in base else ("grasp_centre_m" if "grasp_centre_m" in base else "position_m")
@@ -518,9 +617,12 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
         if jaw_key in alt:
             base[jaw_key] = float(alt[jaw_key])
 
-    # 4. 姿态覆写或主值分支偏移
+    # 4. 姿态覆写、主值分支偏移或绕夹爪局部闭合轴倾斜（approach_tilt_deg）
     has_angle_offsets = any(k in alt for k in _OFFSET_ANGLE_FIELDS)
+    has_approach_tilt = _APPROACH_TILT_FIELD in alt
     if has_angle_offsets and any(k in alt for k in ("angles_deg", "quaternion_xyzw", "fixed_jaw_yaw_deg")):
+        raise ValueError("pose_alternative_conflicting_orientation_fields")
+    if has_approach_tilt and any(k in alt for k in ("angles_deg", "quaternion_xyzw", "fixed_jaw_yaw_deg", "pitch_offset_deg", "roll_offset_deg")):
         raise ValueError("pose_alternative_conflicting_orientation_fields")
 
     if "angles_deg" in alt:
@@ -540,6 +642,19 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
         if alt_has_jaw_centre or has_jaw_centre:
             base.pop("fixed_jaw_yaw_deg", None)
         base["quaternion_xyzw"] = q
+    elif has_approach_tilt:
+        tilt_raw = alt[_APPROACH_TILT_FIELD]
+        if type(tilt_raw) not in (int, float) or not math.isfinite(float(tilt_raw)) or not (-90.0 <= float(tilt_raw) <= 90.0):
+            raise ValueError("invalid_pose_alternative_approach_tilt_deg")
+        if "angles_deg" not in base:
+            raise ValueError("pose_alternative_approach_tilt_requires_angles_deg")
+        p0, r0, y0 = _finite_vec(base["angles_deg"], 3, "angles_deg")
+        if "yaw_offset_deg" in alt:
+            dyaw = alt["yaw_offset_deg"]
+            if type(dyaw) not in (int, float) or not math.isfinite(float(dyaw)):
+                raise ValueError("invalid_pose_alternative_angle_offset")
+            y0 = wrap_deg_principal(y0 + float(dyaw))
+        base["angles_deg"] = _apply_closing_axis_tilt_deg([p0, r0, y0], float(tilt_raw))
     elif has_angle_offsets:
         dpitch = float(alt.get("pitch_offset_deg", 0.0))
         droll = float(alt.get("roll_offset_deg", 0.0))
@@ -567,7 +682,7 @@ def materialize_pose_candidate(stage: Mapping[str, Any], alt: Mapping[str, Any] 
         else:
             raise ValueError("pose_alternative_offset_requires_primary_orientation")
 
-    return base, _pose_summary(base)
+    return base, _pose_summary(base, include_jaw_symmetry=has_explicit_sym)
 
 
 def validate_pose_alternatives_in_args(args: Mapping[str, Any]) -> None:
@@ -660,13 +775,73 @@ def _diagnose_trial_rejection(
     return None, "", None
 
 
+def _advance_stage_or_group(
+    failed_sid: str,
+    alt_map: Mapping[str, list[dict[str, Any]]],
+    current_idx: dict[str, int],
+) -> tuple[bool, str | None, list[str]]:
+    """按确定性顺序推进失败阶段候选；若下一候选属于耦合组 ``group``，则同步推进同组各阶段至同索引。"""
+    next_idx = current_idx[failed_sid] + 1
+    if next_idx > len(alt_map[failed_sid]):
+        return False, None, []
+    grp = _alt_group(alt_map[failed_sid][next_idx - 1])
+    current_idx[failed_sid] = next_idx
+    coupled: list[str] = [failed_sid]
+    if grp is not None:
+        for peer_sid, peer_alts in alt_map.items():
+            if peer_sid == failed_sid:
+                continue
+            if next_idx <= len(peer_alts) and _alt_group(peer_alts[next_idx - 1]) == grp:
+                if current_idx[peer_sid] < next_idx:
+                    current_idx[peer_sid] = next_idx
+                coupled.append(peer_sid)
+    return True, grp, coupled
+
+
+def _diagnose_post_preview_audit_rejection(
+    grasp_3d_review: Any,
+    tracked_ids: set[str],
+    alt_map: Mapping[str, list[dict[str, Any]]],
+    current_idx: Mapping[str, int],
+) -> tuple[str | None, str, Any]:
+    """检查 ``audit_batch_grasp_3d`` 是否报 ``swept_envelope_lateral_collision`` 且对应阶段仍有剩余显式备选。"""
+    if not isinstance(grasp_3d_review, Mapping):
+        return None, "", None
+    risks = grasp_3d_review.get("blocking_risks")
+    if not isinstance(risks, list):
+        return None, "", None
+    for risk in risks:
+        if not isinstance(risk, Mapping) or risk.get("code") != "swept_envelope_lateral_collision":
+            continue
+        sid = _canonical_stage_id(risk.get("stage_id"), tracked_ids)
+        if sid is not None and current_idx.get(sid, 0) < len(alt_map.get(sid, ())):
+            detail = {
+                k: deepcopy(risk[k])
+                for k in (
+                    "object_id",
+                    "lateral_sweep_m",
+                    "xy_penetration_m",
+                    "below_top_z_m",
+                    "object_top_z_m",
+                    "suggested_clearance_z_m",
+                )
+                if k in risk
+            }
+            return sid, "swept_envelope_lateral_collision", detail
+    return None, "", None
+
+
 def plan_batch_with_pose_alternatives(
     resolved_args: dict[str, Any],
     plan_once,
+    *,
+    post_preview_auditor=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]] | None]:
     """先试主位姿，再严格按模型声明顺序尝试 ``pose_alternatives``；返回 ``(raw, action, row_boxes, chosen_args, report)``。
 
     ``plan_once(trial_args)`` 负责编译并调用一次 ``preview_batch``，返回 ``(raw, action, row_boxes)``。
+    可选 ``post_preview_auditor(raw, action, trial_args)`` 在规划通过后运行 3D 扫掠碰撞审查；仅当碰撞阶段存在
+    模型显式声明的剩余 ``pose_alternatives`` 时按序切至下一备选（同 ``group`` 联动），无剩余备选时原样保留阻断。
     """
     stages = resolved_args.get("stages")
     alt_map: dict[str, list[dict[str, Any]]] = {}
@@ -677,25 +852,38 @@ def plan_batch_with_pose_alternatives(
 
     if not alt_map:
         raw, action, row_boxes = plan_once(resolved_args)
+        if post_preview_auditor is not None and raw.get("status") == "planned":
+            post_preview_auditor(raw, action, resolved_args)
         return raw, action, row_boxes, resolved_args, None
 
     tracked_ids = set(alt_map)
     current_idx: dict[str, int] = {sid: 0 for sid in alt_map}
     rejected: dict[str, list[dict[str, Any]]] = {sid: [] for sid in alt_map}
+    group_members: dict[str, list[str]] = {}
+    for sid, alts in alt_map.items():
+        for alt in alts:
+            grp = _alt_group(alt)
+            if grp is not None:
+                members = group_members.setdefault(grp, [])
+                if sid not in members:
+                    members.append(sid)
     explicit_batch_jaw_sym = "allow_jaw_symmetry" in resolved_args
 
     while True:
         trial_stages: list[dict[str, Any]] = []
         pose_by_sid: dict[str, dict[str, Any]] = {}
+        active_group_by_sid: dict[str, str | None] = {}
         for st in stages:
             sid = str(st.get("id")) if isinstance(st, Mapping) and "id" in st else None
             if sid is not None and sid in alt_map:
                 idx = current_idx[sid]
                 alt = None if idx == 0 else alt_map[sid][idx - 1]
+                active_group_by_sid[sid] = _alt_group(alt)
                 mat_stage, pose_snap = materialize_pose_candidate(st, alt)
-                # 严禁在模型显式列表外暗自搜索：除非模型显式传 allow_jaw_symmetry，否则关闭隐式 180° 翻转搜索
-                if "allow_jaw_symmetry" not in st and not explicit_batch_jaw_sym:
-                    mat_stage["allow_jaw_symmetry"] = False
+                # 严禁在模型显式列表外暗自搜索：除非模型在批次/阶段/当前备选项中显式设 allow_jaw_symmetry，否则关闭隐式 180° 翻转
+                alt_explicit_sym = isinstance(alt, Mapping) and _JAW_SYMMETRY_FIELD in alt
+                if not alt_explicit_sym and _JAW_SYMMETRY_FIELD not in st and not explicit_batch_jaw_sym:
+                    mat_stage[_JAW_SYMMETRY_FIELD] = False
                 trial_stages.append(mat_stage)
                 pose_by_sid[sid] = pose_snap
             else:
@@ -705,16 +893,28 @@ def plan_batch_with_pose_alternatives(
         raw, action, row_boxes = plan_once(trial_args)
         failed_sid, reason, detail = _diagnose_trial_rejection(raw, tracked_ids)
 
+        if not reason and post_preview_auditor is not None and raw.get("status") == "planned":
+            audit_res = post_preview_auditor(raw, action, trial_args)
+            review = audit_res[0] if isinstance(audit_res, tuple) and audit_res else audit_res
+            failed_sid, reason, detail = _diagnose_post_preview_audit_rejection(
+                review, tracked_ids, alt_map, current_idx
+            )
+
         if not reason:
-            report = {
-                sid: {
+            report: dict[str, dict[str, Any]] = {}
+            for sid in alt_map:
+                entry: dict[str, Any] = {
                     "effective_pose_index": current_idx[sid],
                     "tried_count": current_idx[sid] + 1,
                     "selected_pose": deepcopy(pose_by_sid[sid]),
                     "rejected_candidates": deepcopy(rejected[sid]),
                 }
-                for sid in alt_map
-            }
+                grp = active_group_by_sid.get(sid)
+                if grp is not None:
+                    entry["group"] = grp
+                    if len(group_members.get(grp, ())) > 1:
+                        entry["coupled_stage_ids"] = list(group_members[grp])
+                report[sid] = entry
             return raw, action, row_boxes, trial_args, report
 
         if failed_sid is not None and failed_sid in alt_map:
@@ -726,21 +926,200 @@ def plan_batch_with_pose_alternatives(
             if detail is not None:
                 rej_entry["detail"] = deepcopy(detail)
             rejected[failed_sid].append(rej_entry)
-            if current_idx[failed_sid] < len(alt_map[failed_sid]):
-                current_idx[failed_sid] += 1
+            advanced, _, _ = _advance_stage_or_group(failed_sid, alt_map, current_idx)
+            if advanced:
                 continue
 
         # 候选全部被拒，或非 pose_alternatives 阶段失败：诚实返回最终失败结果与完整拒斥明细
         report = {}
         for sid in alt_map:
             is_failed_sid = sid == failed_sid
-            report[sid] = {
+            entry = {
                 "effective_pose_index": None if is_failed_sid else current_idx[sid],
                 "tried_count": len(rejected[sid]) if is_failed_sid else current_idx[sid] + 1,
                 "selected_pose": None if is_failed_sid else deepcopy(pose_by_sid[sid]),
                 "rejected_candidates": deepcopy(rejected[sid]),
             }
+            grp = active_group_by_sid.get(sid)
+            if grp is not None:
+                entry["group"] = grp
+                if len(group_members.get(grp, ())) > 1:
+                    entry["coupled_stage_ids"] = list(group_members[grp])
+            report[sid] = entry
         return raw, action, row_boxes, trial_args, report
+
+
+# ---- path_infeasible 因果分流诊断（替代统一 "undetermined"）------------------------------------------------------
+def classify_path_infeasible_feedback(feedback: Any) -> dict[str, Any] | None:
+    """从 ``failure_feedback`` 原生求解器摘要与碰撞/限位证人中提炼客观因果分流，绝不猜测或伪造证据。
+
+    分流类别 ``infeasibility_kind``：
+    - ``endpoint_self_collision``：IK 阶段失败且证人检出连杆自碰（透出 ``colliding_link_pairs``）。
+    - ``endpoint_ik_unreachable``：IK 阶段失败且无自碰证人（工作空间/限位不可达）。
+    - ``path_planning_blocked``：终点 IK 已收敛可达（``endpoint_ik_reachable=True``），仅起止路径规划受阻。
+    - ``path_planning_self_collision``：路径规划阶段候选轨迹检出自碰。
+    """
+    if not isinstance(feedback, Mapping):
+        return None
+    failure_stage = feedback.get("failure_stage")
+    if failure_stage not in ("inverse_kinematics", "path_planning"):
+        return None
+
+    # 1. 提取自碰撞连杆对（按最大穿透深度降序去重）与限位越界关节
+    pair_max_pen: dict[tuple[str, str], float] = {}
+    limit_viol_joints: list[str] = []
+    seen_limit_joints: set[str] = set()
+    best_ik_pos_err: float | None = None
+    best_ik_ori_err: float | None = None
+
+    candidates = feedback.get("candidates")
+    if isinstance(candidates, list):
+        for cand in candidates:
+            if not isinstance(cand, Mapping):
+                continue
+            if cand.get("stage") == "ik":
+                pe = cand.get("position_error_m")
+                oe = cand.get("orientation_error_rad")
+                if isinstance(pe, (int, float)) and math.isfinite(float(pe)):
+                    best_ik_pos_err = float(pe) if best_ik_pos_err is None else min(best_ik_pos_err, float(pe))
+                if isinstance(oe, (int, float)) and math.isfinite(float(oe)):
+                    best_ik_ori_err = float(oe) if best_ik_ori_err is None else min(best_ik_ori_err, float(oe))
+            witness = cand.get("constraint_witness")
+            if not isinstance(witness, Mapping):
+                continue
+            for item in witness.get("collision_model_witnesses") or ():
+                if not isinstance(item, Mapping) or item.get("kind") != "self_collision":
+                    continue
+                links = item.get("link_names")
+                if isinstance(links, (list, tuple)) and len(links) == 2 and all(isinstance(x, str) and x for x in links):
+                    pair = tuple(sorted((links[0], links[1])))
+                    pen = float(item.get("penetration_m") or 0.0)
+                    if pair not in pair_max_pen or pen > pair_max_pen[pair]:
+                        pair_max_pen[pair] = pen
+            for item in witness.get("joint_limit_violations") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                jname = item.get("joint_name")
+                if isinstance(jname, str) and jname and jname not in seen_limit_joints:
+                    seen_limit_joints.add(jname)
+                    limit_viol_joints.append(jname)
+
+    colliding_link_pairs = [
+        [a, b] for (a, b), _ in sorted(pair_max_pen.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    # 2. 提取 solver_summary 中 IK 成功/可行计数与最小误差
+    ik_succ = 0
+    ik_feas = 0
+    solver_summary = feedback.get("solver_summary")
+    if isinstance(solver_summary, list):
+        for item in solver_summary:
+            if not isinstance(item, Mapping) or item.get("stage") != "ik":
+                continue
+            ik_succ += int(item.get("successful_seed_count") or 0)
+            ik_feas += int(item.get("feasible_seed_count") or 0)
+            pe = item.get("min_position_error_m")
+            oe = item.get("min_orientation_error_rad")
+            if isinstance(pe, (int, float)) and math.isfinite(float(pe)):
+                best_ik_pos_err = float(pe) if best_ik_pos_err is None else min(best_ik_pos_err, float(pe))
+            if isinstance(oe, (int, float)) and math.isfinite(float(oe)):
+                best_ik_ori_err = float(oe) if best_ik_ori_err is None else min(best_ik_ori_err, float(oe))
+
+    if failure_stage == "inverse_kinematics":
+        endpoint_ik_reachable = False
+        if colliding_link_pairs:
+            kind = "endpoint_self_collision"
+            cause_status = "self_collision_witnessed"
+            pairs_str = ", ".join(f"{a}-{b}" for a, b in colliding_link_pairs[:3])
+            hint = (
+                f"Endpoint IK failed with witnessed self-collision ({pairs_str}); "
+                "adjusting approach_tilt_deg, contact_region, yaw, or arm avoids wrist fold."
+            )
+        elif limit_viol_joints:
+            kind = "endpoint_ik_unreachable"
+            cause_status = "joint_limit_violation_witnessed"
+            hint = (
+                f"Endpoint IK failed near/beyond joint limits ({', '.join(limit_viol_joints[:4])}); "
+                "adjust orientation, position, or arm."
+            )
+        else:
+            kind = "endpoint_ik_unreachable"
+            cause_status = "ik_unconverged"
+            hint = "Endpoint IK did not converge within tolerances; adjust target pose, contact_region, or arm."
+    else:
+        # path_planning 阶段失败
+        ik_ok_by_err = (
+            best_ik_pos_err is not None
+            and best_ik_pos_err <= 0.005
+            and best_ik_ori_err is not None
+            and best_ik_ori_err <= 0.05
+            and not colliding_link_pairs
+            and not limit_viol_joints
+        )
+        endpoint_ik_reachable = bool(ik_succ > 0 or ik_feas > 0 or ik_ok_by_err)
+        if colliding_link_pairs:
+            kind = "path_planning_self_collision"
+            cause_status = "self_collision_witnessed"
+            pairs_str = ", ".join(f"{a}-{b}" for a, b in colliding_link_pairs[:3])
+            hint = (
+                f"Path planning candidate encountered self-collision ({pairs_str}); "
+                "add an intermediate waypoint or adjust orientation."
+            )
+        elif endpoint_ik_reachable:
+            kind = "path_planning_blocked"
+            cause_status = "endpoint_ik_feasible_path_blocked"
+            hint = (
+                "Endpoint IK is reachable (endpoint_ik_reachable=true), but direct trajectory planning "
+                "between start and target failed; keep target pose and add an intermediate waypoint or relax joint_travel_preset."
+            )
+        else:
+            kind = "path_planning_blocked"
+            cause_status = "path_planning_failed"
+            hint = "Direct path planning failed; consider an intermediate waypoint or revised posture."
+
+    result: dict[str, Any] = {
+        "infeasibility_kind": kind,
+        "cause_status": cause_status,
+        "endpoint_ik_reachable": endpoint_ik_reachable,
+        "diagnostic_hint": hint,
+    }
+    if colliding_link_pairs:
+        result["colliding_link_pairs"] = colliding_link_pairs
+    if limit_viol_joints:
+        result["joint_limit_violation_joints"] = limit_viol_joints
+    if best_ik_pos_err is not None or best_ik_ori_err is not None:
+        result["best_ik_error"] = {
+            **({"position_error_m": round(best_ik_pos_err, 6) + 0.0} if best_ik_pos_err is not None else {}),
+            **({"orientation_error_rad": round(best_ik_ori_err, 6) + 0.0} if best_ik_ori_err is not None else {}),
+        }
+    return result
+
+
+def enrich_path_infeasible_feedback(feedback: Any) -> dict[str, Any] | None:
+    """将 ``classify_path_infeasible_feedback`` 诊断结果就地写入 ``failure_feedback`` 并返回诊断摘要。"""
+    if not isinstance(feedback, dict):
+        return None
+    diag = classify_path_infeasible_feedback(feedback)
+    if diag is None:
+        return None
+    feedback["infeasibility_kind"] = diag["infeasibility_kind"]
+    feedback["endpoint_ik_reachable"] = diag["endpoint_ik_reachable"]
+    if feedback.get("cause_status") in (None, "undetermined"):
+        feedback["cause_status"] = diag["cause_status"]
+    if "colliding_link_pairs" in diag:
+        feedback["colliding_link_pairs"] = deepcopy(diag["colliding_link_pairs"])
+    if "joint_limit_violation_joints" in diag:
+        feedback["joint_limit_violation_joints"] = deepcopy(diag["joint_limit_violation_joints"])
+    if "best_ik_error" in diag:
+        feedback["best_ik_error"] = deepcopy(diag["best_ik_error"])
+    hint = diag["diagnostic_hint"]
+    adjustments = feedback.get("suggested_adjustments")
+    if isinstance(adjustments, list):
+        if hint not in adjustments:
+            feedback["suggested_adjustments"] = [hint, *adjustments]
+    else:
+        feedback["suggested_adjustments"] = [hint]
+    return diag
 
 
 def attach_pose_alternatives_report(
@@ -798,6 +1177,53 @@ def _find_failed_stage_spec(resolved_args: Mapping[str, Any], failed_stage_id: s
     return None
 
 
+def _eval_grasp_poses_ik(
+    ik_mod,
+    arm: str,
+    positions_m: list[list[float]],
+    angles_deg_list: list[list[float]],
+    *,
+    contact_region: str,
+    contact_depth_m: float | None,
+    robot_model: Any,
+    robot_state: Any,
+    pos_tol_m: float,
+    rot_tol_rad: float,
+) -> list[dict[str, Any]]:
+    """优先走 ``p3a-vec-ik`` 向量化批查接口 ``check_poses_reachability_batch``，缺失时无感降级为逐点调用。"""
+    batch_fn = getattr(ik_mod, "check_poses_reachability_batch", None)
+    if callable(batch_fn):
+        return list(
+            batch_fn(
+                arm,
+                positions_m,
+                angles_deg_list,
+                contact_region=contact_region,
+                contact_depth_m=contact_depth_m,
+                check_jaw_symmetry=False,
+                robot_model=robot_model,
+                robot_state=robot_state,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )
+        )
+    return [
+        ik_mod.check_pose_reachability(
+            arm,
+            pos,
+            ang,
+            pose_kind="grasp",
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+            robot_model=robot_model,
+            robot_state=robot_state,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        )
+        for pos, ang in zip(positions_m, angles_deg_list)
+    ]
+
+
 def build_path_infeasible_reachability_grid(
     harness,
     observation: Mapping[str, Any],
@@ -807,7 +1233,13 @@ def build_path_infeasible_reachability_grid(
     profile,
     probe_args: Any = None,
 ) -> dict[str, Any] | None:
-    """仅在 ``reason == 'path_infeasible'`` 时，计算请求目标点的 ``yaw × pitch`` 批量 IK 可达性事实栅格（纯 advisory）。"""
+    """仅在 ``reason == 'path_infeasible'`` 时计算请求目标点的可达性事实表（纯 advisory，零覆盖显式参数）。
+
+    - 显式传入 ``yaw_range_deg`` / ``yaw_step_deg`` / ``pitch_range_deg`` / ``pitch_step_deg`` 时 100% 严格按显式边界扫描；
+    - 缺省默认探针时：若已确认 ``endpoint_ik_reachable=True``（``path_planning_blocked``）则跳过冗余 IK 扫描；
+      否则以失败阶段请求位姿 ``[pitch_0, roll_0, yaw_0]`` 为锚点扫描局部 ``pitch × yaw``，并附带同批绕闭合轴
+      ``approach_tilt``、``fingertip`` 接触截面、对侧臂及 ``z+0.03m`` 事实表。
+    """
     if raw_failure.get("reason") != "path_infeasible":
         return None
     cfg = resolve_reachability_probe_config(probe_args)
@@ -823,6 +1255,27 @@ def build_path_infeasible_reachability_grid(
     if not isinstance(arm, str) or not arm:
         return {"advisory": True, "status": "unavailable", "reason": "failed_arm_unknown"}
 
+    explicit_yaw = isinstance(probe_args, Mapping) and ("yaw_range_deg" in probe_args or "yaw_step_deg" in probe_args)
+    explicit_pitch = isinstance(probe_args, Mapping) and ("pitch_range_deg" in probe_args or "pitch_step_deg" in probe_args)
+    is_default_probe = not explicit_yaw and not explicit_pitch
+
+    # 终点 IK 已确认可达（path_planning_blocked）时，默认探针跳过冗余 IK 扫格并直接回报事实
+    fb = raw_failure.get("failure_feedback")
+    if (
+        is_default_probe
+        and isinstance(fb, Mapping)
+        and fb.get("infeasibility_kind") == "path_planning_blocked"
+        and fb.get("endpoint_ik_reachable") is True
+    ):
+        return {
+            "advisory": True,
+            "status": "skipped",
+            "reason": "endpoint_ik_already_reachable",
+            "endpoint_ik_reachable": True,
+            "arm": arm,
+            "stage_id": failed_stage_id or stage.get("id"),
+        }
+
     grasp_angles = "grasp_angles" in getattr(profile, "pose_inputs", ())
     if "grasp_position_m" in stage:
         pose_kind = "grasp"
@@ -836,22 +1289,40 @@ def build_path_infeasible_reachability_grid(
     else:
         return {"advisory": True, "status": "unavailable", "reason": "target_position_unavailable"}
 
+    requested_pitch_deg = 0.0
     requested_yaw_deg = 0.0
+    requested_angles: list[float] | None = None
     roll_deg = cfg["roll_deg"]
     if isinstance(stage.get("angles_deg"), (list, tuple)) and len(stage["angles_deg"]) == 3:
-        requested_yaw_deg = float(stage["angles_deg"][2])
+        requested_pitch_deg = round(float(stage["angles_deg"][0]), 4) + 0.0
+        requested_roll_deg = round(float(stage["angles_deg"][1]), 4) + 0.0
+        requested_yaw_deg = wrap_deg_principal(float(stage["angles_deg"][2]))
+        requested_angles = [requested_pitch_deg, requested_roll_deg, requested_yaw_deg]
         if roll_deg is None:
-            roll_deg = round(float(stage["angles_deg"][1]), 4) + 0.0
+            roll_deg = requested_roll_deg
     elif roll_deg is None:
         roll_deg = 0.0
 
-    yaws = _sweep_values(tuple(cfg["yaw_range_deg"]), float(cfg["yaw_step_deg"]), wrap_360=True)
-    pitches = _sweep_values(tuple(cfg["pitch_range_deg"]), float(cfg["pitch_step_deg"]), wrap_360=False)
+    # 显式边界原样生效；缺省边界锚定在失败阶段请求的 pitch_0 / yaw_0 邻域（必含原始 yaw_0 与 yaw_0+180°）
+    if explicit_yaw:
+        yaws = _sweep_values(tuple(cfg["yaw_range_deg"]), float(cfg["yaw_step_deg"]), wrap_360=True)
+    else:
+        yaws = sorted({wrap_deg_principal(requested_yaw_deg + d) for d in _DEFAULT_ANCHORED_YAW_DELTAS_DEG})
+
+    if explicit_pitch:
+        pitches = _sweep_values(tuple(cfg["pitch_range_deg"]), float(cfg["pitch_step_deg"]), wrap_360=False)
+    else:
+        pitches = sorted(
+            {
+                round(max(-90.0, min(90.0, requested_pitch_deg + d)), 4) + 0.0
+                for d in _DEFAULT_ANCHORED_PITCH_DELTAS_DEG
+            }
+        )
 
     robot_state = _read_obs_json_field(harness, observation, "robot_state", "robot_state_ref")
     robot_model = _read_obs_json_field(harness, observation, "robot_model", "robot_model_ref")
 
-    from ...perception.external.ik_prefilter import check_pose_reachability
+    from ...perception.external import ik_prefilter as _ik_prefilter
     from ...perception.external.pose_math import angles_deg_to_quat_wxyz
     from ...robot.motion.motion_tolerance import resolve_stage_tolerance
 
@@ -861,30 +1332,27 @@ def build_path_infeasible_reachability_grid(
     contact_region = str(stage.get("contact_region") or "pad_center")
     contact_depth_m = stage.get("contact_depth_m")
 
-    feasible_mask: list[list[bool]] = []
-    feasible_angles: list[list[float]] = []
-    reason_counts: dict[str, int] = {}
-
-    for pitch_deg in pitches:
-        row_flags: list[bool] = []
-        for yaw_deg in yaws:
-            try:
-                if pose_kind == "grasp":
-                    res = check_pose_reachability(
-                        arm,
-                        target_pos,
-                        [pitch_deg, roll_deg, yaw_deg],
-                        pose_kind="grasp",
-                        contact_region=contact_region,
-                        contact_depth_m=contact_depth_m,
-                        robot_model=robot_model,
-                        robot_state=robot_state,
-                        pos_tol_m=pos_tol_m,
-                        rot_tol_rad=rot_tol_rad,
-                    )
-                else:
-                    qw, qx, qy, qz = angles_deg_to_quat_wxyz(pitch_deg, roll_deg, yaw_deg)
-                    res = check_pose_reachability(
+    grid_angles = [[pitch_deg, roll_deg, yaw_deg] for pitch_deg in pitches for yaw_deg in yaws]
+    try:
+        if pose_kind == "grasp":
+            grid_results = _eval_grasp_poses_ik(
+                _ik_prefilter,
+                arm,
+                [target_pos] * len(grid_angles),
+                grid_angles,
+                contact_region=contact_region,
+                contact_depth_m=contact_depth_m,
+                robot_model=robot_model,
+                robot_state=robot_state,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )
+        else:
+            grid_results = []
+            for pitch_deg, r_deg, yaw_deg in grid_angles:
+                qw, qx, qy, qz = angles_deg_to_quat_wxyz(pitch_deg, r_deg, yaw_deg)
+                grid_results.append(
+                    _ik_prefilter.check_pose_reachability(
                         arm,
                         target_pos,
                         pose_kind="flange",
@@ -894,14 +1362,24 @@ def build_path_infeasible_reachability_grid(
                         pos_tol_m=pos_tol_m,
                         rot_tol_rad=rot_tol_rad,
                     )
-            except Exception as err:
-                return {
-                    "advisory": True,
-                    "status": "unavailable",
-                    "reason": f"ik_probe_unavailable:{type(err).__name__}",
-                    "arm": arm,
-                    "stage_id": failed_stage_id or stage.get("id"),
-                }
+                )
+    except Exception as err:
+        return {
+            "advisory": True,
+            "status": "unavailable",
+            "reason": f"ik_probe_unavailable:{type(err).__name__}",
+            "arm": arm,
+            "stage_id": failed_stage_id or stage.get("id"),
+        }
+
+    feasible_mask: list[list[bool]] = []
+    feasible_angles: list[list[float]] = []
+    reason_counts: dict[str, int] = {}
+    n_yaws = len(yaws)
+    for row_i, pitch_deg in enumerate(pitches):
+        row_flags: list[bool] = []
+        for col_i, yaw_deg in enumerate(yaws):
+            res = grid_results[row_i * n_yaws + col_i]
             ok = bool(res.get("reachable"))
             row_flags.append(ok)
             if ok:
@@ -911,18 +1389,26 @@ def build_path_infeasible_reachability_grid(
                 reason_counts[r_code] = reason_counts.get(r_code, 0) + 1
         feasible_mask.append(row_flags)
 
-    # 纯确定性排序（先按 |pitch| 最小，再按距请求 yaw 最近），不引入启发式打分
+    # 纯确定性距离排序（距失败阶段请求 pitch/yaw 最近优先），不引入启发式打分
     def _yaw_dist(y_deg: float) -> float:
         return abs(wrap_deg_principal(y_deg - requested_yaw_deg))
 
-    feasible_angles.sort(key=lambda triple: (abs(triple[0]), _yaw_dist(triple[2]), triple[2]))
+    feasible_angles.sort(
+        key=lambda triple: (
+            round(abs(triple[0] - requested_pitch_deg), 4),
+            round(_yaw_dist(triple[2]), 4),
+            abs(triple[0]),
+            triple[2],
+        )
+    )
 
-    return {
+    grid_out: dict[str, Any] = {
         "advisory": True,
         "status": "ok",
         "arm": arm,
         "stage_id": failed_stage_id or stage.get("id"),
         "pose_kind": pose_kind,
+        "anchored_to_requested_pose": is_default_probe,
         "target_position_m": [round(v, 5) + 0.0 for v in target_pos],
         "angle_convention": "extrinsic_world_xyz_from_top_down_deg",
         "roll_deg": roll_deg,
@@ -934,10 +1420,112 @@ def build_path_infeasible_reachability_grid(
         "feasible_angles_deg": feasible_angles[:16],
         "infeasible_reason_counts": reason_counts,
         "probe_config": {
-            "yaw_range_deg": cfg["yaw_range_deg"],
+            "yaw_range_deg": [yaws[0], yaws[-1]] if not explicit_yaw else cfg["yaw_range_deg"],
             "yaw_step_deg": cfg["yaw_step_deg"],
-            "pitch_range_deg": cfg["pitch_range_deg"],
+            "pitch_range_deg": [pitches[0], pitches[-1]] if not explicit_pitch else cfg["pitch_range_deg"],
             "pitch_step_deg": cfg["pitch_step_deg"],
             "roll_deg": roll_deg,
         },
     }
+
+    # 默认探针下补充同批客观几何事实（绕闭合轴倾斜、fingertip、对侧臂、微抬 +0.03m），绝不自动改位姿
+    if is_default_probe and pose_kind == "grasp" and requested_angles is not None:
+        grid_out["requested_angles_deg"] = list(requested_angles)
+
+        # 1) 绕局部闭合轴 approach_tilt 事实探针（含 180° 对称翻转）
+        tilt_meta: list[tuple[float, bool, list[float]]] = []
+        for tilt_deg in _DEFAULT_APPROACH_TILT_PROBES_DEG:
+            for jaw_flipped, yaw_add in ((False, 0.0), (True, 180.0)):
+                seed_ang = [
+                    requested_angles[0],
+                    requested_angles[1],
+                    wrap_deg_principal(requested_angles[2] + yaw_add),
+                ]
+                try:
+                    cand_ang = _apply_closing_axis_tilt_deg(seed_ang, tilt_deg)
+                except ValueError:
+                    continue
+                tilt_meta.append((tilt_deg, jaw_flipped, cand_ang))
+        if tilt_meta:
+            tilt_res = _eval_grasp_poses_ik(
+                _ik_prefilter,
+                arm,
+                [target_pos] * len(tilt_meta),
+                [m[2] for m in tilt_meta],
+                contact_region=contact_region,
+                contact_depth_m=contact_depth_m,
+                robot_model=robot_model,
+                robot_state=robot_state,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )
+            feasible_tilts: list[dict[str, Any]] = []
+            for (tilt_deg, jaw_flipped, cand_ang), res in zip(tilt_meta, tilt_res):
+                if bool(res.get("reachable")):
+                    item: dict[str, Any] = {
+                        "approach_tilt_deg": tilt_deg,
+                        "jaw_flipped": jaw_flipped,
+                        "angles_deg": cand_ang,
+                    }
+                    if isinstance(res.get("min_joint_margin_rad"), (int, float)):
+                        item["min_joint_margin_rad"] = round(float(res["min_joint_margin_rad"]), 4) + 0.0
+                    feasible_tilts.append(item)
+            feasible_tilts.sort(key=lambda it: (abs(it["approach_tilt_deg"]), it["jaw_flipped"], it["approach_tilt_deg"]))
+            grid_out["feasible_approach_tilts"] = feasible_tilts[:8]
+
+        # 2) fingertip 接触截面事实探针（仅当前支持接触截面且非 fingertip、未指定 contact_depth_m 时）
+        has_contact_sections = getattr(getattr(profile, "gripper", None), "contact_sections", None) is not None
+        if has_contact_sections and contact_region != "fingertip" and contact_depth_m is None:
+            ft_res = _eval_grasp_poses_ik(
+                _ik_prefilter,
+                arm,
+                [target_pos],
+                [requested_angles],
+                contact_region="fingertip",
+                contact_depth_m=None,
+                robot_model=robot_model,
+                robot_state=robot_state,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )[0]
+            grid_out["fingertip_reachable"] = bool(ft_res.get("reachable"))
+
+        # 3) 对侧机械臂可达性事实探针（双臂本体）
+        profile_arms = tuple(getattr(profile, "arms", ()) or ())
+        other_arm = next((a for a in profile_arms if a != arm), None)
+        if isinstance(other_arm, str) and other_arm:
+            oa_res = _eval_grasp_poses_ik(
+                _ik_prefilter,
+                other_arm,
+                [target_pos],
+                [requested_angles],
+                contact_region=contact_region,
+                contact_depth_m=contact_depth_m,
+                robot_model=robot_model,
+                robot_state=robot_state,
+                pos_tol_m=pos_tol_m,
+                rot_tol_rad=rot_tol_rad,
+            )[0]
+            grid_out["other_arm_reachable"] = {
+                "arm": other_arm,
+                "reachable": bool(oa_res.get("reachable")),
+                "reason": str(oa_res.get("reason") or ("ok" if oa_res.get("reachable") else "infeasible")),
+            }
+
+        # 4) 请求位姿 +0.03m 高度邻域探针
+        lifted_pos = [target_pos[0], target_pos[1], round(target_pos[2] + 0.03, 5) + 0.0]
+        z_res = _eval_grasp_poses_ik(
+            _ik_prefilter,
+            arm,
+            [lifted_pos],
+            [requested_angles],
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+            robot_model=robot_model,
+            robot_state=robot_state,
+            pos_tol_m=pos_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        )[0]
+        grid_out["z_plus_0_03m_reachable"] = bool(z_res.get("reachable"))
+
+    return grid_out

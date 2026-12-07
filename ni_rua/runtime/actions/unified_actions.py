@@ -28,6 +28,7 @@ from .inspection import embodiment_of
 from .pose_alternatives import (
     attach_pose_alternatives_report,
     build_path_infeasible_reachability_grid,
+    enrich_path_infeasible_feedback,
     plan_batch_with_pose_alternatives,
     resolve_reachability_probe_config,
     validate_pose_alternatives_in_args,
@@ -2831,6 +2832,16 @@ def _collect_plan_risks_and_notes(summary, args=None, harness=None):
                 advisory_notes.append(safety_note)
             return blocking_risks, advisory_notes
 
+        if summary.get('reason') == 'path_infeasible':
+            fb = summary.get('failure_feedback')
+            if isinstance(fb, dict):
+                if 'infeasibility_kind' in fb:
+                    risk_entry['infeasibility_kind'] = fb['infeasibility_kind']
+                if 'endpoint_ik_reachable' in fb:
+                    risk_entry['endpoint_ik_reachable'] = fb['endpoint_ik_reachable']
+                if fb.get('colliding_link_pairs'):
+                    risk_entry['colliding_link_pairs'] = deepcopy(fb['colliding_link_pairs'])
+
         if (
             summary.get('reason') == 'path_infeasible'
             and isinstance(summary.get('feasible_approach_tilt_angles_deg'), list)
@@ -2987,6 +2998,8 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
             raise ValueError('robot_action_preview_requires_idle_active_run')
         observation = harness.current_observation()
         budget_before = harness.action_budget()
+        from .grasp_preview_3d import audit_batch_grasp_3d
+        cached_grasp_3d = None
         if not has_pose_alts:
             action = precompiled_action
             validate_action(action, harness.identity, observation['observation_id'], harness.capabilities,
@@ -3006,8 +3019,17 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
                     trial_raw = harness.robot.preview_batch(trial_action)
                 return trial_raw, trial_action, trial_row_boxes
 
+            def _audit_trial_grasp_3d(trial_raw, trial_action, trial_args):
+                nonlocal cached_grasp_3d
+                review, targets = audit_batch_grasp_3d(
+                    harness, trial_action, trial_args['observation_id'],
+                    stage_plans=trial_raw.get('stage_plans'),
+                )
+                cached_grasp_3d = (id(trial_raw), review, targets)
+                return review, targets
+
             raw, action, row_boxes, resolved_args, pose_report = plan_batch_with_pose_alternatives(
-                resolved_args, _plan_once
+                resolved_args, _plan_once, post_preview_auditor=_audit_trial_grasp_3d
             )
         attach_pose_alternatives_report(raw, pose_report)
         effective_tolerances = _summarize_effective_tolerances(harness, action, raw=raw)
@@ -3015,6 +3037,8 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
         archive_collision_witnesses(harness.store, raw, harness.observation_profile)
         if raw.get('status') != 'planned':
             if raw.get('reason') == 'path_infeasible':
+                if isinstance(raw.get('failure_feedback'), dict):
+                    enrich_path_infeasible_feedback(raw['failure_feedback'])
                 grid = build_path_infeasible_reachability_grid(
                     harness, observation, resolved_args, raw, profile=profile, probe_args=probe_args
                 )
@@ -3063,9 +3087,11 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
         short = _next(harness, 'plan')
         trajectory = raw.pop('trajectory_data')
         trajectory.update(identity=deepcopy(harness.identity), observation_id=resolved_args['observation_id'], label=short)
-        from .grasp_preview_3d import audit_batch_grasp_3d
-        grasp_3d_review, grasp_3d_targets = audit_batch_grasp_3d(harness, action, resolved_args['observation_id'],
-                                                                 stage_plans=raw.get('stage_plans'))
+        if cached_grasp_3d is not None and cached_grasp_3d[0] == id(raw):
+            grasp_3d_review, grasp_3d_targets = cached_grasp_3d[1], cached_grasp_3d[2]
+        else:
+            grasp_3d_review, grasp_3d_targets = audit_batch_grasp_3d(harness, action, resolved_args['observation_id'],
+                                                                     stage_plans=raw.get('stage_plans'))
         if grasp_3d_targets:
             trajectory['grasp_3d_targets'] = grasp_3d_targets
         fk_task = None
@@ -4168,7 +4194,8 @@ def dispatch(harness, args, correlation=None):
     """Replay the same tool call without planning, execution or postprocessing."""
     from ...core.contracts import digest
     correlation = correlation or {}
-    key = (correlation.get('program_id'), correlation.get('tool_call_id'), args.get('mode', 'preview'))
+    eff_mode = args.get('mode') or _default_action_mode(harness, correlation=correlation)
+    key = (correlation.get('program_id'), correlation.get('tool_call_id'), eff_mode)
     cache = None
     if key[1]:
         cache = slot_get(harness, UNIFIED_TOOL_RESULTS_SLOT, legacy_attr='_unified_tool_results')

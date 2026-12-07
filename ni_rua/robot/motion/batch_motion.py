@@ -901,6 +901,9 @@ def preview_batch(adapter, action):
                     verify()
                     if plan is None:
                         feedback = adapter._failure_feedback(own, arm, 0, local_diagnostics)
+                        if isinstance(feedback, dict):
+                            from ...runtime.actions.pose_alternatives import enrich_path_infeasible_feedback
+                            enrich_path_infeasible_feedback(feedback)
                         feasible_tilts = []
                         if (
                             'grasp_angles' in profile.pose_inputs

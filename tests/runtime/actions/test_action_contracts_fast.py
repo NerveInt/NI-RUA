@@ -666,6 +666,351 @@ class P1ContractsRegressionTests(unittest.TestCase):
         self.assertEqual(resp.data["post_measure_results"][0]["status"], "unavailable")
         self.assertTrue(resp.data["post_measure_results"][0]["reason"])
 
+    def test_pose_alternatives_coupled_group_approach_tilt_delta_pos_and_explicit_jaw_symmetry(self):
+        from copy import deepcopy
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        seen_batches = []
+
+        def _preview(action):
+            seen_batches.append(deepcopy(action["stages"]))
+            idx = len(seen_batches) - 1
+            if idx == 0:
+                # 首次尝试：hover 通过但 grasp 在主位姿 0 处失败，触发 group="pick" 同步切换
+                return {
+                    "status": "failed",
+                    "reason": "path_infeasible",
+                    "failed_stage_id": "grasp",
+                    "failed_arm": "right",
+                    "physics_advanced": False,
+                    "executed_native_steps": 0,
+                }
+            return {
+                "status": "planned",
+                "plan_id": "native-p-grp",
+                "planned_native_steps": 16,
+                "nominal_sim_time_s": 0.5,
+                "stage_costs": {
+                    st["id"]: {"arm": "right", "kind": "move", "start_native_step": 0, "end_native_step": 8, "native_steps": 8}
+                    for st in action["stages"]
+                },
+                "trajectory_data": {"samples": [], "stages": {}},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness = self._make_harness(_preview)
+        resp = dispatch(
+            harness,
+            {
+                "mode": "preflight",
+                "observation_id": "obs_1",
+                "stages": [
+                    {
+                        "id": "hover",
+                        "kind": "move",
+                        "arm": "right",
+                        "grasp_position_m": [0.18, -0.15, 0.88],
+                        "angles_deg": [0.0, 0.0, -30.0],
+                        "pose_alternatives": [
+                            {"group": "pick", "approach_tilt_deg": 20.0, "delta_position_m": [0.0, 0.0, 0.02], "contact_region": "fingertip"},
+                        ],
+                    },
+                    {
+                        "id": "grasp",
+                        "kind": "move",
+                        "arm": "right",
+                        "grasp_position_m": [0.18, -0.15, 0.82],
+                        "angles_deg": [0.0, 0.0, -30.0],
+                        "pose_alternatives": [
+                            {"group": "pick", "approach_tilt_deg": 20.0, "delta_position_m": [0.0, 0.0, 0.02], "allow_jaw_symmetry": True},
+                        ],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(resp.kind, "plan")
+        self.assertEqual(resp.data["status"], "planned")
+        self.assertEqual(len(seen_batches), 2)
+        # 1) 耦合组同步切换：grasp 失败后 hover 与 grasp 同步切至索引 1
+        self.assertEqual(resp.data["effective_pose_index"], {"hover": 1, "grasp": 1})
+        rep = resp.data["pose_alternatives_report"]
+        self.assertEqual(rep["hover"]["group"], "pick")
+        self.assertEqual(rep["grasp"]["group"], "pick")
+        self.assertEqual(rep["grasp"]["coupled_stage_ids"], ["hover", "grasp"])
+        # 2) 验证 approach_tilt_deg=20 绕局部闭合轴倾斜的精确角度与 delta_position_m 位移
+        self.assertEqual(rep["hover"]["selected_pose"]["angles_deg"], [-20.0, 0.0, -30.0])
+        self.assertEqual(rep["hover"]["selected_pose"]["grasp_position_m"], [0.18, -0.15, 0.9])
+        self.assertEqual(rep["hover"]["selected_pose"]["contact_region"], "fingertip")
+        self.assertEqual(rep["grasp"]["selected_pose"]["angles_deg"], [-20.0, 0.0, -30.0])
+        self.assertEqual(rep["grasp"]["selected_pose"]["grasp_position_m"], [0.18, -0.15, 0.84])
+        self.assertTrue(rep["grasp"]["selected_pose"]["allow_jaw_symmetry"])
+        # 3) 验证未显式设 allow_jaw_symmetry 时保持 False，显式传 True 时按备选项精确透传，且 group 不泄漏入编译后阶段
+        self.assertIs(seen_batches[0][0]["allow_jaw_symmetry"], False)
+        self.assertIs(seen_batches[0][1]["allow_jaw_symmetry"], False)
+        self.assertIs(seen_batches[1][0]["allow_jaw_symmetry"], False)
+        self.assertIs(seen_batches[1][1]["allow_jaw_symmetry"], True)
+        self.assertTrue(all("group" not in st for batch in seen_batches for st in batch))
+
+        # 4) 验证冲突字段在 JSON Schema 入口与运行时 materialize_pose_candidate 双入口均被立即拒绝
+        from jsonschema.exceptions import ValidationError
+        from ni_rua.runtime.actions.pose_alternatives import materialize_pose_candidate
+
+        base_stage = {
+            "id": "grasp",
+            "kind": "move",
+            "arm": "right",
+            "grasp_position_m": [0.18, -0.15, 0.82],
+            "angles_deg": [0.0, 0.0, 0.0],
+        }
+        for bad_alt in (
+            {"position_offset_m": [0, 0, 0.01], "delta_position_m": [0, 0, 0.02]},
+            {"approach_tilt_deg": 20.0, "angles_deg": [0.0, 0.0, 0.0]},
+            {"group": "", "delta_position_m": [0, 0, 0.02]},
+        ):
+            with self.assertRaises((ValueError, ValidationError)):
+                dispatch(
+                    harness,
+                    {
+                        "mode": "preflight",
+                        "observation_id": "obs_1",
+                        "stages": [{**base_stage, "pose_alternatives": [bad_alt]}],
+                    },
+                )
+            with self.assertRaises(ValueError):
+                materialize_pose_candidate(base_stage, bad_alt)
+
+    def test_pose_alternatives_recovers_from_swept_envelope_lateral_collision_and_preserves_block_when_exhausted(self):
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        def _plan_ok(action):
+            return {
+                "status": "planned",
+                "plan_id": "native-p-sweep",
+                "planned_native_steps": 10,
+                "nominal_sim_time_s": 0.3,
+                "stage_costs": {"transit": {"arm": "right", "kind": "move", "start_native_step": 0, "end_native_step": 10, "native_steps": 10}},
+                "trajectory_data": {"samples": [], "stages": {}},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        def _audit_low_collides(_harness, action, _obs_id, stage_plans=None):
+            gp = action["stages"][0]["action"]["input_grasp_pose"]
+            gp_arm = gp["right"] if "right" in gp else gp
+            z_m = gp_arm["position_m"][2]
+            if z_m < 0.85:
+                return (
+                    {
+                        "status": "risk",
+                        "blocking_risks": [
+                            {
+                                "code": "swept_envelope_lateral_collision",
+                                "stage_id": "transit",
+                                "arm": "right",
+                                "object_id": "o2",
+                                "lateral_sweep_m": 0.12,
+                                "xy_penetration_m": 0.02,
+                                "below_top_z_m": 0.04,
+                                "object_top_z_m": 0.84,
+                                "suggested_clearance_z_m": 0.855,
+                                "message": "low lateral sweep penetrates o2",
+                            }
+                        ],
+                        "advisory_notes": [],
+                    },
+                    [],
+                )
+            return ({"status": "aligned", "blocking_risks": [], "advisory_notes": []}, [])
+
+        harness = self._make_harness(_plan_ok)
+        with patch("ni_rua.runtime.actions.grasp_preview_3d.audit_batch_grasp_3d", side_effect=_audit_low_collides):
+            # 1) 显式提供抬高备选时，扫掠碰撞自动切至索引 1 并干净通过
+            resp_ok = dispatch(
+                harness,
+                {
+                    "mode": "preflight",
+                    "observation_id": "obs_1",
+                    "stages": [
+                        {
+                            "id": "transit",
+                            "kind": "move",
+                            "arm": "right",
+                            "grasp_position_m": [0.18, -0.15, 0.80],
+                            "angles_deg": [0.0, 0.0, 0.0],
+                            "pose_alternatives": [{"delta_position_m": [0.0, 0.0, 0.06]}],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(resp_ok.data["status"], "planned")
+            self.assertEqual(resp_ok.data["effective_pose_index"], {"transit": 1})
+            self.assertEqual(resp_ok.data["blocking_risks"], [])
+            rep = resp_ok.data["pose_alternatives_report"]["transit"]
+            self.assertEqual(rep["rejected_candidates"][0]["reason"], "swept_envelope_lateral_collision")
+            self.assertEqual(rep["rejected_candidates"][0]["detail"]["suggested_clearance_z_m"], 0.855)
+
+            # 2) 所有备选仍触发扫掠碰撞时，100% 保留阻断，绝不静默放行
+            resp_blocked = dispatch(
+                harness,
+                {
+                    "mode": "preflight",
+                    "observation_id": "obs_1",
+                    "stages": [
+                        {
+                            "id": "transit",
+                            "kind": "move",
+                            "arm": "right",
+                            "grasp_position_m": [0.18, -0.15, 0.78],
+                            "angles_deg": [0.0, 0.0, 0.0],
+                            "pose_alternatives": [{"delta_position_m": [0.0, 0.0, 0.02]}],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(resp_blocked.data["blocking_risks"][0]["code"], "swept_envelope_lateral_collision")
+
+    def test_path_infeasible_causal_split_and_target_anchored_reachability_grid(self):
+        from ni_rua.perception.external import ik_prefilter
+        from ni_rua.runtime.actions.unified_actions import dispatch
+
+        # 1) endpoint_self_collision：透出碰撞连杆对并更新 cause_status
+        def _fail_self_collision(_action):
+            return {
+                "status": "failed",
+                "reason": "path_infeasible",
+                "failed_stage_id": "grasp",
+                "failed_arm": "right",
+                "failure_feedback": {
+                    "failure_stage": "inverse_kinematics",
+                    "cause_status": "undetermined",
+                    "solver_summary": [{"stage": "ik", "successful_seed_count": 0, "min_position_error_m": 0.0002, "min_orientation_error_rad": 0.001}],
+                    "candidates": [
+                        {
+                            "stage": "ik",
+                            "position_error_m": 0.0002,
+                            "orientation_error_rad": 0.001,
+                            "constraint_witness": {
+                                "collision_model_witnesses": [
+                                    {"kind": "self_collision", "link_names": ["link4", "link6"], "penetration_m": 0.012}
+                                ],
+                                "joint_limit_violations": [],
+                            },
+                        }
+                    ],
+                },
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        batch_calls = []
+
+        def _fake_batch_ik(arm, positions_m, angles_deg_list, **kwargs):
+            batch_calls.append((arm, len(positions_m), kwargs.get("contact_region")))
+            return [{"reachable": True, "reason": "ok", "min_joint_margin_rad": 0.25} for _ in positions_m]
+
+        harness_sc = self._make_harness(_fail_self_collision)
+        with patch.object(ik_prefilter, "check_poses_reachability_batch", _fake_batch_ik, create=True):
+            resp_sc = dispatch(
+                harness_sc,
+                {
+                    "mode": "preflight",
+                    "observation_id": "obs_1",
+                    "stages": [
+                        {"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [45.0, 0.0, -17.0]}
+                    ],
+                },
+            )
+        fb_sc = resp_sc.data["failure_feedback"]
+        self.assertEqual(fb_sc["infeasibility_kind"], "endpoint_self_collision")
+        self.assertIs(fb_sc["endpoint_ik_reachable"], False)
+        self.assertEqual(fb_sc["cause_status"], "self_collision_witnessed")
+        self.assertEqual(fb_sc["colliding_link_pairs"], [["link4", "link6"]])
+        self.assertEqual(resp_sc.data["blocking_risks"][0]["infeasibility_kind"], "endpoint_self_collision")
+        self.assertEqual(resp_sc.data["blocking_risks"][0]["colliding_link_pairs"], [["link4", "link6"]])
+        # 验证默认探针锚定在请求位姿 [45, 0, -17]，且优先走 check_poses_reachability_batch 批查接口
+        grid_sc = fb_sc["reachability_grid"]
+        self.assertTrue(grid_sc["anchored_to_requested_pose"])
+        self.assertIn(45.0, grid_sc["pitch_deg_values"])
+        self.assertIn(-17.0, grid_sc["yaw_deg_values"])
+        self.assertIn(163.0, grid_sc["yaw_deg_values"])
+        self.assertTrue(grid_sc["feasible_approach_tilts"])
+        self.assertIs(grid_sc["fingertip_reachable"], True)
+        self.assertEqual(grid_sc["other_arm_reachable"]["arm"], "left")
+        self.assertIs(grid_sc["z_plus_0_03m_reachable"], True)
+        self.assertGreaterEqual(len(batch_calls), 2)
+
+        # 2) path_planning_blocked：终点 IK 已可达，默认探针跳过冗余扫格
+        def _fail_path_blocked(_action):
+            return {
+                "status": "failed",
+                "reason": "path_infeasible",
+                "failed_stage_id": "grasp",
+                "failed_arm": "right",
+                "failure_feedback": {
+                    "failure_stage": "path_planning",
+                    "cause_status": "undetermined",
+                    "solver_summary": [{"stage": "ik", "successful_seed_count": 4, "min_position_error_m": 1e-6, "min_orientation_error_rad": 1e-5}],
+                    "candidates": [{"stage": "trajopt", "constraint_witness": {"collision_model_witnesses": [], "joint_limit_violations": []}}],
+                },
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness_pp = self._make_harness(_fail_path_blocked)
+        resp_pp = dispatch(
+            harness_pp,
+            {
+                "mode": "preflight",
+                "observation_id": "obs_1",
+                "stages": [
+                    {"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [0.0, 0.0, 0.0]}
+                ],
+            },
+        )
+        fb_pp = resp_pp.data["failure_feedback"]
+        self.assertEqual(fb_pp["infeasibility_kind"], "path_planning_blocked")
+        self.assertIs(fb_pp["endpoint_ik_reachable"], True)
+        self.assertEqual(fb_pp["cause_status"], "endpoint_ik_feasible_path_blocked")
+        self.assertEqual(fb_pp["reachability_grid"]["status"], "skipped")
+        self.assertEqual(fb_pp["reachability_grid"]["reason"], "endpoint_ik_already_reachable")
+
+    def test_dispatch_idempotency_key_matches_default_action_mode(self):
+        from ni_rua.runtime.actions.unified_actions import UNIFIED_TOOL_RESULTS_SLOT, dispatch, slot_get
+
+        calls = []
+
+        def _plan_ok(action):
+            calls.append(action)
+            return {
+                "status": "planned",
+                "plan_id": "native-p-idem",
+                "planned_native_steps": 6,
+                "nominal_sim_time_s": 0.2,
+                "stage_costs": {"m1": {"arm": "right", "kind": "move", "start_native_step": 0, "end_native_step": 6, "native_steps": 6}},
+                "trajectory_data": {"samples": [], "stages": {}},
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness = self._make_harness(_plan_ok)
+        harness.capabilities["unified_action"] = {
+            "available": True,
+            "modes": ["preview", "preflight", "execute", "execute_if_clean", "inspect", "direct"],
+        }
+        req = {
+            "observation_id": "obs_1",
+            "stages": [{"id": "m1", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [0.0, 0.0, 0.0]}],
+        }
+        corr = {"tool_call_id": "tc-default-mode-idem"}
+        with patch("ni_rua.core.presentation.feedback_delivery.action_trajectory_feedback", return_value=(None, [])):
+            first = dispatch(harness, req, correlation=corr)
+            second = dispatch(harness, req, correlation=corr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first.data["plan_id"], second.data["plan_id"])
+        cache = slot_get(harness, UNIFIED_TOOL_RESULTS_SLOT, legacy_attr="_unified_tool_results")
+        self.assertIn((None, "tc-default-mode-idem", "execute_if_clean"), cache)
+
 
 if __name__ == "__main__":
     unittest.main()

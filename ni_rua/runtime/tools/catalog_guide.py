@@ -935,6 +935,62 @@ def with_guide(
     return item
 
 
+def _sandbox_helpers_reference_section(catalog, robot=EVIDENCE_ROBOT):
+    """基于真实源码反射与 ``scene3d_helpers.api_for`` 同源生成沙盒 API 速查节（零 Turn-0 字符增量）。"""
+    if not any(item.get('name') == 'program_run' for item in catalog):
+        return None
+    import inspect
+    from ...perception.external import scene3d, scene3d_helpers
+    from ..programs.ni_rua_client import NiRuaClient
+
+    # 1. 同源反射 NiRuaClient 公开方法签名，杜绝手写漂移
+    client_methods = (
+        'call',
+        'action',
+        'observe',
+        'read_outcome',
+        'ensure_completed',
+        'acknowledge_failure',
+        'artifact',
+        'stereo_guide',
+    )
+    lines = [
+        '## Program sandbox helpers (ni_rua_client & scene3d_helpers)',
+        'Single-source API quick reference for `program_run` scripts (import `NiRuaClient` from `ni_rua_client`; `import scene3d_helpers as s3`).',
+        '### ni_rua_client.NiRuaClient',
+    ]
+    for name in client_methods:
+        fn = getattr(NiRuaClient, name, None)
+        if not callable(fn):
+            continue
+        sig = str(inspect.signature(fn))
+        # 去掉实例方法首个 self 参数以贴合调用形态 c.<method>(...)
+        if sig.startswith('(self, '):
+            sig = '(' + sig[7:]
+        elif sig == '(self)':
+            sig = '()'
+        lines.append(f'- `NiRuaClient.{name}{sig}`')
+    lines.append(
+        '- `call(...)` returns `{success, kind, data, ...}`; `read_outcome(resp)` returns '
+        '`{kind, status, action_id, observation_id, result_observation_id, object_table, object_state_delta, visual_tracks}`.'
+    )
+
+    # 2. 同源复用 scene3d_helpers.api_for（按当前本体是否注入 N-DoF IK 预筛裁切）
+    ik_staged = True
+    if hasattr(robot, 'pose_inputs'):
+        ik_staged = scene3d.ik_prefilter_staged(robot)
+    elif isinstance(robot, str) and robot.strip():
+        from ...core.embodiment import get_embodiment_spec, registered_robot_model_ids
+        from ...robot import embodiments as _embodiments  # noqa: F401
+        rid = robot.strip()
+        if rid in registered_robot_model_ids():
+            ik_staged = scene3d.ik_prefilter_staged(get_embodiment_spec(rid))
+    lines.append('### scene3d_helpers (s3)')
+    for entry in scene3d_helpers.api_for(ik_staged):
+        lines.append(f'- `{entry}`')
+    return '\n'.join(lines)
+
+
 def reference_document(catalog, robot=EVIDENCE_ROBOT):
     """The tool reference text of a layered catalogue: the complete guide of every tool that lists cold fields or
     forms, or None when no tool does. ``catalog``: registry tool definitions (``name``, ``inputSchema``)."""
@@ -953,6 +1009,9 @@ def reference_document(catalog, robot=EVIDENCE_ROBOT):
         sections.append(f'## {item["name"]}\n' + _header(notes) + '\n' + '\n'.join(lines))
     if not sections:
         return None
+    sandbox_section = _sandbox_helpers_reference_section(catalog, robot=robot)
+    if sandbox_section:
+        sections.append(sandbox_section)
     return ('# Tool reference\nComplete input field text of the tools whose descriptions shorten rarely needed fields '
             'and forms. One line per field, starting with its path; a line "  <path> when <field>=<value>:" gives the '
             'rules of one form.\n\n' + '\n\n'.join(sections) + '\n')

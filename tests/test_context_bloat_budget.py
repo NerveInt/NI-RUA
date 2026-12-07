@@ -651,6 +651,38 @@ class Turn0PromptPruningTests(unittest.TestCase):
         self.assertEqual(digest(unresolved_disabled), digest(mutated_disabled))
         self.assertNotEqual(digest(unresolved_disabled), digest(archived_variant))
 
+    def test_all_registered_embodiments_within_turn0_desc_and_codex_gate9_budgets(self) -> None:
+        from ni_rua.apps.evaluation.codex_fork import CODEX_0160_SCHEMA_BYTE_LIMIT, measure_codex_0160_dynamic_tool_schema
+        from ni_rua.apps.evaluation.robot_matrix import build_registered_run_contracts
+
+        cfg = Config.load(environ={})
+        f = cfg.features
+        for (env_id, robot_id), (prof, contract) in build_registered_run_contracts().items():
+            with self.subTest(env_id=env_id, robot_id=robot_id):
+                tools = share_lines(
+                    public_definitions(
+                        profile=prof,
+                        contract=contract,
+                        vggt_height=f.vggt_height_mode,
+                        object_table=f.object_table,
+                        scene3d=f.scene3d,
+                        observe3d=(f.object_table_observe, f.scene3d_observe, f.obs3d_action_overlay),
+                        pose_skill=f.pose_skill,
+                        reanchor_tracks=f.persistent_object_tracking,
+                        context_delivery="delta",
+                        catalog_profile="layered_v3",
+                        allow_shell=True,
+                        strip_schema_descriptions=True,
+                    )
+                )
+                desc_chars = sum(len(t["description"]) for t in tools)
+                self.assertLess(desc_chars, 80_000, f"{env_id}/{robot_id} desc_chars={desc_chars}")
+                ra = next(t for t in tools if t["name"] == "robot_action")
+                codex_m = measure_codex_0160_dynamic_tool_schema(ra["inputSchema"])
+                self.assertTrue(codex_m["within_limit"], codex_m)
+                self.assertLessEqual(codex_m["serialized_bytes"], CODEX_0160_SCHEMA_BYTE_LIMIT)
+                self.assertLessEqual(codex_m["passes_applied"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
