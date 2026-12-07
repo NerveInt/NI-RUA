@@ -2709,6 +2709,64 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         self.assertEqual(vl_raw["endpoint_delta_3d_m"]["objects_status"], "ok")
         self.assertEqual(vl_raw["endpoint_delta_3d_m"]["objects"][0]["d_m"], [0.1, 0.0, 0.0])
 
+        # 1b) 回归护栏：非持久表重编号、持久表 ID 互换及非持久表非臂名持物行均严禁伪造 3D 位移
+        vl_stateless_renum = build_visual_ledger(
+            camera_id="cam_head",
+            samples=[],
+            l1={"stationary_other_count": 1},
+            total_native_steps=20,
+            before_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.1, 0.0, 0.78], 0.0, "table"], ["o2", [0.4, 0.0, 0.78], 0.0, "table"]],
+                "track_meta": {"persistent_ids": False},
+            },
+            after_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.4, 0.0, 0.78], 0.0, "table"]],
+                "track_meta": {"persistent_ids": False},
+            },
+        )
+        self.assertEqual(vl_stateless_renum["endpoint_delta_3d_m"]["objects_status"], "ok")
+        self.assertEqual(vl_stateless_renum["endpoint_delta_3d_m"]["objects"], [])
+
+        vl_id_swap = build_visual_ledger(
+            camera_id="cam_head",
+            samples=[],
+            l1={"stationary_other_count": 2},
+            total_native_steps=20,
+            before_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.1, 0.0, 0.78], 0.0, "table"], ["o2", [0.4, 0.0, 0.78], 0.0, "table"]],
+                "track_meta": {"persistent_ids": True},
+            },
+            after_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.4, 0.0, 0.78], 0.0, "table"], ["o2", [0.1, 0.0, 0.78], 0.0, "table"]],
+                "track_meta": {"persistent_ids": True},
+            },
+        )
+        self.assertEqual(vl_id_swap["endpoint_delta_3d_m"]["objects_status"], "ok")
+        self.assertEqual(vl_id_swap["endpoint_delta_3d_m"]["objects"], [])
+
+        vl_stateless_held_id = build_visual_ledger(
+            camera_id="cam_head",
+            samples=[],
+            l1={"stationary_other_count": 1},
+            total_native_steps=20,
+            before_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.1, 0.0, 0.78], 0.0, "table"]],
+                "track_meta": {"persistent_ids": False},
+            },
+            after_table={
+                "columns": ["id", "centre_m", "yaw_deg", "support"],
+                "rows": [["o1", [0.4, 0.0, 0.90], 0.0, "held_left"]],
+                "track_meta": {"persistent_ids": False},
+            },
+        )
+        self.assertEqual(vl_stateless_held_id["endpoint_delta_3d_m"]["objects_status"], "ok")
+        self.assertEqual(vl_stateless_held_id["endpoint_delta_3d_m"]["objects"], [])
+
         # 2) 端到端模拟生产时序：before_table 挂在 based_on_observation_id（而非无 obs3d 的 start_bundle），
         #    after_table 由后台 TerminalObs3dFanout 异步落库；finalize() 必须汇合并产出 objects_status=="ok"，且不消费扇出槽位。
         runtime = SimpleNamespace(

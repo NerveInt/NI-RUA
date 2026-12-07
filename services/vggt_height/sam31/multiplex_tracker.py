@@ -601,6 +601,36 @@ class MultiplexSessionPool:
                 return self._evict_unlocked(session.session_key)
             return False
 
+    def reset_existing(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        min_next_track_num: int | None = None,
+        known_phrases: set[str] | None = None,
+        last_image_sha256: str = "",
+    ) -> int | None:
+        """在池锁保护下安全重置已有会话；若存在在途租约则走延迟回收，绝不与并发 `/health` 或 `/session_close` 竞态。"""
+        key = self.make_key(session_id, camera_id)
+        with self._lock:
+            st = self._sessions.get(key)
+            if st is None or st.closed:
+                return None
+            if min_next_track_num is not None and int(min_next_track_num) > 1:
+                st.reserve_track_num(int(min_next_track_num) - 1)
+            next_num = st.next_track_num
+            if st._active_ops > 0:
+                self._evict_unlocked(key)
+                return next_num
+            self._gpu_hot_lru.pop(key, None)
+            st.is_on_gpu = False
+            st.device = "cpu"
+            st.reset_tracking_state(reset_track_counter=False)
+            if known_phrases is not None:
+                st.known_phrases = set(known_phrases)
+            st.last_image_sha256 = last_image_sha256
+            return st.next_track_num
+
     def close_session(self, session_id: str, camera_id: str | None = None) -> bool:
         """关闭指定会话；未传 `camera_id` 时同步关闭该 `session_id` 下全部相机子会话。"""
         sid = str(session_id or "").strip()
@@ -1483,16 +1513,19 @@ class MultiplexTrackerManager:
         t2 = time.time()
         explicit_phrases = {p for p in phrases if p not in generic_phrases}
         if not cands:
-            # 无任何有效目标时不新建空占位会话，仅清理已存在的旧会话状态
-            existing = self.pool.get(session_id, camera_id)
-            next_num = max(1, int(min_next_track_num)) if min_next_track_num is not None else 1
-            if existing is not None:
-                if min_next_track_num is not None and int(min_next_track_num) > 1:
-                    existing.reserve_track_num(int(min_next_track_num) - 1)
-                existing.reset_tracking_state(reset_track_counter=False)
-                existing.known_phrases = set(explicit_phrases)
-                existing.last_image_sha256 = image_sha256
-                next_num = existing.next_track_num
+            # 无任何有效目标时不新建空占位会话，在池锁与租约守卫下安全重置已存在的旧会话状态
+            reset_next = self.pool.reset_existing(
+                session_id,
+                camera_id,
+                min_next_track_num=min_next_track_num,
+                known_phrases=set(explicit_phrases),
+                last_image_sha256=image_sha256,
+            )
+            next_num = (
+                reset_next
+                if reset_next is not None
+                else (max(1, int(min_next_track_num)) if min_next_track_num is not None else 1)
+            )
             return dict(
                 instances=[],
                 phrases=phrase_summaries,

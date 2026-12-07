@@ -1248,23 +1248,27 @@ def _normalize_table_for_endpoint_delta(table: Any) -> dict[str, Any] | None:
     return None
 
 
-def _extract_table_centres_by_id(table: dict[str, Any]) -> dict[str, list[float]]:
-    """提取物体表中所有有效 3D `centre_m`（包含 `held_*` 持物行），用于补齐抓起/搬运/放下起止位移。"""
+def _extract_table_rows_by_id(
+    table: dict[str, Any],
+    *,
+    is_held_fn: Callable[[dict[str, Any]], bool],
+) -> dict[str, tuple[list[float], bool]]:
+    """提取物体表中带有效 3D `centre_m` 的行坐标及是否属于持物行（供仅对持物行补齐起止位移）。"""
     cols = list(table.get("columns") or [])
     if "id" not in cols or "centre_m" not in cols:
         return {}
-    id_i, cen_i = cols.index("id"), cols.index("centre_m")
-    out: dict[str, list[float]] = {}
-    for row in table.get("rows") or []:
-        if not isinstance(row, (list, tuple)) or len(row) <= max(id_i, cen_i):
+    out: dict[str, tuple[list[float], bool]] = {}
+    for raw_row in table.get("rows") or []:
+        if not isinstance(raw_row, (list, tuple)) or len(raw_row) < len(cols):
             continue
-        oid = row[id_i]
-        cen = row[cen_i]
+        row = dict(zip(cols, raw_row))
+        oid = row.get("id")
+        cen = row.get("centre_m")
         if not isinstance(oid, str) or not oid or not isinstance(cen, (list, tuple)) or len(cen) != 3:
             continue
         coords = [float(v) for v in cen]
         if all(math.isfinite(v) for v in coords):
-            out[oid] = coords
+            out[oid] = (coords, bool(is_held_fn(row)))
     return out
 
 
@@ -1282,18 +1286,28 @@ def _endpoint_3d_deltas(
     b_tbl = _normalize_table_for_endpoint_delta(before_table)
     a_tbl = _normalize_table_for_endpoint_delta(after_table)
     if b_tbl is not None and a_tbl is not None:
-        from .external.object_table import compute_object_table_delta
+        from .external.object_table import (
+            _is_held_table_row,
+            _table_has_persistent_ids,
+            compute_object_table_delta,
+        )
 
         delta = compute_object_table_delta(b_tbl, a_tbl)
         raw_moved = list(delta.get("moved") or []) if isinstance(delta, dict) else []
         seen_ids = {str(item.get("after_id") or item.get("before_id")) for item in raw_moved}
-        # 补齐被 `compute_object_table_delta` 跳过的同 ID 持物/抓起/放下物体 3D 起止位移
-        b_centres = _extract_table_centres_by_id(b_tbl)
-        a_centres = _extract_table_centres_by_id(a_tbl)
-        for oid in sorted(set(b_centres.keys()) & set(a_centres.keys())):
+        # 仅对被 compute_object_table_delta 跳过的持物行补齐同 ID 3D 起止位移，严禁绕过非持久表重编号与 ID 互换护栏
+        persistent_mode = _table_has_persistent_ids(b_tbl) and _table_has_persistent_ids(a_tbl)
+        b_rows_map = _extract_table_rows_by_id(b_tbl, is_held_fn=_is_held_table_row)
+        a_rows_map = _extract_table_rows_by_id(a_tbl, is_held_fn=_is_held_table_row)
+        for oid in sorted(set(b_rows_map.keys()) & set(a_rows_map.keys())):
             if oid in seen_ids:
                 continue
-            bc, ac = b_centres[oid], a_centres[oid]
+            bc, b_held = b_rows_map[oid]
+            ac, a_held = a_rows_map[oid]
+            if not (b_held or a_held):
+                continue
+            if not oid.startswith("held_") and not persistent_mode:
+                continue
             dv = [ac[0] - bc[0], ac[1] - bc[1], ac[2] - bc[2]]
             disp = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
             if disp >= 0.015 or abs(dv[2]) >= 0.015:

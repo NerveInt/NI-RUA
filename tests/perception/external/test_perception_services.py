@@ -2729,6 +2729,38 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "session_not_initialized"):
             eng.propagate_step(raw_sess, {"image_tensor": None, "propagation": {}}, H=H, W=W)
 
+        # 5) 空目标 stream_init (if not cands:) 走池锁 reset_existing：在途租约期间绝不原地置空 multiplex_state，租约退出后确定性释放
+        tracker.fail_init = False
+        tracker.aux_release.set()
+        mgr.stream_init(
+            session_id="ep_race_empty",
+            camera_id=None,
+            img_pil=pil,
+            image_sha256="sha_emp_0",
+            phrases=[],
+            generic_phrases=set(),
+            init_masks=[{"mask": mask0, "score": 0.95}],
+        )
+        sess_emp = pool.get("ep_race_empty")
+        self.assertIsNotNone(sess_emp)
+        with pool.use_existing_hot("ep_race_empty", None, promote_to_gpu=False, require_initialized=True) as leased:
+            self.assertIs(leased, sess_emp)
+            res_empty = mgr.stream_init(
+                session_id="ep_race_empty",
+                camera_id=None,
+                img_pil=pil,
+                image_sha256="sha_emp_1",
+                phrases=[],
+                generic_phrases=set(),
+                init_masks=[],
+            )
+            self.assertEqual(res_empty["active_tracks"], 0)
+            self.assertEqual(res_empty["next_track_num"], 2)
+            # 租约持有期内 multiplex_state 保持有效，避免并发传播崩 AttributeError
+            self.assertIsNotNone(sess_emp.multiplex_state)
+        self.assertIsNone(sess_emp.multiplex_state)
+        self.assertIsNone(pool.get("ep_race_empty"))
+
 
 if __name__ == "__main__":
     unittest.main()
