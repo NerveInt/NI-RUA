@@ -131,30 +131,35 @@ X5_CAPSULE_RADII_M = (0.035, 0.032, 0.034, 0.029, 0.036, 0.020)
 # - joint1: ±π（覆盖完整 360° 且消除 ±10 rad 多圈缠绕；Full-47 30 满分局实测 [-2.914, +1.508]）
 # - joint2: [-0.25, +3.665]（base_link↔link2 凸包硬止档在 -0.25 rad，上限取 hardware.json 3.665；30 满分局 [-0.203, +2.845]）
 # - joint3: [-0.05, +4.7124]（link2↔link4 凸包止档在 -0.05 rad，上限 3π/2 保留合法倒肘如 hang_mugs__l0 +4.479 rad）
-# - joint4: [-2.20, +1.85]（link3 凹面分解网格↔link5 凸包真实止档；30 满分局洁净区间 [-2.15, +1.80]，+1.97/-2.32/-2.40 全卡死）
-# - joint5: [-1.571, +1.571]（与 hardware.json 三版本完全一致，且 link4↔link6 凸包硬止档在 ±1.55 rad；30 满分局 [-1.560, +1.578]，insert_key +1.89~+1.98 必卡死）
+# - joint4: [-2.20, +1.78]（link3 凹面分解网格↔link5 凸包真实 STL 接触界在 -2.21/+1.79 rad；全 47 局 PhysX 实测硬止档为 -2.216/+1.796 rad，+1.826/+1.846/+1.915/+1.974 与 -2.264/-2.324/-2.400 全卡死；保留 -2.20 以容纳 sweep_blocks__l0 -2.1939 等合法大俯仰位姿）
+# - joint5: [-1.571, +1.571]（与 hardware.json 三版本完全一致，且 link4↔link6 真实 STL 接触界在 ±1.59 rad、PhysX 硬止档 ±1.55~1.58 rad；insert_key +1.88~+1.98 必卡死）
 # - joint6: [-3.14, +3.14]（与 ARX.usd/X5A.urdf 一致；30 满分局 [-3.139, +3.038]）
 ARX_X5_PLANNING_JOINT_LIMITS_RAD: tuple[tuple[str, tuple[float, float]], ...] = (
     ("joint1", (-3.1416, 3.1416)),
     ("joint2", (-0.25, 3.665)),
     ("joint3", (-0.05, 4.7124)),
-    ("joint4", (-2.20, 1.85)),
+    ("joint4", (-2.20, 1.78)),
     ("joint5", (-1.571, 1.571)),
     ("joint6", (-3.14, 3.14)),
 )
 
-# ARX-X5 cuRobo 自碰球缓冲（m）：收紧原 curobo.yml 全连杆 -0.01 m（成对 -20 mm 过宽，放行 insert_key/hang_mugs 深穿透）。
-# - base_link / link1 / link2 / camera_base / camera 收紧至 0.0 m；
-# - link4 / link6 取 -0.002 m（成对 -4 mm，补偿粗球相对 STL 凸包 +13.6/+9.7 mm 外凸，使 insert_tubes__l0 a5/a9 在 j5=±1.49..1.52 合法位姿无误拦，同时 100% 拦死 |j5|>=1.56 真实撞击）；
-# - link3 / link5 取 -0.004 m（成对 -8 mm，补偿粗球相对 link3 凹面 STL / link5 凸包 +16.1/+8.8 mm 外凸，使 plug_in_charger/hang_mugs/organize_table 合法大仰角无误拦，同时 100% 拦死 -14.4~-20.8 mm 真实撞击）。
+# ARX-X5 cuRobo 自碰球缓冲（m）：与 ARX_X5_PLANNING_JOINT_LIMITS_RAD 联立标定，消除规划盒内“合法进得去、球自碰出不来”起始态死锁。
+# - base_link / link1 / link2 / camera_base / camera 收紧至 0.0 m（严防折臂撞底座/大臂）；
+# - link3 / link5 取 -0.008 m（成对 -16 mm，低于原 curobo.yml -20 mm 且小于粗球相对 STL 外凸 +16.1/+8.8 mm = +24.9 mm）：
+#   在整个 joint4∈[-2.20,+1.78]、joint5∈[-1.571,+1.571] 规划盒内 link3↔link5 球穿透上界为 -4.00 mm，
+#   计入 ±0.05 rad PhysX 跟踪/接触扰动（j4∈[-2.25,+1.83], j5∈[-1.621,+1.621]）后仍为 -1.28 mm（严格无误拦）；
+#   彻底消除 sweep_blocks__l0 j4=-2.1939 在 -0.004/-0.004 下触发 +0.71 mm 起始态死锁，并由 URDF 硬限位拦截所有 j4<-2.20/>+1.78 越界；
+# - link4 / link6 取 -0.004 m（成对 -8 mm，小于粗球相对 STL 外凸 +13.6/+9.7 mm = +23.3 mm）：
+#   在整个 joint5∈[-1.571,+1.571] 规划盒内 link4↔link6 球穿透上界为 -2.07 mm，计入 ±0.05 rad 扰动后仍为 -0.34 mm（严格无误拦），
+#   同时由 URDF 硬限位 100% 拦截 |j5|>1.571 越界。
 ARX_X5_CUROBO_SELF_COLLISION_BUFFER_M: tuple[tuple[str, float], ...] = (
     ("base_link", 0.0),
     ("link1", 0.0),
     ("link2", 0.0),
-    ("link3", -0.004),
-    ("link4", -0.002),
-    ("link5", -0.004),
-    ("link6", -0.002),
+    ("link3", -0.008),
+    ("link4", -0.004),
+    ("link5", -0.008),
+    ("link6", -0.004),
     ("camera_base", 0.0),
     ("camera", 0.0),
 )

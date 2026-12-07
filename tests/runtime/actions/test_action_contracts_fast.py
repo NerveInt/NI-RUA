@@ -1221,13 +1221,22 @@ class P1ContractsRegressionTests(unittest.TestCase):
                     contract, ee_action, measured_state, contact_target_feedback_fn=lambda *_: {}
                 )
                 fb_batch = compute_grasp_contact_feedback(contract, batch_action, measured_state)
+                # 兼容路径 EEAction 保持 legacy 顶层元信息；BatchAction/通用路径剥离零决策价值静态文案与来源字段
+                self.assertEqual(fb_ee["frame_id"], frame_id)
+                self.assertEqual(fb_ee["source_kind"], f"derived_from_terminal_measured_{tb.tcp_link}")
+                for lean_fb in (fb_ee_generic, fb_batch):
+                    self.assertEqual(set(lean_fb.keys()), {"arms"})
+                    for removed in ("interpretation", "target_scope", "source_kind", "frame_id"):
+                        self.assertNotIn(removed, lean_fb)
                 for fb, expected_arms in ((fb_ee, (arm0,)), (fb_ee_generic, (arm0,)), (fb_batch, arm_names)):
-                    self.assertEqual(fb["frame_id"], frame_id)
-                    self.assertEqual(fb["source_kind"], f"derived_from_terminal_measured_{tb.tcp_link}")
                     for arm in expected_arms:
                         entry = fb["arms"][arm]
                         self.assertIs(entry["available"], True, entry)
                         self.assertEqual(entry["contact_region"], depth_region)
+                        # 非默认接触截面（fingertip/finger_middle）完整保留 contact_depth_m 与 offset_m
+                        self.assertAlmostEqual(entry["contact_depth_m"], depth_m, places=9)
+                        self.assertAlmostEqual(entry["offset_m"], float(tb.grasp_point_offset_m - depth_m), places=9)
+                        np.testing.assert_allclose(entry["requested_contact_position_m"], req_pos, atol=1e-9)
                         np.testing.assert_allclose(entry["actual_contact_position_m"], actual_pos, atol=1e-9)
                         np.testing.assert_allclose(entry["position_error_vector_m"], err_vec, atol=1e-9)
                         self.assertAlmostEqual(entry["position_error_m"], math.sqrt(sum(v * v for v in err_vec)), places=9)
@@ -1377,7 +1386,11 @@ class P1ContractsRegressionTests(unittest.TestCase):
                 batch_res = harness.execute(batch_req, {"tool_call_id": f"tc-batch-{label}"})
                 self.assertEqual(batch_res["receipt"]["status"], "completed", batch_res["receipt"])
                 batch_fb = batch_res["receipt"]["grasp_contact_feedback"]
+                self.assertEqual(set(batch_fb.keys()), {"arms"})
                 self.assertIs(batch_fb["arms"][arm0]["available"], True, batch_fb)
+                # 默认 pad_center (depth=0.0) 省略静态 contact_depth_m / offset_m，物理残差零损失
+                self.assertNotIn("contact_depth_m", batch_fb["arms"][arm0])
+                self.assertNotIn("offset_m", batch_fb["arms"][arm0])
                 self.assertAlmostEqual(batch_fb["arms"][arm0]["position_error_m"], math.hypot(0.002, 0.004), places=6)
 
 

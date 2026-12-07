@@ -1019,7 +1019,6 @@ def compute_grasp_contact_feedback(
 
     tb = primary_ee.tool_basis
     cs = primary_ee.contact_sections
-    tcp_link = tb.tcp_link
     frame_id = str(action.get("frame_id") or contract.scene.planning_frame_id)
     chains_by_id = {c.chain_id: c for c in contract.embodiment.chains}
 
@@ -1075,13 +1074,15 @@ def compute_grasp_contact_feedback(
         wanted_rot = quat_wxyz_to_rotmat(wanted_q)
         target_axis = wanted_rot @ arm_approach_local
 
+        # 仅保留对决策有直接价值的物理事实：默认 pad_center (depth=0) 的静态偏移已在 tool_geometry 披露，非默认截面完整保留
         entry: dict[str, Any] = {
             "contact_region": region,
-            "contact_depth_m": depth,
-            "offset_m": offset_m,
             "requested_contact_position_m": target.tolist(),
             "available": False,
         }
+        if region != arm_cs.default_region or abs(depth) > 1e-12:
+            entry["contact_depth_m"] = depth
+            entry["offset_m"] = offset_m
         arm_dict = arms_state.get(arm) if isinstance(arms_state, Mapping) else None
         pose = arm_dict.get("ee_pose", {}) if isinstance(arm_dict, Mapping) else {}
         if (
@@ -1118,14 +1119,5 @@ def compute_grasp_contact_feedback(
 
     if not output:
         return {}
-    return {
-        "target_scope": "requested_final_pose_not_completion_claim",
-        "source_kind": f"derived_from_terminal_measured_{tcp_link}",
-        "frame_id": frame_id,
-        "arms": output,
-        "interpretation": (
-            "Positive approach_shortfall_m means the selected reference remains behind its requested final target "
-            "along the requested approach axis. The final target may not have been attempted after failure/stop. "
-            "Robot geometry and pose feedback do not establish object contact or retention."
-        ),
-    }
+    # 静态说明/来源元数据（interpretation/source_kind/target_scope/frame_id）已在工具目录与顶层观测声明，不再逐次重复灌入
+    return {"arms": output}

@@ -1340,6 +1340,114 @@ class LeanV2WithReplySettingsTests(unittest.TestCase):
         self.assertEqual(json.loads(dropped[0]["text"]), dict(status="succeeded", job_id="job_3", returncode=0,
                                                               stdout_text="x", action_summary=dict(action_calls=0)))
 
+    def test_grasp_contact_feedback_wire_slimming_summary_first_and_program_routine(self):
+        """验证 summary_first 与 reply_static_once 精准瘦身 grasp_contact_feedback，且 100% 保留物理残差与异常诊断。"""
+        from ni_rua.core.presentation.reply_compaction import compact_grasp_contact_feedback
+
+        verbose_pad = dict(
+            target_scope="requested_final_pose_not_completion_claim",
+            source_kind="derived_from_terminal_measured_link6",
+            frame_id="env_origin",
+            interpretation=next(text for key, text in STATIC_ONCE_STRINGS if key == "interpretation"),
+            arms=dict(
+                right=dict(
+                    available=True,
+                    contact_region="pad_center",
+                    contact_depth_m=0.0,
+                    offset_m=0.1501,
+                    requested_contact_position_m=[0.1, -0.1, 0.85],
+                    actual_contact_position_m=[0.102, -0.099, 0.861],
+                    position_error_vector_m=[0.002, 0.001, 0.011],
+                    position_error_m=0.011225,
+                    orientation_error_rad=0.025,
+                    approach_shortfall_m=0.0095,
+                )
+            ),
+        )
+        verbose_tip = deepcopy(verbose_pad)
+        verbose_tip["arms"]["right"].update(contact_region="fingertip", contact_depth_m=-0.0075, offset_m=0.1576)
+
+        # 1) compact_grasp_contact_feedback：剥离静态文案与默认 pad_center 恒定偏置，非默认截面完整保留
+        slim_pad = compact_grasp_contact_feedback(verbose_pad)
+        self.assertEqual(set(slim_pad.keys()), {"arms"})
+        self.assertNotIn("contact_depth_m", slim_pad["arms"]["right"])
+        self.assertNotIn("offset_m", slim_pad["arms"]["right"])
+        self.assertEqual(slim_pad["arms"]["right"]["approach_shortfall_m"], 0.0095)
+        self.assertEqual(slim_pad["arms"]["right"]["actual_contact_position_m"], [0.102, -0.099, 0.861])
+
+        slim_tip = compact_grasp_contact_feedback(verbose_tip)
+        self.assertEqual(set(slim_tip.keys()), {"arms"})
+        self.assertEqual(slim_tip["arms"]["right"]["contact_depth_m"], -0.0075)
+        self.assertEqual(slim_tip["arms"]["right"]["offset_m"], 0.1576)
+
+        # 2) summary_first 常规洁净完成回执：顶层 receipt.grasp_contact_feedback 按引用省略（full 仍保留）
+        items, original = SummaryFirstReplyTests().reply()
+        with_rcpt_gcf = deepcopy(original)
+        with_rcpt_gcf["receipt"]["grasp_contact_feedback"] = deepcopy(verbose_pad)
+        rcpt_items = [dict(items[0], text=canonical(with_rcpt_gcf)), *items[1:]]
+        fitted_routine, _ = fit_reply_report(rcpt_items, None, profile="summary_first")
+        self.assertNotIn("grasp_contact_feedback", json.loads(fitted_routine[0]["text"])["receipt"])
+        full_profile, _ = fit_reply_report(rcpt_items, 10 ** 6, profile="full")
+        self.assertIn("grasp_contact_feedback", json.loads(full_profile[0]["text"])["receipt"])
+
+        # 3) summary_first 失败批处理：失败阶段已有内联 grasp_contact_feedback 时，省略冗余的顶层未执行末段回执并精简失败阶段载荷
+        fail_items, fail_orig = SummaryFirstReplyTests().reply(status="failed", reason="tracking_error", failed=("lift",))
+        fail_orig["receipt"]["failed_arm"] = "right"
+        fail_orig["receipt"]["grasp_contact_feedback"] = deepcopy(verbose_pad)
+        fail_orig["stages"]["lift"]["grasp_contact_feedback"] = deepcopy(verbose_tip)
+        fitted_fail, _ = fit_reply_report(
+            [dict(fail_items[0], text=canonical(fail_orig)), *fail_items[1:]],
+            48000,
+            compact=lambda content: compact_content_items(content, same_as=True, float32=True),
+            profile="summary_first",
+            layout=True,
+        )
+        self.assertEqual(dangling_same_as(fitted_fail), [])
+        fail_head = json.loads(fitted_fail[0]["text"])
+        self.assertNotIn("grasp_contact_feedback", fail_head["receipt"])
+        stage_gcf = fail_head["stages"]["lift"]["grasp_contact_feedback"]
+        self.assertEqual(set(stage_gcf.keys()), {"arms"})
+        self.assertEqual(stage_gcf["arms"]["right"]["contact_depth_m"], -0.0075)
+        self.assertEqual(stage_gcf["arms"]["right"]["approach_shortfall_m"], 0.0095)
+
+        # 4) summary_first 夹爪护栏急停（无阶段接触反馈）：完整保留精简后的顶层 receipt.grasp_contact_feedback
+        guard_items, guard_orig = SummaryFirstReplyTests().reply(status="stopped", reason="observation_checkpoint")
+        guard_orig["receipt"]["checkpoint_reason_code"] = "aperture_below_min_m"
+        guard_orig["receipt"]["grasp_contact_feedback"] = deepcopy(verbose_pad)
+        fitted_guard, _ = fit_reply_report(
+            [dict(guard_items[0], text=canonical(guard_orig)), *guard_items[1:]],
+            None,
+            profile="summary_first",
+        )
+        guard_gcf = json.loads(fitted_guard[0]["text"])["receipt"]["grasp_contact_feedback"]
+        self.assertEqual(set(guard_gcf.keys()), {"arms"})
+        self.assertEqual(guard_gcf["arms"]["right"]["actual_contact_position_m"], [0.102, -0.099, 0.861])
+
+        # 5) program_run 常规成功回执：drop_static_once 清除洁净完成动作与洁净 stage_results 的重复 grasp_contact_feedback
+        prog_routine = dict(
+            status="succeeded",
+            job_id="job_9",
+            action_summary=dict(
+                action_calls=1,
+                recent_actions=[
+                    dict(
+                        status="completed",
+                        completed_native_steps=12,
+                        batch_status="completed",
+                        grasp_contact_feedback=deepcopy(verbose_pad),
+                        stage_results=dict(
+                            hover=dict(status="completed", completed_native_steps=6, grasp_contact_feedback=deepcopy(verbose_pad)),
+                        ),
+                    )
+                ],
+            ),
+        )
+        shaped_prog, prog_rep = drop_static_once_report([dict(type="inputText", text=canonical(prog_routine))])
+        self.assertFalse(prog_rep["exception"])
+        prog_out = json.loads(shaped_prog[0]["text"])["action_summary"]["recent_actions"][0]
+        self.assertNotIn("grasp_contact_feedback", prog_out)
+        self.assertNotIn("grasp_contact_feedback", prog_out["stage_results"]["hover"])
+
 
 if __name__ == "__main__":
     unittest.main()

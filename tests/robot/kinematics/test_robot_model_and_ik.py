@@ -1138,6 +1138,84 @@ class KinematicsPinkAndDlsFallbackTests(unittest.TestCase):
         self.assertIn('lower="-1.571000" upper="1.571000"', rewritten)
         self.assertIn('lower="0.0" upper="0.044"', rewritten)
 
+    def test_arx_x5_planning_box_and_curobo_self_collision_buffer_consistency(self) -> None:
+        """验证 ARX-X5 规划关节盒（含 ±0.05 rad PhysX 扰动余量）与 cuRobo 自碰球缓冲严格一致，杜绝 sweep_blocks__l0 起始态死锁。"""
+        from ni_rua.robot.embodiments.arx_x5.profile import (
+            arx_x5_chain,
+            arx_x5_curobo_self_collision_buffer_m,
+            arx_x5_planning_joint_limits_rad,
+            physical_facts,
+        )
+
+        kin = self.kin
+        limits = arx_x5_planning_joint_limits_rad()
+        buf = arx_x5_curobo_self_collision_buffer_m()
+        spheres = physical_facts("arx_x5")["geometry"]["planning_collision"]["collision_spheres"]
+        chain = arx_x5_chain()
+        # 扩展限位仅用于计算 ±0.05 rad 扰动后的纯几何 FK，实际规划仍严格受 limits 约束
+        fk_chain = chain.with_limits(np.array([[-10.0, 10.0]] * 6, dtype=np.float64))
+
+        self.assertEqual(limits["joint4"], (-2.20, 1.78))
+        self.assertEqual(limits["joint5"], (-1.571, 1.571))
+        self.assertLess(buf["link3"], 0.0)
+        self.assertLess(buf["link5"], 0.0)
+        self.assertNotIn(-0.01, buf.values())
+
+        def max_pair_pen(q6: np.ndarray, link_a: str, link_b: str) -> float:
+            tfs = kin.fk_links(fk_chain, q6)
+            Ta, Tb = tfs[link_a], tfs[link_b]
+            pa = np.array([Ta[:3, :3] @ np.asarray(s["center"], dtype=np.float64) + Ta[:3, 3] for s in spheres[link_a]])
+            ra = np.array([float(s["radius"]) + buf[link_a] for s in spheres[link_a]])
+            pb = np.array([Tb[:3, :3] @ np.asarray(s["center"], dtype=np.float64) + Tb[:3, 3] for s in spheres[link_b]])
+            rb = np.array([float(s["radius"]) + buf[link_b] for s in spheres[link_b]])
+            dist = np.linalg.norm(pa[:, None, :] - pb[None, :, :], axis=-1)
+            return float(np.max((ra[:, None] + rb[None, :]) - dist))
+
+        # 1) sweep_blocks__g0__l0 真实右臂位姿严格位于规划盒内且 link3↔link5 / link4↔link6 零自碰
+        q_sweep = np.array([-0.3156, 2.5515, 2.3438, -2.1939, -1.2525, 2.4423], dtype=np.float64)
+        for idx in range(6):
+            lo, hi = limits[f"joint{idx + 1}"]
+            self.assertGreaterEqual(float(q_sweep[idx]), lo)
+            self.assertLessEqual(float(q_sweep[idx]), hi)
+        self.assertLess(max_pair_pen(q_sweep, "link3", "link5"), -0.005)
+        self.assertLess(max_pair_pen(q_sweep, "link4", "link6"), -0.005)
+
+        # 2) 整个规划盒 + ±0.05 rad 扰动域内，link3↔link5 与 link4↔link6 均严格无 cuRobo 球碰撞悬崖
+        perturb = 0.05
+        j4_lo, j4_hi = limits["joint4"]
+        j5_lo, j5_hi = limits["joint5"]
+        j6_lo, j6_hi = limits["joint6"]
+
+        worst_35 = -1e9
+        for j4 in (j4_lo - perturb, j4_lo, -2.16, j4_hi, j4_hi + perturb):
+            for j5 in np.linspace(j5_lo - perturb, j5_hi + perturb, 25):
+                q = np.array([0.0, 0.0, 0.0, float(j4), float(j5), 0.0], dtype=np.float64)
+                worst_35 = max(worst_35, max_pair_pen(q, "link3", "link5"))
+        self.assertLess(worst_35, 0.0, f"link3-link5 sphere cliff inside box±0.05: {worst_35:.5f} m")
+
+        worst_46 = -1e9
+        for j5 in (j5_lo - perturb, j5_lo, j5_hi, j5_hi + perturb):
+            for j6 in np.linspace(j6_lo, j6_hi, 25):
+                q = np.array([0.0, 0.0, 0.0, 0.0, float(j5), float(j6)], dtype=np.float64)
+                worst_46 = max(worst_46, max_pair_pen(q, "link4", "link6"))
+        self.assertLess(worst_46, 0.0, f"link4-link6 sphere cliff inside box±0.05: {worst_46:.5f} m")
+
+        # 3) 真实物理越限卡死位姿与 W1 越界点均严格落于规划盒外
+        oob_samples = (
+            ("insert_key_j5", 4, 1.978),
+            ("hang_mugs_random_j5", 4, 1.986),
+            ("plug_in_charger_j5", 4, -1.863),
+            ("hang_mugs_j4_hi", 3, 1.974),
+            ("fill_pen_holder_j4_hi", 3, 1.8229),
+            ("plug_in_charger_j4_hi", 3, 1.8031),
+            ("make_kong_j4_lo", 3, -2.2195),
+            ("organize_table_j4_lo", 3, -2.400),
+            ("fasten_screws_j3_lo", 2, -0.113),
+        )
+        for tag, j_idx, val in oob_samples:
+            lo, hi = limits[f"joint{j_idx + 1}"]
+            self.assertFalse(lo <= val <= hi, f"expected {tag} ({val}) outside [{lo}, {hi}]")
+
 
 if __name__ == "__main__":
     unittest.main()

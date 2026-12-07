@@ -274,6 +274,37 @@ def _requested_checkpoint(result):
                     for entry in (stages.values() if isinstance(stages, dict) else ())))
 
 
+def _omit_receipt_grasp_contact(result):
+    """判断顶层 ``receipt.grasp_contact_feedback`` 在 ``summary_first`` 下是否应交由引用省略。
+
+    - 常规洁净完成或模型主动检查点（``_routine`` / ``_requested_checkpoint``）：各阶段均已满足容差，顶层接触细节与阶段详情同口径按引用查询；
+    - 失败/中止批处理且内联异常阶段（``stages`` 中非洁净完成条目）已给出受影响机械臂的 ``grasp_contact_feedback``：
+      顶层回执针对批处理末尾未执行阶段计算，既冗余又具误导性，故按引用省略、保留精准的失败阶段接触反馈。
+    其余异常（如单动作 ``EEAction`` 失败、无阶段接触反馈的夹爪护栏急停等）完整保留内联。
+    """
+    receipt = result.get("receipt")
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("grasp_contact_feedback"), dict):
+        return False
+    if _routine(result) or _requested_checkpoint(result):
+        return True
+    stages = result.get("stages")
+    if not isinstance(stages, dict):
+        return False
+    inline_gcf_arms = set()
+    for entry in stages.values():
+        if isinstance(entry, dict) and not is_clean_completed_receipt(entry):
+            gcf = entry.get("grasp_contact_feedback")
+            if isinstance(gcf, dict) and isinstance(gcf.get("arms"), dict):
+                inline_gcf_arms.update(gcf["arms"].keys())
+    if not inline_gcf_arms:
+        return False
+    failed_arm = receipt.get("failed_arm")
+    if isinstance(failed_arm, str) and failed_arm:
+        return failed_arm in inline_gcf_arms
+    rcpt_arms = set((receipt["grasp_contact_feedback"].get("arms") or {}).keys())
+    return bool(rcpt_arms) and rcpt_arms <= inline_gcf_arms
+
+
 def _blocks(result):
     """``{name: apply(head, stages, trajectory)}`` for every block of this result that an existing entry returns."""
     action_id = result.get("action_id") or result["receipt"].get("action_id")
@@ -295,6 +326,7 @@ def _blocks(result):
             head["receipt"] = receipt
         blocks["motion_safety_pass_rows"] = safety
     stages = result.get("stages")
+    detailed = []
     if isinstance(stages, dict) and any(is_clean_completed_receipt(entry) for entry in stages.values()):
         def stage_detail(head, stages, trajectory):
             ids = list(stages.pop("stages"))
@@ -302,13 +334,17 @@ def _blocks(result):
         blocks["stages"] = stage_detail
         clean = {name: entry for name, entry in stages.items() if is_clean_completed_receipt(entry)}
         detailed = [name for name, entry in clean.items() if set(entry) & set(STAGE_DETAIL_BY_REFERENCE)]
-        if detailed:
-            def stage_fields(head, stages, trajectory):
+    omit_receipt_gcf = _omit_receipt_grasp_contact(result)
+    if detailed or omit_receipt_gcf:
+        def stage_fields(head, stages, trajectory):
+            if detailed and isinstance(stages, dict) and isinstance(stages.get("stages"), dict):
                 stages["stages"] = {name: {key: item for key, item in entry.items() if key not in STAGE_DETAIL_BY_REFERENCE}
                                     for name, entry in stages["stages"].items()}
                 stages["stages_by_reference"] = _note(status, "receipt.stage_results", stage_ids=detailed,
                                                       fields=list(STAGE_DETAIL_BY_REFERENCE))
-            blocks["stage_detail"] = stage_fields
+            if omit_receipt_gcf and isinstance(head.get("receipt"), dict) and "grasp_contact_feedback" in head["receipt"]:
+                head["receipt"] = {key: item for key, item in head["receipt"].items() if key != "grasp_contact_feedback"}
+        blocks["stage_detail"] = stage_fields
     if isinstance(trajectory, dict):
         for path_kind in ("planned", "measured"):
             path = trajectory.get(path_kind)
@@ -479,7 +515,32 @@ def _strip_nested_visual_ledger(head):
             head["receipt"] = new_r
 
 
-def _render(result, text_type, replaced):
+def _compact_inline_grasp_contact(head):
+    """在 ``summary_first`` 布局下精简保留于内联 ``head``（异常阶段或无阶段接触反馈的急停回执）中的 ``grasp_contact_feedback``。"""
+    from .reply_compaction import compact_grasp_contact_feedback
+
+    receipt = head.get("receipt")
+    if isinstance(receipt, dict) and isinstance(receipt.get("grasp_contact_feedback"), dict):
+        compacted = compact_grasp_contact_feedback(receipt["grasp_contact_feedback"])
+        if compacted != receipt["grasp_contact_feedback"]:
+            head["receipt"] = dict(receipt, grasp_contact_feedback=compacted)
+    pinned_stages = head.get("stages")
+    if isinstance(pinned_stages, dict):
+        new_stages = {}
+        changed = False
+        for sid, entry in pinned_stages.items():
+            if isinstance(entry, dict) and isinstance(entry.get("grasp_contact_feedback"), dict):
+                compacted = compact_grasp_contact_feedback(entry["grasp_contact_feedback"])
+                if compacted != entry["grasp_contact_feedback"]:
+                    new_stages[sid] = dict(entry, grasp_contact_feedback=compacted)
+                    changed = True
+                    continue
+            new_stages[sid] = entry
+        if changed:
+            head["stages"] = new_stages
+
+
+def _render(result, text_type, replaced, *, compact_grasp_contact=False):
     """(head item, stage item | None, trajectory item | None) with the named blocks replaced."""
     head = {key: value for key, value in result.items() if key not in ("stages", "trajectory_feedback")}
     stages = trajectory = None
@@ -504,6 +565,8 @@ def _render(result, text_type, replaced):
     blocks = _blocks(result)
     for name in replaced:
         blocks[name](head, stages, trajectory)
+    if compact_grasp_contact:
+        _compact_inline_grasp_contact(head)
     return tuple(None if value is None else {"type": text_type, "text": canonical(value)}
                  for value in (head, stages, trajectory))
 
@@ -570,7 +633,15 @@ def fit_reply_report(items, budget_bytes, compact=None, profile="full", layout=F
 
     def render(replaced):
         result_replaced = [name for name in replaced if name != "object_table_rows"]
-        return tuple(part and shorten([part])[0] for part in _render(result, result_item["type"], result_replaced))
+        return tuple(
+            part and shorten([part])[0]
+            for part in _render(
+                result,
+                result_item["type"],
+                result_replaced,
+                compact_grasp_contact=(profile == "summary_first"),
+            )
+        )
 
     def cost(replaced):
         r_cost = trimmed_rest_cost if "object_table_rows" in replaced else base_rest_cost

@@ -274,7 +274,11 @@ _SEGMENTS = (
                       ("executed_control_steps", "physics steps within official action interpolation"))),
     _Segment("grasp_contact", ("contact_region",),
              "grasp_contact_feedback: " + _SHORTFALL_NOTE[0].lower() + _SHORTFALL_NOTE[1:] + " ",
-             strings=(("interpretation", _SHORTFALL_NOTE),)),
+             strings=(
+                 ("interpretation", _SHORTFALL_NOTE),
+                 ("target_scope", "requested_final_pose_not_completion_claim"),
+                 ("source_kind", "derived_from_terminal_measured_{tcp_link}"),
+             )),
     _Segment("joint_travel", ("joint_travel_preset",),
              "motion_safety_checks: information_sources are " + ", ".join(_SAFETY_SOURCES) + " unless a row lists its "
              "own; joint-travel-admission-v1 is an " + _TRAVEL_POLICY_NOTE + ". ",
@@ -389,7 +393,7 @@ def static_once_plan(tools=None, capabilities=None, features=None):
             continue
         if segment.name == "collision":
             fill = lambda text, _c=collision: text.replace("{collision_scope}", _c)
-        elif segment.name == "trajectory_tcp":
+        elif segment.name in ("trajectory_tcp", "grasp_contact"):
             fill = lambda text, _t=tcp_link: text.replace("{tcp_link}", _t)
         else:
             fill = lambda text: text
@@ -503,6 +507,108 @@ def _without_static(node, key, dropped, plan):
     return node
 
 
+_GCF_TARGET_SCOPE = "requested_final_pose_not_completion_claim"
+_GCF_SOURCE_PREFIX = "derived_from_terminal_measured_"
+
+
+def compact_grasp_contact_feedback(feedback):
+    """精简单条 ``grasp_contact_feedback`` 展示载荷：仅剥离零决策价值的静态说明/来源元数据及默认 ``pad_center`` 恒定偏置，完整保留全部物理残差事实。"""
+    if not isinstance(feedback, dict):
+        return feedback
+    out = {}
+    for key, val in feedback.items():
+        if key == "interpretation" and val == _SHORTFALL_NOTE:
+            continue
+        if key == "target_scope" and val == _GCF_TARGET_SCOPE:
+            continue
+        if key == "source_kind" and isinstance(val, str) and val.startswith(_GCF_SOURCE_PREFIX):
+            continue
+        if key == "frame_id" and "arms" in feedback:
+            continue
+        if key == "arms" and isinstance(val, dict):
+            arms_out = {}
+            for arm, entry in val.items():
+                if not isinstance(entry, dict):
+                    arms_out[arm] = entry
+                    continue
+                is_default_pad = (
+                    entry.get("contact_region") == "pad_center"
+                    and isinstance(entry.get("contact_depth_m"), (int, float))
+                    and abs(float(entry["contact_depth_m"])) <= 1e-12
+                )
+                if is_default_pad:
+                    arms_out[arm] = {
+                        k: v for k, v in entry.items() if k not in ("contact_depth_m", "offset_m")
+                    }
+                else:
+                    arms_out[arm] = entry
+            out[key] = arms_out
+        else:
+            out[key] = val
+    return out
+
+
+def _strip_routine_embedded_grasp_contact(node, dropped):
+    """在常规（无异常）``program_run`` / 历史列表回执中，移除已洁净完成动作及洁净完成 ``stage_results`` 内的重复 ``grasp_contact_feedback``，与 ``summary_first`` 口径对齐。"""
+    from .feedback_delivery import is_clean_completed_receipt
+
+    def _clean_action_entry(entry):
+        if not isinstance(entry, dict):
+            return entry
+        changed = False
+        out = dict(entry)
+        if (
+            "grasp_contact_feedback" in out
+            and is_clean_completed_receipt(out)
+            and out.get("batch_status", "completed") == "completed"
+        ):
+            out.pop("grasp_contact_feedback")
+            dropped["grasp_contact_feedback"] = dropped.get("grasp_contact_feedback", 0) + 1
+            changed = True
+        sr = out.get("stage_results")
+        if isinstance(sr, dict):
+            new_sr = {}
+            sr_changed = False
+            for sid, s_entry in sr.items():
+                if isinstance(s_entry, dict) and "grasp_contact_feedback" in s_entry and is_clean_completed_receipt(s_entry):
+                    new_sr[sid] = {k: v for k, v in s_entry.items() if k != "grasp_contact_feedback"}
+                    dropped["grasp_contact_feedback"] = dropped.get("grasp_contact_feedback", 0) + 1
+                    sr_changed = True
+                else:
+                    new_sr[sid] = s_entry
+            if sr_changed:
+                out["stage_results"] = new_sr
+                changed = True
+        return out if changed else entry
+
+    if not isinstance(node, dict):
+        return node
+    out = node
+    action_summary = node.get("action_summary")
+    if isinstance(action_summary, dict) and isinstance(action_summary.get("recent_actions"), list):
+        cleaned = [_clean_action_entry(item) for item in action_summary["recent_actions"]]
+        if any(a is not b for a, b in zip(cleaned, action_summary["recent_actions"])):
+            out = dict(out, action_summary=dict(action_summary, recent_actions=cleaned))
+    if isinstance(out.get("actions"), list):
+        cleaned_actions = []
+        act_changed = False
+        for item in out["actions"]:
+            if isinstance(item, dict) and isinstance(item.get("receipt"), dict):
+                cleaned_r = _clean_action_entry(item["receipt"])
+                if cleaned_r is not item["receipt"]:
+                    cleaned_actions.append(dict(item, receipt=cleaned_r))
+                    act_changed = True
+                else:
+                    cleaned_actions.append(item)
+            else:
+                cleaned_actions.append(_clean_action_entry(item))
+                if cleaned_actions[-1] is not item:
+                    act_changed = True
+        if act_changed:
+            out = dict(out, actions=cleaned_actions)
+    return out
+
+
 def drop_static_once_report(items, *, routine_only=True, plan=None):
     """``drop_static_once`` plus what it did: ``(items, report)`` with ``report = {"exception": bool, "dropped":
     {key: count}}`` (``exception`` True: the reply reports a non-routine outcome and, with ``routine_only``, was
@@ -513,10 +619,13 @@ def drop_static_once_report(items, *, routine_only=True, plan=None):
     report = dict(exception=any(value is not _MISSING and reports_exception(value) for value in values), dropped={})
     if report["exception"] and routine_only:
         return items, report
+    has_grasp_contact = "grasp_contact" in plan.segments
     result = []
     for item, value in zip(items, values):
         if value is not _MISSING:
             kept = _without_static(value, None, report["dropped"], plan)
+            if kept is not _MISSING and has_grasp_contact and not report["exception"]:
+                kept = _strip_routine_embedded_grasp_contact(kept, report["dropped"])
             text = canonical(type(value)() if kept is _MISSING else kept)
             if text != item["text"]:
                 item = dict(item, text=text)
