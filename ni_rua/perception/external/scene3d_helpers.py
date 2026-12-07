@@ -70,6 +70,7 @@ _CLEARED_STAMP: tuple | None = None
 _DEFAULT_FIELD = None
 _DEFAULT_CLIENT = None
 _DEFAULT_CLIENT_TOKEN = None
+_SCENE3D_CLOUD_CACHE = {}
 
 
 def _default_client_token(client_cls):
@@ -160,29 +161,89 @@ def _snapshot_path() -> Path:
 
 
 def _workspace_cloud_stamp() -> tuple | None:
-    """读取工作区 `_spatial_cloud.npz` 与 `_spatial_snapshot.json` 的版本戳；点云文件不存在时返回 `None`。"""
+    """读取工作区 `_spatial_cloud.npz` 与 `_spatial_snapshot.json` 的版本戳。
+
+    优先返回本地 `_spatial_cloud.npz` 版本戳 `(obs_id, mtime_ns, size, snap_mtime_ns)`；
+    当本地点云不存在但快照显式标记 `scene3d_status == 'lazy'` 且含有效 `observation_id` 时，
+    返回懒水合版本戳 `(obs_id, 'lazy', camera_id, snap_mtime_ns)`；失效/禁用态返回 `None`。
+    """
     cloud_path = _cloud_path()
-    if not cloud_path.is_file():
-        return None
-    try:
-        st = cloud_path.stat()
-    except OSError:
-        return None
+    snap_path = _snapshot_path()
     obs_id = None
     snap_mtime_ns = None
-    snap_path = _snapshot_path()
+    snap = None
     if snap_path.is_file():
         try:
             snap_st = snap_path.stat()
             snap_mtime_ns = snap_st.st_mtime_ns
-            snap = json.loads(snap_path.read_text(encoding="utf-8"))
-            if isinstance(snap, dict):
+            parsed = json.loads(snap_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                snap = parsed
                 obs_id = snap.get("observation_id")
                 if snap.get("snapshot_mtime_ns") is not None:
                     snap_mtime_ns = snap.get("snapshot_mtime_ns")
         except (OSError, ValueError, TypeError):
             pass
-    return (obs_id, st.st_mtime_ns, st.st_size, snap_mtime_ns)
+    if cloud_path.is_file():
+        try:
+            st = cloud_path.stat()
+        except OSError:
+            return None
+        return (obs_id, st.st_mtime_ns, st.st_size, snap_mtime_ns)
+    if (
+        isinstance(snap, dict)
+        and snap.get("scene3d_status") == "lazy"
+        and isinstance(obs_id, str)
+        and obs_id
+    ):
+        raw_cam = snap.get("scene3d_camera_id")
+        cam_id = raw_cam if isinstance(raw_cam, str) and raw_cam else None
+        return (obs_id, "lazy", cam_id, snap_mtime_ns)
+    return None
+
+
+def _hydrate_scene3d_via_client(
+    observation_id: str,
+    *,
+    camera_id: str | None = None,
+    client=None,
+) -> Cloud:
+    """经 `NiRuaClient` 按需调用 `geometry_query(kind='scene3d')` 水合点云并按 `(pid, obs_id, cam_id)` 缓存。"""
+    if not isinstance(observation_id, str) or not observation_id:
+        raise CloudNotLoadedError(f"scene3d_hydration_failed: invalid observation_id={observation_id!r}")
+    cam_key = camera_id if isinstance(camera_id, str) and camera_id else None
+    pid = os.getpid()
+    cache_key = (pid, observation_id, cam_key)
+    if client is None and cache_key in _SCENE3D_CLOUD_CACHE:
+        return _SCENE3D_CLOUD_CACHE[cache_key]
+    eff_client = _get_default_client() if client is None else client
+    req = {"kind": "scene3d", "observation_id": observation_id}
+    if cam_key is not None:
+        req["camera_id"] = cam_key
+    resp = eff_client.call("geometry_query", {"request": req})
+    if not isinstance(resp, dict) or not resp.get("success"):
+        raise CloudNotLoadedError(
+            f"scene3d_hydration_failed: geometry_query unsuccessful for observation_id={observation_id!r}"
+        )
+    data = resp.get("data")
+    if not isinstance(data, dict) or data.get("status") != "supported":
+        raise CloudNotLoadedError(
+            f"scene3d_hydration_failed: unsupported scene3d status for observation_id={observation_id!r}"
+        )
+    val = data.get("value")
+    artifact_ref = val.get("artifact") if isinstance(val, dict) else None
+    if not isinstance(artifact_ref, str) or not artifact_ref:
+        raise CloudNotLoadedError(
+            f"scene3d_hydration_failed: missing artifact handle for observation_id={observation_id!r}"
+        )
+    raw = eff_client.artifact(artifact_ref)
+    cloud = raw if isinstance(raw, Cloud) else Cloud.from_npz(raw)
+    if client is None:
+        _SCENE3D_CLOUD_CACHE[cache_key] = cloud
+        resolved_cam = val.get("camera_id")
+        if isinstance(resolved_cam, str) and resolved_cam:
+            _SCENE3D_CLOUD_CACHE[(pid, observation_id, resolved_cam)] = cloud
+    return cloud
 
 
 def _is_workspace_cleared() -> bool:
@@ -192,7 +253,7 @@ def _is_workspace_cleared() -> bool:
 
 
 def _autoload_workspace_cloud():
-    """在沙盒工作区内按 `(observation_id, mtime)` 自动加载或热重载 `_spatial_cloud.npz`；失效删除后清空缓存。"""
+    """在沙盒工作区内按 `(observation_id, mtime)` 自动加载本地 `_spatial_cloud.npz` 或按需水合 lazy 点云；失效后清空缓存。"""
     global _DEFAULT, _DEFAULT_SOURCE, _DEFAULT_STAMP, _CLEARED_STAMP
     if _DEFAULT_SOURCE == "pinned" and _DEFAULT is not None:
         return _DEFAULT
@@ -208,11 +269,17 @@ def _autoload_workspace_cloud():
         _DEFAULT = None
         _DEFAULT_SOURCE = None
         _DEFAULT_STAMP = None
-        try:
-            raw = _cloud_path().read_bytes()
-            cloud = Cloud.from_npz(raw)
-        except (OSError, ValueError, zipfile.BadZipFile, EOFError):
-            return None
+        if stamp[1] == "lazy":
+            try:
+                cloud = _hydrate_scene3d_via_client(stamp[0], camera_id=stamp[2])
+            except Exception:
+                return None
+        else:
+            try:
+                raw = _cloud_path().read_bytes()
+                cloud = Cloud.from_npz(raw)
+            except (OSError, ValueError, zipfile.BadZipFile, EOFError):
+                return None
         _DEFAULT = cloud
         _DEFAULT_SOURCE = "workspace"
         _DEFAULT_STAMP = stamp
@@ -222,7 +289,7 @@ def _autoload_workspace_cloud():
 
 
 def load(artifact, client=None):
-    """加载 scene3d 点云 artifact 句柄（或原始字节流 / Cloud / 路径 / dict），并固定为后续查询的默认点云。"""
+    """加载 scene3d 点云（支持 artifact 句柄、lazy 句柄字典、observation_id、原始字节流、Cloud 或本地路径），并固定为默认点云。"""
     global _DEFAULT, _DEFAULT_SOURCE, _DEFAULT_STAMP, _CLEARED_STAMP, _DEFAULT_FIELD
     _CLEARED_STAMP = None
     if isinstance(artifact, Cloud):
@@ -233,12 +300,38 @@ def load(artifact, client=None):
         isinstance(artifact, str) and not artifact.startswith("artifact:") and Path(artifact).is_file()
     ):
         _DEFAULT = Cloud.from_npz(Path(artifact).read_bytes())
+    elif isinstance(artifact, dict):
+        art_ref = artifact.get("artifact")
+        if isinstance(art_ref, str) and art_ref:
+            eff_client = _get_default_client() if client is None else client
+            data = eff_client.artifact(art_ref)
+            _DEFAULT = data if isinstance(data, Cloud) else Cloud.from_npz(data)
+        elif artifact.get("status") == "lazy" or (
+            isinstance(artifact.get("observation_id"), str) and artifact["observation_id"]
+        ):
+            obs_id = artifact.get("observation_id")
+            cam_id = artifact.get("camera_id")
+            if not (isinstance(obs_id, str) and obs_id) or not (isinstance(cam_id, str) and cam_id):
+                snap = _load_workspace_snapshot_dict()
+                if isinstance(snap, dict):
+                    if not (isinstance(obs_id, str) and obs_id):
+                        obs_id = snap.get("observation_id")
+                    if not (isinstance(cam_id, str) and cam_id) and snap.get("observation_id") == obs_id:
+                        cam_id = snap.get("scene3d_camera_id")
+            _DEFAULT = _hydrate_scene3d_via_client(obs_id, camera_id=cam_id, client=client)
+        else:
+            raise CloudNotLoadedError(f"invalid_scene3d_handle: {artifact!r}")
+    elif isinstance(artifact, str) and not artifact.startswith("artifact:"):
+        cam_id = None
+        snap = _load_workspace_snapshot_dict()
+        if isinstance(snap, dict) and snap.get("observation_id") == artifact:
+            raw_cam = snap.get("scene3d_camera_id")
+            if isinstance(raw_cam, str) and raw_cam:
+                cam_id = raw_cam
+        _DEFAULT = _hydrate_scene3d_via_client(artifact, camera_id=cam_id, client=client)
     else:
-        if isinstance(artifact, dict) and "artifact" in artifact:
-            artifact = artifact["artifact"]
-        if client is None:
-            client = _get_default_client()
-        data = client.artifact(artifact)
+        eff_client = _get_default_client() if client is None else client
+        data = eff_client.artifact(artifact)
         _DEFAULT = data if isinstance(data, Cloud) else Cloud.from_npz(data)
     _DEFAULT_SOURCE = "pinned"
     _DEFAULT_STAMP = None

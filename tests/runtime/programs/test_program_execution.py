@@ -1029,6 +1029,174 @@ print(json.dumps(denied))
         )
         self.assertEqual(ops2, [1, 2])
 
+    def test_scene3d_lazy_hydration_end_to_end_and_invalidation(self):
+        """验证 lazy 快照下零样板点云查询、s3.load(lazy_handle/obs_id) 透明水合与缓存复用、use(None)/失效拒绝及与 s3.camera 零冲突。"""
+        import io
+        import numpy as np
+        from ni_rua.core.config import Config
+        from ni_rua.core.observation_policy import ACTOR_PROFILE
+        from ni_rua.core.tool_output import ToolResponse
+        from ni_rua.runtime.tools.builtins import create_registry
+
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        identity = dict(run_id='run-lazy-s3', episode_id='ep-1', env_instance_id='env-1', env_generation=1)
+        store = Store(Path(temp) / 'run', identity)
+        self.addCleanup(store.close)
+
+        def _make_npz(z_val: float, count: int) -> bytes:
+            pts = np.array(
+                [[0.10 + 0.005 * i, -0.05 + 0.002 * (i % 3), z_val] for i in range(count)],
+                dtype=np.float32,
+            )
+            uv = np.stack([320 + 500 * pts[:, 0], 240 - 500 * pts[:, 1]], axis=1).round().astype(np.uint16)
+            buf = io.BytesIO()
+            np.savez_compressed(
+                buf,
+                xyz=pts,
+                conf=np.full(count, 220, dtype=np.uint8),
+                uv=uv,
+                count=np.ones(count, dtype=np.uint16),
+                robot=np.zeros(count, dtype=bool),
+                support_z=np.float64(0.765),
+                voxel_m=np.float64(0.01),
+                image_size=np.asarray([640, 480], dtype=np.int32),
+            )
+            return buf.getvalue()
+
+        art_obs1 = store.put_artifact(_make_npz(0.825, 16), 'scene3d_points', 'application/octet-stream')
+        art_obs2 = store.put_artifact(_make_npz(0.865, 24), 'scene3d_points', 'application/octet-stream')
+        k_mat = [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]
+        t_head = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.5], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+        t_wrist = [[1.0, 0.0, 0.0, 0.2], [0.0, 0.0, -1.0, 0.3], [0.0, 1.0, 0.0, 0.9], [0.0, 0.0, 0.0, 1.0]]
+        camera_map = {'cam_head': t_head, 'cam_left_wrist': t_wrist}
+        scene3d_calls = []
+
+        def fake_dispatch(name, args, correlation):
+            self.assertEqual(name, 'geometry_query')
+            req = args['request']
+            kind = req['kind']
+            if kind == 'scene3d':
+                obs_id = req.get('observation_id')
+                cam_id = req.get('camera_id') or 'cam_head'
+                scene3d_calls.append((obs_id, cam_id))
+                if obs_id == 'obs_1':
+                    val = {'artifact': art_obs1, 'camera_id': cam_id, 'points': 16, 'table_z': 0.765}
+                    return ToolResponse([dict(type='inputText', text='{}')],
+                                        data=dict(status='supported', frame_id='env_origin', value=val),
+                                        kind='geometry')
+                if obs_id == 'obs_2':
+                    val = {'artifact': art_obs2, 'camera_id': cam_id, 'points': 24, 'table_z': 0.765}
+                    return ToolResponse([dict(type='inputText', text='{}')],
+                                        data=dict(status='supported', frame_id='env_origin', value=val),
+                                        kind='geometry')
+                return ToolResponse([dict(type='inputText', text='{}')],
+                                    data=dict(status='unsupported', reason='unknown_observation'),
+                                    kind='geometry')
+            if kind == 'camera_pose':
+                cam_id = req['camera_id']
+                val = {'K': k_mat, 'T_world_camera': camera_map[cam_id], 'width': 640, 'height': 480}
+                return ToolResponse([dict(type='inputText', text='{}')],
+                                    data=dict(status='supported', frame_id='env_origin', value=val),
+                                    kind='geometry')
+            raise AssertionError(f'unexpected geometry_query kind: {kind}')
+
+        registry = create_registry(runtime=SimpleNamespace(config=Config.from_dict({'features': {'scene3d': True}})))
+
+        def _invoke(name, arguments, correlation):
+            registry.validate(name, arguments, role='program')
+            return fake_dispatch(name, arguments, correlation)
+
+        services = ProgramServices(
+            store=store,
+            validate_tool=lambda name: registry.spec(name, role='program'),
+            validate_arguments=lambda name, arguments: registry.validate(name, arguments, role='program'),
+            invoke=_invoke,
+            effect=lambda name, arguments: registry.spec(name, role='program').effect_for(arguments),
+            observation=lambda: dict(observation_id='obs_1', observation_profile=ACTOR_PROFILE),
+            action_active=lambda identifier, *, cancel=False: False,
+            cancel_action=lambda identifier: False,
+            sandbox_enabled=False,
+            workspace_modules=('scene3d_helpers.py',),
+            current_identity=lambda: dict(identity),
+        )
+        runner = ProgramRunner(services)
+        self.addCleanup(runner.close)
+
+        script = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "import scene3d_helpers as s3\n"
+            "snap_path = s3._snapshot_path()\n"
+            "cloud_path = s3._cloud_path()\n"
+            "if cloud_path.exists(): cloud_path.unlink()\n"
+            "# 1) 写入 lazy 快照（无 _spatial_cloud.npz）\n"
+            "snap_path.write_text(json.dumps({'observation_id': 'obs_1', 'has_cloud': False, "
+            "'scene3d_status': 'lazy', 'scene3d_camera_id': 'cam_head', 'snapshot_mtime_ns': 101}), encoding='utf-8')\n"
+            "info1 = s3.info()\n"
+            "assert info1['n'] == 16\n"
+            "assert s3._DEFAULT_SOURCE == 'workspace' and s3._DEFAULT_STAMP[0] == 'obs_1'\n"
+            "top1 = s3.top_z({'center': [0.14, -0.05], 'radius': 0.12})\n"
+            "assert abs(top1['top_z'] - 0.825) < 1e-3\n"
+            "box1 = s3.points_in_box([0.05, -0.15, 0.75], [0.25, 0.05, 0.90])\n"
+            "assert box1['n'] == 16\n"
+            "ext1 = s3.surface_extrema({'center': [0.14, -0.05], 'radius': 0.12})\n"
+            "assert ext1['rim_z'] is not None\n"
+            "ih1 = s3.in_hand_axis([0.14, -0.05, 0.825], radius=0.12)\n"
+            "assert ih1 is not None\n"
+            "# 2) 交替调用 s3.camera 不与懒水合撞 operation_id\n"
+            "c1 = s3.camera('obs_1', 'cam_head')\n"
+            "c2 = s3.camera('obs_1', 'cam_left_wrist')\n"
+            "assert c1.width == 640 and c2.width == 640\n"
+            "# 3) s3.load(lazy_handle / 缺 observation_id lazy_handle / obs_id 字符串) 均命中同缓存，零重复水合\n"
+            "cl_a = s3.load({'status': 'lazy', 'observation_id': 'obs_1', 'camera_id': 'cam_head', 'table_z': 0.765})\n"
+            "cl_b = s3.load({'status': 'lazy', 'camera_id': 'cam_head', 'table_z': 0.765})\n"
+            "cl_c = s3.load('obs_1')\n"
+            "assert cl_a is cl_b and cl_b is cl_c and len(cl_c.xyz) == 16\n"
+            "# 4) 解 pin 后自动回工作区，再显式 use(None) 阻止同版本戳自动水合\n"
+            "s3.use(None)\n"
+            "assert s3.info()['n'] == 16\n"
+            "s3.use(None)\n"
+            "try:\n"
+            "    s3.info()\n"
+            "    raise AssertionError('expected CloudNotLoadedError after use(None) on lazy workspace')\n"
+            "except s3.CloudNotLoadedError:\n"
+            "    pass\n"
+            "# 5) 观测推进到 obs_2（新版本戳）自动重新水合 obs_2\n"
+            "snap_path.write_text(json.dumps({'observation_id': 'obs_2', 'has_cloud': False, "
+            "'scene3d_status': 'lazy', 'scene3d_camera_id': 'cam_head', 'snapshot_mtime_ns': 202}), encoding='utf-8')\n"
+            "info2 = s3.info()\n"
+            "assert info2['n'] == 24 and s3._DEFAULT_STAMP[0] == 'obs_2'\n"
+            "# 6) 快照失效/非 lazy 态立即拒绝，绝不返回过期点云\n"
+            "snap_path.write_text(json.dumps({'observation_id': 'obs_2', 'has_cloud': False}), encoding='utf-8')\n"
+            "try:\n"
+            "    s3.info()\n"
+            "    raise AssertionError('expected CloudNotLoadedError on non-lazy snapshot without cloud')\n"
+            "except s3.CloudNotLoadedError:\n"
+            "    pass\n"
+            "# 7) 未知观测水合失败显式抛出 CloudNotLoadedError\n"
+            "try:\n"
+            "    s3.load('obs_missing')\n"
+            "    raise AssertionError('expected CloudNotLoadedError on unsupported observation')\n"
+            "except s3.CloudNotLoadedError:\n"
+            "    pass\n"
+            "print(json.dumps({'seq': s3._get_default_client().sequence, 'n1': info1['n'], 'n2': info2['n']}))\n"
+        )
+        job = runner.run(
+            dict(source=script, allow_direct_actions=False, timeout_s=20),
+            dict(thread_id='t', turn_id='u', tool_call_id='lazy-s3-1'),
+        )
+        self.assertEqual(job['status'], 'succeeded', job.get('stderr_text'))
+        out = json.loads(job['stdout_text'].strip())
+        # obs_1 水合(1) + cam_head(2) + cam_left_wrist(3) + obs_2 水合(4) + obs_missing(5)
+        self.assertEqual(out, {'seq': 5, 'n1': 16, 'n2': 24})
+        self.assertEqual(scene3d_calls, [('obs_1', 'cam_head'), ('obs_2', 'cam_head'), ('obs_missing', 'cam_head')])
+        ops = sorted(
+            int(rec['operation_id'])
+            for rec in store.states('program_call')
+            if rec.get('program_id') == job['job_id']
+        )
+        self.assertEqual(ops, [1, 2, 3, 4, 5])
+
 
 if __name__ == "__main__":
     unittest.main()
