@@ -1987,6 +1987,188 @@ class RoboDojoStepCacheLinkSegmentsAndFastCloseTests(unittest.TestCase):
             mock_adapter.close()
         mock_adapter.app.close.assert_called_once()
 
+    def test_curobo_kinematics_overrides_sanitize_urdf_and_collision_buffer_without_mutating_source(self):
+        from ni_rua.robot.embodiments.arx_x5.profile import (
+            arx_x5_curobo_self_collision_buffer_m,
+            arx_x5_planning_joint_limits_rad,
+        )
+        from ni_rua.robot.model.robot_model import urdf_manifest
+
+        tmp_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src_dir = tmp_root / "external_assets"
+        src_dir.mkdir()
+        run_dir = tmp_root / "run"
+        run_dir.mkdir()
+
+        urdf_lines = [
+            '<?xml version="1.0"?>',
+            '<robot name="X5A">',
+            '<link name="base_link"/>',
+        ]
+        parent = "base_link"
+        for idx in range(1, 7):
+            child = f"link{idx}"
+            lo, hi = (-3.14, 3.14) if idx == 6 else (-10.0, 10.0)
+            urdf_lines.append(f'<link name="{child}"/>')
+            urdf_lines.append(
+                f'<joint name="joint{idx}" type="revolute">'
+                f'<parent link="{parent}"/><child link="{child}"/>'
+                f'<origin xyz="0 0 0.1" rpy="0 0 0"/><axis xyz="0 0 1"/>'
+                f'<limit lower="{lo}" upper="{hi}" effort="10" velocity="3"/>'
+                f'</joint>'
+            )
+            parent = child
+        urdf_lines.append(
+            '<link name="link7"/>'
+            '<joint name="joint7" type="prismatic">'
+            '<parent link="link6"/><child link="link7"/>'
+            '<origin xyz="0.05 0 0" rpy="0 0 0"/><axis xyz="0 1 0"/>'
+            '<limit lower="0.0" upper="0.044" effort="10" velocity="1"/>'
+            '</joint></robot>'
+        )
+        src_urdf = src_dir / "X5A.urdf"
+        original_xml = "\n".join(urdf_lines)
+        src_urdf.write_text(original_xml, encoding="utf-8")
+
+        raw_kin = {
+            "urdf_path": "X5A.urdf",
+            "asset_root_path": str(src_dir),
+            "self_collision_buffer": {
+                "base_link": -0.01,
+                "link1": -0.01,
+                "link2": -0.01,
+                "link3": -0.01,
+                "link4": -0.01,
+                "link5": -0.01,
+                "link6": -0.01,
+                "camera_base": -0.01,
+                "camera": -0.01,
+                "extra_link": -0.02,
+            },
+        }
+        binding = get_robodojo_robot()
+        patched = robodojo.apply_curobo_kinematics_overrides(raw_kin, run_dir, binding)
+
+        # 1) 外部资产原文件一字未改，隔离输出至 run_dir/planner_model/X5A.urdf
+        self.assertEqual(src_urdf.read_text(encoding="utf-8"), original_xml)
+        sanitized_path = Path(patched["urdf_path"])
+        self.assertEqual(sanitized_path, run_dir / "planner_model" / "X5A.urdf")
+        self.assertTrue(sanitized_path.is_file())
+
+        # 2) URDF 限位收口至单源真实物理限位，手指关节保持原样
+        expected_limits = arx_x5_planning_joint_limits_rad()
+        parsed = urdf_manifest(sanitized_path)
+        parsed_by_name = {j["name"]: j["limits"] for j in parsed["joints"]}
+        for j_name, (lo, hi) in expected_limits.items():
+            self.assertAlmostEqual(parsed_by_name[j_name]["lower"], lo, places=6)
+            self.assertAlmostEqual(parsed_by_name[j_name]["upper"], hi, places=6)
+        self.assertEqual(parsed_by_name["joint7"], {"lower": 0.0, "upper": 0.044})
+
+        # 3) 自碰缓冲按 STL 标定收紧（告别全连杆 -0.01），未知负值连杆收紧至 0.0
+        calibrated = arx_x5_curobo_self_collision_buffer_m()
+        for link, margin in calibrated.items():
+            self.assertAlmostEqual(patched["self_collision_buffer"][link], margin, places=6)
+        self.assertEqual(patched["self_collision_buffer"]["extra_link"], 0.0)
+        self.assertNotIn(-0.01, patched["self_collision_buffer"].values())
+
+        # 4) sanitized_curobo_planner 上下文准确拦截并退出后还原原方法
+        class FakeCuroboPlanner:
+            def _build_robot_and_scene_cfg(self, yml_data, table_height):
+                return {"robot_cfg": {"kinematics": deepcopy(raw_kin)}}, {"table": table_height}
+
+        orig_builder = FakeCuroboPlanner._build_robot_and_scene_cfg
+        fake_mod = SimpleNamespace(CuroboPlanner=FakeCuroboPlanner)
+        with patch.dict(sys.modules, {"env.planner_manager.curobo_planner": fake_mod, "env.planner_manager": SimpleNamespace(curobo_planner=fake_mod)}):
+            with robodojo.sanitized_curobo_planner(run_dir, binding):
+                cfg, _ = FakeCuroboPlanner()._build_robot_and_scene_cfg({}, 0.765)
+                self.assertEqual(cfg["robot_cfg"]["kinematics"]["urdf_path"], str(sanitized_path))
+                self.assertEqual(cfg["robot_cfg"]["kinematics"]["self_collision_buffer"]["link4"], calibrated["link4"])
+        self.assertIs(FakeCuroboPlanner._build_robot_and_scene_cfg, orig_builder)
+
+        # 5) _joint_replan_geometry 接受隔离生成的 planner_model/X5A.urdf，并拒绝任意外部未授信路径
+        import numpy as np
+        replan_adapter = object.__new__(robot_worker.RoboDojoAdapter)
+        replan_adapter.np = np
+        replan_adapter.root = src_dir
+        replan_adapter.directory = run_dir
+        replan_adapter.robot_binding = binding
+        replan_robot = SimpleNamespace(
+            arm_joints_name=[f"joint{i}" for i in range(1, 7)],
+            entity_origin_pose=[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        )
+        replan_planner = SimpleNamespace(
+            robot_cfg={"robot_cfg": {"kinematics": {"urdf_path": str(sanitized_path), "base_link": "base_link"}}},
+            cspace_joint_names=replan_robot.arm_joints_name,
+            active_joints_name=replan_robot.arm_joints_name,
+            tool_frames=["link6"],
+            frame_bias=[0.0, 0.0, 0.0],
+        )
+        joint_types, _tf_fn, _err_fn = replan_adapter._joint_replan_geometry(
+            replan_robot, replan_planner, {"position_m": [0.0, 0.0, 0.6], "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]}
+        )
+        self.assertEqual(joint_types, ["revolute"] * 6)
+        self.assertEqual(replan_adapter._joint_replan_urdf_path, str(sanitized_path.resolve()))
+        untrusted = tmp_root / "other.urdf"
+        untrusted.write_text(original_xml, encoding="utf-8")
+        replan_planner.robot_cfg["robot_cfg"]["kinematics"]["urdf_path"] = str(untrusted)
+        with self.assertRaisesRegex(ValueError, "unsupported_joint_replan_geometry"):
+            replan_adapter._joint_replan_geometry(
+                replan_robot, replan_planner, {"position_m": [0.0, 0.0, 0.6], "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]}
+            )
+
+    def test_driver_shader_cache_slot_isolation_flock_flush_and_launch_kit_args(self):
+        pool_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(robodojo._release_shader_cache_slot_lock)
+
+        # 1) 父进程占用 slot-000，跨进程子进程经 OS fcntl.flock 自动分配至 slot-001，子进程退出后内核自动释放并复用
+        slot0, flush0 = robodojo.acquire_driver_shader_cache_slot(pool_dir, max_slots=8, flush_threshold_mb=1)
+        self.assertEqual(slot0, pool_dir / "slot-000")
+        self.assertFalse(flush0)
+
+        child_code = (
+            f"import sys; sys.path[:0] = [{str(REPO_ROOT)!r}]; "
+            "from pathlib import Path; "
+            "from ni_rua.robot.backends.robodojo.environment import acquire_driver_shader_cache_slot; "
+            f"slot, flush = acquire_driver_shader_cache_slot(Path({str(pool_dir)!r}), max_slots=8, flush_threshold_mb=1); "
+            "print(slot.name, int(flush))"
+        )
+        res1 = subprocess.run([sys.executable, "-c", child_code], capture_output=True, text=True, check=True)
+        self.assertEqual(res1.stdout.strip(), "slot-001 0")
+        res2 = subprocess.run([sys.executable, "-c", child_code], capture_output=True, text=True, check=True)
+        self.assertEqual(res2.stdout.strip(), "slot-001 0")
+
+        # 2) 单槽位超阈值时仅回传 needs_flush=True 交由 Kit 自清该独占槽位，Python 侧不删磁盘文件
+        blob = slot0 / "driver_cache.bin"
+        blob.write_bytes(b"x" * (1024 * 1024 + 16))
+        robodojo._release_shader_cache_slot_lock()
+        slot0_re, flush0_re = robodojo.acquire_driver_shader_cache_slot(pool_dir, max_slots=8, flush_threshold_mb=1)
+        self.assertEqual(slot0_re, slot0)
+        self.assertTrue(flush0_re)
+        self.assertTrue(blob.is_file())
+
+        # 3) launch_application 透传 --/rtx/shaderDb/driverShaderCachePath，且按 needs_flush 决定是否附加 flush=true
+        captured_args = []
+
+        class StubAppLauncher:
+            def __init__(self, args):
+                captured_args.append(args)
+                self.app = SimpleNamespace(started=True)
+
+        fake_modules = {
+            "isaaclab": SimpleNamespace(app=SimpleNamespace(AppLauncher=StubAppLauncher)),
+            "isaaclab.app": SimpleNamespace(AppLauncher=StubAppLauncher),
+            "env.camera_manager.capture.render_sync": SimpleNamespace(add_zero_delay_kit_args=lambda ns: None),
+        }
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(robodojo, "acquire_driver_shader_cache_slot", return_value=(pool_dir / "slot-003", False)):
+                robodojo.launch_application(gpu=2)
+            with patch.object(robodojo, "acquire_driver_shader_cache_slot", return_value=(pool_dir / "slot-004", True)):
+                robodojo.launch_application(gpu=5)
+        self.assertIn(f"--/rtx/shaderDb/driverShaderCachePath={pool_dir / 'slot-003'}", captured_args[0].kit_args)
+        self.assertNotIn("driverDiskCache/flush=true", captured_args[0].kit_args)
+        self.assertIn(f"--/rtx/shaderDb/driverShaderCachePath={pool_dir / 'slot-004'}", captured_args[1].kit_args)
+        self.assertIn("--/renderer/shadercache/driverDiskCache/flush=true", captured_args[1].kit_args)
+
 
 if __name__ == "__main__":
     unittest.main()

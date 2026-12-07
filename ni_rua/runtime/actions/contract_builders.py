@@ -998,7 +998,12 @@ def compute_grasp_contact_feedback(
         if contact_target_feedback_fn is None:
             from ...robot.model.grasp_contact import contact_target_feedback as contact_target_feedback_fn
 
-        legacy = contact_target_feedback_fn(dict(action), dict(robot_state))
+        legacy_action = dict(action)
+        if "tcp_config_id" not in legacy_action and contract is not None and contract.embodiment.chains:
+            c0_ee = contract.embodiment.chains[0].end_effector
+            if c0_ee is not None and c0_ee.tool_basis is not None:
+                legacy_action["tcp_config_id"] = c0_ee.tool_basis.tcp_config_id
+        legacy = contact_target_feedback_fn(legacy_action, dict(robot_state))
         if legacy:
             return legacy
 
@@ -1014,10 +1019,9 @@ def compute_grasp_contact_feedback(
 
     tb = primary_ee.tool_basis
     cs = primary_ee.contact_sections
-    presets_map = dict(cs.presets_m)
-    tcp_link = primary_chain.tcp_link
-    tcp_config_id = primary_chain.tcp_config_id
+    tcp_link = tb.tcp_link
     frame_id = str(action.get("frame_id") or contract.scene.planning_frame_id)
+    chains_by_id = {c.chain_id: c for c in contract.embodiment.chains}
 
     per_arm_grasp: dict[str, Mapping[str, Any]] = {}
     if isinstance(action.get("input_grasp_pose"), Mapping) and isinstance(action.get("path"), Mapping):
@@ -1045,10 +1049,16 @@ def compute_grasp_contact_feedback(
         return {}
 
     arms_state = robot_state.get("arms") if isinstance(robot_state.get("arms"), Mapping) else {}
-    approach_local = np.asarray(tb.approach_axis_local, dtype=np.float64)
     output: dict[str, Any] = {}
 
     for arm, grasp in per_arm_grasp.items():
+        arm_chain = chains_by_id.get(arm, primary_chain)
+        arm_ee = arm_chain.end_effector if arm_chain.end_effector is not None else primary_ee
+        arm_tb = arm_ee.tool_basis if arm_ee.tool_basis is not None else tb
+        arm_cs = arm_ee.contact_sections if arm_ee.contact_sections is not None else cs
+        arm_presets = dict(arm_cs.presets_m)
+        arm_approach_local = np.asarray(arm_tb.approach_axis_local, dtype=np.float64)
+
         frames = grasp.get("waypoint_contact_frames")
         if isinstance(frames, (list, tuple)) and frames and isinstance(frames[-1], Mapping):
             last_f = frames[-1]
@@ -1056,14 +1066,14 @@ def compute_grasp_contact_feedback(
             depth = float(last_f.get("contact_depth_m", 0.0))
         else:
             region = str(grasp.get("contact_region", "pad_center"))
-            depth = float(grasp.get("contact_depth_m", presets_map.get(region, 0.0)))
-        offset_m = float(tb.grasp_point_offset_m - depth)
+            depth = float(grasp.get("contact_depth_m", arm_presets.get(region, 0.0)))
+        offset_m = float(arm_tb.grasp_point_offset_m - depth)
 
         target = np.asarray(grasp["position_m"], dtype=np.float64)
         angles = np.asarray(grasp["angles_deg"], dtype=np.float64)
-        wanted_q = tb.angles_deg_to_quat_wxyz(float(angles[0]), float(angles[1]), float(angles[2]))
+        wanted_q = arm_tb.angles_deg_to_quat_wxyz(float(angles[0]), float(angles[1]), float(angles[2]))
         wanted_rot = quat_wxyz_to_rotmat(wanted_q)
-        target_axis = wanted_rot @ approach_local
+        target_axis = wanted_rot @ arm_approach_local
 
         entry: dict[str, Any] = {
             "contact_region": region,
@@ -1077,10 +1087,10 @@ def compute_grasp_contact_feedback(
         if (
             not isinstance(pose, Mapping)
             or pose.get("source_kind") != "measurement"
-            or pose.get("tcp_config_id") != tcp_config_id
+            or pose.get("tcp_config_id") != arm_tb.tcp_config_id
             or pose.get("frame_id") != frame_id
         ):
-            entry["unavailable_reason"] = f"terminal_measured_{tcp_link}_unavailable"
+            entry["unavailable_reason"] = f"terminal_measured_{arm_tb.tcp_link}_unavailable"
             output[arm] = entry
             continue
 
@@ -1088,13 +1098,13 @@ def compute_grasp_contact_feedback(
         xyzw = np.asarray(pose["quaternion_xyzw"], dtype=np.float64)
         actual_q = (float(xyzw[3]), float(xyzw[0]), float(xyzw[1]), float(xyzw[2]))
         actual = np.asarray(
-            tb.contact_point_from_tcp_pose(ee_pos, actual_q, contact_depth_m=depth),
+            arm_tb.contact_point_from_tcp_pose(ee_pos, actual_q, contact_depth_m=depth),
             dtype=np.float64,
         )
         error = actual - target
         ori_err_rad = min(
             so3_geodesic_angle_rad(actual_q, quat_multiply_wxyz(wanted_q, sym_q))
-            for sym_q in tb.symmetry_quats_local_wxyz()
+            for sym_q in arm_tb.symmetry_quats_local_wxyz()
         )
         entry.update(
             available=True,

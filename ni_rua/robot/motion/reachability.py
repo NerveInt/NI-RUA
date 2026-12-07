@@ -44,6 +44,15 @@ else:
     )
 
     X5_CAPSULE_RADII_M = (0.035, 0.032, 0.034, 0.029, 0.036, 0.020)
+    # 与 arx_x5/profile.py::ARX_X5_PLANNING_JOINT_LIMITS_RAD 保持单源口径，防止沙盒脱离包加载 _x5_kinematics.json 时读到 ±10 rad
+    _SANDBOX_X5_LIMITS_RAD = {
+        "joint1": (-3.1416, 3.1416),
+        "joint2": (-0.25, 3.665),
+        "joint3": (-0.05, 4.7124),
+        "joint4": (-2.20, 1.85),
+        "joint5": (-1.571, 1.571),
+        "joint6": (-3.14, 3.14),
+    }
 
     @functools.lru_cache(maxsize=1)
     def _sandbox_x5_kinematics() -> dict[str, Any]:
@@ -57,12 +66,21 @@ else:
     def arx_x5_chain() -> KinematicChainSpec:
         kin = _sandbox_x5_kinematics()
         base_link = str(kin.get("base_link") or "base_link")
-        return chain_from_manifest(
+        order = tuple(kin["arm_joint_order"])
+        chain = chain_from_manifest(
             {"base_link": base_link, "joints": kin["joints"]},
-            joint_names=kin["arm_joint_order"],
+            joint_names=order,
             tip_link=kin["end_effector_link"],
             base_link=base_link,
         )
+        if order == tuple(_SANDBOX_X5_LIMITS_RAD):
+            cur = chain.joint_limits_rad
+            tight = {
+                name: (max(float(cur[i, 0]), _SANDBOX_X5_LIMITS_RAD[name][0]), min(float(cur[i, 1]), _SANDBOX_X5_LIMITS_RAD[name][1]))
+                for i, name in enumerate(order)
+            }
+            return chain.with_limits(tight)
+        return chain
 
     @functools.lru_cache(maxsize=1)
     def arx_x5_default_mounts() -> dict[str, np.ndarray]:

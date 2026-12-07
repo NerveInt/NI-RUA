@@ -1,12 +1,15 @@
 """ARX-X5 dual-arm 6-DoF embodiment profile, asset binding, and kinematic helpers."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 import functools
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+import xml.etree.ElementTree as ET
 
 from ....core.embodiment import (
     EmbodimentProfile,
@@ -123,6 +126,116 @@ X5_SUPPORTS = frozenset(SUPPORT_TAGS) - {
 X5_FEEDBACK_UNSUPPORTED = frozenset({"dual_arm", "gripper_motion"})
 X5_CAPSULE_RADII_M = (0.035, 0.032, 0.034, 0.029, 0.036, 0.020)
 
+# ARX-X5 在 RoboDojo PhysX (ARX.usd + enabled_self_collisions=True) 下的单源真实规划关节限位（rad）。
+# X5A.urdf / ARX.usd 将 joint1..5 写死为 ±10 rad，但实机网格自碰形成硬限位：
+# - joint1: ±π（覆盖完整 360° 且消除 ±10 rad 多圈缠绕；Full-47 30 满分局实测 [-2.914, +1.508]）
+# - joint2: [-0.25, +3.665]（base_link↔link2 凸包硬止档在 -0.25 rad，上限取 hardware.json 3.665；30 满分局 [-0.203, +2.845]）
+# - joint3: [-0.05, +4.7124]（link2↔link4 凸包止档在 -0.05 rad，上限 3π/2 保留合法倒肘如 hang_mugs__l0 +4.479 rad）
+# - joint4: [-2.20, +1.85]（link3 凹面分解网格↔link5 凸包真实止档；30 满分局洁净区间 [-2.15, +1.80]，+1.97/-2.32/-2.40 全卡死）
+# - joint5: [-1.571, +1.571]（与 hardware.json 三版本完全一致，且 link4↔link6 凸包硬止档在 ±1.55 rad；30 满分局 [-1.560, +1.578]，insert_key +1.89~+1.98 必卡死）
+# - joint6: [-3.14, +3.14]（与 ARX.usd/X5A.urdf 一致；30 满分局 [-3.139, +3.038]）
+ARX_X5_PLANNING_JOINT_LIMITS_RAD: tuple[tuple[str, tuple[float, float]], ...] = (
+    ("joint1", (-3.1416, 3.1416)),
+    ("joint2", (-0.25, 3.665)),
+    ("joint3", (-0.05, 4.7124)),
+    ("joint4", (-2.20, 1.85)),
+    ("joint5", (-1.571, 1.571)),
+    ("joint6", (-3.14, 3.14)),
+)
+
+# ARX-X5 cuRobo 自碰球缓冲（m）：收紧原 curobo.yml 全连杆 -0.01 m（成对 -20 mm 过宽，放行 insert_key/hang_mugs 深穿透）。
+# - base_link / link1 / link2 / camera_base / camera 收紧至 0.0 m；
+# - link4 / link6 取 -0.002 m（成对 -4 mm，补偿粗球相对 STL 凸包 +13.6/+9.7 mm 外凸，使 insert_tubes__l0 a5/a9 在 j5=±1.49..1.52 合法位姿无误拦，同时 100% 拦死 |j5|>=1.56 真实撞击）；
+# - link3 / link5 取 -0.004 m（成对 -8 mm，补偿粗球相对 link3 凹面 STL / link5 凸包 +16.1/+8.8 mm 外凸，使 plug_in_charger/hang_mugs/organize_table 合法大仰角无误拦，同时 100% 拦死 -14.4~-20.8 mm 真实撞击）。
+ARX_X5_CUROBO_SELF_COLLISION_BUFFER_M: tuple[tuple[str, float], ...] = (
+    ("base_link", 0.0),
+    ("link1", 0.0),
+    ("link2", 0.0),
+    ("link3", -0.004),
+    ("link4", -0.002),
+    ("link5", -0.004),
+    ("link6", -0.002),
+    ("camera_base", 0.0),
+    ("camera", 0.0),
+)
+
+
+def arx_x5_planning_joint_limits_rad() -> dict[str, tuple[float, float]]:
+    """返回 ARX-X5 单源真实物理规划关节限位 ``{joint_name: (lower_rad, upper_rad)}``。"""
+    return {name: (float(bounds[0]), float(bounds[1])) for name, bounds in ARX_X5_PLANNING_JOINT_LIMITS_RAD}
+
+
+def arx_x5_curobo_self_collision_buffer_m() -> dict[str, float]:
+    """返回 ARX-X5 经真实 STL 几何标定的 cuRobo ``self_collision_buffer`` 字典（单位 ``m``）。"""
+    return {link: float(margin) for link, margin in ARX_X5_CUROBO_SELF_COLLISION_BUFFER_M}
+
+
+def intersect_joint_limits(
+    live_limits: Sequence[Sequence[float]],
+    joint_names: Sequence[str],
+    overrides: Mapping[str, tuple[float, float]],
+) -> list[list[float]]:
+    """按关节名对实时上下限与单源物理限位取交集 ``[max(lo), min(hi)]``，确保规划域严格落入真实可行域。"""
+    out: list[list[float]] = []
+    for bounds, name in zip(live_limits, joint_names):
+        lo, hi = float(bounds[0]), float(bounds[1])
+        if name in overrides:
+            p_lo, p_hi = float(overrides[name][0]), float(overrides[name][1])
+            lo = max(lo, p_lo)
+            hi = min(hi, p_hi)
+            if lo >= hi:
+                raise ValueError(f"empty_joint_limit_intersection:{name}:[{lo},{hi}]")
+        out.append([lo, hi])
+    return out
+
+
+def apply_joint_limits_to_manifest(
+    manifest: Mapping[str, Any],
+    limits_by_joint: Mapping[str, tuple[float, float]],
+) -> dict[str, Any]:
+    """返回 URDF manifest 浅拷贝，将匹配关节的 ``limits`` 与单源物理限位取交集。"""
+    result = deepcopy(dict(manifest))
+    for joint in result.get("joints") or ():
+        if not isinstance(joint, dict):
+            continue
+        name = str(joint.get("name", ""))
+        if name not in limits_by_joint:
+            continue
+        p_lo, p_hi = float(limits_by_joint[name][0]), float(limits_by_joint[name][1])
+        raw = joint.get("limits")
+        if isinstance(raw, dict) and "lower" in raw and "upper" in raw:
+            lo = max(float(raw["lower"]), p_lo)
+            hi = min(float(raw["upper"]), p_hi)
+        else:
+            lo, hi = p_lo, p_hi
+        if lo >= hi:
+            raise ValueError(f"empty_manifest_joint_limit_intersection:{name}:[{lo},{hi}]")
+        joint["limits"] = {"lower": lo, "upper": hi}
+    return result
+
+
+def rewrite_urdf_joint_limits(
+    urdf_xml: str,
+    limits_by_joint: Mapping[str, tuple[float, float]],
+) -> str:
+    """在内存中改写 URDF XML 指定关节的 ``<limit lower upper>``（取与原限位交集），不触碰外部资产文件。"""
+    root = ET.fromstring(urdf_xml)
+    for node in root.findall("joint"):
+        name = node.attrib.get("name", "")
+        if name not in limits_by_joint:
+            continue
+        limit_el = node.find("limit")
+        if limit_el is None:
+            continue
+        p_lo, p_hi = float(limits_by_joint[name][0]), float(limits_by_joint[name][1])
+        lo = max(float(limit_el.attrib["lower"]), p_lo) if "lower" in limit_el.attrib else p_lo
+        hi = min(float(limit_el.attrib["upper"]), p_hi) if "upper" in limit_el.attrib else p_hi
+        if lo >= hi:
+            raise ValueError(f"empty_urdf_joint_limit_intersection:{name}:[{lo},{hi}]")
+        limit_el.attrib["lower"] = f"{lo:.6f}"
+        limit_el.attrib["upper"] = f"{hi:.6f}"
+    return ET.tostring(root, encoding="unicode", xml_declaration=True)
+
 
 def arx_x5_profile(*, binding=None, thresholds=None, motion_execution_mode: str = "resampled") -> EmbodimentProfile:
     """Build the ARX-X5 ``EmbodimentProfile`` from packaged facts, optional RoboDojo binding, and run thresholds."""
@@ -218,15 +331,23 @@ def arx_x5_profile(*, binding=None, thresholds=None, motion_execution_mode: str 
 
 @functools.lru_cache(maxsize=1)
 def arx_x5_chain() -> KinematicChainSpec:
-    """Return the canonical 6-DoF ``KinematicChainSpec`` of one ARX-X5 arm from ``arx_x5/physical.json``."""
+    """Return the canonical 6-DoF ``KinematicChainSpec`` of one ARX-X5 arm with real PhysX planning limits."""
     from ...model.kinematics import chain_from_manifest
 
     kin = physical_facts("arx_x5")["kinematics"]
+    arm_names = tuple(kin["arm_joint_order"])
+    joints_by_name = {j["name"]: j for j in kin["joints"]}
+    live_bounds = [
+        (float(joints_by_name[n]["declared_limits"]["lower"]), float(joints_by_name[n]["declared_limits"]["upper"]))
+        for n in arm_names
+    ]
+    tight = intersect_joint_limits(live_bounds, arm_names, arx_x5_planning_joint_limits_rad())
     return chain_from_manifest(
         {"base_link": "base_link", "joints": kin["joints"]},
-        joint_names=kin["arm_joint_order"],
+        joint_names=arm_names,
         tip_link=kin["end_effector_link"],
         base_link="base_link",
+        joint_limits={name: tuple(bounds) for name, bounds in zip(arm_names, tight)},
     )
 
 
@@ -332,8 +453,13 @@ def arx_x5_spec():
         gripper_exclusion_links=("link6", "link7", "link8", "camera_base", "camera"),
     )
 
-    lower_rad = tuple(float(joints[name]["declared_limits"]["lower"]) for name in arm_names)
-    upper_rad = tuple(float(joints[name]["declared_limits"]["upper"]) for name in arm_names)
+    raw_bounds = [
+        (float(joints[name]["declared_limits"]["lower"]), float(joints[name]["declared_limits"]["upper"]))
+        for name in arm_names
+    ]
+    tight_bounds = intersect_joint_limits(raw_bounds, arm_names, arx_x5_planning_joint_limits_rad())
+    lower_rad = tuple(bounds[0] for bounds in tight_bounds)
+    upper_rad = tuple(bounds[1] for bounds in tight_bounds)
     vel_rad_s = tuple(float(joints[name]["declared_limits"]["velocity"]) for name in arm_names)
     col_links = ("base_link", "link1", "link2", "link3", "link4", "link5", "link6", "link7", "link8", "camera_base", "camera")
     chains = tuple(

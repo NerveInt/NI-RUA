@@ -1673,8 +1673,8 @@ class TestS2FieldOpsAndIKPrefilter(unittest.TestCase):
             self.assertLess(ik_custom["pos_err_m"], 0.002)
 
         # 2) 验证默认 table_z_m=None 绝不假设 0.765 m 桌面拦截低位架下操作，显式传 table_z_m=0.765 时严格拦截潜台面
-        low_pose_pos = [-0.18, -0.20, 0.72]
-        low_pose_ang = [180.0, 0.0, 0.0]
+        low_pose_pos = [-0.18, -0.20, 0.68]
+        low_pose_ang = [0.0, 0.0, 0.0]
         res_no_table = ikp.check_pose_reachability("left", low_pose_pos, low_pose_ang)
         self.assertTrue(res_no_table["reachable"], res_no_table)
 
@@ -1951,9 +1951,9 @@ print(json.dumps({{
         with self.assertRaises(ValueError):
             ikp.jaw_symmetric_angles_deg([0.0, float("nan"), 0.0])
 
-        # 真实连杆折叠 self_collision -> 绕指间闭合轴微倾逃逸（保持闭合轴严格共线）及超界不可达返回契约
-        sc_pos = [-0.145, -0.056, 0.90]
-        sc_bad_ang = [-20.0, 0.0, -36.0]
+        # 真实连杆折叠 self_collision（真实硬件限位内）-> 绕指间闭合轴微倾逃逸（保持闭合轴严格共线）及超界不可达返回契约
+        sc_pos = [-0.204, -0.49, 0.745]
+        sc_bad_ang = [-25.2, 33.0, 103.3]
         chk_sc = ikp.check_pose_reachability("left", sc_pos, sc_bad_ang)
         self.assertFalse(chk_sc["reachable"])
         self.assertEqual(chk_sc["reason"], "self_collision")
@@ -1999,9 +1999,10 @@ print(json.dumps({{
         self.assertFalse(ret_clean["sequenced_bimanual"])
         self.assertEqual(len(ret_clean["stages"]), 2)
 
-        q_wound_r = [float(q_home[0] + 6.283185), *q_home[1:]]
+        q_edge_home = [-3.14159, *q_home[1:]]
+        q_wound_r = [3.14159, *q_home[1:]]
         ret_wound = ikp.plan_joint_safe_return(
-            home_obs["robot_state"],
+            {"arms": {"left": flange_from_q("left", q_home), "right": flange_from_q("right", q_edge_home)}},
             {"arms": {"left": flange_from_q("left", q_home), "right": flange_from_q("right", q_wound_r)}},
             arms=("right",),
         )
@@ -2251,11 +2252,12 @@ print(json.dumps({{
         self.assertLess(batch_s, 1.0, f"200-pose vectorized batch took {batch_s:.3f}s >= 1.0s")
 
         agree = sum(pink_reach[i] == bool(batch_res[i]["reachable"]) for i in range(n_poses))
-        fp_vs_pink = sum((not pink_reach[i]) and bool(batch_res[i]["reachable"]) for i in range(n_poses))
+        fn_vs_pink = sum(pink_reach[i] and (not bool(batch_res[i]["reachable"])) for i in range(n_poses))
         self.assertGreaterEqual(agree, 198, f"agreement {agree}/{n_poses} < 99%")
-        self.assertEqual(fp_vs_pink, 0, f"expected FP=0 vs Pink, got {fp_vs_pink}")
+        self.assertLessEqual(fn_vs_pink, 1, f"expected FN<=1 vs Pink, got {fn_vs_pink}")
 
-        # 逐条 Pinocchio FK 核验：所有标记 reachable=True 的解必须 100% 满足残差、限位与自碰净空
+        # 逐条 Pinocchio FK 核验：所有标记 reachable=True 的解（含纯 NumPy 跳出局部极小值而 Pink 未收敛的点）
+        # 必须 100% 满足残差、真实硬件关节限位与自碰净空（真正意义上的零假阳性 FP=0）
         for i, rec in enumerate(batch_res):
             if rec["reachable"]:
                 q = np.asarray(rec["joint_q_rad"], dtype=np.float64)[None, :]
@@ -2266,6 +2268,8 @@ print(json.dumps({{
                 rb = r_bw @ rw
                 self.assertLessEqual(float(np.linalg.norm(pb - pc[0])), 0.002 + 1e-5)
                 self.assertLessEqual(float(rotation_log_batch(rc, rb)[1][0]), 0.02 + 1e-5)
+                mm = float(min(np.min(q[0] - lim_lo), np.min(lim_hi - q[0])))
+                self.assertGreaterEqual(mm, -1e-5)
                 p0, p1 = capsules_from_fk_base(rc, orig, mount)
                 sc, _ = self_and_table_clearances(p0, p1, None, chain_spec.capsule_radii_m)
                 self.assertGreaterEqual(float(sc[0]), -1e-5)

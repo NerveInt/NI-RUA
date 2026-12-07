@@ -1,6 +1,8 @@
 """ARX-X5 embodiment package: profile, kinematics chain, mounts, and end-effector registration."""
 from .profile import (
     ARX_X5,
+    ARX_X5_CUROBO_SELF_COLLISION_BUFFER_M,
+    ARX_X5_PLANNING_JOINT_LIMITS_RAD,
     ROBODOJO_REQUEST_DURATION_LIMIT_S,
     RoboDojoRobotBinding,
     X5_CAMERA_EXAMPLES,
@@ -18,12 +20,17 @@ from .profile import (
     X5_VERTICAL_WINDOW_SEMANTICS,
     X5_WRIST_CAMERAS,
     _default_profile,
+    apply_joint_limits_to_manifest,
     arx_x5_chain,
+    arx_x5_curobo_self_collision_buffer_m,
     arx_x5_default_mounts,
+    arx_x5_planning_joint_limits_rad,
     arx_x5_profile,
     arx_x5_spec,
     get_robodojo_robot,
+    intersect_joint_limits,
     physical_facts,
+    rewrite_urdf_joint_limits,
 )
 
 
@@ -46,6 +53,8 @@ def __getattr__(name: str):
 
 __all__ = [
     "ARX_X5",
+    "ARX_X5_CUROBO_SELF_COLLISION_BUFFER_M",
+    "ARX_X5_PLANNING_JOINT_LIMITS_RAD",
     "ROBODOJO_REQUEST_DURATION_LIMIT_S",
     "RoboDojoRobotBinding",
     "X5_CAMERA_EXAMPLES",
@@ -62,10 +71,15 @@ __all__ = [
     "X5_SUPPORTS",
     "X5_VERTICAL_WINDOW_SEMANTICS",
     "X5_WRIST_CAMERAS",
+    "apply_joint_limits_to_manifest",
     "arx_x5_chain",
+    "arx_x5_curobo_self_collision_buffer_m",
     "arx_x5_default_mounts",
+    "arx_x5_planning_joint_limits_rad",
     "arx_x5_profile",
     "arx_x5_spec",
     "get_robodojo_robot",
+    "intersect_joint_limits",
     "physical_facts",
+    "rewrite_urdf_joint_limits",
 ]

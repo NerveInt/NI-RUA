@@ -1116,6 +1116,270 @@ class P1ContractsRegressionTests(unittest.TestCase):
         cache = slot_get(harness, UNIFIED_TOOL_RESULTS_SLOT, legacy_attr="_unified_tool_results")
         self.assertIn((None, "tc-default-mode-idem", "execute_if_clean"), cache)
 
+    def test_grasp_contact_feedback_ee_and_batch_arx_x5_and_panda_e2e(self):
+        import math
+        from pathlib import Path
+        import tempfile
+        from ni_rua.core.config import Config
+        from ni_rua.core.storage.store import Store
+        from ni_rua.robot.embodiments.arx_x5 import arx_x5_profile, arx_x5_spec
+        from ni_rua.robot.embodiments.libero_franka_panda import libero_franka_panda_profile, libero_franka_panda_spec
+        from ni_rua.runtime.actions.contract_builders import build_resolved_run_contract, compute_grasp_contact_feedback
+        from ni_rua.runtime.harness import Harness
+
+        def _pose_from_contact(tb, contact_pos, angles_deg, depth_m: float):
+            q_wxyz = tb.angles_deg_to_quat_wxyz(*angles_deg)
+            from ni_rua.core.specs.embodiment_spec import quat_wxyz_to_rotmat
+            rot = quat_wxyz_to_rotmat(q_wxyz)
+            offset_m = float(tb.grasp_point_offset_m - depth_m)
+            tcp_pos = np.asarray(contact_pos, dtype=np.float64) - offset_m * (rot @ np.asarray(tb.approach_axis_local, dtype=np.float64))
+            return tcp_pos.tolist(), [float(q_wxyz[1]), float(q_wxyz[2]), float(q_wxyz[3]), float(q_wxyz[0])]
+
+        arx_spec = arx_x5_spec()
+        panda_spec = libero_franka_panda_spec()
+        arx_contract = build_resolved_run_contract(profile=arx_x5_profile())
+        panda_contract = build_resolved_run_contract(profile=libero_franka_panda_profile())
+
+        # 1) 单元测试 compute_grasp_contact_feedback：ARX-X5 与 Panda 的 EEAction / BatchAction 全路径均返回 available=True
+        for label, contract, spec, frame_id, arm_names, depth_region, depth_m in (
+            ("arx_x5", arx_contract, arx_spec, "env_origin", ("left", "right"), "fingertip", -0.0075),
+            ("panda", panda_contract, panda_spec, "franka_base", ("arm0",), "finger_middle", 0.0176),
+        ):
+            tb = spec.chains[0].end_effector.tool_basis
+            req_pos = [0.22, -0.14, 0.86]
+            req_ang = [10.0, 0.0, -25.0]
+            err_vec = [0.003, -0.004, 0.005]
+            actual_pos = [req_pos[i] + err_vec[i] for i in range(3)]
+            req_tcp, req_xyzw = _pose_from_contact(tb, req_pos, req_ang, depth_m)
+            act_tcp, act_xyzw = _pose_from_contact(tb, actual_pos, req_ang, depth_m)
+            measured_state = {
+                "arms": {
+                    arm: {
+                        "source_kind": "measurement",
+                        "q_rad": [0.0] * len(spec.chains[0].arm_joint_names),
+                        "joint_names": list(spec.chains[0].arm_joint_names),
+                        "ee_pose": {
+                            "position_m": act_tcp,
+                            "quaternion_xyzw": act_xyzw,
+                            "source_kind": "measurement",
+                            "frame_id": frame_id,
+                            "tcp_config_id": tb.tcp_config_id,
+                        },
+                    }
+                    for arm in arm_names
+                }
+            }
+            arm0 = arm_names[0]
+            wf = [{"contact_region": depth_region, "contact_depth_m": depth_m, "offset_m": float(tb.grasp_point_offset_m - depth_m)}]
+            ee_action = {
+                "type": "EEAction",
+                "frame_id": frame_id,
+                "tcp_config_id": tb.tcp_config_id,
+                "path": {"kind": "backend_free", "waypoints": [{arm0: {"position_m": req_tcp, "quaternion_xyzw": req_xyzw}}]},
+                "input_grasp_pose": {
+                    arm0: {
+                        "position_m": req_pos,
+                        "angles_deg": req_ang,
+                        "contact_region": depth_region,
+                        "contact_depth_m": depth_m,
+                        "offset_m": float(tb.grasp_point_offset_m - depth_m),
+                        "waypoint_contact_frames": wf,
+                    }
+                },
+            }
+            batch_action = {
+                "type": "BatchAction",
+                "frame_id": frame_id,
+                "stages": [
+                    {
+                        "id": f"move_{arm}",
+                        "kind": "move",
+                        "arm": arm,
+                        "action": {
+                            "type": "EEAction",
+                            "frame_id": frame_id,
+                            "tcp_config_id": tb.tcp_config_id,
+                            "path": {"kind": "backend_free", "waypoints": [{arm: {"position_m": req_tcp, "quaternion_xyzw": req_xyzw}}]},
+                            "input_grasp_pose": {
+                                arm: {
+                                    "position_m": req_pos,
+                                    "angles_deg": req_ang,
+                                    "contact_region": depth_region,
+                                    "contact_depth_m": depth_m,
+                                    "offset_m": float(tb.grasp_point_offset_m - depth_m),
+                                    "waypoint_contact_frames": wf,
+                                }
+                            },
+                        },
+                    }
+                    for arm in arm_names
+                ],
+            }
+            with self.subTest(embodiment=label):
+                fb_ee = compute_grasp_contact_feedback(contract, ee_action, measured_state)
+                fb_ee_generic = compute_grasp_contact_feedback(
+                    contract, ee_action, measured_state, contact_target_feedback_fn=lambda *_: {}
+                )
+                fb_batch = compute_grasp_contact_feedback(contract, batch_action, measured_state)
+                for fb, expected_arms in ((fb_ee, (arm0,)), (fb_ee_generic, (arm0,)), (fb_batch, arm_names)):
+                    self.assertEqual(fb["frame_id"], frame_id)
+                    self.assertEqual(fb["source_kind"], f"derived_from_terminal_measured_{tb.tcp_link}")
+                    for arm in expected_arms:
+                        entry = fb["arms"][arm]
+                        self.assertIs(entry["available"], True, entry)
+                        self.assertEqual(entry["contact_region"], depth_region)
+                        np.testing.assert_allclose(entry["actual_contact_position_m"], actual_pos, atol=1e-9)
+                        np.testing.assert_allclose(entry["position_error_vector_m"], err_vec, atol=1e-9)
+                        self.assertAlmostEqual(entry["position_error_m"], math.sqrt(sum(v * v for v in err_vec)), places=9)
+                        self.assertAlmostEqual(entry["orientation_error_rad"], 0.0, places=9)
+                        self.assertTrue(math.isfinite(entry["approach_shortfall_m"]))
+
+        # 2) 经 Harness.execute 端到端验证 EEAction 与 BatchAction（ARX-X5 & Panda）不再触发 AttributeError 降级
+        for label, profile, spec, frame_id, arm0, depth_region, depth_m in (
+            ("arx_x5", arx_x5_profile(), arx_spec, "env_origin", "right", "pad_center", 0.0),
+            ("panda", libero_franka_panda_profile(), panda_spec, "franka_base", "arm0", "pad_center", 0.0),
+        ):
+            tb = spec.chains[0].end_effector.tool_basis
+            req_pos = [0.20, -0.12, 0.85]
+            req_ang = [0.0, 0.0, 0.0]
+            act_pos = [0.202, -0.120, 0.854]
+            req_tcp, req_xyzw = _pose_from_contact(tb, req_pos, req_ang, depth_m)
+            act_tcp, act_xyzw = _pose_from_contact(tb, act_pos, req_ang, depth_m)
+            arm_state = {
+                "arms": {
+                    arm_id: {
+                        "source_kind": "measurement",
+                        "q_rad": [0.0] * len(spec.chains[0].arm_joint_names),
+                        "joint_names": list(spec.chains[0].arm_joint_names),
+                        "ee_pose": {
+                            "position_m": act_tcp,
+                            "quaternion_xyzw": act_xyzw,
+                            "source_kind": "measurement",
+                            "frame_id": frame_id,
+                            "tcp_config_id": tb.tcp_config_id,
+                        },
+                    }
+                    for arm_id in profile.arms
+                }
+            }
+
+            from support.fixture_robot import FixtureRobot
+
+            with self.subTest(e2e_embodiment=label):
+                run_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                fixture = FixtureRobot(run_dir)
+                arm_state["data_origin"] = "synthetic_fixture"
+                arm_state["source_kind"] = "measurement"
+
+                class _StubRobot:
+                    observation_profile = "rgb_proprio_v1"
+
+                    def __init__(self):
+                        self.step = 0
+
+                    def embodiment_profile(self):
+                        return profile
+
+                    def start(self):
+                        return {
+                            "data_origin": "synthetic_fixture",
+                            "frame_id": frame_id,
+                            "tcp_config_id": tb.tcp_config_id,
+                            "robot_model_id": spec.robot_model_id,
+                            "arms": list(profile.arms),
+                            "limits_profile": profile.limits_profiles[0],
+                            "modes": ["absolute"],
+                            "path_kinds": ["backend_free"],
+                            "observation_profile": "rgb_proprio_v1",
+                            "current_action_budget": {"native_steps_limit": 200, "native_steps_used": 0, "native_steps_remaining": 200},
+                        }
+
+                    def observe(self):
+                        return {
+                            "data_origin": "synthetic_fixture",
+                            "world_kind": "observed",
+                            "sim_step": self.step,
+                            "step_domain": "adapter_control_step",
+                            "sim_time_s": None,
+                            "captured_at": "2026-12-08T00:00:00Z",
+                            "cameras": [{"camera_id": "cam_head", "png_path": str(fixture.path), "width": 1, "height": 1}],
+                            "robot_state": copy.deepcopy(arm_state),
+                            "current_action_budget": {"native_steps_limit": 200, "native_steps_used": self.step, "native_steps_remaining": 200 - self.step},
+                        }
+
+                    def execute(self, action, progress_callback=None, cancel_flag=None):
+                        self.step += 5
+                        return {
+                            "status": "completed",
+                            "data_origin": "synthetic_fixture",
+                            "physics_advanced": True,
+                            "executed_native_steps": 5,
+                            "completed_native_steps": 5,
+                            "executed_steps": 5,
+                            "executed_control_steps": 50,
+                            "sim_step": self.step,
+                            "terminal_observation": self.observe(),
+                            "current_action_budget": {"native_steps_limit": 200, "native_steps_used": self.step, "native_steps_remaining": 200 - self.step},
+                        }
+
+                    def validate_action(self, action):
+                        pass
+
+                    def close(self):
+                        pass
+
+                ident = {"run_id": f"r-{label}", "episode_id": "ep-1", "env_instance_id": "env-1", "env_generation": 1}
+                store = Store(run_dir, ident)
+                self.addCleanup(store.close)
+                harness = Harness(store, _StubRobot(), observation_profile="rgb_proprio_v1", config=Config())
+                harness.start()
+                obs = harness.observe({"tool_call_id": f"obs-{label}"})
+                obs_id = obs["observation_id"]
+
+                ee_req = {
+                    "schema_version": "0.1",
+                    **ident,
+                    "type": "EEAction",
+                    "action_id": f"act-ee-{label}",
+                    "based_on_observation_id": obs_id,
+                    "mode": "absolute",
+                    "frame_id": frame_id,
+                    "tcp_config_id": tb.tcp_config_id,
+                    "limits_profile": profile.limits_profiles[0],
+                    "timeout_s": 30,
+                    "path": {"kind": "backend_free", "waypoints": [{arm0: {"position_m": req_tcp, "quaternion_xyzw": req_xyzw}}]},
+                    "gripper_events": [],
+                    "input_grasp_pose": {arm0: {"position_m": req_pos, "angles_deg": req_ang, "contact_region": depth_region}},
+                }
+                ee_res = harness.execute(ee_req, {"tool_call_id": f"tc-ee-{label}"})
+                ee_fb = ee_res["receipt"]["grasp_contact_feedback"]
+                self.assertIs(ee_fb["arms"][arm0]["available"], True, ee_fb)
+                self.assertAlmostEqual(ee_fb["arms"][arm0]["position_error_m"], math.hypot(0.002, 0.004), places=6)
+
+                obs2_id = ee_res["receipt"]["result_observation_id"]
+                stage_ee = copy.deepcopy(ee_req)
+                stage_ee["action_id"] = f"act-batch-stage-{label}"
+                stage_ee["based_on_observation_id"] = obs2_id
+                batch_req = {
+                    k: v for k, v in stage_ee.items() if k not in ("path", "gripper_events", "input_grasp_pose")
+                } | {
+                    "type": "BatchAction",
+                    "action_id": f"act-batch-{label}",
+                    "stages": [
+                        {
+                            "id": "grasp_move",
+                            "kind": "move",
+                            "arm": arm0,
+                            "action": stage_ee,
+                        }
+                    ],
+                }
+                batch_res = harness.execute(batch_req, {"tool_call_id": f"tc-batch-{label}"})
+                self.assertEqual(batch_res["receipt"]["status"], "completed", batch_res["receipt"])
+                batch_fb = batch_res["receipt"]["grasp_contact_feedback"]
+                self.assertIs(batch_fb["arms"][arm0]["available"], True, batch_fb)
+                self.assertAlmostEqual(batch_fb["arms"][arm0]["position_error_m"], math.hypot(0.002, 0.004), places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

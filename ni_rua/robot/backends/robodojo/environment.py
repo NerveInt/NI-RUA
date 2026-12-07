@@ -6,12 +6,166 @@ RoboDojo simulation only, not a real-hardware clock or stopping guarantee.
 from __future__ import annotations
 
 import argparse
+import atexit
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+import fcntl
+import os
 from pathlib import Path
 
+from ni_rua.robot.embodiments.arx_x5.profile import (
+    ARX_X5,
+    arx_x5_curobo_self_collision_buffer_m,
+    arx_x5_planning_joint_limits_rad,
+    rewrite_urdf_joint_limits,
+)
 from ni_rua.robot.model.embodiments import get_robodojo_robot
 from ni_rua.core.observation_policy import ACTOR_PROFILE, actor_policy, allows_depth
+
+# 进程级排他 Vulkan 驱动 ShaderCache 槽位文件锁句柄（进程退出或崩溃时由 OS 内核自动释放，杜绝并发竞态与遗留锁）
+_SHADER_CACHE_SLOT_LOCK_FILE = None
+_SHADER_CACHE_FLUSH_THRESHOLD_MB = 3200
+_SHADER_CACHE_MAX_SLOTS = 256
+
+
+def _release_shader_cache_slot_lock() -> None:
+    global _SHADER_CACHE_SLOT_LOCK_FILE
+    handle = _SHADER_CACHE_SLOT_LOCK_FILE
+    _SHADER_CACHE_SLOT_LOCK_FILE = None
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+atexit.register(_release_shader_cache_slot_lock)
+
+
+def _shader_cache_pool_root(root: Path | None = None) -> Path:
+    if root is not None:
+        return Path(root).expanduser()
+    override = os.environ.get("NI_RUA_ROBODOJO_SHADER_CACHE_ROOT")
+    if override:
+        return Path(override).expanduser()
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return base / "ni-rua" / "robodojo-nv-shadercache"
+
+
+def _directory_bytes(directory: Path, *, ignore_name: str = ".lock") -> int:
+    total = 0
+    for root_str, _dirs, files in os.walk(directory):
+        for name in files:
+            if name == ignore_name:
+                continue
+            try:
+                total += (Path(root_str) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def acquire_driver_shader_cache_slot(
+    root: Path | None = None,
+    *,
+    max_slots: int = _SHADER_CACHE_MAX_SLOTS,
+    flush_threshold_mb: int = _SHADER_CACHE_FLUSH_THRESHOLD_MB,
+) -> tuple[Path, bool]:
+    """为当前 RoboDojo Worker 申请排他 Vulkan 驱动 ShaderCache 槽位目录，根治多进程共享 4000 MB 硬上限溢满重编。
+
+    Isaac Sim 5.1 ``gpu.foundation.plugin`` 受 32 位字节数上限限制，将驱动磁盘缓存硬封顶在 ``4000 MB``，
+    而 NVIDIA Vulkan 驱动会为每个并发进程在共享目录内新建一份约 ``180 MB`` 的 ``.bin`` 文件（22+ 并发即爆盘）。
+    通过 OS ``fcntl.flock`` 排他槽位隔离后，单槽位仅存单进程约 ``180 MB``（占上限 ``4.5%``），跨波次自动热复用且零并发冲突；
+    仅当当前进程排他持有的该槽位自身累计超过 ``flush_threshold_mb``（默认 ``3200 MB``，低于 Kit ``95%`` 阈值）时，
+    才通知 Kit 仅对该槽位执行一次 ``driverDiskCache/flush=true``，绝不触碰他人目录或在跑进程文件。
+    """
+    global _SHADER_CACHE_SLOT_LOCK_FILE
+    _release_shader_cache_slot_lock()
+    pool_root = _shader_cache_pool_root(root)
+    pool_root.mkdir(parents=True, exist_ok=True)
+    for index in range(max(1, int(max_slots))):
+        slot_dir = pool_root / f"slot-{index:03d}"
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = slot_dir / ".lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        handle = os.fdopen(fd, "r+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            continue
+        _SHADER_CACHE_SLOT_LOCK_FILE = handle
+        used_bytes = _directory_bytes(slot_dir)
+        needs_flush = used_bytes >= int(flush_threshold_mb) * 1024 * 1024
+        return slot_dir, needs_flush
+    raise RuntimeError(f"robodojo_shader_cache_slots_exhausted:{pool_root}:{max_slots}")
+
+
+def apply_curobo_kinematics_overrides(kinematics: dict, directory: Path, robot_binding) -> dict:
+    """将 ARX-X5 单源真实物理关节限位与经 STL 标定的 ``self_collision_buffer`` 注入 cuRobo 配置，绝不改写外部仓库资产。"""
+    if robot_binding is None or getattr(robot_binding.robot, "robot_model_id", None) != ARX_X5.robot_model_id:
+        return kinematics
+    out = deepcopy(kinematics)
+    urdf_raw = out.get("urdf_path")
+    if urdf_raw:
+        urdf_src = Path(urdf_raw)
+        if not urdf_src.is_absolute() and out.get("asset_root_path"):
+            urdf_src = Path(out["asset_root_path"]) / urdf_src
+        if urdf_src.is_file():
+            planner_dir = Path(directory) / "planner_model"
+            planner_dir.mkdir(parents=True, exist_ok=True)
+            sanitized_urdf = planner_dir / urdf_src.name
+            rewritten = rewrite_urdf_joint_limits(
+                urdf_src.read_text(encoding="utf-8"),
+                arx_x5_planning_joint_limits_rad(),
+            )
+            sanitized_urdf.write_text(rewritten, encoding="utf-8")
+            out["urdf_path"] = str(sanitized_urdf)
+    calibrated = arx_x5_curobo_self_collision_buffer_m()
+    existing = out.get("self_collision_buffer")
+    if isinstance(existing, dict):
+        merged = {
+            link: calibrated[link] if link in calibrated else max(0.0, float(margin))
+            for link, margin in existing.items()
+        }
+        for link, margin in calibrated.items():
+            merged.setdefault(link, margin)
+        out["self_collision_buffer"] = merged
+    else:
+        out["self_collision_buffer"] = dict(calibrated)
+    return out
+
+
+@contextmanager
+def sanitized_curobo_planner(directory: Path, robot_binding):
+    """在 ``create_eval_env`` 实例化 ``CuroboPlanner`` 期间注入真实物理关节限位与校准自碰缓冲。"""
+    if robot_binding is None or getattr(robot_binding.robot, "robot_model_id", None) != ARX_X5.robot_model_id:
+        yield
+        return
+    try:
+        from env.planner_manager import curobo_planner as curobo_planner_mod
+    except ModuleNotFoundError:
+        yield
+        return
+    planner_cls = getattr(curobo_planner_mod, "CuroboPlanner", None)
+    original_builder = getattr(planner_cls, "_build_robot_and_scene_cfg", None) if planner_cls is not None else None
+    if not callable(original_builder):
+        yield
+        return
+    from unittest.mock import patch
+
+    def wrapped_builder(self, yml_data, table_height):
+        robot_cfg_v2, scene_model = original_builder(self, yml_data, table_height)
+        kin = (robot_cfg_v2.get("robot_cfg") or {}).get("kinematics")
+        if isinstance(kin, dict):
+            robot_cfg_v2["robot_cfg"]["kinematics"] = apply_curobo_kinematics_overrides(
+                kin, Path(directory), robot_binding
+            )
+        return robot_cfg_v2, scene_model
+
+    with patch.object(planner_cls, "_build_robot_and_scene_cfg", wrapped_builder):
+        yield
 
 @contextmanager
 def host_articulation_properties(articulation_type):
@@ -97,11 +251,20 @@ def launch_application(gpu):
     from isaaclab.app import AppLauncher
     from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
+    slot_dir, needs_flush = acquire_driver_shader_cache_slot()
+    kit_parts = [
+        "--enable isaacsim.replicator.behavior",
+        "--enable isaacsim.sensors.camera",
+        f"--/rtx/shaderDb/driverShaderCachePath={slot_dir}",
+    ]
+    if needs_flush:
+        kit_parts.append("--/renderer/shadercache/driverDiskCache/flush=true")
+
     # The IPC close acknowledgement must be sent after SimulationApp.close
     # returns. Isaac's default fast_shutdown=True exits the process inside
     # close, which makes that acknowledgement impossible.
     launcher_arguments = argparse.Namespace(headless=True, enable_cameras=True, fast_shutdown=False, device="cuda:0",
-        device_id=gpu, kit_args="--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera")
+        device_id=gpu, kit_args=" ".join(kit_parts))
     add_zero_delay_kit_args(launcher_arguments)
     return AppLauncher(launcher_arguments).app
 
@@ -121,8 +284,9 @@ def create_environment(arguments, app, directory, config, robot_binding):
                 raise ValueError("policy_inference_is_owned_by_Harness")
 
     # The native environment owns reset, interpolation, scoring and limits.
-    # Only its external websocket policy reset is replaced by the local owner.
-    with patch.object(eval_env, "WsModelClient", HarnessPolicyReset):
+    # Only its external websocket policy reset is replaced by the local owner,
+    # and ARX-X5 cuRobo receives real physical joint limits & calibrated self-collision buffer.
+    with patch.object(eval_env, "WsModelClient", HarnessPolicyReset), sanitized_curobo_planner(directory, robot_binding):
         env = eval_env.create_eval_env(config, app)
     env.save_dir = str(directory / "native-eval")
     env._stream_dir = str(Path(env.save_dir) / "_stream")

@@ -219,6 +219,17 @@ class RoboDojoAdapter:
         self.native_actions_dispatched = 0
         self.control_hz = float(self.obs.collect_freq)
         self.native_step_ticks = int(self.obs.collect_interval)
+        from ni_rua.robot.embodiments.arx_x5.profile import (
+            ARX_X5,
+            apply_joint_limits_to_manifest,
+            arx_x5_planning_joint_limits_rad,
+            intersect_joint_limits,
+        )
+        physical_limits = (
+            arx_x5_planning_joint_limits_rad()
+            if self.robot_binding.robot.robot_model_id == ARX_X5.robot_model_id
+            else {}
+        )
         self.arm_step_limits, self.arm_velocity_step_limits = {}, {}
         self.arm_joint_limits, self.arm_joint_names = {}, {}
         for robot, asset in zip(self.robot.robot_list, self.robot.robot_key):
@@ -227,8 +238,14 @@ class RoboDojoAdapter:
                 side = robot.arm_name.split("_")[0]
                 self.arm_step_limits[side] = np.minimum(velocity / self.control_hz, 0.05)
                 self.arm_velocity_step_limits[side] = velocity / self.control_hz
-                self.arm_joint_limits[side] = asset.data.soft_joint_pos_limits[0, robot.arm_joint_indices].cpu().tolist()
-                self.arm_joint_names[side] = list(robot.arm_joints_name)
+                live_limits = asset.data.soft_joint_pos_limits[0, robot.arm_joint_indices].cpu().tolist()
+                joint_names = list(robot.arm_joints_name)
+                self.arm_joint_limits[side] = (
+                    intersect_joint_limits(live_limits, joint_names, physical_limits)
+                    if physical_limits
+                    else live_limits
+                )
+                self.arm_joint_names[side] = joint_names
         self.gripper_step_limit = min(1.0, 0.2 * self.native_step_ticks, 0.25)
         self.eef_gripper_dwell_step = min(self.gripper_step_limit, 0.18)
         native_step = self.env.step
@@ -247,7 +264,12 @@ class RoboDojoAdapter:
         self.env.step = tracked_step
         self.versions = self._versions(root)
         from ni_rua.robot.model.robot_model import urdf_manifest
-        self.robot_model = urdf_manifest(root / self.robot_binding.urdf_path) if has_calibration(self.observation_profile) else None
+        raw_manifest = urdf_manifest(root / self.robot_binding.urdf_path) if has_calibration(self.observation_profile) else None
+        self.robot_model = (
+            apply_joint_limits_to_manifest(raw_manifest, physical_limits)
+            if (raw_manifest is not None and physical_limits)
+            else raw_manifest
+        )
         self.seed, self.layout_id = arguments.seed, arguments.layout_id
         self._initialize_evaluator()
         self.camera_calibration = self._camera_calibration() if has_calibration(self.observation_profile) else None
@@ -1245,11 +1267,14 @@ class RoboDojoAdapter:
         active_names = getattr(planner, "active_joints_name", None)
         tool_frames = getattr(planner, "tool_frames", None)
         frame_bias = getattr(planner, "frame_bias", None)
+        allowed_urdf_paths = {(self.root / self.robot_binding.urdf_path).resolve()}
+        if getattr(self, "directory", None) is not None:
+            allowed_urdf_paths.add((Path(self.directory) / "planner_model" / self.robot_binding.urdf_path.name).resolve())
         if (cspace_names is None or active_names is None or tool_frames is None or frame_bias is None
                 or len(names) != 6 or list(cspace_names) != names
                 or list(active_names) != names or list(tool_frames) != ["link6"]
                 or np.asarray(frame_bias).shape != (3,) or np.any(np.asarray(frame_bias) != 0)
-                or path.resolve() != (self.root / self.robot_binding.urdf_path).resolve()
+                or path.resolve() not in allowed_urdf_paths
                 or config.get("extra_links")):
             raise ValueError("unsupported_joint_replan_geometry")
         model = getattr(self, "_joint_replan_model", None)
@@ -1443,7 +1468,13 @@ class RoboDojoAdapter:
                                                      "diagnostic_error": type(error).__name__})
             result = planner.plan_path(current, native_target, robot.entity_origin_pose)
         key = self.robot.robot_key[self.robot.robot_list.index(robot)]
-        limits = key.data.soft_joint_pos_limits[0, robot.arm_joint_indices].cpu().numpy()
+        arm_name = getattr(robot, "arm_name", None)
+        side = arm_name.split("_")[0] if isinstance(arm_name, str) and arm_name else None
+        cached_arm_limits = getattr(self, "arm_joint_limits", None)
+        if side is not None and isinstance(cached_arm_limits, dict) and side in cached_arm_limits:
+            limits = self.np.asarray(cached_arm_limits[side], dtype=float)
+        else:
+            limits = key.data.soft_joint_pos_limits[0, robot.arm_joint_indices].cpu().numpy()
         if result["status"] != "Success":
             if getattr(self, "joint_replan_enabled", False) and joint_replan_context is not None and planning_diagnostics:
                 ik_candidates = [
@@ -1820,6 +1851,13 @@ class RoboDojoAdapter:
         try:
             if model is None:
                 model = urdf_manifest(self.root / self.robot_binding.urdf_path)
+                from ni_rua.robot.embodiments.arx_x5.profile import (
+                    ARX_X5,
+                    apply_joint_limits_to_manifest,
+                    arx_x5_planning_joint_limits_rad,
+                )
+                if self.robot_binding.robot.robot_model_id == ARX_X5.robot_model_id:
+                    model = apply_joint_limits_to_manifest(model, arx_x5_planning_joint_limits_rad())
             for side, state in before["arms"].items():
                 pose = state["ee_pose"]
                 if (state.get("source_kind") != "measurement" or pose.get("source_kind") != "measurement"

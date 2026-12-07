@@ -463,7 +463,7 @@ class UnifiedNDofKinematicsTests(unittest.TestCase):
         x5_spec = ikp.resolve_6r_chain_spec("right")
         k_chain = x5_spec.to_kinematic_chain()
         t_wb = ikp.resolve_arm_base_transform("right")
-        q6_goal = np.array([0.15, 0.55, -0.75, 0.30, -0.20, 0.10], dtype=np.float64)
+        q6_goal = np.array([0.15, 0.55, 0.75, 0.30, -0.20, 0.10], dtype=np.float64)
         t_tip_w = kin.fk_links(k_chain, q6_goal, T_world_base=t_wb)[k_chain.tip_link]
         quat_wxyz = np.array(
             [

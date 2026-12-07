@@ -257,6 +257,12 @@ class UniversalPinocchioModel:
                 for j_name in chain.arm_joint_names
                 if model.existJointName(j_name)
             ]
+            # 将 EmbodimentSpec 单源真实物理限位同步到 Pinocchio 模型，避免读取 URDF 原始 ±10 rad 假限位
+            for idx_j, j_name in enumerate(chain.arm_joint_names):
+                if model.existJointName(j_name):
+                    q_idx = int(model.joints[model.getJointId(j_name)].idx_q)
+                    model.lowerPositionLimit[q_idx] = float(chain.joint_lower_rad[idx_j])
+                    model.upperPositionLimit[q_idx] = float(chain.joint_upper_rad[idx_j])
             if chain.end_effector is not None:
                 ee_idx_q[chain.chain_id] = [
                     int(model.joints[model.getJointId(j_name)].idx_q)

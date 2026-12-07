@@ -1012,6 +1012,132 @@ class KinematicsPinkAndDlsFallbackTests(unittest.TestCase):
         # 既有 Pink/DAQP 契约未被破坏
         self.assertEqual(kin.ik_backend(), "pink_daqp")
 
+    def test_arx_x5_single_source_physical_limits_reject_out_of_range_ik_and_urdf_helpers(self) -> None:
+        from ni_rua.robot.embodiments.arx_x5 import (
+            apply_joint_limits_to_manifest,
+            arx_x5_chain,
+            arx_x5_planning_joint_limits_rad,
+            arx_x5_spec,
+            intersect_joint_limits,
+            rewrite_urdf_joint_limits,
+        )
+        from ni_rua.robot.model.universal_pinocchio import UniversalPinocchioModel
+        from ni_rua.robot.motion.reachability import resolve_6r_chain_spec
+
+        kin = self.kin
+        expected = arx_x5_planning_joint_limits_rad()
+        chain = arx_x5_chain()
+        spec = arx_x5_spec()
+
+        # 1) 单源真实物理限位同步覆盖 arx_x5_chain、arx_x5_spec、resolve_6r_chain_spec 与 UniversalPinocchioModel
+        for idx, name in enumerate(chain.joint_names):
+            lo_exp, hi_exp = expected[name]
+            self.assertAlmostEqual(float(chain.joint_limits_rad[idx, 0]), lo_exp, places=6)
+            self.assertAlmostEqual(float(chain.joint_limits_rad[idx, 1]), hi_exp, places=6)
+        self.assertEqual(expected["joint5"], (-1.571, 1.571))
+
+        for core_chain in spec.chains:
+            for idx, name in enumerate(core_chain.arm_joint_names):
+                self.assertAlmostEqual(core_chain.joint_lower_rad[idx], expected[name][0], places=6)
+                self.assertAlmostEqual(core_chain.joint_upper_rad[idx], expected[name][1], places=6)
+
+        for arm in ("left", "right"):
+            r_chain = resolve_6r_chain_spec(arm).to_kinematic_chain()
+            np.testing.assert_allclose(r_chain.joint_limits_rad, chain.joint_limits_rad, atol=1e-9)
+
+        p_bundle_model, _, _ = kin._pin_bundle(chain)
+        for j_idx in range(1, p_bundle_model.njoints):
+            j_name = p_bundle_model.names[j_idx]
+            if j_name in expected:
+                idx_q = int(p_bundle_model.joints[j_idx].idx_q)
+                self.assertAlmostEqual(float(p_bundle_model.lowerPositionLimit[idx_q]), expected[j_name][0], places=6)
+                self.assertAlmostEqual(float(p_bundle_model.upperPositionLimit[idx_q]), expected[j_name][1], places=6)
+
+        from ni_rua.robot.model.universal_pinocchio import _normalize_urdf_xml
+        with zipfile.ZipFile(ROOT / "ni_rua" / "robot" / "model" / "robot_information_data" / "arx_x5" / "geometry_model.zip") as zf:
+            x5_urdf_xml = _normalize_urdf_xml(zf.read("X5A.urdf"))
+        pin_model = object.__new__(UniversalPinocchioModel)
+        pin_model.spec = spec
+        pin_model._xml = x5_urdf_xml
+        pin_model._pin_cache = None
+        p_model, _, _ = pin_model._ensure_pinocchio()
+        for j_idx in range(1, p_model.njoints):
+            j_name = p_model.names[j_idx]
+            if j_name in expected:
+                idx_q = int(p_model.joints[j_idx].idx_q)
+                self.assertAlmostEqual(float(p_model.lowerPositionLimit[idx_q]), expected[j_name][0], places=6)
+                self.assertAlmostEqual(float(p_model.upperPositionLimit[idx_q]), expected[j_name][1], places=6)
+
+        # 2) 构造需 joint5=+1.98 rad（复现 insert_key 假解）的目标位姿：所有 IK 求解器绝不输出越界解
+        x5_fake = chain.with_limits(np.array([[-10.0, 10.0]] * 5 + [[-3.14, 3.14]], dtype=np.float64))
+        q_illegal = np.array([0.15, 1.45, 1.35, -0.45, 1.98, 0.20], dtype=np.float64)
+        T_illegal = kin.fk_links(x5_fake, q_illegal)[chain.tip_link]
+        fake_res = kin.solve_ik(x5_fake, T_illegal, q_illegal - np.array([0.0, 0.0, 0.0, 0.0, 0.05, 0.0]))
+        self.assertTrue(fake_res.converged)
+        self.assertGreater(float(fake_res.q_rad[4]), 1.90)
+
+        lo, hi = chain.joint_limits_rad[:, 0], chain.joint_limits_rad[:, 1]
+        seeds = np.array(
+            [
+                [0.15, 1.45, 1.35, -0.45, 1.50, 0.20],
+                [0.15, 1.45, 1.35, -0.45, -1.50, 0.20],
+                [0.0, 1.50, 1.50, -0.50, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        # 向量化纯 NumPy IK 与 Pink 批量 IK 均严格落入真实硬件限位内，绝不放行 |joint5| > 1.571
+        q_np, pe_np, re_np = kin.solve_ik_multi_pose_numpy(chain, T_illegal[:3, 3], T_illegal[:3, :3], seeds, max_iters=30)
+        self.assertTrue(np.all(q_np >= lo[None, None, :] - 1e-6))
+        self.assertTrue(np.all(q_np <= hi[None, None, :] + 1e-6))
+        self.assertLessEqual(float(np.max(np.abs(q_np[:, :, 4]))), 1.571 + 1e-6)
+        self.assertTrue(bool(np.all((pe_np > 0.002) | (re_np > 0.02))))
+
+        q_pink = kin.solve_ik_batch(chain, T_illegal[:3, 3], T_illegal[:3, :3], seeds, max_iters=25)
+        self.assertTrue(np.all(q_pink >= lo[None, :] - 1e-6))
+        self.assertTrue(np.all(q_pink <= hi[None, :] + 1e-6))
+        self.assertLessEqual(float(np.max(np.abs(q_pink[:, 4]))), 1.571 + 1e-6)
+
+        real_res = kin.solve_ik(chain, T_illegal, seeds[0], kin.IKOptions(restarts=2))
+        self.assertTrue(np.all(real_res.q_rad >= lo - 1e-6))
+        self.assertTrue(np.all(real_res.q_rad <= hi + 1e-6))
+        if real_res.converged:
+            # 若找到等价安全分支，必须经真实 FK 核验且 joint5 严格在 ±1.571 内
+            pe_chk, oe_chk = kin.pose_error(kin.fk_links(chain, real_res.q_rad)[chain.tip_link], T_illegal)
+            self.assertLessEqual(pe_chk, 1e-3)
+            self.assertLessEqual(oe_chk, 1e-2)
+
+        # 3) intersect_joint_limits / apply_joint_limits_to_manifest / rewrite_urdf_joint_limits 契约验证
+        tight = intersect_joint_limits(
+            [[-10.0, 10.0], [-0.10, 10.0], [-10.0, 10.0]],
+            ["joint5", "joint2", "joint7"],
+            expected,
+        )
+        self.assertEqual(tight, [[-1.571, 1.571], [-0.10, 3.665], [-10.0, 10.0]])
+        with self.assertRaises(ValueError):
+            intersect_joint_limits([[2.0, 3.0]], ["joint5"], expected)
+
+        manifest = {
+            "joints": [
+                {"name": "joint5", "limits": {"lower": -10.0, "upper": 10.0}},
+                {"name": "joint7", "limits": {"lower": 0.0, "upper": 0.044}},
+            ]
+        }
+        patched_manifest = apply_joint_limits_to_manifest(manifest, expected)
+        self.assertEqual(patched_manifest["joints"][0]["limits"], {"lower": -1.571, "upper": 1.571})
+        self.assertEqual(patched_manifest["joints"][1]["limits"], {"lower": 0.0, "upper": 0.044})
+        self.assertEqual(manifest["joints"][0]["limits"], {"lower": -10.0, "upper": 10.0})
+
+        urdf_xml = (
+            '<?xml version="1.0"?>'
+            '<robot name="x5">'
+            '<joint name="joint5" type="revolute"><limit lower="-10.0" upper="10.0" effort="10" velocity="3"/></joint>'
+            '<joint name="joint7" type="prismatic"><limit lower="0.0" upper="0.044" effort="10" velocity="1"/></joint>'
+            '</robot>'
+        )
+        rewritten = rewrite_urdf_joint_limits(urdf_xml, expected)
+        self.assertIn('lower="-1.571000" upper="1.571000"', rewritten)
+        self.assertIn('lower="0.0" upper="0.044"', rewritten)
+
 
 if __name__ == "__main__":
     unittest.main()
