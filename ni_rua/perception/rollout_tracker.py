@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -1291,16 +1292,14 @@ def _endpoint_3d_deltas(
 
 
 def has_visual_ledger_content(vl: dict[str, Any] | None) -> bool:
-    """判断 `visual_ledger` 是否包含真实视觉采样、持物共动、遮挡跃迁或端点 3D 物体差分（零视觉数据时抑制空块）。"""
+    """判断 `visual_ledger` 是否包含真实追踪目标、持物共动、遮挡跃迁、静止背景或端点 3D 物体差分（零目标数据时抑制空块）。"""
     if not isinstance(vl, dict):
         return False
-    sampling = vl.get("sampling") if isinstance(vl.get("sampling"), dict) else {}
     ep = vl.get("endpoint_delta_3d_m") if isinstance(vl.get("endpoint_delta_3d_m"), dict) else {}
     return bool(
-        int(sampling.get("frames") or 0) > 0
-        or int(sampling.get("dropped") or 0) > 0
-        or vl.get("held")
+        vl.get("held")
         or vl.get("transitions")
+        or int(vl.get("stationary_others") or 0) > 0
         or (isinstance(ep.get("objects"), list) and len(ep["objects"]) > 0)
     )
 
@@ -1754,6 +1753,8 @@ class VisualRolloutTracker:
         self._prev_step: int | None = None
         self._worker_errors: int = 0
         self._guard_cursor: dict[str, int] = {}
+        self._l1_push_cursor: dict[str, int] = {}
+        self._l1_snapshot_callback: Callable[[dict[str, Any]], None] | None = None
         self._last_snapshot: tuple[list[AlignedVisualSample], dict[str, Any]] | None = None
         self._last_progress_dispatch_s: float | None = None
         self._deferred_sync_progress: VisualFramePacket | None = None
@@ -1777,6 +1778,11 @@ class VisualRolloutTracker:
                 self._action = action
             if profile is not None:
                 self._profile = profile
+
+    def set_l1_snapshot_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        """注册或清除每帧 L1 视觉测量产出后的只读快照回调（供 Harness 推送至跨进程 Worker）。"""
+        with self._lock:
+            self._l1_snapshot_callback = callback if callable(callback) else None
 
     def record_proprio(self, sample: ProprioSample) -> None:
         """记录一条 25 Hz 本体 FK/夹爪采样。"""
@@ -1923,6 +1929,73 @@ class VisualRolloutTracker:
                     image_size_wh=packet.image_size_wh,
                 )
             )
+        self._emit_l1_snapshot()
+
+    @staticmethod
+    def _effective_hz(samples: list[AlignedVisualSample]) -> float:
+        frames_eval = len(samples)
+        if frames_eval >= 2:
+            dt = max(0.0, float(samples[-1].monotonic_s) - float(samples[0].monotonic_s))
+            return round(float(frames_eval - 1) / dt, 2) if dt > 1e-4 else 0.0
+        return 0.0
+
+    @staticmethod
+    def _format_guard_sample(
+        tid: str,
+        row: Mapping[str, Any],
+        *,
+        eff_hz: float,
+        ts_by_idx: Mapping[int, float],
+        stage_id: str | None = None,
+        step_index: int | None = None,
+    ) -> dict[str, Any]:
+        fidx = int(row["frame_index"])
+        return dict(
+            target_id=tid,
+            ee_drift_px=row.get("ee_drift_px"),
+            obj_logit=row.get("object_score_logit"),
+            arm_overlap_frac=row.get("arm_overlap_frac"),
+            clock_sync=str(row.get("clock_sync") or "unknown"),
+            effective_hz=eff_hz,
+            frame_index=fidx,
+            step_index=row.get("executed_step") if row.get("executed_step") is not None else step_index,
+            stage_id=row.get("stage_id") or stage_id,
+            timestamp_s=ts_by_idx.get(fidx),
+            visibility=row.get("visibility"),
+            keyframe_obs_id=row.get("observation_id"),
+        )
+
+    def _emit_l1_snapshot(self) -> None:
+        """在注册了快照回调时，使用独立游标增量构建最新 L1 视觉快照并锁外推送。"""
+        with self._lock:
+            cb = self._l1_snapshot_callback
+        if cb is None:
+            return
+        samples, l1 = self._compute_l1_snapshot()
+        if not samples:
+            return
+        eff_hz = self._effective_hz(samples)
+        ts_by_idx = {s.frame_index: s.monotonic_s for s in samples}
+        co_traces = l1.get("co_motion_traces") or {}
+        per_track = l1.get("per_track_timeline") or {}
+        all_tids = list(dict.fromkeys([*co_traces.keys(), *per_track.keys()]))
+        fresh_samples: list[dict[str, Any]] = []
+        with self._lock:
+            for tid in all_tids:
+                rows = co_traces.get(tid)
+                if rows is None:
+                    rows = per_track.get(tid, [])
+                if not rows:
+                    continue
+                cursor = int(self._l1_push_cursor.get(tid, -1))
+                new_rows = [r for r in rows if int(r.get("frame_index", -1)) > cursor]
+                if not new_rows:
+                    continue
+                self._l1_push_cursor[tid] = max(int(r["frame_index"]) for r in new_rows)
+                for r in new_rows:
+                    fresh_samples.append(self._format_guard_sample(tid, r, eff_hz=eff_hz, ts_by_idx=ts_by_idx))
+        if fresh_samples:
+            cb({"effective_hz": eff_hz, "samples": fresh_samples})
 
     def _compute_l1_snapshot(self) -> tuple[list[AlignedVisualSample], dict[str, Any]]:
         with self._lock:
@@ -1964,12 +2037,7 @@ class VisualRolloutTracker:
         samples, l1 = self._compute_l1_snapshot()
         if not samples:
             return None
-        frames_eval = len(samples)
-        if frames_eval >= 2:
-            dt = max(0.0, float(samples[-1].monotonic_s) - float(samples[0].monotonic_s))
-            eff_hz = round(float(frames_eval - 1) / dt, 2) if dt > 1e-4 else 0.0
-        else:
-            eff_hz = 0.0
+        eff_hz = self._effective_hz(samples)
 
         rows = (l1.get("co_motion_traces") or {}).get(tid)
         if rows is None:
@@ -1985,26 +2053,17 @@ class VisualRolloutTracker:
             self._guard_cursor[tid] = max(int(r["frame_index"]) for r in new_rows)
 
         ts_by_idx = {s.frame_index: s.monotonic_s for s in samples}
-        out: list[dict[str, Any]] = []
-        for r in new_rows:
-            fidx = int(r["frame_index"])
-            out.append(
-                dict(
-                    target_id=tid,
-                    ee_drift_px=r.get("ee_drift_px"),
-                    obj_logit=r.get("object_score_logit"),
-                    arm_overlap_frac=r.get("arm_overlap_frac"),
-                    clock_sync=str(r.get("clock_sync") or "unknown"),
-                    effective_hz=eff_hz,
-                    frame_index=fidx,
-                    step_index=r.get("executed_step") if r.get("executed_step") is not None else step_index,
-                    stage_id=r.get("stage_id") or stage_id,
-                    timestamp_s=ts_by_idx.get(fidx),
-                    visibility=r.get("visibility"),
-                    keyframe_obs_id=r.get("observation_id"),
-                )
+        return [
+            self._format_guard_sample(
+                tid,
+                r,
+                eff_hz=eff_hz,
+                ts_by_idx=ts_by_idx,
+                stage_id=stage_id,
+                step_index=step_index,
             )
-        return out
+            for r in new_rows
+        ]
 
     def flush(self, timeout_s: float = 1.0) -> None:
         """等待异步队列排空（限频开启时确保全部必达/终态帧与在途推理完成后收口，不空等过期中间帧冷却）。"""

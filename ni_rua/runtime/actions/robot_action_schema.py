@@ -47,6 +47,7 @@ from ...robot.motion.motion_tolerance import MAX_DOWNWARD_DZ_M, MAX_UPWARD_DZ_M
 from .contract_builders import build_resolved_run_contract
 from .pose_alternatives import pose_alternatives_schema, reachability_probe_schema
 from .post_measure import post_measure_schema
+from .stage_boundary_gate import continue_if_json_schema
 from .stage_defaults import stage_defaults_schema
 
 
@@ -519,6 +520,7 @@ def _build(profile, contract):
         jaw_grasp=jaw_grasp,
         has_jaw_symmetry=has_jaw_symmetry,
     )
+    move['continue_if'] = continue_if_json_schema()
     move['reason'] = {'type': 'string'}
     req_arm = ['arm'] if multi else []
     sugar_excl = ({'required': ['target_ref']}, {'required': ['align_held_center_to_m']}) if has_sugar else ()
@@ -583,7 +585,9 @@ def _build(profile, contract):
         'gripper': stage_schema('gripper', {
             'goal_normalized': {'type': 'number', 'minimum': 0, 'maximum': 1},
             'checkpoint_after_gripper': {'type': 'boolean'}, **grip_guard_schema, **deepcopy(squeeze_schema),
-            **jaw_speed_schema, **deepcopy(carry_slip_schema), 'reason': {'type': 'string'}},
+            **jaw_speed_schema, **deepcopy(carry_slip_schema),
+            'continue_if': continue_if_json_schema(),
+            'reason': {'type': 'string'}},
             required=[*req_arm, 'goal_normalized'],
             allOf=[_exclusive_fields('gripper_speed_scale', 'gripper_speed_preset')]),
         'observe': stage_schema('observe', {
@@ -841,6 +845,7 @@ def _build(profile, contract):
             } if has_wrist_cam else {}),
         } if has_sugar else {}),
         'pose_alternatives': move['pose_alternatives']['description'],
+        'continue_if': move['continue_if']['description'],
         'reason': 'Required nonblank checkpoint note on observe; optional rationale note on move/gripper/template stages.'}
     if jaw_grasp is not None:
         approach_axis = _axis(gripper.approach_axis_local)
@@ -957,7 +962,7 @@ def _build(profile, contract):
         'angles_deg', 'grasp_position_m', 'position_m', 'quaternion_xyzw', 'grasp_centre_m', 'align_held_center_to_m',
         'pose_alternatives',
     })
-    nested_props_omit = frozenset({'target_ref', 'compliance', 'gripper_motion'})
+    nested_props_omit = frozenset({'target_ref', 'compliance', 'gripper_motion', 'continue_if'})
     nested_items_omit = frozenset({'pose_alternatives'})
     stage_flat_props = {
         field: {k: ({'type': 'object'} if (k == 'items' and field in nested_items_omit) else deepcopy(v))
@@ -966,7 +971,7 @@ def _build(profile, contract):
                 and not (k == 'minItems' and field in min_items_omit)
                 and not (k == 'properties' and field in nested_props_omit)
                 and not (k == 'pattern' and field == 'reason')
-                and k not in {'minLength', 'required', 'additionalProperties'}}
+                and k not in {'minLength', 'required', 'additionalProperties', 'minProperties'}}
         for schema in stage_schemas.values()
         for field, value in schema['properties'].items()
     }

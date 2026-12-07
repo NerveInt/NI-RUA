@@ -3525,6 +3525,410 @@ class StageBoundaryGateAndAsyncFKEvidenceTests(unittest.TestCase):
         self.assertEqual(ori_max, math.pi)
         self.assertEqual(validate_continue_if({"max_ee_ori_err_rad": ori_max})["max_ee_ori_err_rad"], math.pi)
 
+    def test_end_to_end_schema_unified_actions_harness_boundary_gate_visual_ledger_and_vg_push(self):
+        """端到端集成回归：验证 robot_action_schema -> unified_actions -> Harness.execute -> HostStageBoundaryEvaluator -> VisualRolloutTracker 全链路。"""
+        import json
+        import tempfile
+        import time
+        from pathlib import Path
+        from jsonschema import ValidationError, validate
+        from ni_rua.core.config import Config
+        from ni_rua.core.presentation import reply_budget
+        from ni_rua.core.storage.store import Store
+        from ni_rua.perception.rollout_tracker import VisualRolloutTracker
+        from ni_rua.robot.ipc.protocol import WorkerVisualSnapshotStore
+        from ni_rua.robot.motion.stage_boundary_gate import StageBoundaryRequest
+        from ni_rua.runtime.actions.robot_action_schema import build as build_ra_contract
+        from ni_rua.runtime.actions.unified_actions import compile_request
+        from ni_rua.runtime.harness import Harness
+        from ni_rua.runtime.tools.catalog_guide import CONTINUE_IF_COLD_FIELD_PATH, reference_document
+        from ni_rua.runtime.tools.definitions import public_definitions
+        from support.fixture_robot import FixtureRobot
+        from support.motion_fixtures import dual_arm_capabilities
+        from support.tool_fixture import install_registry
+
+        # 1) Schema 与分层目录验证：move/gripper 合法、observe 拒收；layered_v3 收入冷区且 tool_reference.md 完整披露
+        ra_ns = build_ra_contract()
+        self.assertIn("continue_if", ra_ns.stage_schemas["move"]["properties"])
+        self.assertIn("continue_if", ra_ns.stage_schemas["gripper"]["properties"])
+        self.assertNotIn("continue_if", ra_ns.stage_schemas["observe"]["properties"])
+        validate(
+            {
+                "mode": "execute_if_clean",
+                "observation_id": "obs_1",
+                "stages": [
+                    {
+                        "id": "grasp",
+                        "kind": "gripper",
+                        "arm": "left",
+                        "goal_normalized": 0.0,
+                        "continue_if": {
+                            "min_aperture_m": 0.01,
+                            "target_id": "o3",
+                            "require_tracked": True,
+                            "min_track_confidence": 0.6,
+                        },
+                    }
+                ],
+            },
+            ra_ns.tool["inputSchema"],
+        )
+        with self.assertRaises(ValidationError):
+            validate(
+                {
+                    "mode": "preview",
+                    "observation_id": "obs_1",
+                    "stages": [{"id": "obs", "kind": "observe", "reason": "check", "continue_if": {"min_aperture_m": 0.01}}],
+                },
+                ra_ns.tool["inputSchema"],
+            )
+        tools_v3 = public_definitions(catalog_profile="layered_v3", strip_schema_descriptions=True)
+        ra_v3 = next(t for t in tools_v3 if t["name"] == "robot_action")
+        self.assertIn(f"{CONTINUE_IF_COLD_FIELD_PATH}: object --", ra_v3["description"])
+        ref_doc = reference_document(tools_v3)
+        self.assertIsNotNone(ref_doc)
+        self.assertIn("stages[].continue_if.min_aperture_m:", ref_doc)
+
+        # 2) 构造支持 set_stage_boundary_handler / push_visual_guard_snapshot 的端到端 Robot + Harness + VisualRolloutTracker
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = {"run_id": "e2e-ci", "episode_id": "ep-e2e-ci", "env_instance_id": "env-e2e", "env_generation": 1}
+        store = Store(tmp_dir / "store", identity)
+        self.addCleanup(store.close)
+        cfg = Config.load(environ={}).with_overrides({
+            "features": {
+                "external_perception": False,
+                "persistent_object_tracking": False,
+                "budgeted_action_reply": False,
+                "action_reply_profile": "full",
+                "reply_static_once": False,
+                "reply_compact_encoding": False,
+                "reply_same_as": False,
+            },
+            "images": {"action_feedback_policy": "all"},
+        })
+
+        class _EndToEndBoundaryRobot(FixtureRobot):
+            def __init__(self, root_dir: Path):
+                super().__init__(root_dir, identity)
+                self.adapter, _, _ = preview_adapter()
+                jaws(self.adapter)
+                self.boundary_handler = None
+                self.handler_history = []
+                self.pushed_snapshots = []
+                self.worker_snapshot_store = WorkerVisualSnapshotStore()
+                self.boundary_responses = {}
+
+            def start(self):
+                caps = {**super().start(), **dual_arm_capabilities()}
+                caps["unified_action"] = {"modes": ["preview", "preflight", "execute", "execute_if_clean", "direct", "inspect"]}
+                return caps
+
+            def observe(self):
+                raw = super().observe()
+                k_mat = [[520.0, 0.0, 320.0], [0.0, 520.0, 240.0], [0.0, 0.0, 1.0]]
+                t_wc = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 1.6],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+                cur_sim = int(getattr(self.adapter, "control_step", int(self.adapter.env.take_action_cnt[0]) * 10))
+                fid = f"cam_head-{cur_sim}"
+                urdf_joints = [
+                    dict(
+                        name=f"joint{i}",
+                        type="revolute",
+                        parent="base_link" if i == 1 else f"link{i - 1}",
+                        child=f"link{i}",
+                        axis=[0.0, 0.0, 1.0],
+                        T_parent_joint=[[1.0, 0.0, 0.0, 0.06], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+                    )
+                    for i in range(1, 7)
+                ]
+                return dict(
+                    raw,
+                    sim_step=cur_sim,
+                    cameras=[dict(camera_id="cam_head", frame_id=fid, png_path=str(self.path), width=1, height=1, control_dt_s=0.04)],
+                    robot_state=dict(self.adapter.state(), sim_step=cur_sim),
+                    camera_calibration=dict(
+                        reference_frame_id="env_origin",
+                        cameras={
+                            "cam_head": {
+                                "K": k_mat,
+                                "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+                                "distortion_model": "opencv",
+                                "image_size": [640, 480],
+                                "optical_axes": "+x right,+y down,+z forward",
+                                "T_world_camera": t_wc,
+                            }
+                        },
+                    ),
+                    camera_pose_sample=dict(
+                        reference_frame_id="env_origin",
+                        sim_step=cur_sim,
+                        step_domain="adapter_control_step",
+                        cameras={
+                            "cam_head": {
+                                "frame_id": fid,
+                                "T_world_camera": t_wc,
+                                "source_kind": "simulator_camera_transform",
+                            }
+                        },
+                    ),
+                    robot_model=dict(
+                        base_link="base_link",
+                        joints=urdf_joints,
+                        arms={
+                            "left": dict(base_link="base_link", ee_link="link6", T_world_base=np.eye(4).tolist()),
+                            "right": dict(base_link="base_link", ee_link="link6", T_world_base=np.eye(4).tolist()),
+                        },
+                    ),
+                )
+
+            def set_stage_boundary_handler(self, handler):
+                self.boundary_handler = handler
+                self.handler_history.append(handler is not None)
+
+            def push_visual_guard_snapshot(self, snapshot):
+                self.pushed_snapshots.append(deepcopy(dict(snapshot)))
+                self.worker_snapshot_store.ingest(snapshot)
+                return True
+
+            def preview_batch(self, action):
+                return self.adapter.preview_batch(action)
+
+            def execute(self, action, progress_callback=None, cancel_flag=None):
+                # 先上报一帧 5Hz 过程观测，驱动 Harness -> ProcessRolloutTracker -> VisualRolloutTracker -> push_visual_guard_snapshot
+                prog_obs = self.observe()
+                if progress_callback is not None:
+                    progress_callback({
+                        "phase": "executing",
+                        "stage_id": "approach",
+                        "executed_steps": 1,
+                        "sim_step": prog_obs.get("sim_step", 1),
+                        "observation": prog_obs,
+                        "keyframe": True,
+                    })
+                # 等待异步过程归档线程把关键帧喂给 VisualRolloutTracker 并推回 WorkerVisualSnapshotStore
+                deadline = time.monotonic() + 2.0
+                while not self.pushed_snapshots and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+                # 将绑定好的 HostStageBoundaryEvaluator 挂载到真实 batch_motion 适配器，由真实批执行器在阶段边界求值
+                assert self.boundary_handler is not None
+                observed_resps = []
+                orig_handler = self.boundary_handler
+
+                def _recording_eval(req):
+                    resp = orig_handler.evaluate_stage_boundary(req)
+                    observed_resps.append(resp)
+                    return resp
+
+                self.adapter.stage_boundary_evaluator = _recording_eval
+                try:
+                    receipt = self.adapter.execute(action, lambda _u: None, cancel_flag or threading.Event())
+                finally:
+                    self.adapter.stage_boundary_evaluator = None
+                if observed_resps:
+                    self.boundary_responses[action["action_id"]] = observed_resps[-1]
+                if isinstance(receipt.get("before_state"), dict):
+                    receipt["before_state"]["sim_step"] = int(receipt["execution_interval"]["start_sim_step"])
+                    receipt["before_state"]["step_domain"] = "adapter_control_step"
+                for rec in receipt.get("actual_trace") or ():
+                    if isinstance(rec, dict) and isinstance(rec.get("state"), dict):
+                        rec["state"]["sim_step"] = int(rec["sim_step"])
+                        rec["state"]["step_domain"] = "adapter_control_step"
+                receipt["before_observation"] = prog_obs
+                receipt["terminal_observation"] = self.observe()
+                return receipt
+
+        robot = _EndToEndBoundaryRobot(tmp_dir / "robot")
+        track_state = {"visible": True}
+
+        def _fake_track_step(_pkt):
+            if track_state["visible"]:
+                return [
+                    {
+                        "track_id": "o3",
+                        "mask_box_xyxy": [100.0, 100.0, 140.0, 140.0],
+                        "centroid_xy": [120.0, 120.0],
+                        "area_px": 1600.0,
+                        "object_score_logit": 3.5,
+                    }
+                ]
+            return []
+
+        def _tracker_factory(*, action=None, runtime=None):
+            return VisualRolloutTracker(
+                camera_id="cam_head",
+                held_track_by_arm={"left": "o3"},
+                track_step_fn=_fake_track_step,
+                action=action,
+                profile=getattr(runtime, "embodiment", None),
+                async_worker=False,
+            )
+
+        harness = Harness(store, robot, config=cfg)
+        install_registry(harness, cfg)
+        harness.visual_rollout_tracker_factory = _tracker_factory
+        harness.thread_id = "thr-e2e-ci"
+        harness.start()
+        init_obs = harness.observe({"tool_call_id": "init-obs"})
+        pose_a = periodic_pose([-0.125, 0.0, 0.0, 0.0, 0.0, 0.0])
+        pose_b = periodic_pose([-0.25, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        # 验证 compile_request 透传规范化 continue_if（且拒绝裸 target_id）
+        compiled = compile_request(
+            harness,
+            {
+                "observation_id": init_obs["observation_id"],
+                "stages": [
+                    {
+                        "id": "approach",
+                        "kind": "move",
+                        "arm": "left",
+                        **pose_a,
+                        "continue_if": {"target_id": "o3", "require_tracked": True, "min_track_confidence": 0.6},
+                    }
+                ],
+            },
+        )
+        self.assertEqual(
+            compiled["stages"][0]["continue_if"],
+            {"target_id": "o3", "require_tracked": True, "min_track_confidence": 0.6, "occlusion_policy": "stop", "timeout_s": 2.0},
+        )
+        with self.assertRaises(ValueError):
+            compile_request(
+                harness,
+                {
+                    "observation_id": init_obs["observation_id"],
+                    "stages": [
+                        {
+                            "id": "bad",
+                            "kind": "move",
+                            "arm": "left",
+                            **pose_a,
+                            "continue_if": {"target_id": "o3"},
+                        }
+                    ],
+                },
+            )
+
+        # 3) Case A (proceed): execute_if_clean 全链路放行 + 异步 FK 落盘汇合 + push_visual_guard_snapshot + visual_ledger 顶层受保护去重
+        obs_short = init_obs["observation_id"]
+        wire_ok = harness.handle_tool(
+            {
+                "threadId": harness.thread_id,
+                "turnId": "t-ok",
+                "callId": "c-ok",
+                "tool": "robot_action",
+                "arguments": {
+                    "mode": "execute_if_clean",
+                    "observation_id": obs_short,
+                    "stages": [
+                        {
+                            "id": "approach",
+                            "kind": "move",
+                            "arm": "left",
+                            **pose_a,
+                            "continue_if": {
+                                "target_id": "o3",
+                                "require_tracked": True,
+                                "min_track_confidence": 0.6,
+                            },
+                        },
+                        {
+                            "id": "lift",
+                            "kind": "move",
+                            "arm": "left",
+                            "depends_on": ["approach"],
+                            **pose_b,
+                        },
+                    ],
+                },
+            }
+        )
+        self.assertTrue(wire_ok["success"], wire_ok)
+        # 边界处理器在 finally 必须重置为 None
+        self.assertIsNone(robot.boundary_handler)
+        self.assertEqual(robot.handler_history, [True, False])
+        # L1 帧回调已推送至 push_visual_guard_snapshot 且 WorkerVisualSnapshotStore 可直接消费
+        self.assertGreaterEqual(len(robot.pushed_snapshots), 1)
+        vg_samples = robot.worker_snapshot_store.sample_visual_guard("o3")
+        self.assertIsNotNone(vg_samples)
+        self.assertEqual(vg_samples[0]["target_id"], "o3")
+        self.assertEqual(vg_samples[0]["visibility"], "visible")
+
+        text_ok = [json.loads(item["text"]) for item in wire_ok["contentItems"] if item.get("type") == "inputText"]
+        header_ok = text_ok[0]
+        self.assertEqual(header_ok["receipt"]["status"], "completed")
+        self.assertEqual(header_ok["receipt"]["completed_stage_ids"], ["approach", "lift"])
+        self.assertEqual(robot.boundary_responses[header_ok["action_id"]].decision, "proceed")
+        # 异步 FK 落盘已在返回前显式 join，计划记录具备真实 candidate_trajectory artifact_ref
+        saved_plan = store.read("unified_action_plan", header_ok["plan_id"])
+        self.assertIsInstance(saved_plan["trajectory_ref"], str)
+        self.assertEqual(saved_plan["fk_evidence_persist"]["status"], "persisted")
+        # process_trajectory 零 2× 重复挂载，且 visual_ledger 干净位于顶层受保护槽位（无嵌套重复）
+        self.assertNotIn("process_trajectory", header_ok["receipt"])
+        self.assertIn("process_trajectory", header_ok["trajectory_feedback"]["compact_3d_trajectory"])
+        self.assertIn("visual_ledger", header_ok)
+        self.assertNotIn("visual_ledger", header_ok["trajectory_feedback"]["compact_3d_trajectory"]["process_trajectory"])
+        fitted_ok, rep_ok = reply_budget.fit_reply_report(wire_ok["contentItems"], budget_bytes=2200)
+        self.assertEqual(rep_ok.get("protected_slots"), ["visual_ledger"])
+        head_fitted = json.loads(fitted_ok[0]["text"])
+        self.assertIn("visual_ledger", head_fitted)
+        self.assertLess(
+            reply_budget.text_cost_tokens(json.dumps({"visual_ledger": head_fitted["visual_ledger"]}, separators=(",", ":"))),
+            250,
+        )
+
+        # 4) Case B (stop): 目标丢失触发真实 batch_motion + HostStageBoundaryEvaluator 诚实停机（lift 未执行），且 finally 清理干净
+        track_state["visible"] = False
+        robot.pushed_snapshots.clear()
+        obs2_short = harness.latest["observation_id"]
+        wire_stop = harness.handle_tool(
+            {
+                "threadId": harness.thread_id,
+                "turnId": "t-stop",
+                "callId": "c-stop",
+                "tool": "robot_action",
+                "arguments": {
+                    "mode": "execute_if_clean",
+                    "observation_id": obs2_short,
+                    "stages": [
+                        {
+                            "id": "approach",
+                            "kind": "move",
+                            "arm": "left",
+                            **pose_a,
+                            "continue_if": {
+                                "target_id": "o3",
+                                "require_tracked": True,
+                            },
+                        },
+                        {
+                            "id": "lift",
+                            "kind": "move",
+                            "arm": "left",
+                            "depends_on": ["approach"],
+                            **pose_b,
+                        },
+                    ],
+                },
+            }
+        )
+        self.assertTrue(wire_stop["success"], wire_stop)
+        self.assertIsNone(robot.boundary_handler)
+        self.assertEqual(robot.handler_history, [True, False, True, False])
+        header_stop = json.loads(wire_stop["contentItems"][0]["text"])
+        self.assertEqual(header_stop["receipt"]["status"], "stopped")
+        self.assertEqual(header_stop["stages"]["lift"]["completed_steps"], 0)
+        self.assertEqual(robot.boundary_responses[header_stop["action_id"]].decision, "stopped")
+        self.assertEqual(
+            robot.boundary_responses[header_stop["action_id"]].stop_reason,
+            "continue_if_visual_measurement_unavailable",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

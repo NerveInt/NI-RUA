@@ -3382,6 +3382,9 @@
                     "type": "object"
                   }
                 },
+                "continue_if": {
+                  "type": "object"
+                },
                 "reason": {
                   "type": "string"
                 },
@@ -3856,6 +3859,82 @@
                           ]
                         }
                       },
+                      "continue_if": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "minProperties": 1,
+                        "properties": {
+                          "max_joint_speed_rad_s": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 10.0
+                          },
+                          "min_aperture_m": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 0.25
+                          },
+                          "max_aperture_m": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 0.25
+                          },
+                          "max_ee_pos_err_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 0.5
+                          },
+                          "max_ee_ori_err_rad": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 3.141592653589793
+                          },
+                          "target_id": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "require_tracked": {
+                            "type": "boolean"
+                          },
+                          "min_track_confidence": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "min_co_moved_frac": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "max_pad_drift_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 0.5
+                          },
+                          "max_target_shift_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "occlusion_policy": {
+                            "type": "string",
+                            "enum": [
+                              "stop",
+                              "exempt_arm_overlap"
+                            ]
+                          },
+                          "arm_overlap_exempt_gte": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "timeout_s": {
+                            "type": "number",
+                            "minimum": 0.05,
+                            "maximum": 10.0
+                          }
+                        }
+                      },
                       "reason": {
                         "type": "string"
                       }
@@ -4137,6 +4216,82 @@
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50
+                      },
+                      "continue_if": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "minProperties": 1,
+                        "properties": {
+                          "max_joint_speed_rad_s": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 10.0
+                          },
+                          "min_aperture_m": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 0.25
+                          },
+                          "max_aperture_m": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 0.25
+                          },
+                          "max_ee_pos_err_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 0.5
+                          },
+                          "max_ee_ori_err_rad": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 3.141592653589793
+                          },
+                          "target_id": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "require_tracked": {
+                            "type": "boolean"
+                          },
+                          "min_track_confidence": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "min_co_moved_frac": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "max_pad_drift_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 0.5
+                          },
+                          "max_target_shift_m": {
+                            "type": "number",
+                            "exclusiveMinimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "occlusion_policy": {
+                            "type": "string",
+                            "enum": [
+                              "stop",
+                              "exempt_arm_overlap"
+                            ]
+                          },
+                          "arm_overlap_exempt_gte": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 1.0
+                          },
+                          "timeout_s": {
+                            "type": "number",
+                            "minimum": 0.05,
+                            "maximum": 10.0
+                          }
+                        }
                       },
                       "reason": {
                         "type": "string"

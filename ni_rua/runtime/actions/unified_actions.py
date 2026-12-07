@@ -41,6 +41,11 @@ from .robot_action_schema import (
     _validate_stage,
     build as robot_action_contract,
 )
+from .stage_boundary_gate import (
+    CONTINUE_IF_FIELD,
+    extract_compiled_stage_continue_if,
+    validate_stage_continue_if_args,
+)
 from ...core.action_validation import capability_arms, embodiment_or_default
 from ...core.episode_state import StateSlot, slot_get, slot_peek, slot_set
 
@@ -49,6 +54,7 @@ UNIFIED_PLAN_SEQ_SLOT: StateSlot = StateSlot("unified_plan_sequence", lambda: No
 UNIFIED_ACTION_SEQ_SLOT: StateSlot = StateSlot("unified_action_sequence", lambda: None, scope="run")
 UNIFIED_ACTION_CALL_IDS_SLOT: StateSlot[dict] = StateSlot("unified_action_call_ids", dict, scope="run")
 UNIFIED_TOOL_RESULTS_SLOT: StateSlot[dict] = StateSlot("unified_tool_results", dict, scope="run")
+UNIFIED_ACTION_FK_TASKS_SLOT: StateSlot[dict] = StateSlot("unified_action_fk_tasks", dict, scope="run")
 
 
 def _records(harness):
@@ -57,6 +63,40 @@ def _records(harness):
         records = {}
         slot_set(harness, UNIFIED_ACTION_PLANS_SLOT, records, legacy_attr="unified_action_plans")
     return records
+
+
+def _fk_tasks(harness):
+    tasks = slot_get(harness, UNIFIED_ACTION_FK_TASKS_SLOT, legacy_attr="_unified_action_fk_tasks")
+    if not isinstance(tasks, dict):
+        tasks = {}
+        slot_set(harness, UNIFIED_ACTION_FK_TASKS_SLOT, tasks, legacy_attr="_unified_action_fk_tasks")
+    return tasks
+
+
+def _finalize_deferred_fk_evidence(harness, plan_id, *, raise_on_error=False):
+    """在终态回执封存、降级预览或计划淘汰前显式汇合异步 FK 轨迹证据落盘并补写计划记录。"""
+    if not isinstance(plan_id, str) or not plan_id:
+        return None
+    holder = _fk_tasks(harness).pop(plan_id, None)
+    if holder is None:
+        return None
+    from ...robot.motion.batch_motion import join_plan_fk_evidence
+    status = join_plan_fk_evidence(holder, timeout_s=10.0, raise_on_error=raise_on_error)
+    artifact_ref = status.get('artifact_ref') if isinstance(status, dict) and status.get('status') == 'persisted' else None
+    record = _records(harness).get(plan_id)
+    if isinstance(record, dict):
+        record['trajectory_ref'] = artifact_ref
+        if isinstance(record.get('summary'), dict):
+            record['summary']['trajectory_ref'] = artifact_ref
+        if isinstance(status, dict):
+            record['fk_evidence_persist'] = deepcopy(status)
+        try:
+            harness.store.save('unified_action_plan', plan_id, record)
+            harness.store.event('action.batch_preview', record['summary'], holder.get('correlation'), world_kind='internal')
+        except Exception:
+            if raise_on_error:
+                raise
+    return status
 
 
 def _next(harness, kind):
@@ -2031,6 +2071,7 @@ def compile_request(harness, args, *, obstacle_report=None):
     args = _expand_compile_time_stages(harness, args, profile, resolved_contract)
     stages = args['stages']
     original_ids = [stage.get('id') if isinstance(stage, dict) else None for stage in stages]
+    validate_stage_continue_if_args(args)
     has_compliance_preset = 'compliance_preset' in contract.tool['inputSchema']['properties']
     if 'compliance_preset' in args:
         if not has_compliance_preset and not has_compliance:
@@ -2094,6 +2135,9 @@ def compile_request(harness, args, *, obstacle_report=None):
         if stage_reason is not None and not isinstance(stage_reason, str):
             _validate_stage(stage_for_validation, profile, contract=resolved_contract)
             raise ValueError('invalid_stage_reason')
+        fields.pop(CONTINUE_IF_FIELD, None)
+        stage_continue_if = extract_compiled_stage_continue_if(stage, stage_kind=kind)
+        continue_if_field = {CONTINUE_IF_FIELD: stage_continue_if} if stage_continue_if is not None else {}
         if 'allow_jaw_symmetry' in args and not isinstance(args['allow_jaw_symmetry'], bool):
             raise ValueError('invalid_allow_jaw_symmetry')
         if 'allow_approach_tilt' in args and not isinstance(args['allow_approach_tilt'], bool):
@@ -2312,7 +2356,7 @@ def compile_request(harness, args, *, obstacle_report=None):
             _validate_stage(stage_for_validation, profile, contract=resolved_contract)
             output.append(dict(common, id=internal, action=own, **sym_field, **tilt_field, **joint_travel_fields, **allow_contact_field))
             output.append(dict(id=common['id'], arm=arm, kind='gripper', depends_on=[internal],
-                action=jaw_action, **chk_field, **grip_guard_fields))
+                action=jaw_action, **chk_field, **grip_guard_fields, **continue_if_field))
             jg_val = jaw_goal(jaw_action)
             if jg_val is not None:
                 if jg_val < 0.5:
@@ -2321,7 +2365,7 @@ def compile_request(harness, args, *, obstacle_report=None):
                     arm_closed_in_batch.discard(arm)
         else:
             _validate_stage(stage_for_validation, profile, contract=resolved_contract)
-            output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields, **allow_contact_field))
+            output.append(dict(common, action=own, **chk_field, **sym_field, **tilt_field, **grip_guard_fields, **joint_travel_fields, **allow_contact_field, **continue_if_field))
             jg_val = jaw_goal(own)
             if jg_val is not None:
                 if jg_val < 0.5:
@@ -2910,7 +2954,7 @@ def _has_closing_jaw_stage(action):
     return False
 
 
-def _preview(harness, args, correlation, *, render_overlay=True, repair_report=None):
+def _preview(harness, args, correlation, *, render_overlay=True, repair_report=None, defer_fk_persist=False):
     from .inspection import _trajectory_image
     from .plan_continuation import resolve_continuation_args
     from .stage_defaults import apply_stage_defaults
@@ -2927,6 +2971,7 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
     if post_measure_specs is not None:
         validate_post_measure(post_measure_specs, profile=profile)
     validate_pose_alternatives_in_args(resolved_args)
+    validate_stage_continue_if_args(resolved_args)
     has_pose_alts = any(
         isinstance(st, dict) and isinstance(st.get('pose_alternatives'), list) and st['pose_alternatives']
         for st in (resolved_args.get('stages') or ())
@@ -3023,7 +3068,17 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
                                                                  stage_plans=raw.get('stage_plans'))
         if grasp_3d_targets:
             trajectory['grasp_3d_targets'] = grasp_3d_targets
-        reference = harness.store.put_artifact(canonical(trajectory).encode(), 'candidate_trajectory', 'application/json')
+        fk_task = None
+        if defer_fk_persist and not render_overlay:
+            from ...robot.motion.batch_motion import submit_fk_evidence_persist
+            # execute_if_clean 快路径将全帧 FK 轨迹 JSON 序列化与落盘交由后台线程，与物理执行重叠并在回执封存前显式 join
+            fk_task = submit_fk_evidence_persist(
+                trajectory,
+                writer=lambda payload: harness.store.put_artifact(payload, 'candidate_trajectory', 'application/json'),
+            )
+            reference = None
+        else:
+            reference = harness.store.put_artifact(canonical(trajectory).encode(), 'candidate_trajectory', 'application/json')
         profile = embodiment_of(harness)
         trajectory_summary = _summarize_candidate_trajectory(trajectory, action, raw, profile=profile)
         if render_overlay:
@@ -3119,12 +3174,17 @@ def _preview(harness, args, correlation, *, render_overlay=True, repair_report=N
             post_measure=deepcopy(post_measure_specs),
             summary=summary, trajectory_ref=reference, settle=settle)
         _records(harness)[short] = record
+        if fk_task is not None:
+            _fk_tasks(harness)[short] = {'fk_evidence_task': fk_task, 'correlation': correlation}
         from ...core.config import motion_thresholds
         cache_limit = int(motion_thresholds(harness)['batch_plan_cache_size'])
         while len(_records(harness)) > cache_limit:
-            _records(harness).pop(next(iter(_records(harness))))
-        harness.store.save('unified_action_plan', short, record)
-        harness.store.event('action.batch_preview', summary, correlation, world_kind='internal')
+            evicted_id = next(iter(_records(harness)))
+            _finalize_deferred_fk_evidence(harness, evicted_id)
+            _records(harness).pop(evicted_id, None)
+        if fk_task is None:
+            harness.store.save('unified_action_plan', short, record)
+            harness.store.event('action.batch_preview', summary, correlation, world_kind='internal')
         return summary, images
 
 
@@ -3269,106 +3329,111 @@ def _execute(harness, args, correlation):
                 based_on_observation_id=action['based_on_observation_id'])) if 'action' in stage else dict(stage)
                 for stage in action['stages']]
     from ..terminal_fanout import enable_terminal_fanout
-    with enable_terminal_fanout(harness):
-        result = harness.execute(action, correlation)
-        receipt = result['receipt']
-        result = dict(result, plan_id=identifier, action_id=action_id)
-        if not replay:
-            record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
-            record['summary']['status'] = receipt.get('batch_status', receipt.get('status', 'unknown'))
-            record['summary']['last_action_id'] = action_id
-            if 'batch_cursor' in receipt:
-                record['summary']['executed_batch_native_steps'] = receipt['batch_cursor']
-            if 'batch_revision' in receipt:
-                record['summary']['plan_revision'] = receipt['batch_revision']
-        try:
-            from ...perception.external.obs3d import attached_table
-            from .action_state_ledger import attach_execution_ledger, record_execution_outcome
-            from .batch_repair import build_repair_hint
-            from .plan_continuation import build_next_action, summarize_stage_progress
-            if not replay:
-                record_execution_outcome(
-                    harness,
-                    identifier,
-                    action,
-                    receipt,
-                    object_table=attached_table(harness, action.get('based_on_observation_id')),
-                )
-                progress = summarize_stage_progress(record, receipt)
-                record['completed_stage_ids'] = progress['completed_stage_ids']
-                record['remaining_stage_ids'] = progress['remaining_stage_ids']
-                record['failed_stage_id'] = progress['failed_stage_id']
-                record['summary']['completed_stage_ids'] = progress['completed_stage_ids']
-                record['summary']['remaining_stage_ids'] = progress['remaining_stage_ids']
-                record['summary']['failed_stage_id'] = progress['failed_stage_id']
-                if receipt.get('batch_status') == 'awaiting_observation':
-                    record['summary'].pop('repair_action', None)
-                    record['summary']['checkpoint_observation_id'] = receipt.get('result_observation_id')
-                else:
-                    hint = build_repair_hint(identifier, receipt)
-                    if hint is not None:
-                        record['summary']['repair_action'] = hint
-                    else:
-                        record['summary'].pop('repair_action', None)
-                record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
-            result = attach_execution_ledger(
-                harness,
-                dict(result, plan_id=identifier, action_id=action_id, next_action=deepcopy(record['summary']['next_action'])),
-                record['summary'],
-            )
-            if 'repair_action' in record['summary']:
-                result['repair_action'] = deepcopy(record['summary']['repair_action'])
-            if record.get('continuation_of') is not None:
-                result['continuation_of'] = deepcopy(record['continuation_of'])
-            hook = getattr(harness, 'unified_action_postprocess', None)
-            if hook is not None and not replay:
-                try:
-                    updated = hook(result, correlation, settle=record.get('settle'))
-                    if updated is not None:
-                        result = updated
-                except Exception as error:
-                    result = dict(result, postprocess=dict(status='unavailable', reason=type(error).__name__,
-                        action_execution='preserved_in_receipt_do_not_replay'))
-                record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
-                result['next_action'] = deepcopy(record['summary']['next_action'])
-            effective_post_measure = args.get('post_measure') if 'post_measure' in args else record.get('post_measure')
-            return _action_response(
-                harness, result, action, record, correlation, post_measure_specs=effective_post_measure
-            )
-        except Exception as error:
-            # Optional post-execution bookkeeping or rendering cannot discard acknowledged physical execution.
+    try:
+        with enable_terminal_fanout(harness):
+            result = harness.execute(action, correlation)
+            # 终态回执封存与展示前显式汇合异步全帧 FK 轨迹证据落盘屏障
+            _finalize_deferred_fk_evidence(harness, identifier)
+            receipt = result['receipt']
+            result = dict(result, plan_id=identifier, action_id=action_id)
             if not replay:
                 record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
-            fallback = dict(
-                result,
-                plan_id=identifier,
-                action_id=action_id,
-                post_execution_bookkeeping_error=dict(
-                    error_type=type(error).__name__,
-                    action_replay_permitted=False,
-                ),
-            )
-            if (correlation or {}).get('program_id'):
-                stage_res = receipt.get('stage_results') if isinstance(receipt, dict) else None
-                fallback = dict(
-                    fallback,
-                    status=receipt.get('status') if isinstance(receipt, dict) else 'unknown',
-                    reason=receipt.get('reason') if isinstance(receipt, dict) else None,
-                    failed_stage_id=receipt.get('failed_stage_id') if isinstance(receipt, dict) else None,
-                    failed_arm=receipt.get('failed_arm') if isinstance(receipt, dict) else None,
-                    observation_id=(
-                        fallback.get('current_observation_id')
-                        or (receipt.get('result_observation_id') if isinstance(receipt, dict) else None)
-                    ),
-                    result_observation_id=receipt.get('result_observation_id') if isinstance(receipt, dict) else None,
-                    stages=deepcopy(stage_res if isinstance(stage_res, dict) else {}),
+                record['summary']['status'] = receipt.get('batch_status', receipt.get('status', 'unknown'))
+                record['summary']['last_action_id'] = action_id
+                if 'batch_cursor' in receipt:
+                    record['summary']['executed_batch_native_steps'] = receipt['batch_cursor']
+                if 'batch_revision' in receipt:
+                    record['summary']['plan_revision'] = receipt['batch_revision']
+            try:
+                from ...perception.external.obs3d import attached_table
+                from .action_state_ledger import attach_execution_ledger, record_execution_outcome
+                from .batch_repair import build_repair_hint
+                from .plan_continuation import build_next_action, summarize_stage_progress
+                if not replay:
+                    record_execution_outcome(
+                        harness,
+                        identifier,
+                        action,
+                        receipt,
+                        object_table=attached_table(harness, action.get('based_on_observation_id')),
+                    )
+                    progress = summarize_stage_progress(record, receipt)
+                    record['completed_stage_ids'] = progress['completed_stage_ids']
+                    record['remaining_stage_ids'] = progress['remaining_stage_ids']
+                    record['failed_stage_id'] = progress['failed_stage_id']
+                    record['summary']['completed_stage_ids'] = progress['completed_stage_ids']
+                    record['summary']['remaining_stage_ids'] = progress['remaining_stage_ids']
+                    record['summary']['failed_stage_id'] = progress['failed_stage_id']
+                    if receipt.get('batch_status') == 'awaiting_observation':
+                        record['summary'].pop('repair_action', None)
+                        record['summary']['checkpoint_observation_id'] = receipt.get('result_observation_id')
+                    else:
+                        hint = build_repair_hint(identifier, receipt)
+                        if hint is not None:
+                            record['summary']['repair_action'] = hint
+                        else:
+                            record['summary'].pop('repair_action', None)
+                    record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
+                result = attach_execution_ledger(
+                    harness,
+                    dict(result, plan_id=identifier, action_id=action_id, next_action=deepcopy(record['summary']['next_action'])),
+                    record['summary'],
                 )
-            return output_contract_error(
-                ToolOutput(fallback, kind="action", projection="action_result").response(),
-                "robot_action",
-                "action_feedback_unavailable",
-                "/content",
-            )
+                if 'repair_action' in record['summary']:
+                    result['repair_action'] = deepcopy(record['summary']['repair_action'])
+                if record.get('continuation_of') is not None:
+                    result['continuation_of'] = deepcopy(record['continuation_of'])
+                hook = getattr(harness, 'unified_action_postprocess', None)
+                if hook is not None and not replay:
+                    try:
+                        updated = hook(result, correlation, settle=record.get('settle'))
+                        if updated is not None:
+                            result = updated
+                    except Exception as error:
+                        result = dict(result, postprocess=dict(status='unavailable', reason=type(error).__name__,
+                            action_execution='preserved_in_receipt_do_not_replay'))
+                    record['summary']['next_action'] = build_next_action(identifier, record, receipt, result)
+                    result['next_action'] = deepcopy(record['summary']['next_action'])
+                effective_post_measure = args.get('post_measure') if 'post_measure' in args else record.get('post_measure')
+                return _action_response(
+                    harness, result, action, record, correlation, post_measure_specs=effective_post_measure
+                )
+            except Exception as error:
+                # Optional post-execution bookkeeping or rendering cannot discard acknowledged physical execution.
+                if not replay:
+                    record['executable'] = receipt.get('batch_status') == 'awaiting_observation'
+                fallback = dict(
+                    result,
+                    plan_id=identifier,
+                    action_id=action_id,
+                    post_execution_bookkeeping_error=dict(
+                        error_type=type(error).__name__,
+                        action_replay_permitted=False,
+                    ),
+                )
+                if (correlation or {}).get('program_id'):
+                    stage_res = receipt.get('stage_results') if isinstance(receipt, dict) else None
+                    fallback = dict(
+                        fallback,
+                        status=receipt.get('status') if isinstance(receipt, dict) else 'unknown',
+                        reason=receipt.get('reason') if isinstance(receipt, dict) else None,
+                        failed_stage_id=receipt.get('failed_stage_id') if isinstance(receipt, dict) else None,
+                        failed_arm=receipt.get('failed_arm') if isinstance(receipt, dict) else None,
+                        observation_id=(
+                            fallback.get('current_observation_id')
+                            or (receipt.get('result_observation_id') if isinstance(receipt, dict) else None)
+                        ),
+                        result_observation_id=receipt.get('result_observation_id') if isinstance(receipt, dict) else None,
+                        stages=deepcopy(stage_res if isinstance(stage_res, dict) else {}),
+                    )
+                return output_contract_error(
+                    ToolOutput(fallback, kind="action", projection="action_result").response(),
+                    "robot_action",
+                    "action_feedback_unavailable",
+                    "/content",
+                )
+    finally:
+        _finalize_deferred_fk_evidence(harness, identifier)
 
 
 def _action_response(harness, result, action, record, correlation, *, post_measure_specs=None):
@@ -3423,18 +3488,53 @@ def _action_response(harness, result, action, record, correlation, *, post_measu
     trajectory, trajectory_images, prebuilt_obs_parts, fanout_timings = run_action_feedback_concurrently(
         harness, action, receipt, bundle, correlation
     )
+    traj_c3d = trajectory.get('compact_3d_trajectory') if isinstance(trajectory, dict) else None
+    traj_has_pt = isinstance(traj_c3d, dict) and isinstance(traj_c3d.get('process_trajectory'), dict)
     refined_process_traj = (
-        ((trajectory or {}).get('compact_3d_trajectory') or {}).get('process_trajectory')
-        if isinstance(trajectory, dict)
-        else None
-    ) or (receipt.get('process_trajectory') if isinstance(receipt, dict) else None)
-    if isinstance(refined_process_traj, dict):
-        if isinstance(program_data.get('receipt'), dict):
-            program_data['receipt']['process_trajectory'] = deepcopy(refined_process_traj)
-        if not correlation.get('program_id') and isinstance(presented.get('receipt'), dict):
-            presented['receipt']['process_trajectory'] = deepcopy(refined_process_traj)
-    if trajectory is not None:
-        presented = dict(presented, trajectory_feedback=trajectory)
+        traj_c3d['process_trajectory']
+        if traj_has_pt
+        else (receipt.get('process_trajectory') if isinstance(receipt, dict) else None)
+    )
+    visual_ledger = None
+    if isinstance(refined_process_traj, dict) and isinstance(refined_process_traj.get('visual_ledger'), dict):
+        from ...perception.rollout_tracker import has_visual_ledger_content
+        if has_visual_ledger_content(refined_process_traj['visual_ledger']):
+            visual_ledger = deepcopy(refined_process_traj['visual_ledger'])
+    elif isinstance(receipt, dict) and isinstance(receipt.get('visual_ledger'), dict):
+        from ...perception.rollout_tracker import has_visual_ledger_content
+        if has_visual_ledger_content(receipt['visual_ledger']):
+            visual_ledger = deepcopy(receipt['visual_ledger'])
+    if isinstance(refined_process_traj, dict) and isinstance(program_data.get('receipt'), dict):
+        program_data['receipt']['process_trajectory'] = deepcopy(refined_process_traj)
+    if visual_ledger is not None:
+        if correlation.get('program_id'):
+            program_data['visual_ledger'] = deepcopy(visual_ledger)
+        else:
+            presented['visual_ledger'] = deepcopy(visual_ledger)
+    presented_trajectory = trajectory
+    if not correlation.get('program_id'):
+        if traj_has_pt:
+            # 消除 process_trajectory 2× 重复挂载：compact_3d_trajectory 已携带，receipt 展示侧不再重复
+            if isinstance(presented.get('receipt'), dict):
+                presented['receipt'].pop('process_trajectory', None)
+                presented['receipt'].pop('visual_ledger', None)
+            if visual_ledger is not None and 'visual_ledger' in traj_c3d['process_trajectory']:
+                # 与 reply_budget 顶层受保护槽位协同去重，仅在展示副本剥离嵌套 visual_ledger（不改动落盘产物）
+                dedup_pt = {k: v for k, v in traj_c3d['process_trajectory'].items() if k != 'visual_ledger'}
+                presented_trajectory = {
+                    **trajectory,
+                    'compact_3d_trajectory': {**traj_c3d, 'process_trajectory': dedup_pt},
+                }
+        elif isinstance(refined_process_traj, dict) and isinstance(presented.get('receipt'), dict):
+            pt_display = (
+                {k: v for k, v in refined_process_traj.items() if k != 'visual_ledger'}
+                if visual_ledger is not None
+                else deepcopy(refined_process_traj)
+            )
+            presented['receipt']['process_trajectory'] = deepcopy(pt_display)
+            presented['receipt'].pop('visual_ledger', None)
+    if presented_trajectory is not None:
+        presented = dict(presented, trajectory_feedback=presented_trajectory)
         if trajectory.get('trajectory_feedback_ref'):
             harness.store.set_state('unified_action_feedback',action_id,
                 dict(trajectory_ref=trajectory['trajectory_feedback_ref'],identity=deepcopy(harness.identity)))
@@ -3971,32 +4071,47 @@ def _dispatch(harness, args, correlation=None):
             and not auto_execute_if_clean
             and args.get('image_delivery') != 'none'
         )
-        summary, images = _preview(harness, args, correlation, render_overlay=render_overlay, repair_report=repair_report)
-        if plan_update_receipt is not None and isinstance(summary, dict):
-            summary['plan_update_receipt'] = plan_update_receipt
-        exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery', 'post_measure') if k in args}
-        if mode == 'direct' or is_inline_execute:
-            if summary.get('status') == 'planned':
-                return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
-            summary = dict(summary, receipt=dict(status=summary.get('status', 'rejected'),
-                reason=summary.get('reason'), failed_stage_id=summary.get('failed_stage_id'),
-                failed_arm=summary.get('failed_arm'), physics_advanced=False, executed_native_steps=0,
-                **({k: deepcopy(summary[k]) for k in (
-                    'feasible_approach_tilt_angles_deg', 'failure_hint',
-                    'failure_feedback', 'effective_pose_index', 'pose_alternatives_report',
-                ) if k in summary})))
-        elif mode == 'execute_if_clean' or auto_execute_if_clean:
-            downgrade_reasons = preview_downgrade_reasons_for_args(harness, args, summary=summary)
-            if not downgrade_reasons:
-                return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
-            if isinstance(summary, dict) and summary.get('status') == 'planned':
-                summary['downgraded_from_execute_if_clean'] = True
-                summary['downgrade_reasons'] = downgrade_reasons
-                summary.setdefault('physics_advanced', False)
-                summary.setdefault('executed_native_steps', 0)
-                if args.get('image_delivery') == 'all' and summary.get('trajectory_ref'):
-                    images = _render_downgraded_overlay(harness, summary, camera_id=args.get('camera_id'))
-        return ToolOutput(summary, extra_content=tuple(images), kind="plan", projection="action_plan").response()
+        defer_fk_persist = (mode == 'execute_if_clean' or auto_execute_if_clean) and not render_overlay
+        summary, images = _preview(
+            harness,
+            args,
+            correlation,
+            render_overlay=render_overlay,
+            repair_report=repair_report,
+            defer_fk_persist=defer_fk_persist,
+        )
+        plan_id = summary.get('plan_id') if isinstance(summary, dict) else None
+        try:
+            if plan_update_receipt is not None and isinstance(summary, dict):
+                summary['plan_update_receipt'] = plan_update_receipt
+            exec_passthrough = {k: args[k] for k in ('action_id', 'image_delivery', 'post_measure') if k in args}
+            if mode == 'direct' or is_inline_execute:
+                if summary.get('status') == 'planned':
+                    return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
+                summary = dict(summary, receipt=dict(status=summary.get('status', 'rejected'),
+                    reason=summary.get('reason'), failed_stage_id=summary.get('failed_stage_id'),
+                    failed_arm=summary.get('failed_arm'), physics_advanced=False, executed_native_steps=0,
+                    **({k: deepcopy(summary[k]) for k in (
+                        'feasible_approach_tilt_angles_deg', 'failure_hint',
+                        'failure_feedback', 'effective_pose_index', 'pose_alternatives_report',
+                    ) if k in summary})))
+            elif mode == 'execute_if_clean' or auto_execute_if_clean:
+                downgrade_reasons = preview_downgrade_reasons_for_args(harness, args, summary=summary)
+                if not downgrade_reasons:
+                    return _execute(harness, dict(plan_id=summary['plan_id'], **exec_passthrough), correlation)
+                if defer_fk_persist and isinstance(plan_id, str):
+                    _finalize_deferred_fk_evidence(harness, plan_id, raise_on_error=True)
+                if isinstance(summary, dict) and summary.get('status') == 'planned':
+                    summary['downgraded_from_execute_if_clean'] = True
+                    summary['downgrade_reasons'] = downgrade_reasons
+                    summary.setdefault('physics_advanced', False)
+                    summary.setdefault('executed_native_steps', 0)
+                    if args.get('image_delivery') == 'all' and summary.get('trajectory_ref'):
+                        images = _render_downgraded_overlay(harness, summary, camera_id=args.get('camera_id'))
+            return ToolOutput(summary, extra_content=tuple(images), kind="plan", projection="action_plan").response()
+        finally:
+            if defer_fk_persist and isinstance(plan_id, str):
+                _finalize_deferred_fk_evidence(harness, plan_id)
     if mode == 'execute':
         if 'plan_id' not in args:
             raise ValueError('robot_action_requires_plan_id')
@@ -4014,6 +4129,7 @@ def _dispatch(harness, args, correlation=None):
     inspection = {key: value for key,value in args.items() if key not in ('mode', 'plan_id','action_id')}
     prefix=[]
     if 'plan_id' in args:
+        _finalize_deferred_fk_evidence(harness, args['plan_id'])
         record = _lookup(harness, args['plan_id'])
         inspection['trajectory_ref']=record['trajectory_ref']
         prefix=ToolOutput(deepcopy(record['summary']), projection='owner_record').content_parts()

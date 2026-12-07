@@ -54,8 +54,8 @@ CONTINUE_IF_COLD_FIELD_PATH = "stages[].continue_if"
 
 
 def continue_if_cold_gist() -> str:
-    """返回 <=96 字符的冷区单行摘要（对齐 ``catalog_guide.GIST_LIMIT=100``，零截断乱码）。"""
-    return "Optional settled boundary gate (off if omitted); stops before next stage if predicates fail."
+    """返回 <=80 字符的冷区单行摘要（对齐 ``catalog_guide.GIST_LIMIT=80``，零截断乱码）。"""
+    return "Optional settled boundary gate (off if omitted); stops if predicates fail."
 
 
 def continue_if_field_help() -> str:

@@ -998,9 +998,29 @@ class Harness:
             try:
                 self.robot_lock.acquire()
                 robot_lock_held = True
+                set_boundary_handler = getattr(self.robot, "set_stage_boundary_handler", None)
+                push_vg_snapshot = getattr(self.robot, "push_visual_guard_snapshot", None)
+                boundary_handler_bound = False
+                l1_callback_bound = False
                 try:
+                    if callable(set_boundary_handler):
+                        from ..robot.motion.stage_boundary_gate import (
+                            HostStageBoundaryEvaluator,
+                            build_rollout_visual_boundary_provider,
+                        )
+                        set_boundary_handler(
+                            HostStageBoundaryEvaluator(build_rollout_visual_boundary_provider(rollout_tracker))
+                        )
+                        boundary_handler_bound = True
+                    if rollout_tracker is not None and callable(push_vg_snapshot):
+                        rollout_tracker.set_l1_snapshot_callback(push_vg_snapshot)
+                        l1_callback_bound = True
                     raw_receipt = self.robot.execute(action, progress_callback=progress, cancel_flag=self.cancel)
                 finally:
+                    if boundary_handler_bound:
+                        set_boundary_handler(None)
+                    if l1_callback_bound and rollout_tracker is not None:
+                        rollout_tracker.set_l1_snapshot_callback(None)
                     # 动作返回瞬间停止未启动的中间帧，等待必达帧与当前在途帧收敛后再发终态观测
                     progress_archiver.stop_intermediate()
                     progress_stats = progress_archiver.finish(drop_pending_intermediate=True)

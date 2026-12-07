@@ -958,6 +958,13 @@ class ProcessRolloutTracker:
             return self.visual_tracker.sample_visual_guard(target_id, stage_id=stage_id, step_index=step_index)
         return None
 
+    def set_l1_snapshot_callback(self, callback: Any | None) -> None:
+        """向底层 `visual_tracker` 注册或清除 L1 帧快照推送回调（打通跨进程 `visual_guard`）。"""
+        if self.visual_tracker is not None:
+            setter = getattr(self.visual_tracker, "set_l1_snapshot_callback", None)
+            if callable(setter):
+                setter(callback)
+
     def record_progress_observation(self, progress_value: dict, bundle: dict) -> None:
         """记录已通过 publish_observation 正式注册的过程观测帧摘要，并同步更新准静态腕部视角缓存与 L0 视觉旁路。"""
         obs_id = bundle.get("observation_id") if isinstance(bundle, dict) else None

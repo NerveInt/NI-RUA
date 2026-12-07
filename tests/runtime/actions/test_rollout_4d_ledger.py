@@ -854,7 +854,8 @@ class P2Rollout4DLedgerTests(unittest.TestCase):
 
         header = json.loads(text_blobs[0])
         pt_actor = header["trajectory_feedback"]["compact_3d_trajectory"]["process_trajectory"]
-        self.assertEqual(header["receipt"]["process_trajectory"], pt_actor)
+        # 消除 2× 重复挂载：trajectory_feedback.compact_3d_trajectory 已携带 process_trajectory，receipt 展示侧不再重复
+        self.assertNotIn("process_trajectory", header["receipt"])
         self.assertTrue(pt_actor["co_motion"]["left"]["slip_detected"])
         self.assertEqual(pt_actor["co_motion"]["left"]["slip_onset_step"], 5)
         self.assertRegex(pt_actor["co_motion"]["left"]["slip_observation_id"], r"^obs_\d+$")
@@ -924,7 +925,7 @@ print(json.dumps({{"has_co_motion": "left" in pt["co_motion"], "slip": pt["co_mo
         self.assertEqual(sum(item["type"] == "inputImage" for item in fitted),
                          sum(item["type"] == "inputImage" for item in wire["contentItems"]))
         parts = [json.loads(item["text"]) for item in fitted if item["type"] == "inputText"]
-        self.assertTrue(parts[0]["receipt"]["process_trajectory"]["co_motion"]["left"]["slip_detected"])
+        self.assertNotIn("process_trajectory", parts[0]["receipt"])
         feedback = next(part for part in parts if "trajectory_feedback" in part)["trajectory_feedback"]
         self.assertEqual(feedback["anomaly_reason"], "slip_detected")
         note = feedback["compact_3d_trajectory"]

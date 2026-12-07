@@ -375,7 +375,13 @@ def static_once_plan(tools=None, capabilities=None, features=None):
         if segment.name == "program":
             if not program:
                 continue
-        elif tools is not None and (action is None or not all(token in action for token in req_tokens)):
+        elif tools is not None and (
+            action is None
+            or not all(
+                (token in action or (token == "native step" and "native-step" in action))
+                for token in req_tokens
+            )
+        ):
             continue
         if segment.feature is not None and features is not None and not getattr(features, segment.feature, True):
             continue

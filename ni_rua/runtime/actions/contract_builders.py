@@ -90,6 +90,7 @@ _BASE_STAGE_FIELDS: frozenset[str] = frozenset({
     "position_tolerance_m",
     "orientation_tolerance_rad",
     "goal_normalized",
+    "continue_if",
     "reason",
     *_COMPILE_TIME_STAGE_FIELDS,
 })

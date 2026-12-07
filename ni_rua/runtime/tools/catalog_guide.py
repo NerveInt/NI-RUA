@@ -34,6 +34,7 @@ import re
 from ...core.action_validation import embodiment_or_default
 from ...core.contracts import canonical
 from ...core.schema_guide import strip_guided_schema_descriptions
+from ..actions.stage_boundary_gate import CONTINUE_IF_COLD_FIELD_PATH
 
 _FULL_SCHEMA_BY_STRIPPED_SHA256: dict[str, dict] = {}
 _MAX_SCHEMA_CACHE = 512
@@ -190,7 +191,7 @@ _COLD_ROBOT_ACTION_LEGACY = frozenset({
 _COLD_ROBOT_ACTION = _COLD_ROBOT_ACTION_LEGACY | frozenset({
     'expected_cursor', 'expected_revision', 'plan_update', 'post_measure', 'reachability_probe',
     'source_plan_id', 'stage_defaults', 'stage_overrides', 'start_from_stage_id', 'visual_guard',
-    'stages[].camera_id', 'stages[].hover_dz_m', 'stages[].lift_dz_m',
+    'stages[].camera_id', CONTINUE_IF_COLD_FIELD_PATH, 'stages[].hover_dz_m', 'stages[].lift_dz_m',
     'stages[].pose_alternatives', 'stages[].preserve_held_yaw', 'stages[].release_clearance_m',
     'stages[].standoff_m', 'stages[].target_ref.anchor', 'stages[].target_ref.approach_axis_world',
     'stages[].target_ref.closing_axis_world', 'stages[].target_ref.offset_m',
