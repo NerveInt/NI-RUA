@@ -2026,6 +2026,271 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
             vggt_svc._sam31_close_all_conns()
             vggt_svc.args.sam31 = orig_sam31_url
 
+    def test_feature_cache_domain_isolation_single_writer_and_historical_object_table(self) -> None:
+        """验证同图同域特征缓存复用与跨域隔离、单写者水印拒迟到帧，以及历史 object_table 走快照或无状态路径。"""
+        from unittest import mock
+        import types
+
+        from ni_rua.core.config import Config
+        from ni_rua.perception.external import object_table as ot_mod
+        from ni_rua.perception.external import obs3d as obs3d_mod
+        import services.vggt_height.sam31.multiplex_tracker as mt
+
+        H, W = 64, 80
+        img = np.full((H, W, 3), 170, dtype=np.uint8)
+        img[10:28, 10:28] = (230, 30, 30)
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+        img_b64 = base64.b64encode(img_bytes).decode("ascii")
+
+        extract_calls = {"count": 0}
+        base_engine = _FakeMultiplexEngine()
+        orig_extract = base_engine.extract_trihead
+
+        def _counting_extract(*a, **kw):
+            extract_calls["count"] += 1
+            return orig_extract(*a, **kw)
+
+        base_engine.extract_trihead = _counting_extract
+        pool = mt.MultiplexSessionPool(max_sessions=16, max_gpu_hot_sessions=16, gpu_device="cuda")
+        mgr = mt.MultiplexTrackerManager(base_engine, pool=pool)
+
+        orig_mgr, orig_eng = sam31_svc.MULTIPLEX_MANAGER, sam31_svc.MULTIPLEX_ENGINE
+        sam31_svc.CACHE.clear()
+        sam31_svc.WRITER_WATERMARK.clear()
+        try:
+            sam31_svc.MULTIPLEX_ENGINE = base_engine
+            sam31_svc.MULTIPLEX_MANAGER = mgr
+
+            # 1) 同图同域 /track(raw) -> /segment(raw, 无状态): 命中超集特征缓存，零重复骨干提取且不改会话状态
+            tr1 = sam31_svc.track(
+                dict(
+                    session_id="ep_dom_1",
+                    camera_id="cam_head",
+                    image_b64=img_b64,
+                    pixel_domain="raw",
+                    phrases=["object"],
+                    epoch=0,
+                    capture_seq=10,
+                )
+            )
+            self.assertEqual(tr1["status"], "ok")
+            self.assertEqual(extract_calls["count"], 1)
+            active_before = pool.stats()["active_sessions"]
+            next_num_before = tr1["tracking"]["next_track_num"]
+
+            seg_raw = sam31_svc.segment(
+                dict(image_b64=img_b64, pixel_domain="raw", phrases=["object"], points=[[18, 18]])
+            )
+            self.assertEqual(seg_raw["status"], "ok")
+            self.assertTrue(seg_raw["cache_hit"])
+            self.assertEqual(extract_calls["count"], 1)
+            self.assertEqual(pool.stats()["active_sessions"], active_before)
+            self.assertEqual(pool.get("ep_dom_1", "cam_head").next_track_num, next_num_before)
+
+            # 2) 同图跨域 /segment(rectified): 严禁跨 pixel_domain 共享原图特征
+            seg_rect = sam31_svc.segment(
+                dict(image_b64=img_b64, pixel_domain="rectified", phrases=["object"])
+            )
+            self.assertEqual(seg_rect["status"], "ok")
+            self.assertFalse(seg_rect["cache_hit"])
+            self.assertEqual(extract_calls["count"], 2)
+
+            # 3) 迟到帧 (epoch=0, capture_seq=5 < 10) 在 /stream_step 与 /track 均不得覆写当前对象身份
+            stale_step = sam31_svc.stream_step(
+                dict(session_id="ep_dom_1", camera_id="cam_head", image_b64=img_b64, epoch=0, capture_seq=5)
+            )
+            self.assertTrue(stale_step["skipped"])
+            self.assertEqual(stale_step["reason"], "stale_capture_seq")
+            stale_track = sam31_svc.track(
+                dict(session_id="ep_dom_1", camera_id="cam_head", image_b64=img_b64, phrases=["object"], epoch=0, capture_seq=5)
+            )
+            self.assertTrue(stale_track["skipped"])
+            self.assertEqual(stale_track["reason"], "stale_capture_seq")
+        finally:
+            sam31_svc.MULTIPLEX_MANAGER = orig_mgr
+            sam31_svc.MULTIPLEX_ENGINE = orig_eng
+            sam31_svc.CACHE.clear()
+            sam31_svc.WRITER_WATERMARK.clear()
+
+        # 4) 客户端 object_table_query 历史查询优先走快照，重算或非主视角相机强制 stateless=True 且不带 session_id
+        cfg = Config().with_overrides(
+            {"features": {"external_perception": True, "object_table": True, "persistent_object_tracking": True, "vggt_support_z_m": 0.765}}
+        )
+        obs1 = {
+            "observation_id": "obs-hist-1",
+            "sim_step": 10,
+            "cameras": [{"camera_id": "cam_head", "rgb_ref": "art-1"}, {"camera_id": "cam_left_wrist", "rgb_ref": "art-1"}],
+        }
+        fake_cached_res = {
+            "status": "conditional",
+            "value": {"camera_id": "cam_head", "columns": ot_mod.COLUMNS, "rows": [], "omitted": 0},
+            "object_labels": [],
+            "diagnostics": {"service_version": "object-table-v5"},
+        }
+
+        class _FakeScene:
+            def observation(self, _ident, oid):
+                if oid == "obs-hist-1":
+                    return obs1
+                raise KeyError(oid)
+
+            def resolve_artifact(self, _ref):
+                return {}, img_bytes
+
+        rt = types.SimpleNamespace(
+            config=cfg,
+            scene=_FakeScene(),
+            image_settings=None,
+            identity={"episode_id": "ep_hist_client"},
+            embodiment=None,
+            latest={"observation_id": "obs-live-2", "sim_step": 20},
+        )
+        obs3d_mod._remember(rt, "obs-hist-1", "object_table", ({"rows": []}, (b"JPG", "art-1"), fake_cached_res))
+
+        sent_bodies: list[dict] = []
+
+        def _fake_query_svc(_ep, body, _lim, _slack=5.0, **_kw):
+            sent_bodies.append(dict(body))
+            return {"status": "ok", "version": "object-table-v5", "support_z_m": 0.765, "objects": [], "timing": {"queue_wait_s": 0.0}}
+
+        fake_cam = {
+            "K": [[500.0, 0.0, 40.0], [0.0, 500.0, 32.0], [0.0, 0.0, 1.0]],
+            "D": [0.0, 0.0, 0.0, 0.0, 0.0],
+            "T": np.eye(4).tolist(),
+            "frame": {"frame_id": "f1", "rgb_ref": "art-1"},
+        }
+        with (
+            mock.patch.object(ot_mod, "query_service", side_effect=_fake_query_svc),
+            mock.patch.object(ot_mod, "robot_segments", return_value=[]),
+            mock.patch("ni_rua.robot.model.geometry.GeometryTools.camera", return_value=fake_cam),
+        ):
+            # 历史默认查询：命中快照，0 次 HTTP 请求
+            res_snap, ov_snap = ot_mod.object_table_query(rt, {"kind": "object_table", "observation_id": "obs-hist-1"})
+            self.assertEqual(len(sent_bodies), 0)
+            self.assertTrue(res_snap["diagnostics"]["snapshot_reused"])
+            self.assertEqual(res_snap["diagnostics"]["writer_mode"], "snapshot")
+            self.assertEqual(len(ov_snap), 1)
+
+            # 历史自定义标签重算：强制 stateless=True 且严禁携带 session_id
+            res_stateless, _ = ot_mod.object_table_query(
+                rt, {"kind": "object_table", "observation_id": "obs-hist-1", "labels": ["mug"]}, include_overlay=False
+            )
+            self.assertEqual(len(sent_bodies), 1)
+            self.assertTrue(sent_bodies[0].get("stateless"))
+            self.assertNotIn("session_id", sent_bodies[0])
+            self.assertEqual(sent_bodies[0].get("pixel_domain"), "raw")
+            self.assertEqual(res_stateless["diagnostics"]["writer_mode"], "stateless_historical")
+
+            # 非主视角腕部相机实时查询：强制 stateless=True，绝不污染主视角持久会话
+            rt.latest = {"observation_id": "obs-hist-1", "sim_step": 10}
+            res_wrist, _ = ot_mod.object_table_query(
+                rt, {"kind": "object_table", "observation_id": "obs-hist-1", "camera_id": "cam_left_wrist"}, include_overlay=False
+            )
+            self.assertEqual(len(sent_bodies), 2)
+            self.assertTrue(sent_bodies[1].get("stateless"))
+            self.assertNotIn("session_id", sent_bodies[1])
+            self.assertEqual(res_wrist["diagnostics"]["writer_mode"], "stateless_secondary_camera")
+
+    def test_multiplex_pool_no_placeholder_eviction_hot_default_128_and_http_backlog(self) -> None:
+        """验证 P0 禁空占位挤爆真实会话池、P1 热池默认 128 + 环境变量覆写、P1 HTTP request_queue_size >= 128 与 4 事件边界。"""
+        from unittest import mock
+        import os
+        import services.vggt_height.sam31.multiplex_tracker as mt
+        # 1) HTTP 服务并发 backlog 配置检查（sam31_service & vggt_height_service）
+        self.assertGreaterEqual(sam31_svc.Sam31HTTPServer.request_queue_size, 128)
+        self.assertTrue(sam31_svc.Sam31HTTPServer.allow_reuse_address)
+        self.assertTrue(sam31_svc.Sam31HTTPServer.daemon_threads)
+        self.assertGreaterEqual(vggt_svc.VggtHTTPServer.request_queue_size, 128)
+        self.assertTrue(vggt_svc.VggtHTTPServer.allow_reuse_address)
+        self.assertTrue(vggt_svc.VggtHTTPServer.daemon_threads)
+
+        # 2) GPU 常驻热会话池默认上限提升至 128，且支持环境变量覆写
+        self.assertEqual(mt.MULTIPLEX_DEFAULT_GPU_HOT_SESSIONS, 128)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NI_RUA_SAM31_MAX_HOT_SESSIONS", None)
+            default_pool = mt.MultiplexSessionPool()
+            self.assertEqual(default_pool.max_gpu_hot_sessions, 128)
+            self.assertEqual(default_pool.max_sessions, 128)
+        with mock.patch.dict(os.environ, {"NI_RUA_SAM31_MAX_HOT_SESSIONS": "32"}):
+            env_pool = mt.MultiplexSessionPool()
+            self.assertEqual(env_pool.max_gpu_hot_sessions, 32)
+
+        # 3) P0 回归：对不存在或已关闭的 session_id 连续发 20 次 stream_step，绝不新建空占位会话或挤出活跃真实会话
+        H, W = 64, 80
+        img = np.full((H, W, 3), 170, dtype=np.uint8)
+        img[10:28, 10:28] = (230, 30, 30)
+        pil = Image.fromarray(img)
+        engine = _FakeMultiplexEngine()
+        pool = mt.MultiplexSessionPool(max_sessions=3, max_gpu_hot_sessions=3, gpu_device="cuda")
+        mgr = mt.MultiplexTrackerManager(engine, pool=pool)
+
+        real_ids = ["ep_real_1", "ep_real_2", "ep_real_3"]
+        for idx, sid in enumerate(real_ids):
+            init_res = mgr.stream_init(
+                session_id=sid,
+                camera_id="cam_head",
+                img_pil=pil,
+                image_sha256=f"sha_init_{idx}",
+                phrases=["object"],
+                generic_phrases={"object"},
+            )
+            self.assertEqual(init_res["active_tracks"], 1)
+        self.assertEqual(pool.stats()["active_sessions"], 3)
+        self.assertEqual(pool.swap_out_count, 0)
+
+        for g in range(20):
+            with self.assertRaises(ValueError) as ctx:
+                mgr.stream_step(
+                    session_id=f"ghost_{g}",
+                    camera_id="cam_head",
+                    img_pil=pil,
+                    image_sha256=f"sha_ghost_{g}",
+                )
+            self.assertEqual(str(ctx.exception), "session_not_initialized")
+
+        # 空桌面 stream_init（0 候选）同样绝不插入空占位会话或挤掉真实会话
+        empty_img = Image.fromarray(np.full((H, W, 3), 170, dtype=np.uint8))
+        empty_res = mgr.stream_init(
+            session_id="ghost_empty_table",
+            camera_id="cam_head",
+            img_pil=empty_img,
+            image_sha256="sha_empty",
+            phrases=["object"],
+            generic_phrases={"object"},
+        )
+        self.assertEqual(empty_res["active_tracks"], 0)
+        self.assertIsNone(pool.get("ghost_empty_table", "cam_head"))
+
+        # 全部 3 个真实活跃会话 100% 存活、零驱逐、零换出，且可继续正常传播；验证 4 事件边界无逐帧重检
+        self.assertEqual(pool.stats()["active_sessions"], 3)
+        self.assertEqual(pool.swap_out_count, 0)
+        for sid in real_ids:
+            sess = pool.get(sid, "cam_head")
+            self.assertIsNotNone(sess)
+            self.assertTrue(sess.initialized)
+            need_det, reason = mt.should_run_detection(sess, phrases=["object"], generic_phrases={"object"})
+            self.assertFalse(need_det)
+            self.assertEqual(reason, "pure_track_step")
+            step_res = mgr.stream_step(
+                session_id=sid,
+                camera_id="cam_head",
+                img_pil=pil,
+                image_sha256=f"sha_step_{sid}",
+            )
+            self.assertFalse(step_res["ran_detection"])
+            self.assertEqual(len(step_res["instances"]), 1)
+
+        # 关闭其中一个会话后再发 stream_step，同样直接 422 且不重建占位
+        self.assertTrue(pool.close_session("ep_real_1", "cam_head"))
+        self.assertEqual(pool.stats()["active_sessions"], 2)
+        with self.assertRaises(ValueError) as ctx2:
+            mgr.stream_step(session_id="ep_real_1", camera_id="cam_head", img_pil=pil, image_sha256="sha_after_close")
+        self.assertEqual(str(ctx2.exception), "session_not_initialized")
+        self.assertEqual(pool.stats()["active_sessions"], 2)
+        self.assertIsNone(pool.get("ep_real_1", "cam_head"))
+
 
 if __name__ == "__main__":
     unittest.main()

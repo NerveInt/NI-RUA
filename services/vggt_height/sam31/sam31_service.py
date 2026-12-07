@@ -113,6 +113,8 @@ LOAD = {}
 LOAD_S = 0.0
 
 CACHE = collections.OrderedDict()
+WRITER_WATERMARK: collections.OrderedDict[tuple[str, str], tuple[int, int]] = collections.OrderedDict()
+_WATERMARK_LOCK = threading.Lock()
 SESSION_MANAGER = VideoSessionManager(
     max_sessions=MAX_SESSIONS,
     session_ttl_s=SESSION_TTL_S,
@@ -233,24 +235,195 @@ def _clone_bb(bb):
     return out
 
 
-def _get_image_and_backbone(data: bytes):
-    """按图像 SHA-256 命中或计算骨干特征（LRU 缓存）。"""
-    key = hashlib.sha256(data).hexdigest()
+def feature_cache_key(
+    content_sha256: str,
+    *,
+    preprocess: str,
+    pixel_domain: str = "raw",
+    model: str | None = None,
+    head: str = "backbone",
+) -> tuple[str, str, str, str, str]:
+    """严格按 `(content_sha256, preprocess, pixel_domain, model, head)` 构造同图同域特征编码缓存键。"""
+    model_id = str(model or os.path.basename(str(getattr(args, "ckpt", "") or VERSION)))
+    return (
+        str(content_sha256).strip().lower(),
+        str(preprocess).strip(),
+        str(pixel_domain or "raw").strip().lower(),
+        model_id,
+        str(head).strip(),
+    )
+
+
+def _normalize_pixel_domain(req: dict | None) -> str:
+    val = (req or {}).get("pixel_domain")
+    return str(val).strip().lower() if isinstance(val, str) and val.strip() else "raw"
+
+
+def _parse_writer_seq(req: dict | None) -> tuple[int, int] | None:
+    """解析请求中的单写者单调序号 `(epoch, capture_seq)`；未提供 `capture_seq` 返回 None。"""
+    if not isinstance(req, dict):
+        return None
+    raw_seq = req.get("capture_seq")
+    if not isinstance(raw_seq, int) or isinstance(raw_seq, bool):
+        return None
+    raw_epoch = req.get("epoch", 0)
+    epoch = int(raw_epoch) if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else 0
+    return (epoch, int(raw_seq))
+
+
+def _writer_key(session_id: str, camera_id: str | None) -> tuple[str, str]:
+    return (str(session_id).strip(), str(camera_id or "default").strip())
+
+
+def _is_stale_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[int, int] | None) -> bool:
+    if seq_key is None:
+        return False
+    w_key = _writer_key(session_id, camera_id)
+    with _WATERMARK_LOCK:
+        prev = WRITER_WATERMARK.get(w_key)
+    return prev is not None and seq_key < prev
+
+
+def _advance_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[int, int] | None, *, force: bool = False) -> None:
+    if seq_key is None:
+        return
+    w_key = _writer_key(session_id, camera_id)
+    with _WATERMARK_LOCK:
+        prev = WRITER_WATERMARK.get(w_key)
+        if force or prev is None or seq_key >= prev:
+            WRITER_WATERMARK[w_key] = seq_key
+            WRITER_WATERMARK.move_to_end(w_key)
+            while len(WRITER_WATERMARK) > MAX_SESSIONS * 2:
+                WRITER_WATERMARK.popitem(last=False)
+
+
+def _clear_writer_watermarks(session_id: str, camera_id: str | None = None) -> None:
+    sid = str(session_id).strip()
+    with _WATERMARK_LOCK:
+        if camera_id is not None:
+            WRITER_WATERMARK.pop(_writer_key(sid, camera_id), None)
+        else:
+            for k in [k for k in WRITER_WATERMARK if k[0] == sid]:
+                WRITER_WATERMARK.pop(k, None)
+
+
+def _trihead_cache_get_or_extract(
+    engine,
+    img_pil: Image.Image,
+    content_sha256: str,
+    *,
+    pixel_domain: str = "raw",
+    need_sam3: bool = True,
+    need_interactive: bool = True,
+    need_propagation: bool = True,
+) -> tuple[Image.Image, dict, bool]:
+    """同图同域 TriHead 特征复用：严格校验 `(content_sha256, preprocess, pixel_domain, model, head)`，仅允许同域超集 head 命中。"""
+    W, H = img_pil.size
+    res = int(getattr(engine, "resolution", 1008))
+    preprocess = f"rgb_{W}x{H}_res{res}"
+    model_id = os.path.basename(str(getattr(args, "ckpt", "") or STREAM_VERSION))
+    req_heads = frozenset(
+        name
+        for name, enabled in (("sam3", need_sam3), ("interactive", need_interactive), ("propagation", need_propagation))
+        if enabled
+    )
+    head_str = "+".join(sorted(req_heads)) or "none"
+    exact_key = feature_cache_key(
+        content_sha256,
+        preprocess=preprocess,
+        pixel_domain=pixel_domain,
+        model=model_id,
+        head=head_str,
+    )
+    prefix = exact_key[:4]
+    cached_exact = CACHE.get(exact_key)
+    if isinstance(cached_exact, tuple) and len(cached_exact) == 3:
+        CACHE.move_to_end(exact_key)
+        return cached_exact[0], cached_exact[1], True
+    # 检查同 (content_sha256, preprocess, pixel_domain, model) 的超集 head 缓存，严禁跨 pixel_domain 共享
+    for k, entry in reversed(list(CACHE.items())):
+        if isinstance(k, tuple) and len(k) == 5 and k[:4] == prefix and isinstance(entry, tuple) and len(entry) == 3:
+            c_img, c_tri, c_heads = entry
+            if req_heads.issubset(c_heads):
+                CACHE.move_to_end(k)
+                return c_img, c_tri, True
+    trihead = engine.extract_trihead(
+        img_pil,
+        need_sam3=need_sam3,
+        need_interactive=need_interactive,
+        need_propagation=need_propagation,
+    )
+    CACHE[exact_key] = (img_pil, trihead, req_heads)
+    while len(CACHE) > args.cache:
+        CACHE.popitem(last=False)
+    STATS["images"] += 1
+    _sync_cuda()
+    return img_pil, trihead, False
+
+
+class _CachedTriheadEngineProxy:
+    """单次调用作用域内的 TriHead 特征缓存代理，不改动 MultiplexTrackerManager 源码即可跨 /track、/segment 与点提示复用骨干特征。"""
+
+    def __init__(self, engine, content_sha256: str, pixel_domain: str) -> None:
+        self._engine = engine
+        self._sha = content_sha256
+        self._pixel_domain = pixel_domain
+        self.cache_hit = False
+
+    def extract_trihead(
+        self,
+        img_pil: Image.Image,
+        *,
+        need_sam3: bool = True,
+        need_interactive: bool = True,
+        need_propagation: bool = True,
+    ):
+        _, tri, hit = _trihead_cache_get_or_extract(
+            self._engine,
+            img_pil,
+            self._sha,
+            pixel_domain=self._pixel_domain,
+            need_sam3=need_sam3,
+            need_interactive=need_interactive,
+            need_propagation=need_propagation,
+        )
+        self.cache_hit = hit
+        return tri
+
+    def __getattr__(self, name: str):
+        return getattr(self._engine, name)
+
+
+@contextlib.contextmanager
+def _cached_multiplex_engine(mgr, content_sha256: str, pixel_domain: str):
+    orig = mgr.engine
+    proxy = _CachedTriheadEngineProxy(orig, content_sha256, pixel_domain)
+    mgr.engine = proxy
+    try:
+        yield proxy
+    finally:
+        mgr.engine = orig
+
+
+def _get_image_and_backbone(data: bytes, *, pixel_domain: str = "raw"):
+    """按 `(content_sha256, preprocess, pixel_domain, model, head)` 命中或计算骨干特征（LRU 缓存）。"""
+    sha = hashlib.sha256(data).hexdigest()
+    f_key = feature_cache_key(sha, preprocess="sam3_proc", pixel_domain=pixel_domain, model=VERSION, head="backbone")
     t = time.time()
-    hit = key in CACHE
+    hit = f_key in CACHE
     if hit:
-        CACHE.move_to_end(key)
-        img, bb = CACHE[key]
+        CACHE.move_to_end(f_key)
+        img, bb = CACHE[f_key]
     else:
         img = Image.open(io.BytesIO(data)).convert("RGB")
         st = PROC.set_image(img)
         bb = _clone_bb(st["backbone_out"])
-        CACHE[key] = (img, bb)
+        CACHE[f_key] = (img, bb)
         while len(CACHE) > args.cache:
             CACHE.popitem(last=False)
         STATS["images"] += 1
         _sync_cuda()
-    return key, hit, img, bb, time.time() - t
+    return sha, hit, img, bb, time.time() - t
 
 
 def _predict_points(points, bb, H: int, W: int):
@@ -362,25 +535,24 @@ def segment(req):
         cap = int(req.get("max_per_phrase", 20))
     except TypeError as exc:
         raise ValueError("invalid_segment_params") from exc
+    pixel_domain = _normalize_pixel_domain(req)
     _reset_peak_mem()
     with _inference_ctx(), _autocast_ctx():
         if MULTIPLEX_ENGINE is not None:
             key = hashlib.sha256(data).hexdigest()
             t0 = time.time()
-            hit = key in CACHE
-            if hit:
-                CACHE.move_to_end(key)
-                img, trihead = CACHE[key]
-            else:
-                img = Image.open(io.BytesIO(data)).convert("RGB")
-                trihead = MULTIPLEX_ENGINE.extract_trihead(
-                    img, need_sam3=True, need_interactive=bool(points), need_propagation=False
-                )
-                CACHE[key] = (img, trihead)
-                while len(CACHE) > args.cache:
-                    CACHE.popitem(last=False)
-                STATS["images"] += 1
-                _sync_cuda()
+            img_in = Image.open(io.BytesIO(data)).convert("RGB")
+            img, trihead, hit = _trihead_cache_get_or_extract(
+                MULTIPLEX_ENGINE,
+                img_in,
+                key,
+                pixel_domain=pixel_domain,
+                # 同时投影 sam3 与 interactive 头（FPN 仅 ~0.09 ms），确保同图同域的 /segment 文本检测、
+                # 点提示兜底与后续 held_estimate 无状态点查询零重复运行 ViT 骨干。
+                need_sam3=True,
+                need_interactive=True,
+                need_propagation=False,
+            )
             t_img = time.time() - t0
             W, H = img.size
             out = []
@@ -409,12 +581,10 @@ def segment(req):
                         max_score=_max_score(sc),
                     )
                 )
-            if points and trihead.get("interactive") is None:
-                trihead = MULTIPLEX_ENGINE.extract_trihead(img, need_sam3=True, need_interactive=True, need_propagation=False)
             pts_out = _predict_points_multiplex(points, trihead, H, W) if points else []
             t_txt = time.time() - t
         else:
-            key, hit, img, bb, t_img = _get_image_and_backbone(data)
+            key, hit, img, bb, t_img = _get_image_and_backbone(data, pixel_domain=pixel_domain)
             W, H = img.size
             out = []
             t = time.time()
@@ -552,8 +722,10 @@ def stream_init(req):
                     )
                 )
 
+    pixel_domain = _normalize_pixel_domain(req)
+    seq_key = _parse_writer_seq(req)
     _reset_peak_mem()
-    with _inference_ctx(), _autocast_ctx():
+    with _inference_ctx(), _autocast_ctx(), _cached_multiplex_engine(MULTIPLEX_MANAGER, key, pixel_domain):
         res = MULTIPLEX_MANAGER.stream_init(
             session_id=session_id,
             camera_id=camera_id,
@@ -572,6 +744,7 @@ def stream_init(req):
             min_next_track_num=int(req["min_next_track_num"]) if req.get("min_next_track_num") is not None else None,
         )
         _sync_cuda()
+    _advance_writer_seq(session_id, camera_id, seq_key, force=True)
 
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
@@ -621,9 +794,28 @@ def stream_step(req):
     img = Image.open(io.BytesIO(data)).convert("RGB")
     W, H = img.size
     camera_id = str(req.get("camera_id") or "").strip() or None
+    pixel_domain = _normalize_pixel_domain(req)
+    seq_key = _parse_writer_seq(req)
+    if _is_stale_writer_seq(session_id, camera_id, seq_key):
+        total = time.time() - t_all
+        return dict(
+            status="ok",
+            version=VERSION,
+            stream_version=STREAM_VERSION,
+            session_id=session_id,
+            camera_id=camera_id,
+            image_sha256=key,
+            image_size=[W, H],
+            skipped=True,
+            reason="stale_capture_seq",
+            instances=[],
+            tracking=dict(session_id=session_id, persistent_ids=True, multiplex_native=True, stale_frame_ignored=True),
+            timing=dict(total_s=total),
+            gpu_peak_allocated_mb=0.0,
+        )
 
     _reset_peak_mem()
-    with _inference_ctx(), _autocast_ctx():
+    with _inference_ctx(), _autocast_ctx(), _cached_multiplex_engine(MULTIPLEX_MANAGER, key, pixel_domain):
         res = MULTIPLEX_MANAGER.stream_step(
             session_id=session_id,
             camera_id=camera_id,
@@ -633,6 +825,7 @@ def stream_step(req):
             include_occluded=bool(req.get("include_occluded", True)),
         )
         _sync_cuda()
+    _advance_writer_seq(session_id, camera_id, seq_key)
 
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
@@ -705,16 +898,44 @@ def track(req):
     except TypeError as exc:
         raise ValueError("invalid_track_params") from exc
 
+    pixel_domain = _normalize_pixel_domain(req)
+    seq_key = _parse_writer_seq(req)
+    camera_id = str(req.get("camera_id") or "").strip() or None
+    is_full_reset = bool(reanchor and reanchor.get("reset") and not reanchor.get("target_track_id"))
+    if is_full_reset:
+        _clear_writer_watermarks(session_id, camera_id)
+    elif _is_stale_writer_seq(session_id, camera_id, seq_key):
+        # 迟到帧严禁改写当前持久跟踪会话状态与对象身份
+        img_stale = Image.open(io.BytesIO(data)).convert("RGB")
+        Ws, Hs = img_stale.size
+        total = time.time() - t_all
+        return dict(
+            status="ok",
+            version=VERSION,
+            stream_version=STREAM_VERSION,
+            session_id=session_id,
+            camera_id=camera_id,
+            image_sha256=hashlib.sha256(data).hexdigest(),
+            image_size=[Ws, Hs],
+            skipped=True,
+            reason="stale_capture_seq",
+            instances=[],
+            phrases=[],
+            points=[],
+            tracking=dict(session_id=session_id, persistent_ids=False, stale_frame_ignored=True),
+            timing=dict(total_s=total),
+            gpu_peak_allocated_mb=0.0,
+        )
+
     # 原生 SAM 3.1 Multiplex 路径（混合 4 事件检测边界，95% 帧纯走 track_step）
     if MULTIPLEX_MANAGER is not None:
         key = hashlib.sha256(data).hexdigest()
         img = Image.open(io.BytesIO(data)).convert("RGB")
         W, H = img.size
-        camera_id = str(req.get("camera_id") or "").strip() or None
         ignore_mask = _decode_mask_b64(req.get("ignore_mask_b64"), H, W)
         ignore_frac = float(req.get("ignore_frac", 0.5))
         _reset_peak_mem()
-        with _inference_ctx(), _autocast_ctx():
+        with _inference_ctx(), _autocast_ctx(), _cached_multiplex_engine(MULTIPLEX_MANAGER, key, pixel_domain) as eng_proxy:
             res = MULTIPLEX_MANAGER.track_hybrid(
                 session_id=session_id,
                 camera_id=camera_id,
@@ -736,9 +957,18 @@ def track(req):
             )
             pts_out = []
             if points and MULTIPLEX_ENGINE is not None:
-                tri_p = MULTIPLEX_ENGINE.extract_trihead(img, need_sam3=True, need_interactive=True, need_propagation=False)
+                _, tri_p, _ = _trihead_cache_get_or_extract(
+                    MULTIPLEX_ENGINE,
+                    img,
+                    key,
+                    pixel_domain=pixel_domain,
+                    need_sam3=True,
+                    need_interactive=True,
+                    need_propagation=False,
+                )
                 pts_out = _predict_points_multiplex(points, tri_p, H, W)
             _sync_cuda()
+        _advance_writer_seq(session_id, camera_id, seq_key, force=is_full_reset)
 
         peak = _peak_mem_mb()
         STATS["peak_mb"] = max(STATS["peak_mb"], peak)
@@ -753,7 +983,7 @@ def track(req):
             session_id=session_id,
             camera_id=camera_id,
             image_sha256=key,
-            cache_hit=False,
+            cache_hit=bool(eng_proxy.cache_hit),
             image_size=[W, H],
             threshold=thr,
             frame_idx=res["frame_idx"],
@@ -785,7 +1015,7 @@ def track(req):
 
     _reset_peak_mem()
     with _inference_ctx(), _autocast_ctx():
-        key, hit, img, bb, t_img = _get_image_and_backbone(data)
+        key, hit, img, bb, t_img = _get_image_and_backbone(data, pixel_domain=pixel_domain)
         W, H = img.size
         img_rgb = np.asarray(img, dtype=np.uint8)
         ignore_mask = _decode_mask_b64(req.get("ignore_mask_b64"), H, W)
@@ -889,6 +1119,7 @@ def track(req):
             min_next_track_num=int(req["min_next_track_num"]) if req.get("min_next_track_num") is not None else None,
         )
         t_trk = time.time() - t_t0
+    _advance_writer_seq(session_id, camera_id, seq_key, force=is_full_reset)
 
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
@@ -938,6 +1169,7 @@ def session_close(req):
     if not session_id:
         raise ValueError("missing_session_id")
     camera_id = str((req or {}).get("camera_id") or "").strip() or None
+    _clear_writer_watermarks(session_id, camera_id)
     closed_legacy = SESSION_MANAGER.close_session(session_id)
     closed_mpx = MULTIPLEX_MANAGER.pool.close_session(session_id, camera_id=camera_id) if MULTIPLEX_MANAGER is not None else False
     st = MULTIPLEX_MANAGER.pool.stats() if MULTIPLEX_MANAGER is not None else SESSION_MANAGER.stats()
@@ -1126,6 +1358,19 @@ class H(BaseHTTPRequestHandler):
         self._send(code, r)
 
 
+class Sam31HTTPServer(ThreadingHTTPServer):
+    """高并发 HTTP/1.1 服务端：提升 TCP listen backlog 与连接复用配置，防止 60 并发连接重置。"""
+
+    request_queue_size = 256
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def finish_request(self, request, client_address):
+        with contextlib.suppress(OSError):
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().finish_request(request, client_address)
+
+
 def _probe_bind_port(host: str, port: int) -> None:
     """Fail fast on EADDRINUSE before loading multi-GB GPU weights."""
     if int(port) <= 0:
@@ -1140,8 +1385,7 @@ def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     _probe_bind_port(args.host, args.port)
     load_runtime_model(args)
-    srv = ThreadingHTTPServer((args.host, args.port), H)
-    srv.daemon_threads = True
+    srv = Sam31HTTPServer((args.host, args.port), H)
     if args.status:
         with open(args.status, "w") as fh:
             fh.write(

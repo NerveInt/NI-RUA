@@ -22,6 +22,7 @@ from ...robot.motion.batch_scheduler import ArmLayout
 from .inspection import embodiment_of
 
 _DEFAULT_ARMS: tuple[str, ...] = ("left", "right")
+_STDLIB_URLOPEN = urllib.request.urlopen
 
 # 中途滑脱客观运动学判定物理常量（单位：米 m）
 # 1. 抓取闭合稳态须保持非空有效开度 >= 3.5mm（避免将 ~0mm 薄布料/薄片抓取误判为滑脱）
@@ -82,14 +83,23 @@ def notify_session_close(
     """发起短超时（<=1.0s）非阻塞 POST /session_close 回收旧 Episode 显存会话，失败静默忽略。"""
     if not (isinstance(endpoint, str) and endpoint.strip() and isinstance(session_id, str) and session_id.strip()):
         return
-    from ...perception.external._service_http import route_endpoint
+    from ...perception.external._service_http import post_json_endpoint, route_endpoint
     target_endpoint = route_endpoint(endpoint, session_id.strip())
     bounded_timeout = max(0.05, min(float(timeout_s), 1.0))
     url = target_endpoint.rstrip("/") + "/session_close"
-    payload = json.dumps({"session_id": session_id.strip()}).encode("utf-8")
+    body_obj = {"session_id": session_id.strip()}
+    payload = json.dumps(body_obj).encode("utf-8")
 
     def _send() -> None:
         try:
+            if urllib.request.urlopen is _STDLIB_URLOPEN:
+                post_json_endpoint(
+                    target_endpoint,
+                    "/session_close",
+                    body_obj,
+                    bounded_timeout,
+                )
+                return
             req = urllib.request.Request(
                 url,
                 data=payload,
@@ -919,6 +929,8 @@ class ProcessRolloutTracker:
             factory = getattr(self.runtime, "visual_rollout_tracker_factory", None)
             if callable(factory):
                 self.visual_tracker = factory(action=self.action, runtime=self.runtime)
+        if self.visual_tracker is not None and hasattr(self.visual_tracker, "set_action_context"):
+            self.visual_tracker.set_action_context(action=self.action, profile=self.profile)
         if self.runtime is not None:
             from ...perception.external.wrist_progress_cache import ensure_wrist_progress_cache, make_artifact_json_resolver
             cache = ensure_wrist_progress_cache(self.runtime)
@@ -973,6 +985,7 @@ class ProcessRolloutTracker:
                 executed_step=max(0, exec_steps),
                 sim_step=bundle.get("sim_step", progress_value.get("sim_step") if isinstance(progress_value, dict) else None),
                 stage_id=progress_value.get("stage_id") if isinstance(progress_value, dict) else None,
+                profile=self.profile,
             )
             if prop is not None:
                 self.visual_tracker.record_proprio(prop)
@@ -1054,6 +1067,7 @@ class ProcessRolloutTracker:
         if self.visual_tracker is not None:
             from ...perception.rollout_tracker import (
                 extract_camera_packet_from_bundle,
+                has_visual_ledger_content,
                 has_visual_tracks_content,
                 proprio_sample_from_robot_state,
             )
@@ -1062,6 +1076,7 @@ class ProcessRolloutTracker:
                     {"arms": s.get("arms") or {}, "sim_step": s.get("sim_step")},
                     executed_step=s.get("native_step"),
                     sim_step=s.get("sim_step"),
+                    profile=self.profile,
                 )
                 if prop is not None:
                     self.visual_tracker.record_proprio(prop)
@@ -1081,4 +1096,33 @@ class ProcessRolloutTracker:
                 if pt is None:
                     pt = dict(co_motion={}, in_place_motion={}, event_keyframes=[])
                 pt["visual_tracks"] = vt
+            if hasattr(self.visual_tracker, "build_visual_ledger"):
+                before_table = after_table = None
+                if self.runtime is not None:
+                    from ...perception.external.obs3d import attached_table as _obs3d_attached_table
+
+                    start_oid = (
+                        start_observation.get("observation_id")
+                        if isinstance(start_observation, dict)
+                        else (receipt.get("execution_start_observation_id") if isinstance(receipt, dict) else None)
+                    )
+                    end_oid = (
+                        terminal_observation.get("observation_id")
+                        if isinstance(terminal_observation, dict)
+                        else (receipt.get("result_observation_id") if isinstance(receipt, dict) else None)
+                    )
+                    if isinstance(start_oid, str) and start_oid:
+                        before_table = _obs3d_attached_table(self.runtime, start_oid)
+                    if isinstance(end_oid, str) and end_oid:
+                        after_table = _obs3d_attached_table(self.runtime, end_oid)
+                vl = self.visual_tracker.build_visual_ledger(
+                    total_native_steps=last_step,
+                    before_table=before_table,
+                    after_table=after_table,
+                    process_trajectory=pt,
+                )
+                if has_visual_ledger_content(vl):
+                    if pt is None:
+                        pt = dict(co_motion={}, in_place_motion={}, event_keyframes=[])
+                    pt["visual_ledger"] = vl
         return pt

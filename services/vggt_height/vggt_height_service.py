@@ -24,6 +24,7 @@ import atexit
 import base64
 import binascii
 import collections
+import concurrent.futures
 import contextlib
 import gc
 import hashlib
@@ -144,7 +145,7 @@ args = build_arg_parser().parse_args([])
 DEV = "cuda"
 DEBUG_DIR = os.environ.get("OT_DEBUG_DIR", "")   # dev only: dump the object masks of each /object_table call
 VERSION = "vggt-height-v2"
-SERVICE_CAPS = ["points_image_sha256", "priority_queue"]
+SERVICE_CAPS = ["points_image_sha256", "priority_queue", "stage_timing_v1", "feature_cache_domain_v1", "single_writer_boundary_v1"]
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 CUDA_FATAL_ERROR: str | None = None
 WIN = 10                    # window half width (px), fixed a priori in section 9
@@ -349,34 +350,45 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
     )
 
 
+def _vggt_preprocess_tag(H0: int, W0: int, *, s_views: int = 1) -> str:
+    """确定性计算与 `_run_vggt_batch` 完全一致的预处理标签，供特征缓存键索引。"""
+    if s_views == 1 and (H0 % 16 != 0 or W0 % 16 != 0) and load_and_preprocess_images is not None and torch is not None:
+        return "balanced_512"
+    h_net = H0 if H0 % 16 == 0 else max(16, int(round(H0 / 16.0)) * 16)
+    w_net = W0 if W0 % 16 == 0 else max(16, int(round(W0 / 16.0)) * 16)
+    mode = "native" if (h_net == H0 and w_net == W0) else "resized"
+    return f"{mode}_{h_net}x{w_net}"
+
+
 def _run_vggt_batch(imgs_rgb):
     """将单视角或多视角 RGB 图像组装为 `[S, 3, H, W]` Batch 一次送入 `VGGTOmega` 前向并还原至各自原始分辨率。"""
     s_views = len(imgs_rgb)
     H0, W0 = imgs_rgb[0].shape[:2]
-    t = time.time()
-    if s_views == 1 and (H0 % 16 != 0 or W0 % 16 != 0) and load_and_preprocess_images is not None and torch is not None:
-        with tempfile.NamedTemporaryFile(prefix="vggt_svc_", suffix=".png", delete=True) as tmp:
-            Image.fromarray(imgs_rgb[0]).save(tmp.name)
-            ims = load_and_preprocess_images([tmp.name], mode="balanced", image_resolution=512).to(DEV)
-        mode = "balanced"
-    else:
-        h_net = H0 if H0 % 16 == 0 else max(16, int(round(H0 / 16.0)) * 16)
-        w_net = W0 if W0 % 16 == 0 else max(16, int(round(W0 / 16.0)) * 16)
-        mode = "native" if (h_net == H0 and w_net == W0) else "resized"
-        aligned = [
-            im if im.shape[:2] == (h_net, w_net) else cv2.resize(im, (w_net, h_net), interpolation=cv2.INTER_LINEAR)
-            for im in imgs_rgb
-        ]
-        batch_np = np.stack(aligned, axis=0).transpose(0, 3, 1, 2).astype(np.float32) / 255.0
-        if torch is not None:
-            ims = torch.from_numpy(batch_np).to(DEV if _cuda_ready() else "cpu")
+    with GPU_LOCK:
+        t = time.time()
+        if s_views == 1 and (H0 % 16 != 0 or W0 % 16 != 0) and load_and_preprocess_images is not None and torch is not None:
+            with tempfile.NamedTemporaryFile(prefix="vggt_svc_", suffix=".png", delete=True) as tmp:
+                Image.fromarray(imgs_rgb[0]).save(tmp.name)
+                ims = load_and_preprocess_images([tmp.name], mode="balanced", image_resolution=512).to(DEV)
+            mode = "balanced"
         else:
-            ims = batch_np
+            h_net = H0 if H0 % 16 == 0 else max(16, int(round(H0 / 16.0)) * 16)
+            w_net = W0 if W0 % 16 == 0 else max(16, int(round(W0 / 16.0)) * 16)
+            mode = "native" if (h_net == H0 and w_net == W0) else "resized"
+            aligned = [
+                im if im.shape[:2] == (h_net, w_net) else cv2.resize(im, (w_net, h_net), interpolation=cv2.INTER_LINEAR)
+                for im in imgs_rgb
+            ]
+            batch_np = np.stack(aligned, axis=0).transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+            if torch is not None:
+                ims = torch.from_numpy(batch_np).to(DEV if _cuda_ready() else "cpu")
+            else:
+                ims = batch_np
 
-    with _inference_ctx():
-        pr = VGGT(ims)
-    _sync_cuda()
-    dt = time.time() - t
+        with _inference_ctx():
+            pr = VGGT(ims)
+        _sync_cuda()
+        dt = time.time() - t
     h_out, w_out = int(ims.shape[-2]), int(ims.shape[-1])
     depths_raw = _to_numpy_f32(pr["depth"]).reshape(s_views, h_out, w_out)
     confs_raw = _to_numpy_f32(pr["depth_conf"]).reshape(s_views, h_out, w_out)
@@ -820,11 +832,15 @@ def _sam31_post_json(path: str, body: dict, timeout_s: float, *, return_status: 
     raise UpstreamServiceError("sam31_unreachable: keepalive_retry_exhausted")
 
 
-def sam31_points(image_b64, points, H, W, timeout_s=60.0):
+def sam31_points(image_b64, points, H, W, timeout_s=60.0, *, pixel_domain=None, priority=None):
     """SAM 3.1 interactive point prompts on the SAM 3.1 service -> [(masks (3,H,W) bool, ious (3,))]."""
     if not len(points):
         return []
     body = dict(image_b64=image_b64, points=[[float(u), float(v)] for u, v in points], phrases=[])
+    if pixel_domain:
+        body["pixel_domain"] = str(pixel_domain)
+    if priority:
+        body["priority"] = "progress" if str(priority).strip().lower() == "low" else str(priority)
     ans = _sam31_post_json("/segment", body, timeout_s)
     if ans.get("status") != "ok":
         raise RuntimeError(str(ans.get("error", "sam31_error"))[:200])
@@ -838,6 +854,9 @@ def sam31_points(image_b64, points, H, W, timeout_s=60.0):
         ious = np.asarray([float(m["iou"]) for m in pt_res["masks"]], np.float32)
         out.append((masks, ious))
     return out
+
+
+_DEFAULT_SAM31_POINTS = sam31_points
 
 
 def pick_mask(masks, iou, u, v):
@@ -1025,10 +1044,14 @@ def _label_px(mask):
     return [int(u), int(v)]
 
 
-def sam31_segment(image_b64, phrases, cfg, H, W, timeout_s=60.0):
+def sam31_segment(image_b64, phrases, cfg, H, W, timeout_s=60.0, *, pixel_domain=None, priority=None):
     """SAM 3.1 text prompts on the second process -> [(mask HxW bool, phrase index, score)], per-phrase counts, timing,
     GPU peak, per-phrase max_score (highest score also below the threshold; None when unknown)."""
     body = dict(image_b64=image_b64, phrases=phrases, threshold=float(cfg["label_thr"]), max_per_phrase=int(cfg["label_max"]))
+    if pixel_domain:
+        body["pixel_domain"] = str(pixel_domain)
+    if priority:
+        body["priority"] = "progress" if str(priority).strip().lower() == "low" else str(priority)
     ans = _sam31_post_json("/segment", body, timeout_s)
     if ans.get("status") != "ok":
         raise RuntimeError(str(ans.get("error", "sam31_error"))[:200])
@@ -1044,6 +1067,9 @@ def sam31_segment(image_b64, phrases, cfg, H, W, timeout_s=60.0):
     return out, counts, ans.get("timing"), ans.get("gpu_peak_allocated_mb"), max_scores
 
 
+_DEFAULT_SAM31_SEGMENT = sam31_segment
+
+
 def sam31_track(
     session_id,
     image_b64,
@@ -1056,6 +1082,12 @@ def sam31_track(
     W,
     min_next_track_num=None,
     timeout_s=60.0,
+    *,
+    camera_id=None,
+    pixel_domain=None,
+    epoch=None,
+    capture_seq=None,
+    priority=None,
 ):
     """调用 `:8333/track` 获取跨帧持久身份掩码、短语统计与可选点提示分割结果。"""
     has_explicit = bool(len(phrases) > len(generic_phrases) or reanchor)
@@ -1072,6 +1104,16 @@ def sam31_track(
         min_area=int(min(eff_min_area, 8)) if has_explicit else int(eff_min_area),
         max_area_frac=0.65 if has_explicit else 0.55,
     )
+    if camera_id:
+        body["camera_id"] = str(camera_id)
+    if pixel_domain:
+        body["pixel_domain"] = str(pixel_domain)
+    if priority:
+        body["priority"] = "progress" if str(priority).strip().lower() == "low" else str(priority)
+    if isinstance(epoch, int) and not isinstance(epoch, bool):
+        body["epoch"] = int(epoch)
+    if isinstance(capture_seq, int) and not isinstance(capture_seq, bool):
+        body["capture_seq"] = int(capture_seq)
     if reanchor is not None:
         body["reanchor"] = reanchor
     if min_next_track_num is not None:
@@ -1117,8 +1159,22 @@ def sam31_track(
             max_scores)
 
 
-def object_table(req):
+_DEFAULT_SAM31_TRACK = sam31_track
+
+
+def object_table(req, *, _gpu_scheduler=None):
+    """POST /object_table: 单帧 VGGT + SAM 3.1 物体表（并发解阻塞，确保 inflight 掩码守卫零泄漏）。"""
+    inflight_box: list = [None]
+    try:
+        return _object_table_impl(req, _gpu_scheduler=_gpu_scheduler, _inflight_box=inflight_box)
+    finally:
+        if inflight_box[0] is not None:
+            _finish_inflight_masks(inflight_box[0])
+
+
+def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
     t_all = time.time()
+    t_dec0 = time.monotonic()
     data, K, T, support_z = _parse_cam_inputs(req)
     cfg = dict(OT, **{k: v for k, v in (req.get("params") or {}).items() if k in OT})
     max_objects = int(req.get("max_objects", 20))
@@ -1126,52 +1182,57 @@ def object_table(req):
     segments = [np.asarray(s, float).reshape(2, 3) for s in req.get("robot_segments_m") or []]
     radius = float(req.get("robot_radius_m", cfg["robot_radius"]))
     exclude = [[int(v) for v in b] for b in req.get("exclude_boxes_px") or []]
-    session_id = str(req.get("session_id") or "").strip() or None
+    raw_session_id = str(req.get("session_id") or "").strip() or None
+    stateless_req = bool(req.get("stateless", False))
+    camera_id = str(req.get("camera_id") or "").strip() or None
+    raw_pixel_domain = req.get("pixel_domain")
+    pixel_domain = (
+        str(raw_pixel_domain).strip().lower()
+        if isinstance(raw_pixel_domain, str) and raw_pixel_domain.strip()
+        else None
+    )
+    eff_pixel_domain = pixel_domain or "raw"
+    writer_seq = _parse_writer_seq(req)
     track_reanchor = req.get("reanchor") if isinstance(req.get("reanchor"), dict) else None
-    if session_id and track_reanchor and bool(track_reanchor.get("reset")) and not track_reanchor.get("target_track_id"):
+    is_full_reset = bool(
+        raw_session_id
+        and not stateless_req
+        and track_reanchor
+        and bool(track_reanchor.get("reset"))
+        and not track_reanchor.get("target_track_id")
+    )
+    stale_frame_stateless = False
+    if stateless_req:
+        session_id = None
+    elif is_full_reset:
+        session_id = raw_session_id
         with CLOCK:
             SESSION_MAX_TRACK_NUM.pop(session_id, None)
             SESSION_KNOWN_TRACKS.pop(session_id, None)
+            _clear_session_writer_watermarks(session_id, camera_id)
+    elif raw_session_id and writer_seq is not None and _is_stale_writer_seq(raw_session_id, camera_id, writer_seq):
+        # 迟到/历史帧严禁改写当前持久 /track 会话与对象身份，强制退回无状态路径
+        session_id = None
+        stale_frame_stateless = True
+    else:
+        session_id = raw_session_id
 
-    _reset_peak_mem()
     w_min, w_max = _parse_workspace_bounds(req)
     prior_surfaces = req.get("prior_support_surfaces")
     metric_depth_m = _parse_optional_metric_depth(req)
     cached_scale_hint = req.get("cached_scale_hint")
     entry_key = image_key(data, K)
-    entry, hit, rec = _entry_with_rec(
-        data,
-        K,
-        T,
-        support_z,
-        prior_support_surfaces=prior_surfaces,
-        workspace_min_m=w_min,
-        workspace_max_m=w_max,
-        metric_depth_m=metric_depth_m,
-        cached_scale_hint=cached_scale_hint,
-    )
-    H, W = rec["hw"]
-    # robot links drawn into the image (capsules of the same radius projected with the calibration): a mask counts as
-    # robot only when it is near the links both in 3D (VGGT points) and in the image, so a depth error under an object
-    # cannot move it onto a link
-    robot_img = np.zeros((H, W), np.uint8)
-    Ti = np.linalg.inv(T)
-    for a, b in segments:
-        for q in np.linspace(0.0, 1.0, 12):
-            pc = Ti[:3, :3] @ (a + q * (b - a)) + Ti[:3, 3]
-            if pc[2] <= 0.05:
-                continue
-            u, v = K[0, 0] * pc[0] / pc[2] + K[0, 2], K[1, 1] * pc[1] / pc[2] + K[1, 2]
-            rad = int(np.ceil(K[0, 0] * radius / pc[2]))
-            if -rad <= u < W + rad and -rad <= v < H + rad:
-                cv2.circle(robot_img, (int(u), int(v)), rad, 1, -1)
-    robot_img = robot_img.astype(bool)
-    # hp: a caller-supplied robot pixel mask (FK render of the robot meshes, already dilated) is used by held_estimate
-    # to strip gripper fingers from held objects; table objects keep the 3D+2D segment check when segments are supplied
-    pix_mask = _robot_mask(req, H, W)
-    if pix_mask is not None and not segments:
-        robot_img = pix_mask
-    # caller-supplied phrases -> SAM 3.1 text-prompted instances (second process); failure falls back to the SAM 2.1 grid
+    # 预先读取图像尺寸（已命中缓存时复用缓存数组，未命中时仅解码一次），用于并发派发 SAM 3.1
+    img_rgb_decoded = None
+    with CLOCK:
+        cached_probe = _lookup_domain_entry(CACHE.get(entry_key), pixel_domain)
+    if cached_probe is not None:
+        H, W = cached_probe["hw"]
+    else:
+        img_rgb_decoded = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+        H, W = int(img_rgb_decoded.shape[0]), int(img_rgb_decoded.shape[1])
+    decode_preprocess_s = max(0.0, time.monotonic() - t_dec0)
+
     labels = [str(x).strip()[:80] for x in (req.get("labels") or []) if str(x).strip()][:16]
     auto_phrase = str(cfg["auto_phrase"] or "").strip()
     phrases = labels + ([auto_phrase] if auto_phrase and auto_phrase not in labels else [])
@@ -1180,56 +1241,208 @@ def object_table(req):
     valid_req_pts = [(float(u), float(v)) for u, v in req_pixels if 0 <= u < W and 0 <= v < H]
     timeout_s = float(req.get("timeout_s", 60))
 
-    persistent_ids = False
-    tracked_insts, track_meta, track_fallback_err = [], None, None
-    pt_masks_list = None
-    text_cands, text_counts, text_err, text_timing, text_peak = [], [], None, None, None
-    text_max_scores = []
+    inflight_token = _register_inflight_masks(entry_key, session_id)
+    if _inflight_box is not None:
+        _inflight_box[0] = inflight_token
+    sam31_future: concurrent.futures.Future | None = None
 
-    t = time.time()
-    if session_id and cfg["seg_backend"] == "sam31" and bool(phrases or track_reanchor):
-        with CLOCK:
-            min_next = SESSION_MAX_TRACK_NUM.get(session_id, 0) + 1 if session_id in SESSION_MAX_TRACK_NUM else None
-            has_known_tracks = bool(SESSION_KNOWN_TRACKS.get(session_id))
-        try:
-            tracked_insts, text_counts, pt_masks_list, track_meta, text_timing, text_peak, text_max_scores = sam31_track(
-                session_id,
-                req["image_b64"],
-                phrases,
-                generic_phrases,
-                valid_req_pts,
-                track_reanchor,
-                cfg,
-                H,
-                W,
-                min_next_track_num=min_next,
-                timeout_s=timeout_s,
-            )
-            persistent_ids = True
-            next_from_svc = int(track_meta.get("next_track_num", 1)) - 1
-            if next_from_svc > 0:
-                with CLOCK:
-                    SESSION_MAX_TRACK_NUM[session_id] = max(SESSION_MAX_TRACK_NUM.get(session_id, 0), next_from_svc)
-        except Exception as ex:
-            track_fallback_err = f"{type(ex).__name__}: {ex}"[:200]
-            # 会话已有持久轨迹或 SAM 3.1 服务不可达/5xx 时严禁静默降级为无状态 o1..oN 洗牌
-            if has_known_tracks or isinstance(ex, UpstreamServiceError):
-                raise UpstreamServiceError(f"sam31_track_failed: {track_fallback_err}") from ex
-            persistent_ids = False
-            pt_masks_list = None
+    def _run_sam31_remote(eff_timeout_s: float | None):
+        nonlocal stale_frame_stateless
+        rem_t = float(timeout_s if eff_timeout_s is None else max(0.05, eff_timeout_s))
+        t_s0 = time.monotonic()
+        p_ids = False
+        tr_insts, tr_meta, tr_fb_err = [], None, None
+        pt_list = None
+        txt_cands, txt_counts, txt_err, txt_timing, txt_peak = [], [], None, None, None
+        txt_max_scores = []
 
-    use_text = bool(phrases) and cfg["seg_backend"] == "sam31"
-    if not persistent_ids and use_text:
-        try:
-            text_cands, text_counts, text_timing, text_peak, text_max_scores = sam31_segment(
-                req["image_b64"], phrases, cfg, H, W, timeout_s
-            )
-        except Exception as ex:
-            text_err = f"{type(ex).__name__}: {ex}"[:200]
-            use_text = False
-    if cfg["seg_backend"] == "sam31" and not persistent_ids and not use_text and (track_fallback_err or text_err):
-        raise UpstreamServiceError(f"sam31_unavailable: {text_err or track_fallback_err}")
-    t_text = time.time() - t
+        use_track = bool(session_id and cfg["seg_backend"] == "sam31" and bool(phrases or track_reanchor))
+        if use_track:
+            w_lock = _get_session_writer_lock(session_id, camera_id)
+            with w_lock:
+                if (not is_full_reset) and writer_seq is not None and _is_stale_writer_seq(session_id, camera_id, writer_seq):
+                    # 等待同流写锁期间若更新帧已提交，同样退回无状态路径避免覆写当前身份
+                    stale_frame_stateless = True
+                    use_track = False
+                if use_track:
+                    with CLOCK:
+                        min_next = SESSION_MAX_TRACK_NUM.get(session_id, 0) + 1 if session_id in SESSION_MAX_TRACK_NUM else None
+                        has_known_tracks = bool(SESSION_KNOWN_TRACKS.get(session_id))
+                    try:
+                        if sam31_track is _DEFAULT_SAM31_TRACK:
+                            tr_insts, txt_counts, pt_list, tr_meta, txt_timing, txt_peak, txt_max_scores = sam31_track(
+                                session_id,
+                                req["image_b64"],
+                                phrases,
+                                generic_phrases,
+                                valid_req_pts,
+                                track_reanchor,
+                                cfg,
+                                H,
+                                W,
+                                min_next_track_num=min_next,
+                                timeout_s=rem_t,
+                                camera_id=camera_id,
+                                pixel_domain=eff_pixel_domain,
+                                epoch=writer_seq[0] if writer_seq is not None else None,
+                                capture_seq=writer_seq[1] if writer_seq is not None else None,
+                                priority=req.get("priority"),
+                            )
+                        else:
+                            tr_insts, txt_counts, pt_list, tr_meta, txt_timing, txt_peak, txt_max_scores = sam31_track(
+                                session_id,
+                                req["image_b64"],
+                                phrases,
+                                generic_phrases,
+                                valid_req_pts,
+                                track_reanchor,
+                                cfg,
+                                H,
+                                W,
+                                min_next,
+                                rem_t,
+                            )
+                        p_ids = True
+                        next_from_svc = int(tr_meta.get("next_track_num", 1)) - 1
+                        if next_from_svc > 0:
+                            with CLOCK:
+                                SESSION_MAX_TRACK_NUM[session_id] = max(SESSION_MAX_TRACK_NUM.get(session_id, 0), next_from_svc)
+                        _advance_session_writer_seq(session_id, camera_id, writer_seq, force=is_full_reset)
+                    except Exception as ex:
+                        tr_fb_err = f"{type(ex).__name__}: {ex}"[:200]
+                        # 会话已有持久轨迹或 SAM 3.1 服务不可达/5xx 时严禁静默降级为无状态 o1..oN 洗牌
+                        if has_known_tracks or isinstance(ex, UpstreamServiceError):
+                            raise UpstreamServiceError(f"sam31_track_failed: {tr_fb_err}") from ex
+                        p_ids = False
+                        pt_list = None
+
+        use_txt = bool(phrases) and cfg["seg_backend"] == "sam31"
+        if not p_ids and use_txt:
+            try:
+                if sam31_segment is _DEFAULT_SAM31_SEGMENT:
+                    txt_cands, txt_counts, txt_timing, txt_peak, txt_max_scores = sam31_segment(
+                        req["image_b64"],
+                        phrases,
+                        cfg,
+                        H,
+                        W,
+                        rem_t,
+                        pixel_domain=eff_pixel_domain,
+                        priority=req.get("priority"),
+                    )
+                else:
+                    txt_cands, txt_counts, txt_timing, txt_peak, txt_max_scores = sam31_segment(
+                        req["image_b64"], phrases, cfg, H, W, rem_t
+                    )
+            except Exception as ex:
+                txt_err = f"{type(ex).__name__}: {ex}"[:200]
+                use_txt = False
+        if cfg["seg_backend"] == "sam31" and not p_ids and not use_txt and (tr_fb_err or txt_err):
+            raise UpstreamServiceError(f"sam31_unavailable: {txt_err or tr_fb_err}")
+        return (
+            p_ids,
+            use_txt,
+            tr_insts,
+            tr_meta,
+            tr_fb_err,
+            pt_list,
+            txt_cands,
+            txt_counts,
+            txt_err,
+            txt_timing,
+            txt_peak,
+            txt_max_scores,
+            max(0.0, time.monotonic() - t_s0),
+        )
+
+    def _launch_sam31_async(rem_s: float | None = None):
+        nonlocal sam31_future
+        if sam31_future is None and cfg["seg_backend"] == "sam31" and bool(phrases or track_reanchor):
+            sam31_future = _io_cpu_pool().submit(_run_sam31_remote, rem_s)
+
+    entry_timing: dict[str, float] = {}
+    try:
+        # 缓存命中或 metric_depth 时无需入 GPU 队列，立即并发派发远程 SAM 3.1 与本地 CPU 重建；
+        # 缓存未命中时由 GPU 队列出队瞬间回调 _launch_sam31_async，实现 VGGT GPU || SAM 3.1 HTTP 真正并发且取消任务零污染。
+        if cached_probe is not None or metric_depth_m is not None:
+            _launch_sam31_async(timeout_s)
+        entry, hit, rec = _entry_with_rec(
+            data,
+            K,
+            T,
+            support_z,
+            prior_support_surfaces=prior_surfaces,
+            workspace_min_m=w_min,
+            workspace_max_m=w_max,
+            metric_depth_m=metric_depth_m,
+            cached_scale_hint=cached_scale_hint,
+            pixel_domain=pixel_domain,
+            img_rgb=img_rgb_decoded,
+            gpu_scheduler=_gpu_scheduler,
+            on_gpu_start=_launch_sam31_async,
+            timing_out=entry_timing,
+        )
+        H, W = rec["hw"]
+        t_cpu_pre0 = time.monotonic()
+        # robot links drawn into the image (capsules of the same radius projected with the calibration): a mask counts as
+        # robot only when it is near the links both in 3D (VGGT points) and in the image, so a depth error under an object
+        # cannot move it onto a link
+        robot_img = np.zeros((H, W), np.uint8)
+        Ti = np.linalg.inv(T)
+        for a, b in segments:
+            for q in np.linspace(0.0, 1.0, 12):
+                pc = Ti[:3, :3] @ (a + q * (b - a)) + Ti[:3, 3]
+                if pc[2] <= 0.05:
+                    continue
+                u, v = K[0, 0] * pc[0] / pc[2] + K[0, 2], K[1, 1] * pc[1] / pc[2] + K[1, 2]
+                rad = int(np.ceil(K[0, 0] * radius / pc[2]))
+                if -rad <= u < W + rad and -rad <= v < H + rad:
+                    cv2.circle(robot_img, (int(u), int(v)), rad, 1, -1)
+        robot_img = robot_img.astype(bool)
+        # hp: a caller-supplied robot pixel mask (FK render of the robot meshes, already dilated) is used by held_estimate
+        # to strip gripper fingers from held objects; table objects keep the 3D+2D segment check when segments are supplied
+        pix_mask = _robot_mask(req, H, W)
+        if pix_mask is not None and not segments:
+            robot_img = pix_mask
+        cpu_pre_s = max(0.0, time.monotonic() - t_cpu_pre0)
+
+        if sam31_future is not None:
+            (
+                persistent_ids,
+                use_text,
+                tracked_insts,
+                track_meta,
+                track_fallback_err,
+                pt_masks_list,
+                text_cands,
+                text_counts,
+                text_err,
+                text_timing,
+                text_peak,
+                text_max_scores,
+                sam31_http_s,
+            ) = sam31_future.result()
+        else:
+            (
+                persistent_ids,
+                use_text,
+                tracked_insts,
+                track_meta,
+                track_fallback_err,
+                pt_masks_list,
+                text_cands,
+                text_counts,
+                text_err,
+                text_timing,
+                text_peak,
+                text_max_scores,
+                sam31_http_s,
+            ) = _run_sam31_remote(timeout_s)
+    except BaseException:
+        _finish_inflight_masks(inflight_token)
+        raise
+
+    t_text = sam31_http_s
     if persistent_ids:
         backend = "sam31_track" + (":labels" if labels else "") + (f":{auto_phrase}" if auto_phrase else "")
     else:
@@ -1510,7 +1723,21 @@ def object_table(req):
     requested = []
     if pt_masks_list is None:
         t_pt0 = time.time()
-        pt_masks_list = sam31_points(req["image_b64"], valid_req_pts, H, W, timeout_s) if valid_req_pts else []
+        if valid_req_pts:
+            if sam31_points is _DEFAULT_SAM31_POINTS:
+                pt_masks_list = sam31_points(
+                    req["image_b64"],
+                    valid_req_pts,
+                    H,
+                    W,
+                    timeout_s,
+                    pixel_domain=eff_pixel_domain,
+                    priority=req.get("priority"),
+                )
+            else:
+                pt_masks_list = sam31_points(req["image_b64"], valid_req_pts, H, W, timeout_s)
+        else:
+            pt_masks_list = []
         t_sam += time.time() - t_pt0
     pt_idx = 0
     for u, v in req_pixels:
@@ -1641,8 +1868,21 @@ def object_table(req):
     for c in chosen:
         c["floating"] = c["support"] == "unknown" and c["low_z_m"] - support_z > cfg["floating"]
     t_held = time.time()
-    held_out = [held_estimate(dict(entry, rec=rec), req["image_b64"], K, T, support_z, pix_mask, item, [c["mask"] for c in chosen])
-                for item in (req.get("held") or [])[:2]] if req.get("held") else None
+    held_out = [
+        held_estimate(
+            dict(entry, rec=rec),
+            req["image_b64"],
+            K,
+            T,
+            support_z,
+            pix_mask,
+            item,
+            [c["mask"] for c in chosen],
+            pixel_domain=eff_pixel_domain,
+            priority=req.get("priority"),
+        )
+        for item in (req.get("held") or [])[:2]
+    ] if req.get("held") else None
     t_held = time.time() - t_held
     objects = []
     instance_masks_list = []
@@ -1775,11 +2015,14 @@ def object_table(req):
         sp["parent_entity_id"] = cand_id_to_tid.get(id(p_obj)) if p_obj is not None else None
 
     # 在当前图像缓存 entry["instance_masks"] 保存持久物体掩码列表，供紧随其后的同图 /points 复用
-    with CLOCK:
-        entry["instance_masks"] = instance_masks_list
-        if session_id:
-            _record_session_masks(session_id, entry_key, entry, instance_masks_list, persistent_ids=persistent_ids)
-        active_tracks = len(SESSION_KNOWN_TRACKS.get(session_id, ())) if (persistent_ids and session_id) else len(objects)
+    try:
+        with CLOCK:
+            entry["instance_masks"] = instance_masks_list
+            if session_id:
+                _record_session_masks(session_id, entry_key, entry, instance_masks_list, persistent_ids=persistent_ids)
+            active_tracks = len(SESSION_KNOWN_TRACKS.get(session_id, ())) if (persistent_ids and session_id) else len(objects)
+    finally:
+        _finish_inflight_masks(inflight_token)
 
     obj_confs = [float(o["track_conf"]) for o in objects]
     low_conf_ids = [o["track_id"] for o in objects if o["track_conf"] < 0.55]
@@ -1789,6 +2032,7 @@ def object_table(req):
         min_track_conf=round(min(obj_confs), 4) if obj_confs else None,
         low_conf_ids=low_conf_ids,
         active_tracks=max(active_tracks, len(objects)),
+        **({"stale_frame_stateless": True} if stale_frame_stateless else {}),
         **({"fallback_error": track_fallback_err} if track_fallback_err else {}),
     )
 
@@ -1809,13 +2053,19 @@ def object_table(req):
                               max_score=text_max_scores[gi] if gi < len(text_max_scores) else None)
     t_obj = time.time() - t
     total = time.time() - t_all
+    queue_wait_s = float(entry_timing.get("queue_wait_s", 0.0))
+    vggt_gpu_s = 0.0 if hit else float(entry_timing.get("vggt_gpu_s", rec["vggt_s"] or 0.0))
+    recon_cpu_s = float(entry_timing.get("recon_cpu_s", 0.0))
+    eff_sam31_http_s = float(sam31_http_s + t_sam)
+    objects_cpu_s = max(0.0, recon_cpu_s + cpu_pre_s + max(0.0, t_obj - t_sam - t_held))
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
     STATS["total_s"].append(total)
     diag_err = text_err or track_fallback_err
     return dict(status="ok", version=OT_VERSION, source="vggt_estimate", image_sha256=hashlib.sha256(data).hexdigest(),
                 caps=list(SERVICE_CAPS),
-                cache_hit=hit, image_size=[W, H], scale=rec["s"], scale_source=rec.get("scale_source", "multi_surface_ransac"),
+                cache_hit=hit, pixel_domain=eff_pixel_domain, image_size=[W, H], scale=rec["s"],
+                scale_source=rec.get("scale_source", "multi_surface_ransac"),
                 support_fit=rec["table"], support_z_m=support_z,
                 support_surfaces=[s.to_dict() for s in det_surfaces],
                 query_intent=query_intent.value,
@@ -1827,8 +2077,23 @@ def object_table(req):
                 **({"backend_error": diag_err} if diag_err else {}),
                 **({"held": held_out, "held_s": t_held} if held_out is not None else {}),
                 **({"robot_mask": "pixels"} if pix_mask is not None else {}),
-                timing=dict(vggt_s=None if hit else rec["vggt_s"], embed_s=t_embed, sam_s=t_sam, text_s=t_text,
-                            sam31=text_timing, objects_s=t_obj, total_s=total),
+                queue_wait_s=round(queue_wait_s, 6),
+                timing=dict(
+                    queue_wait_s=round(queue_wait_s, 6),
+                    decode_preprocess_s=round(decode_preprocess_s, 6),
+                    vggt_gpu_s=round(vggt_gpu_s, 6),
+                    sam31_http_s=round(eff_sam31_http_s, 6),
+                    held_s=round(t_held, 6),
+                    objects_cpu_s=round(objects_cpu_s, 6),
+                    points_serialize_s=0.0,
+                    vggt_s=None if hit else rec["vggt_s"],
+                    embed_s=t_embed,
+                    sam_s=t_sam,
+                    text_s=t_text,
+                    sam31=text_timing,
+                    objects_s=t_obj,
+                    total_s=total,
+                ),
                 gpu_peak_allocated_mb=peak, sam31_gpu_peak_allocated_mb=text_peak)
 
 
@@ -1897,7 +2162,7 @@ def _held_pick(cands, robot, pu, pv, H, W, cfg):
     return best
 
 
-def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=()):
+def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(), *, pixel_domain=None, priority=None):
     cfg = dict(HELD, **{k: v for k, v in (item.get("params") or {}).items() if k in HELD})
     rec = entry["rec"]
     H, W = rec["hw"]
@@ -1917,8 +2182,26 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
         phrases.append(cfg["generic"])
     cands, err = [], None
     try:
-        tc, _, _, _, _ = sam31_segment(image_b64, phrases, dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
-                                    H, W, float(item.get("timeout_s", 30)))
+        if sam31_segment is _DEFAULT_SAM31_SEGMENT:
+            tc, _, _, _, _ = sam31_segment(
+                image_b64,
+                phrases,
+                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+                H,
+                W,
+                float(item.get("timeout_s", 30)),
+                pixel_domain=pixel_domain,
+                priority=priority,
+            )
+        else:
+            tc, _, _, _, _ = sam31_segment(
+                image_b64,
+                phrases,
+                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+                H,
+                W,
+                float(item.get("timeout_s", 30)),
+            )
         cands = [(m, "sam31_text", phrases[li], s) for m, li, s in tc]
     except Exception as ex:
         err = f"{type(ex).__name__}: {ex}"[:160]
@@ -1937,7 +2220,18 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
             k = int(np.argmin(np.hypot(xx + 0.5 - pu, yy + 0.5 - pv)))
             qu, qv = float(xx[k]) + 0.5, float(yy[k]) + 0.5
             try:
-                answers = sam31_points(image_b64, [(qu, qv)], H, W, float(item.get("timeout_s", 30)))
+                if sam31_points is _DEFAULT_SAM31_POINTS:
+                    answers = sam31_points(
+                        image_b64,
+                        [(qu, qv)],
+                        H,
+                        W,
+                        float(item.get("timeout_s", 30)),
+                        pixel_domain=pixel_domain,
+                        priority=priority,
+                    )
+                else:
+                    answers = sam31_points(image_b64, [(qu, qv)], H, W, float(item.get("timeout_s", 30)))
             except Exception as ex:
                 answers, err = [], err or f"{type(ex).__name__}: {ex}"[:160]
             pm, q = pick_mask(*answers[0], qu, qv) if answers and len(answers[0][0]) else (None, None)
@@ -2026,8 +2320,9 @@ PTS_VERSION = "scene3d-points-v1"
 PTS = dict(voxel=0.01, z_below=0.05, z_above=0.60, max_range=3.0, robot_radius=0.06)
 
 
-def points(req):
+def points(req, *, _gpu_scheduler=None):
     t_all = time.time()
+    t_dec0 = time.monotonic()
     data, img_sha, K, T, support_z = _parse_points_inputs(req)
     cfg = dict(PTS, **{k: float(v) for k, v in (req.get("params") or {}).items() if k in PTS})
     voxel = float(req.get("voxel_m", cfg["voxel"]))
@@ -2036,6 +2331,12 @@ def points(req):
     radius = float(req.get("robot_radius_m", cfg["robot_radius"]))
     segments = [np.asarray(s, float).reshape(2, 3) for s in req.get("robot_segments_m") or []]
     session_id = str(req.get("session_id") or "").strip() or None
+    raw_pixel_domain = req.get("pixel_domain")
+    pixel_domain = (
+        str(raw_pixel_domain).strip().lower()
+        if isinstance(raw_pixel_domain, str) and raw_pixel_domain.strip()
+        else None
+    )
     extra_views = [ev for ev in (req.get("extra_views") or []) if isinstance(ev, dict)][:6]
     w_min, w_max = _parse_workspace_bounds(req)
     prior_surfaces = req.get("prior_support_surfaces")
@@ -2049,12 +2350,19 @@ def points(req):
         cached_scale_hint=cached_scale_hint,
     )
     c_key = image_key_from_sha(img_sha, K)
+    decode_preprocess_s = max(0.0, time.monotonic() - t_dec0)
+    queue_wait_s = 0.0
+    vggt_gpu_s = 0.0
+    objects_cpu_s = 0.0
 
+    # 若同图同会话的 /object_table 正在执行（如 obs3d 并发扇出），仅等该同图掩码落库而不阻塞任何其他请求或 GPU 队列
     if data is None:
+        _wait_inflight_masks(c_key, session_id, timeout_s=float(req.get("timeout_s", 10.0)))
         with CLOCK:
-            cached_entry = CACHE.get(c_key)
-            if cached_entry is not None:
+            root_entry = CACHE.get(c_key)
+            if root_entry is not None:
                 CACHE.move_to_end(c_key)
+            cached_entry = _lookup_domain_entry(root_entry, pixel_domain)
         if cached_entry is None:
             return dict(
                 status="error",
@@ -2064,26 +2372,40 @@ def points(req):
                 caps=list(SERVICE_CAPS),
             )
         if extra_views:
+            t_ev0 = time.monotonic()
             ev_bytes_list = [base64.b64decode(ev["image_b64"]) for ev in extra_views]
             mv_key = multiview_key(c_key, extra_views, ev_bytes_list=ev_bytes_list)
+            decode_preprocess_s += max(0.0, time.monotonic() - t_ev0)
             with CLOCK:
                 cached_mv = MULTIVIEW_CACHE.get(mv_key)
                 if cached_mv is not None:
                     MULTIVIEW_CACHE.move_to_end(mv_key)
             if cached_mv is not None:
                 mv_depths, mv_confs, mv_mode, mv_dt = cached_mv
+                t_r0 = time.monotonic()
                 rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+                objects_cpu_s += max(0.0, time.monotonic() - t_r0)
                 extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
                 entry = cached_entry
                 hit = True
                 STATS["cache_hits"] += 1
             else:
+                t_ev1 = time.monotonic()
                 main_img = cached_entry["img"]
                 extra_imgs = [
                     np.asarray(Image.open(io.BytesIO(ev_b)).convert("RGB"))
                     for ev_b in ev_bytes_list
                 ]
-                mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+                decode_preprocess_s += max(0.0, time.monotonic() - t_ev1)
+                if _gpu_scheduler is not None:
+                    (mv_depths, mv_confs, mv_mode, mv_dt), q_wait = _gpu_scheduler(
+                        lambda: _run_vggt_batch([main_img, *extra_imgs])
+                    )
+                    queue_wait_s += float(q_wait)
+                else:
+                    mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+                vggt_gpu_s += float(mv_dt)
+                t_r0 = time.monotonic()
                 try:
                     rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
                 except ValueError:
@@ -2097,6 +2419,7 @@ def points(req):
                         cached_entry["mode"],
                         **recon_kw,
                     )
+                objects_cpu_s += max(0.0, time.monotonic() - t_r0)
                 extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
                 with CLOCK:
                     MULTIVIEW_CACHE[mv_key] = (mv_depths, mv_confs, mv_mode, mv_dt)
@@ -2108,47 +2431,52 @@ def points(req):
                 STATS["vggt_s"].append(rec["vggt_s"])
         else:
             entry = cached_entry
-            rec, _ = _get_or_reconstruct(entry, K, T, support_z, **recon_kw)
+            t_r0 = time.monotonic()
+            rec, rec_hit = _get_or_reconstruct(entry, K, T, support_z, **recon_kw)
+            if not rec_hit:
+                objects_cpu_s += max(0.0, time.monotonic() - t_r0)
             extra_preds = []
             hit = True
             with CLOCK:
                 STATS["cache_hits"] += 1
     elif extra_views:
+        t_ev0 = time.monotonic()
         ev_bytes_list = [base64.b64decode(ev["image_b64"]) for ev in extra_views]
         mv_key = multiview_key(c_key, extra_views, ev_bytes_list=ev_bytes_list)
+        decode_preprocess_s += max(0.0, time.monotonic() - t_ev0)
         with CLOCK:
-            cached_entry = CACHE.get(c_key)
-            if cached_entry is not None:
+            root_entry = CACHE.get(c_key)
+            if root_entry is not None:
                 CACHE.move_to_end(c_key)
+            cached_entry = _lookup_domain_entry(root_entry, pixel_domain)
             cached_mv = MULTIVIEW_CACHE.get(mv_key)
             if cached_mv is not None:
                 MULTIVIEW_CACHE.move_to_end(mv_key)
         if cached_mv is not None:
             mv_depths, mv_confs, mv_mode, mv_dt = cached_mv
+            t_r0 = time.monotonic()
             rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
+            objects_cpu_s += max(0.0, time.monotonic() - t_r0)
             extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
             if cached_entry is None:
                 main_img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
-                with CLOCK:
-                    entry = CACHE.get(c_key)
-                    if entry is None:
-                        entry = dict(
-                            depth=mv_depths[0],
-                            conf=mv_confs[0],
-                            vggt_s=mv_dt,
-                            mode=mv_mode,
-                            hw=mv_depths[0].shape[:2],
-                            rec=rec,
-                            img=main_img,
-                        )
-                        CACHE[c_key] = entry
-                        while len(CACHE) > args.cache:
-                            CACHE.popitem(last=False)
+                entry = _store_domain_entry(
+                    c_key,
+                    pixel_domain=pixel_domain,
+                    depth_0=mv_depths[0],
+                    conf_0=mv_confs[0],
+                    dt=mv_dt,
+                    mode=mv_mode,
+                    img=main_img,
+                    rec=rec,
+                    r_key=_recon_cache_key(T, support_z, False, **recon_kw),
+                )
             else:
                 entry = cached_entry
             hit = True
             STATS["cache_hits"] += 1
         else:
+            t_ev1 = time.monotonic()
             main_img = (
                 cached_entry["img"]
                 if cached_entry is not None
@@ -2158,7 +2486,16 @@ def points(req):
                 np.asarray(Image.open(io.BytesIO(ev_b)).convert("RGB"))
                 for ev_b in ev_bytes_list
             ]
-            mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+            decode_preprocess_s += max(0.0, time.monotonic() - t_ev1)
+            if _gpu_scheduler is not None:
+                (mv_depths, mv_confs, mv_mode, mv_dt), q_wait = _gpu_scheduler(
+                    lambda: _run_vggt_batch([main_img, *extra_imgs])
+                )
+                queue_wait_s += float(q_wait)
+            else:
+                mv_depths, mv_confs, mv_mode, mv_dt = _run_vggt_batch([main_img, *extra_imgs])
+            vggt_gpu_s += float(mv_dt)
+            t_r0 = time.monotonic()
             try:
                 rec = _reconstruct_from_depth(mv_depths[0], mv_confs[0], K, T, support_z, mv_dt, mv_mode, **recon_kw)
             except ValueError:
@@ -2174,30 +2511,45 @@ def points(req):
                     cached_entry["mode"],
                     **recon_kw,
                 )
+            objects_cpu_s += max(0.0, time.monotonic() - t_r0)
             extra_preds = list(zip(mv_depths[1:], mv_confs[1:]))
             with CLOCK:
                 MULTIVIEW_CACHE[mv_key] = (mv_depths, mv_confs, mv_mode, mv_dt)
                 while len(MULTIVIEW_CACHE) > args.cache:
                     MULTIVIEW_CACHE.popitem(last=False)
-                entry = CACHE.get(c_key)
-                if entry is None:
-                    entry = dict(
-                        depth=mv_depths[0],
-                        conf=mv_confs[0],
-                        vggt_s=mv_dt,
-                        mode=mv_mode,
-                        hw=mv_depths[0].shape[:2],
-                        rec=rec,
-                        img=main_img,
-                    )
-                    CACHE[c_key] = entry
-                    while len(CACHE) > args.cache:
-                        CACHE.popitem(last=False)
+            if cached_entry is None:
+                entry = _store_domain_entry(
+                    c_key,
+                    pixel_domain=pixel_domain,
+                    depth_0=mv_depths[0],
+                    conf_0=mv_confs[0],
+                    dt=mv_dt,
+                    mode=mv_mode,
+                    img=main_img,
+                    rec=rec,
+                    r_key=_recon_cache_key(T, support_z, False, **recon_kw),
+                )
+            else:
+                entry = cached_entry
             hit = False
             STATS["images"] += 1 + len(extra_imgs)
             STATS["vggt_s"].append(rec["vggt_s"])
     else:
-        entry, hit, rec = _entry_with_rec(data, K, T, support_z, **recon_kw)
+        entry_timing: dict[str, float] = {}
+        entry, hit, rec = _entry_with_rec(
+            data,
+            K,
+            T,
+            support_z,
+            pixel_domain=pixel_domain,
+            gpu_scheduler=_gpu_scheduler,
+            timing_out=entry_timing,
+            **recon_kw,
+        )
+        queue_wait_s += float(entry_timing.get("queue_wait_s", 0.0))
+        decode_preprocess_s += float(entry_timing.get("decode_preprocess_s", 0.0))
+        vggt_gpu_s += 0.0 if hit else float(entry_timing.get("vggt_gpu_s", 0.0))
+        objects_cpu_s += float(entry_timing.get("recon_cpu_s", 0.0))
         extra_preds = []
 
     H, W = rec["hw"]
@@ -2348,7 +2700,19 @@ def points(req):
         **({"extra_views_report": extra_views_report} if extra_views_report else {}),
         npz_bytes=len(raw),
         npz_b64=base64.b64encode(raw).decode("ascii"),
-        timing=dict(vggt_s=None if hit else rec["vggt_s"], points_s=t_pts, total_s=total),
+        queue_wait_s=round(queue_wait_s, 6),
+        timing=dict(
+            queue_wait_s=round(queue_wait_s, 6),
+            decode_preprocess_s=round(decode_preprocess_s, 6),
+            vggt_gpu_s=round(vggt_gpu_s, 6),
+            sam31_http_s=0.0,
+            held_s=0.0,
+            objects_cpu_s=round(objects_cpu_s, 6),
+            points_serialize_s=round(t_pts, 6),
+            vggt_s=None if hit else rec["vggt_s"],
+            points_s=t_pts,
+            total_s=total,
+        ),
     )
 
 
@@ -2362,18 +2726,25 @@ def _evict_local_session(session_id: str) -> bool:
         local_closed = True
     if SESSION_KNOWN_TRACKS.pop(session_id, None) is not None:
         local_closed = True
+    if _clear_session_writer_watermarks(session_id):
+        local_closed = True
     keys = SESSION_CACHE_KEYS.pop(session_id, None)
     if keys is not None:
         local_closed = True
         for ck in keys:
             ent = CACHE.get(ck)
             if ent is not None:
-                s_map = ent.get("session_instance_masks")
-                if isinstance(s_map, dict):
-                    s_map.pop(session_id, None)
-                if ent.get("last_session_id") == session_id:
-                    ent.pop("instance_masks", None)
-                    ent.pop("last_session_id", None)
+                buckets = [ent]
+                domains = ent.get("feature_domains")
+                if isinstance(domains, dict):
+                    buckets.extend(domains.values())
+                for bucket in buckets:
+                    s_map = bucket.get("session_instance_masks")
+                    if isinstance(s_map, dict):
+                        s_map.pop(session_id, None)
+                    if bucket.get("last_session_id") == session_id:
+                        bucket.pop("instance_masks", None)
+                        bucket.pop("last_session_id", None)
     return local_closed
 
 
@@ -2435,10 +2806,261 @@ MULTIVIEW_CACHE = collections.OrderedDict()
 SESSION_CACHE_KEYS = collections.OrderedDict()
 SESSION_MAX_TRACK_NUM = collections.OrderedDict()
 SESSION_KNOWN_TRACKS = collections.OrderedDict()
+SESSION_WRITER_WATERMARK: collections.OrderedDict[tuple[str, str], tuple[int, int]] = collections.OrderedDict()
+_SESSION_WRITER_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_INFLIGHT_OT_MASKS: dict[tuple[tuple[str, str], str], list[threading.Event]] = {}
 CLOCK = threading.Lock()
+GPU_LOCK = threading.Lock()
+_IO_CPU_POOL_LOCK = threading.Lock()
+_IO_CPU_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 STATS = dict(requests=0, images=0, cache_hits=0, rec_cache_hits=0, errors=0, abandoned=0,
              skipped_insufficient_budget=0, client_disconnects=0, busy_s=0.0, vggt_s=[], total_s=[], peak_mb=0.0,
              started=time.strftime("%F %T %Z"))
+
+_DEFAULT_OBJECT_TABLE = object_table
+_DEFAULT_POINTS = points
+
+
+def _io_cpu_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _IO_CPU_POOL
+    if _IO_CPU_POOL is None:
+        with _IO_CPU_POOL_LOCK:
+            if _IO_CPU_POOL is None:
+                workers = max(4, min(16, (os.cpu_count() or 4)))
+                _IO_CPU_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="vggt-io-cpu"
+                )
+    return _IO_CPU_POOL
+
+
+def _shutdown_io_cpu_pool() -> None:
+    global _IO_CPU_POOL
+    with _IO_CPU_POOL_LOCK:
+        pool = _IO_CPU_POOL
+        _IO_CPU_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_io_cpu_pool)
+
+
+class _QueueDispatchError(RuntimeError):
+    """GPU 队列拒绝、超时或预算不足时向 HTTP 层传递结构化响应。"""
+
+    def __init__(self, http_status: int, payload: dict) -> None:
+        super().__init__(str(payload.get("error") or payload.get("reason") or f"http_{http_status}"))
+        self.http_status = int(http_status)
+        self.payload = dict(payload)
+
+
+def feature_cache_key(
+    content_sha256: str,
+    *,
+    preprocess: str,
+    pixel_domain: str = "raw",
+    model: str | None = None,
+    head: str = "vggt_depth",
+) -> tuple[str, str, str, str, str]:
+    """严格按 `(content_sha256, preprocess, pixel_domain, model, head)` 构造同图同域特征缓存键。"""
+    model_id = str(model or os.path.basename(str(getattr(args, "ckpt", "") or VERSION)))
+    return (
+        str(content_sha256).strip().lower(),
+        str(preprocess).strip(),
+        str(pixel_domain or "raw").strip().lower(),
+        model_id,
+        str(head).strip(),
+    )
+
+
+def _parse_writer_seq(req: dict | None) -> tuple[int, int] | None:
+    if not isinstance(req, dict):
+        return None
+    raw_seq = req.get("capture_seq")
+    if not isinstance(raw_seq, int) or isinstance(raw_seq, bool):
+        return None
+    raw_epoch = req.get("epoch", 0)
+    epoch = int(raw_epoch) if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else 0
+    return (epoch, int(raw_seq))
+
+
+def _writer_key(session_id: str, camera_id: str | None) -> tuple[str, str]:
+    return (str(session_id).strip(), str(camera_id or "default").strip())
+
+
+def _is_stale_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[int, int] | None) -> bool:
+    if seq_key is None:
+        return False
+    w_key = _writer_key(session_id, camera_id)
+    with CLOCK:
+        prev = SESSION_WRITER_WATERMARK.get(w_key)
+    return prev is not None and seq_key < prev
+
+
+def _advance_session_writer_seq(
+    session_id: str,
+    camera_id: str | None,
+    seq_key: tuple[int, int] | None,
+    *,
+    force: bool = False,
+) -> None:
+    if seq_key is None:
+        return
+    w_key = _writer_key(session_id, camera_id)
+    with CLOCK:
+        prev = SESSION_WRITER_WATERMARK.get(w_key)
+        if force or prev is None or seq_key >= prev:
+            SESSION_WRITER_WATERMARK[w_key] = seq_key
+            SESSION_WRITER_WATERMARK.move_to_end(w_key)
+            while len(SESSION_WRITER_WATERMARK) > MAX_SESSION_META * 4:
+                SESSION_WRITER_WATERMARK.popitem(last=False)
+
+
+def _clear_session_writer_watermarks(session_id: str, camera_id: str | None = None) -> bool:
+    sid = str(session_id).strip()
+    removed = False
+    if camera_id is not None:
+        w_key = _writer_key(sid, camera_id)
+        if SESSION_WRITER_WATERMARK.pop(w_key, None) is not None:
+            removed = True
+        _SESSION_WRITER_LOCKS.pop(w_key, None)
+    else:
+        for k in [k for k in SESSION_WRITER_WATERMARK if k[0] == sid]:
+            SESSION_WRITER_WATERMARK.pop(k, None)
+            removed = True
+        for k in [k for k in _SESSION_WRITER_LOCKS if k[0] == sid]:
+            _SESSION_WRITER_LOCKS.pop(k, None)
+    return removed
+
+
+def _get_session_writer_lock(session_id: str, camera_id: str | None) -> threading.Lock:
+    w_key = _writer_key(session_id, camera_id)
+    with CLOCK:
+        lock = _SESSION_WRITER_LOCKS.get(w_key)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_WRITER_LOCKS[w_key] = lock
+        return lock
+
+
+def _register_inflight_masks(entry_key: tuple[str, str], session_id: str | None) -> tuple[tuple[tuple[str, str], str], threading.Event]:
+    key = (entry_key, str(session_id or ""))
+    ev = threading.Event()
+    with CLOCK:
+        _INFLIGHT_OT_MASKS.setdefault(key, []).append(ev)
+    return key, ev
+
+
+def _finish_inflight_masks(token: tuple[tuple[tuple[str, str], str], threading.Event]) -> None:
+    key, ev = token
+    ev.set()
+    with CLOCK:
+        lst = _INFLIGHT_OT_MASKS.get(key)
+        if lst and ev in lst:
+            lst.remove(ev)
+            if not lst:
+                _INFLIGHT_OT_MASKS.pop(key, None)
+
+
+def _wait_inflight_masks(entry_key: tuple[str, str], session_id: str | None, *, timeout_s: float) -> None:
+    key = (entry_key, str(session_id or ""))
+    with CLOCK:
+        events = list(_INFLIGHT_OT_MASKS.get(key) or ())
+    if not events:
+        return
+    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    for ev in events:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        ev.wait(timeout=rem)
+
+
+def _lookup_domain_entry(root_entry: dict | None, pixel_domain: str | None) -> dict | None:
+    """按显式 `pixel_domain` 严格隔离原图/去畸变图特征与掩码；未指定域（兼容旧 `/points` 调用）回退根条目。"""
+    if root_entry is None:
+        return None
+    if pixel_domain is None:
+        return root_entry
+    domains = root_entry.get("feature_domains")
+    if isinstance(domains, dict) and pixel_domain in domains:
+        return domains[pixel_domain]
+    if root_entry.get("pixel_domain") == pixel_domain:
+        return root_entry
+    return None
+
+
+def _store_domain_entry(
+    key: tuple[str, str],
+    *,
+    pixel_domain: str | None,
+    depth_0,
+    conf_0,
+    dt: float,
+    mode: str,
+    img: np.ndarray,
+    rec: dict,
+    r_key: tuple,
+    f_key: tuple[str, str, str, str, str] | None = None,
+) -> dict:
+    eff_domain = pixel_domain or "raw"
+    with CLOCK:
+        existing = CACHE.get(key)
+        if existing is not None:
+            CACHE.move_to_end(key)
+            if existing.get("pixel_domain", "raw") == eff_domain:
+                existing["rec"] = rec
+                if f_key is not None:
+                    existing["feature_key"] = f_key
+                recs = existing.setdefault("recs", collections.OrderedDict())
+                recs[r_key] = rec
+                recs.move_to_end(r_key)
+                while len(recs) > 4:
+                    recs.popitem(last=False)
+                existing.setdefault("feature_domains", {})[eff_domain] = existing
+                return existing
+            domains = existing.setdefault("feature_domains", {existing.get("pixel_domain", "raw"): existing})
+            sub = domains.get(eff_domain)
+            if sub is None:
+                sub = dict(
+                    depth=depth_0,
+                    conf=conf_0,
+                    vggt_s=dt,
+                    mode=mode,
+                    hw=depth_0.shape[:2],
+                    rec=rec,
+                    recs=collections.OrderedDict([(r_key, rec)]),
+                    img=img,
+                    pixel_domain=eff_domain,
+                    feature_key=f_key,
+                )
+                domains[eff_domain] = sub
+            else:
+                sub["rec"] = rec
+                recs = sub.setdefault("recs", collections.OrderedDict())
+                recs[r_key] = rec
+                recs.move_to_end(r_key)
+                while len(recs) > 4:
+                    recs.popitem(last=False)
+            return sub
+        recs = collections.OrderedDict([(r_key, rec)])
+        entry = dict(
+            depth=depth_0,
+            conf=conf_0,
+            vggt_s=dt,
+            mode=mode,
+            hw=depth_0.shape[:2],
+            rec=rec,
+            recs=recs,
+            img=img,
+            pixel_domain=eff_domain,
+            feature_key=f_key,
+        )
+        entry["feature_domains"] = {eff_domain: entry}
+        CACHE[key] = entry
+        while len(CACHE) > args.cache:
+            CACHE.popitem(last=False)
+        return entry
 
 _PRIORITY_RANKS = {"terminal": 10, "high": 10, "normal": 0, "low": -10, "background": -10}
 
@@ -2567,28 +3189,70 @@ def _get_or_reconstruct(entry: dict, K, T, support_z, allow_no_table: bool = Fal
     return rec, False
 
 
-def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs):
+def _entry_with_rec(
+    data,
+    K,
+    T,
+    support_z,
+    allow_no_table=False,
+    *,
+    pixel_domain: str | None = None,
+    img_rgb: np.ndarray | None = None,
+    gpu_scheduler=None,
+    on_gpu_start=None,
+    timing_out: dict | None = None,
+    **recon_kwargs,
+):
     key = image_key(data, K)
     with CLOCK:
-        entry = CACHE.get(key)
-        if entry is not None:
+        root_entry = CACHE.get(key)
+        if root_entry is not None:
             CACHE.move_to_end(key)
+        entry = _lookup_domain_entry(root_entry, pixel_domain)
     if entry is not None:
-        rec, _ = _get_or_reconstruct(entry, K, T, support_z, allow_no_table=allow_no_table, **recon_kwargs)
+        t_r0 = time.monotonic()
+        rec, rec_hit = _get_or_reconstruct(entry, K, T, support_z, allow_no_table=allow_no_table, **recon_kwargs)
+        if timing_out is not None:
+            timing_out["queue_wait_s"] = 0.0
+            timing_out["vggt_gpu_s"] = 0.0
+            timing_out["recon_cpu_s"] = 0.0 if rec_hit else max(0.0, time.monotonic() - t_r0)
         with CLOCK:
             STATS["cache_hits"] += 1
         return entry, True, rec
 
-    img = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+    t_dec0 = time.monotonic()
+    img = img_rgb if img_rgb is not None else np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+    if timing_out is not None and img_rgb is None:
+        timing_out["decode_preprocess_s"] = timing_out.get("decode_preprocess_s", 0.0) + max(0.0, time.monotonic() - t_dec0)
+
+    head_tag = "calibrated_rgbd" if recon_kwargs.get("metric_depth_m") is not None else "vggt_depth"
+    f_key = feature_cache_key(
+        key[0],
+        preprocess=_vggt_preprocess_tag(int(img.shape[0]), int(img.shape[1]), s_views=1),
+        pixel_domain=pixel_domain or "raw",
+        head=head_tag,
+    )
+    queue_wait_s = 0.0
     if recon_kwargs.get("metric_depth_m") is not None:
+        if callable(on_gpu_start):
+            on_gpu_start(None)
         m_depth = np.asarray(recon_kwargs["metric_depth_m"], dtype=np.float32)
         depth_0 = m_depth
         conf_0 = np.ones_like(m_depth, dtype=np.float32)
         mode, dt = "calibrated_rgbd", 0.0
     else:
-        depths, confs, mode, dt = _run_vggt_batch([img])
+        if gpu_scheduler is not None:
+            (depths, confs, mode, dt), queue_wait_s = gpu_scheduler(
+                lambda: _run_vggt_batch([img]),
+                on_start=on_gpu_start,
+            )
+        else:
+            if callable(on_gpu_start):
+                on_gpu_start(None)
+            depths, confs, mode, dt = _run_vggt_batch([img])
         depth_0, conf_0 = depths[0], confs[0]
 
+    t_r0 = time.monotonic()
     rec = _reconstruct_from_depth(
         depth_0,
         conf_0,
@@ -2600,24 +3264,24 @@ def _entry_with_rec(data, K, T, support_z, allow_no_table=False, **recon_kwargs)
         allow_no_table=allow_no_table,
         **recon_kwargs,
     )
+    recon_cpu_s = max(0.0, time.monotonic() - t_r0)
     r_key = _recon_cache_key(T, support_z, allow_no_table, **recon_kwargs)
-    with CLOCK:
-        existing = CACHE.get(key)
-        if existing is not None:
-            CACHE.move_to_end(key)
-            existing["rec"] = rec
-            recs = existing.setdefault("recs", collections.OrderedDict())
-            recs[r_key] = rec
-            recs.move_to_end(r_key)
-            while len(recs) > 4:
-                recs.popitem(last=False)
-            entry = existing
-        else:
-            recs = collections.OrderedDict([(r_key, rec)])
-            entry = dict(depth=depth_0, conf=conf_0, vggt_s=dt, mode=mode, hw=depth_0.shape[:2], rec=rec, recs=recs, img=img)
-            CACHE[key] = entry
-            while len(CACHE) > args.cache:
-                CACHE.popitem(last=False)
+    entry = _store_domain_entry(
+        key,
+        pixel_domain=pixel_domain,
+        depth_0=depth_0,
+        conf_0=conf_0,
+        dt=dt,
+        mode=mode,
+        img=img,
+        rec=rec,
+        r_key=r_key,
+        f_key=f_key,
+    )
+    if timing_out is not None:
+        timing_out["queue_wait_s"] = float(queue_wait_s)
+        timing_out["vggt_gpu_s"] = float(dt)
+        timing_out["recon_cpu_s"] = float(recon_cpu_s)
     STATS["images"] += 1
     STATS["vggt_s"].append(dt)
     return entry, False, rec
@@ -2835,6 +3499,27 @@ def worker():
             job["result"] = result
             job["done"].set()
             continue
+        queue_wait_s = max(0.0, t - job.get("t_enq", t))
+        if job.get("kind") == "gpu_task":
+            on_start = job.get("on_start")
+            if callable(on_start):
+                try:
+                    on_start(remaining_s)
+                except Exception:
+                    pass
+            try:
+                _reset_peak_mem()
+                value = job["gpu_fn"]()
+                job["result"] = dict(status="ok", value=value, queue_wait_s=queue_wait_s)
+            except BaseException as e:
+                job["result"] = dict(status="error", exc=e, queue_wait_s=queue_wait_s)
+                if not isinstance(e, Exception):
+                    job["done"].set()
+                    raise
+            finally:
+                STATS["busy_s"] += max(0.0, now_fn() - t)
+                job["done"].set()
+            continue
         req_run = dict(job["req"], timeout_s=remaining_s) if remaining_s is not None else job["req"]
         fn = {
             "object_table": object_table,
@@ -2851,8 +3536,50 @@ def worker():
             log("error", traceback.format_exc()[-800:])
         STATS["busy_s"] += max(0.0, now_fn() - t)
         STATS["requests"] += 1
-        job["result"]["queue_wait_s"] = max(0.0, t - job.get("t_enq", t))
+        job["result"]["queue_wait_s"] = queue_wait_s
+        if isinstance(job["result"].get("timing"), dict):
+            job["result"]["timing"]["queue_wait_s"] = round(queue_wait_s, 6)
         job["done"].set()
+
+
+def _make_gpu_scheduler(*, priority_rank: int, timeout_s: float, deadline: float):
+    """构造仅调度本地 VGGT GPU 前向的优先级队列适配器，GPU 推理完毕立即释放队列，绝不占锁等 SAM 3.1/CPU。"""
+    def _schedule(gpu_fn, *, on_start=None):
+        ensure_worker_started()
+        t_enq = time.monotonic()
+        rem = deadline - t_enq
+        if rem <= 0.0:
+            raise _QueueDispatchError(504, dict(status="error", error="timeout_in_queue", http_status=504))
+        gpu_job = dict(
+            kind="gpu_task",
+            gpu_fn=gpu_fn,
+            on_start=on_start,
+            done=threading.Event(),
+            cancelled=threading.Event(),
+            abandoned=False,
+            t_enq=t_enq,
+            clock="monotonic",
+            timeout_s=timeout_s,
+            deadline=deadline,
+            priority_rank=priority_rank,
+        )
+        try:
+            Q.put_nowait(gpu_job)
+        except queue.Full:
+            raise _QueueDispatchError(503, dict(status="error", error="queue_full", http_status=503)) from None
+        wait_rem = max(0.001, deadline - time.monotonic())
+        if not gpu_job["done"].wait(wait_rem):
+            gpu_job["abandoned"] = True
+            gpu_job["cancelled"].set()
+            raise _QueueDispatchError(504, dict(status="error", error="timeout_in_queue", http_status=504))
+        res = gpu_job["result"]
+        if res.get("status") != "ok":
+            if "exc" in res:
+                raise res["exc"]
+            raise _QueueDispatchError(int(res.get("http_status", 504)), res)
+        return res["value"], float(res.get("queue_wait_s", 0.0))
+
+    return _schedule
 
 
 def ensure_worker_started():
@@ -3008,8 +3735,29 @@ class H(BaseHTTPRequestHandler):
             timeout_s = min(max(0.01, raw_timeout), 600.0)
         except (ValueError, TypeError, OverflowError):
             return self._send(422, dict(status="error", reason="invalid_input", error="invalid_timeout_s"))
-        ensure_worker_started()
         t_enq = time.monotonic()
+        prio_rank = parse_priority_rank(req.get("priority"))
+        deadline = t_enq + timeout_s
+        # 解阻塞路径：未打桩的 /object_table 与 /points 在 HTTP 线程执行 IO/CPU 与并发 SAM 3.1，
+        # 仅在 VGGT 特征缓存未命中时通过 _make_gpu_scheduler 短暂进入 GPU 优先级队列 Q。
+        if (kind == "object_table" and object_table is _DEFAULT_OBJECT_TABLE) or (
+            kind == "points" and points is _DEFAULT_POINTS
+        ):
+            scheduler = _make_gpu_scheduler(priority_rank=prio_rank, timeout_s=timeout_s, deadline=deadline)
+            req_run = dict(req, timeout_s=timeout_s)
+            try:
+                fn_async = object_table if kind == "object_table" else points
+                res = fn_async(req_run, _gpu_scheduler=scheduler)
+                code = 200 if res.get("status") == "ok" else int(res.get("http_status", 422))
+            except _QueueDispatchError as qerr:
+                code, res = qerr.http_status, qerr.payload
+            except Exception as e:
+                STATS["errors"] += 1
+                code, res = _classify_and_recover_exception(e)
+                log("error", traceback.format_exc()[-800:])
+            STATS["requests"] += 1
+            return self._send(code, res)
+        ensure_worker_started()
         job = dict(
             req=req,
             done=threading.Event(),
@@ -3018,9 +3766,9 @@ class H(BaseHTTPRequestHandler):
             t_enq=t_enq,
             clock="monotonic",
             timeout_s=timeout_s,
-            deadline=t_enq + timeout_s,
+            deadline=deadline,
             kind=kind,
-            priority_rank=parse_priority_rank(req.get("priority")),
+            priority_rank=prio_rank,
         )
         try:
             Q.put_nowait(job)
@@ -3033,6 +3781,19 @@ class H(BaseHTTPRequestHandler):
         res = job["result"]
         code = 200 if res.get("status") == "ok" else int(res.get("http_status", 422))
         self._send(code, res)
+
+
+class VggtHTTPServer(ThreadingHTTPServer):
+    """高并发 HTTP/1.1 服务端：提升 TCP listen backlog 与连接复用配置，防止 60 并发连接重置。"""
+
+    request_queue_size = 256
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def finish_request(self, request, client_address):
+        with contextlib.suppress(OSError):
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().finish_request(request, client_address)
 
 
 def _probe_bind_port(host: str, port: int) -> None:
@@ -3051,8 +3812,7 @@ def main(argv=None):
     Q = _PriorityJobQueue(maxsize=args.max_queue)
     load_runtime_model(args)
     ensure_worker_started()
-    srv = ThreadingHTTPServer((args.host, args.port), H)
-    srv.daemon_threads = True
+    srv = VggtHTTPServer((args.host, args.port), H)
     if args.status:
         with open(args.status, "w") as fh:
             fh.write(f"UP pid={os.getpid()} port={args.port} gpu={os.environ.get('CUDA_VISIBLE_DEVICES')} "

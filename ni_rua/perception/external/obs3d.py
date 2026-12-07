@@ -991,6 +991,47 @@ def _record_scene3d_use_epoch(runtime, shown, *, is_program: bool, correlation=N
             slot_set(runtime, SCENE3D_USE_EPOCH_SLOT, epoch, legacy_attr="_obs3d_scene3d_use_epoch")
 
 
+def _finite_timing_s(val) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _pick_timing_s(timing: dict | None, *keys: str) -> float | None:
+    if not isinstance(timing, dict):
+        return None
+    for key in keys:
+        v = _finite_timing_s(timing.get(key))
+        if v is not None:
+            return v
+    return None
+
+
+def _sum_timing_s(*vals: float | None) -> float | None:
+    nums = [v for v in vals if v is not None]
+    return round(sum(nums), 4) if nums else None
+
+
+def _collect_obs3d_stage_timing(ot_timing: dict | None, s3_timing: dict | None, *, total_s: float) -> dict[str, float | None]:
+    """汇总 obs3d 七段服务端计时（仅写内部遥测与归档，严禁注入模型可见负载）。"""
+    return {
+        "queue_wait_s": _sum_timing_s(_pick_timing_s(ot_timing, "queue_wait_s"), _pick_timing_s(s3_timing, "queue_wait_s")),
+        "decode_preprocess_s": _sum_timing_s(
+            _pick_timing_s(ot_timing, "decode_preprocess_s"),
+            _pick_timing_s(s3_timing, "decode_preprocess_s"),
+        ),
+        "vggt_gpu_s": _sum_timing_s(
+            _pick_timing_s(ot_timing, "vggt_gpu_s", "vggt_s"),
+            _pick_timing_s(s3_timing, "vggt_gpu_s", "vggt_s"),
+        ),
+        "sam31_http_s": _sum_timing_s(_pick_timing_s(ot_timing, "sam31_http_s", "sam_s")),
+        "held_s": _sum_timing_s(_pick_timing_s(ot_timing, "held_s")),
+        "objects_cpu_s": _sum_timing_s(_pick_timing_s(ot_timing, "objects_cpu_s", "objects_s")),
+        "points_serialize_s": _sum_timing_s(_pick_timing_s(s3_timing, "points_serialize_s", "encode_s")),
+        "total_s": round(float(total_s), 4),
+    }
+
+
 def attachments(
     runtime,
     bundle,
@@ -1096,6 +1137,7 @@ def attachments(
                                                            ),
                                                            on_before_send=ot_dispatched.set,
                                                            priority=req_priority)
+                    ot_dispatched.set()
                 except Exception as error:  # an optional attachment never hides the observation
                     ot_dispatched.set()
                     table, overlay, result = ("unavailable: " + short_reason(type(error).__name__ + ":" + str(error)),
@@ -1251,13 +1293,20 @@ def attachments(
                 artifact=cloud.get("artifact") if isinstance(cloud, dict) else None,
                 points=cloud.get("points") if isinstance(cloud, dict) else None,
                 latency_s=round(s3_latency_s, 3),
+                service_timing=(result.get("diagnostics") or {}).get("service_timing"),
                 npz_bytes=(result.get("diagnostics") or {}).get("npz_bytes"),
                 cache_hit=(result.get("diagnostics") or {}).get("cache_hit"))
     finally:
         ot_dispatched.set()
         if s3_prefetch is not None:
             s3_prefetch[0].join(timeout=max(0.05, min(1.0, timeout_s)))
-    diagnostics["latency_s"] = round(_monotonic() - started, 3)
+    total_elapsed_s = _monotonic() - started
+    diagnostics["latency_s"] = round(total_elapsed_s, 3)
+    diagnostics["stage_timing_s"] = _collect_obs3d_stage_timing(
+        (diagnostics.get("object_table") or {}).get("service_timing"),
+        (diagnostics.get("scene3d") or {}).get("service_timing"),
+        total_s=total_elapsed_s,
+    )
     try:
         _persist_spatial_snapshot(runtime, bundle, shown)
     except Exception as error:
@@ -1281,6 +1330,7 @@ def attachments(
             "backend": res_diag.get("backend"),
             "service_version": res_diag.get("service_version"),
             "service_timing": res_diag.get("service_timing"),
+            "stage_timing_s": diagnostics.get("stage_timing_s"),
             "scale": res_diag.get("scale"),
             "support_fit": res_diag.get("support_fit"),
             "objects": res_diag.get("objects") or [],

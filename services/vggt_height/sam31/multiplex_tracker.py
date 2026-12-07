@@ -46,7 +46,7 @@ MULTIPLEX_BUCKET_CAPACITY = 16
 MAX_NON_COND_MEMORY_FRAMES = 6  # num_maskmem (7) - 1 个条件帧
 MAX_COND_MEMORY_FRAMES = 4      # 对应模型 max_cond_frames_in_attn = 4
 MULTIPLEX_DEFAULT_MAX_SESSIONS = 128
-MULTIPLEX_DEFAULT_GPU_HOT_SESSIONS = 16
+MULTIPLEX_DEFAULT_GPU_HOT_SESSIONS = 128
 MULTIPLEX_DEFAULT_SESSION_TTL_S = 900.0
 
 # 三级推理优先级：终态帧 > 初始化/重锚帧 > 中间过程帧
@@ -402,10 +402,61 @@ class MultiplexSessionPool:
         st.reset_tracking_state(reset_track_counter=False)
         return True
 
-    def get(self, session_id: str, camera_id: str | None = None) -> MultiplexSession | None:
+    def get(self, session_id: str, camera_id: str | None = None, *, now: float | None = None) -> MultiplexSession | None:
+        """只读查询现有未过期会话（绝不分配、不插入、不触发驱逐或 LRU 变更）。"""
+        ts = time.time() if now is None else float(now)
         key = self.make_key(session_id, camera_id)
         with self._lock:
-            return self._sessions.get(key)
+            st = self._sessions.get(key)
+            if st is None or (ts - st.last_access > self.session_ttl_s):
+                return None
+            return st
+
+    def _promote_or_demote_unlocked(self, key: str, st: MultiplexSession, *, promote_to_gpu: bool) -> None:
+        if promote_to_gpu and self.max_gpu_hot_sessions > 0:
+            if not st.is_on_gpu:
+                if st.initialized:
+                    self.swap_in_count += 1
+                st.move_to_device(self.gpu_device)
+            self._gpu_hot_lru.pop(key, None)
+            self._gpu_hot_lru[key] = None
+            while len(self._gpu_hot_lru) > self.max_gpu_hot_sessions:
+                cold_key, _ = self._gpu_hot_lru.popitem(last=False)
+                if cold_key == key:
+                    continue
+                cold_st = self._sessions.get(cold_key)
+                if cold_st is not None and cold_st.is_on_gpu:
+                    cold_st.move_to_device("cpu")
+                    self.swap_out_count += 1
+        elif not promote_to_gpu or self.max_gpu_hot_sessions == 0:
+            if st.is_on_gpu:
+                st.move_to_device("cpu")
+                self.swap_out_count += 1
+            self._gpu_hot_lru.pop(key, None)
+
+    def acquire_existing_hot(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        now: float | None = None,
+        promote_to_gpu: bool = True,
+        require_initialized: bool = False,
+    ) -> MultiplexSession | None:
+        """仅查询并热激活已存在的会话；不存在、已过期或未初始化时返回 `None`（零分配、零插入、零驱逐）。"""
+        ts = time.time() if now is None else float(now)
+        key = self.make_key(session_id, camera_id)
+        with self._lock:
+            self.purge_expired(ts)
+            st = self._sessions.get(key)
+            if st is None:
+                return None
+            if require_initialized and (not st.initialized or not st.track_num_to_idx):
+                return None
+            self._sessions.move_to_end(key)
+            st.last_access = ts
+            self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
+            return st
 
     def acquire_hot(
         self,
@@ -436,27 +487,7 @@ class MultiplexSessionPool:
                     last_access=ts,
                 )
                 self._sessions[key] = st
-
-            if promote_to_gpu and self.max_gpu_hot_sessions > 0:
-                if not st.is_on_gpu:
-                    if st.initialized:
-                        self.swap_in_count += 1
-                    st.move_to_device(self.gpu_device)
-                self._gpu_hot_lru.pop(key, None)
-                self._gpu_hot_lru[key] = None
-                while len(self._gpu_hot_lru) > self.max_gpu_hot_sessions:
-                    cold_key, _ = self._gpu_hot_lru.popitem(last=False)
-                    if cold_key == key:
-                        continue
-                    cold_st = self._sessions.get(cold_key)
-                    if cold_st is not None and cold_st.is_on_gpu:
-                        cold_st.move_to_device("cpu")
-                        self.swap_out_count += 1
-            elif not promote_to_gpu or self.max_gpu_hot_sessions == 0:
-                if st.is_on_gpu:
-                    st.move_to_device("cpu")
-                    self.swap_out_count += 1
-                self._gpu_hot_lru.pop(key, None)
+            self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
             return st
 
     def close_session(self, session_id: str, camera_id: str | None = None) -> bool:
@@ -1289,12 +1320,8 @@ class MultiplexTrackerManager:
         ignore_frac: float = 0.5,
         min_next_track_num: int | None = None,
     ) -> dict[str, Any]:
-        """Turn-0 首帧初始化：支持外部掩码直接注入或文本检测初始化，写入 Multiplex 记忆库。"""
+        """Turn-0 首帧初始化：先提取特征与候选，确认有有效目标后再占位入池，避免空桌面或异常污染会话池。"""
         W, H = img_pil.size
-        session = self.pool.acquire_hot(session_id, camera_id, promote_to_gpu=True)
-        if min_next_track_num is not None and int(min_next_track_num) > 1:
-            session.reserve_track_num(int(min_next_track_num) - 1)
-
         need_sam3 = not bool(init_masks)
         t0 = time.time()
         trihead = self.engine.extract_trihead(img_pil, need_sam3=need_sam3, need_interactive=True, need_propagation=True)
@@ -1338,19 +1365,30 @@ class MultiplexTrackerManager:
         t2 = time.time()
         explicit_phrases = {p for p in phrases if p not in generic_phrases}
         if not cands:
-            session.reset_tracking_state(reset_track_counter=False)
-            session.known_phrases = set(explicit_phrases)
-            session.last_image_sha256 = image_sha256
+            # 无任何有效目标时不新建空占位会话，仅清理已存在的旧会话状态
+            existing = self.pool.get(session_id, camera_id)
+            next_num = max(1, int(min_next_track_num)) if min_next_track_num is not None else 1
+            if existing is not None:
+                if min_next_track_num is not None and int(min_next_track_num) > 1:
+                    existing.reserve_track_num(int(min_next_track_num) - 1)
+                existing.reset_tracking_state(reset_track_counter=False)
+                existing.known_phrases = set(explicit_phrases)
+                existing.last_image_sha256 = image_sha256
+                next_num = existing.next_track_num
             return dict(
                 instances=[],
                 phrases=phrase_summaries,
                 detect_reason="turn0_init",
                 ran_detection=not bool(init_masks),
-                frame_idx=session.frame_idx,
-                next_track_num=session.next_track_num,
+                frame_idx=-1,
+                next_track_num=next_num,
                 active_tracks=0,
                 timing=dict(image_s=t_img, detect_s=t_det, track_s=time.time() - t2),
             )
+
+        session = self.pool.acquire_hot(session_id, camera_id, promote_to_gpu=True)
+        if min_next_track_num is not None and int(min_next_track_num) > 1:
+            session.reserve_track_num(int(min_next_track_num) - 1)
 
         track_nums: list[int] = []
         masks_list: list[np.ndarray] = []
@@ -1396,8 +1434,11 @@ class MultiplexTrackerManager:
     ) -> dict[str, Any]:
         """纯视频传播步骤（零文本检测！仅 TriHead propagation + `track_step`，单帧 ~49 ms，1–16 目标 O(1)）。"""
         W, H = img_pil.size
-        session = self.pool.acquire_hot(session_id, camera_id, promote_to_gpu=True)
-        if not session.initialized or not session.track_num_to_idx:
+        # 只读校验并热激活已有会话：不存在或已关闭绝不分配空占位、绝不挤出活跃会话
+        session = self.pool.acquire_existing_hot(
+            session_id, camera_id, promote_to_gpu=True, require_initialized=True
+        )
+        if session is None:
             raise ValueError("session_not_initialized")
 
         if session.last_image_sha256 == image_sha256 and session.last_instances:
@@ -1511,8 +1552,27 @@ class MultiplexTrackerManager:
             res["phrases"] = [dict(phrase=p, n_instances=0, n_scored=0, max_score=None) for p in phrases]
             return res
 
-        # 事件 2/3/4：增量检测 + 同帧重锚/新增（不重置既有 track_id）
-        session = self.pool.acquire_hot(session_id, camera_id, promote_to_gpu=True)
+        # 事件 2/3/4：增量检测 + 同帧重锚/新增（只复用已有已初始化会话；若并发失效则回落 Turn-0 初始化）
+        session = self.pool.acquire_existing_hot(
+            session_id, camera_id, promote_to_gpu=True, require_initialized=True
+        )
+        if session is None:
+            return self.stream_init(
+                session_id=session_id,
+                camera_id=camera_id,
+                img_pil=img_pil,
+                image_sha256=image_sha256,
+                phrases=phrases,
+                generic_phrases=generic_phrases,
+                threshold=threshold,
+                max_per_phrase=max_per_phrase,
+                dedup_iou=dedup_iou,
+                min_area=min_area,
+                max_area_frac=max_area_frac,
+                ignore_mask=ignore_mask,
+                ignore_frac=ignore_frac,
+                min_next_track_num=min_next_track_num,
+            )
         if min_next_track_num is not None and int(min_next_track_num) > 1:
             session.reserve_track_num(int(min_next_track_num) - 1)
 

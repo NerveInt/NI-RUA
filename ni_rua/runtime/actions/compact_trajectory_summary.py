@@ -3,9 +3,15 @@
 仅消费已落盘的公开关节测量、URDF 正运动学与规划边界，不访问后端或特权仿真状态。
 所有空间长度与坐标均采用声明坐标系（默认 env_origin），物理单位为米（m）。
 """
+from copy import deepcopy
 import numpy as np
 
-from .rollout_tracker import build_process_trajectory
+from .rollout_tracker import (
+    _extract_tcp_and_angles,
+    _measured_aperture_from_arm,
+    _select_nearest_observation_id,
+    build_process_trajectory,
+)
 from ...robot.model.embodiments import ARX_X5_PROFILE
 from ...robot.motion.trajectory_evidence import ARMS
 
@@ -298,7 +304,8 @@ def build_compact_trajectory_summary(paths, action, receipt, *, profile=None):
     if stages_out:
         result["stages"] = stages_out
 
-    # 融合运动期 4D 过程轨迹（保留 Harness.execute 记录的过程观测帧 ID 与局部光流，并补充公开 FK 精度与偏差峰值）
+    # 融合运动期 4D 过程轨迹：若 receipt 已含完整 process_trajectory 则直接复用并增量补齐峰值偏差关键帧，
+    # 消除重复调用 build_process_trajectory 的冗余开销（无既有轨迹时再回退重建）
     if not use_process_tracker:
         return result
     existing_pt = receipt.get("process_trajectory") if isinstance(receipt, dict) else None
@@ -320,24 +327,70 @@ def build_compact_trajectory_summary(paths, action, receipt, *, profile=None):
         for arm in arms_order
         if arm in arms_summary
     }
-    process_traj = build_process_trajectory(
-        samples,
-        action=action,
-        receipt=receipt,
-        planned_samples=planned_samples,
-        published_observations=published_obs or None,
-        peak_divergence_by_arm=peak_div_by_arm,
+    has_complete_existing = (
+        isinstance(existing_pt, dict)
+        and isinstance(existing_pt.get("co_motion"), dict)
+        and isinstance(existing_pt.get("in_place_motion"), dict)
+        and isinstance(existing_pt.get("event_keyframes"), list)
     )
-    if isinstance(process_traj, dict):
-        if isinstance(existing_pt, dict) and isinstance(existing_pt.get("co_motion"), dict):
-            for arm_key, prev_co in existing_pt["co_motion"].items():
+    if has_complete_existing:
+        process_traj = deepcopy(existing_pt)
+        keyframes = list(process_traj["event_keyframes"])
+        has_peak_kf = any(isinstance(kf, dict) and kf.get("event") == "peak_error_or_slip" for kf in keyframes)
+        if not has_peak_kf and peak_div_by_arm:
+            best_div = 0.0
+            best_step = None
+            best_arm = None
+            for arm_name, (div_val, div_step) in peak_div_by_arm.items():
                 if (
-                    isinstance(prev_co, dict)
-                    and "fingertip_flow_px" in prev_co
-                    and arm_key in process_traj.get("co_motion", {})
+                    div_val is not None
+                    and div_step is not None
+                    and float(div_val) > best_div
+                    and int(div_step) in measured_by_step
                 ):
-                    process_traj["co_motion"][arm_key]["fingertip_flow_px"] = prev_co["fingertip_flow_px"]
-        if isinstance(existing_pt, dict) and isinstance(existing_pt.get("visual_tracks"), dict):
-            process_traj["visual_tracks"] = existing_pt["visual_tracks"]
+                    best_div = float(div_val)
+                    best_step = int(div_step)
+                    best_arm = arm_name
+            if best_step is not None and best_arm is not None and best_div > 0.001 and best_step not in (0, last_measured_step):
+                m_arm = (measured_by_step[best_step].get("arms") or {}).get(best_arm) or {}
+                p_arm = ((planned_by_step.get(best_step) or {}).get("arms") or {}).get(best_arm) or {}
+                tcp_vec, _ = _extract_tcp_and_angles(m_arm, profile=profile)
+                peak_kf = dict(
+                    event="peak_error_or_slip",
+                    stage_id=p_arm.get("stage_id") or m_arm.get("stage_id"),
+                    executed_step=best_step,
+                    observation_id=_select_nearest_observation_id(best_step, published_obs, prefer_at_or_after=True),
+                    tcp_position_m=_round_vec(tcp_vec),
+                    aperture_m=_round_scalar(_measured_aperture_from_arm(m_arm)),
+                )
+                term_idx = next(
+                    (i for i, kf in enumerate(keyframes) if isinstance(kf, dict) and kf.get("event") == "terminal"),
+                    len(keyframes),
+                )
+                keyframes.insert(term_idx, peak_kf)
+                process_traj["event_keyframes"] = keyframes[:4]
+    else:
+        process_traj = build_process_trajectory(
+            samples,
+            action=action,
+            receipt=receipt,
+            planned_samples=planned_samples,
+            published_observations=published_obs or None,
+            peak_divergence_by_arm=peak_div_by_arm,
+            profile=profile,
+        )
+        if isinstance(process_traj, dict) and isinstance(existing_pt, dict):
+            if isinstance(existing_pt.get("co_motion"), dict):
+                for arm_key, prev_co in existing_pt["co_motion"].items():
+                    if (
+                        isinstance(prev_co, dict)
+                        and "fingertip_flow_px" in prev_co
+                        and arm_key in process_traj.get("co_motion", {})
+                    ):
+                        process_traj["co_motion"][arm_key]["fingertip_flow_px"] = prev_co["fingertip_flow_px"]
+            for keep_key in ("visual_tracks", "visual_ledger"):
+                if isinstance(existing_pt.get(keep_key), dict):
+                    process_traj[keep_key] = deepcopy(existing_pt[keep_key])
+    if isinstance(process_traj, dict):
         result["process_trajectory"] = process_traj
     return result

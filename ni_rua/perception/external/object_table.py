@@ -55,6 +55,7 @@ import cv2
 import numpy as np
 
 from ...core.config import SUPPORT_Z_FROM_PROFILE
+from ...core.episode_state import StateSlot, slot_get, slot_peek
 from ...core.pose_math import (
     closure_yaws_deg,
     nearest_yaw_deg,
@@ -78,6 +79,10 @@ from .rectify import Rectified, rectified_cached
 
 KIND = "object_table"
 SOURCE = "vggt_object_table"
+# 按 (episode_id, camera_id) 维护感知单写者高水位：(epoch, capture_seq, observation_id)
+PERCEPTION_WRITER_HIGHWATER_SLOT: StateSlot[dict] = StateSlot(
+    "perception_writer_highwater", dict, scope="episode"
+)
 # features.vggt_camera_id default (the ARX-X5 head camera); the X5 head-camera mount box
 # (features.object_table_head_exclude_px) applies only to this camera id.
 DEFAULT_CAMERA = X5_OVERVIEW_CAMERA
@@ -1733,6 +1738,127 @@ def _target_view_objects(runtime, request, target_id, labels, timeout_s, max_obj
     return (result.get("diagnostics") or {}).get("objects") or [], "computed"
 
 
+def _extract_writer_seq(runtime, observation: dict | None) -> tuple[int, int | None]:
+    """提取观测对应的感知单写者序号 `(epoch, capture_seq)`。"""
+    obs = observation if isinstance(observation, dict) else {}
+    raw_epoch = obs.get("epoch")
+    if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool):
+        epoch = int(raw_epoch)
+    else:
+        rt_epoch = getattr(runtime, "perception_epoch", 0)
+        epoch = int(rt_epoch) if isinstance(rt_epoch, int) and not isinstance(rt_epoch, bool) else 0
+    capture_seq = None
+    for key in ("capture_seq", "sim_step", "observation_seq"):
+        raw = obs.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            capture_seq = int(raw)
+            break
+    return epoch, capture_seq
+
+
+def _is_historical_observation(
+    runtime,
+    observation_id: str,
+    ep_id: str | None,
+    camera_id: str,
+    epoch: int,
+    capture_seq: int | None,
+) -> bool:
+    """判定本次 `object_table` 查询是否指向历史或迟到观测帧（绝不允许改写当前持久会话）。"""
+    latest = getattr(runtime, "latest", None)
+    if isinstance(latest, dict):
+        latest_id = latest.get("observation_id")
+        if isinstance(latest_id, str) and latest_id and latest_id != observation_id:
+            return True
+    if capture_seq is None:
+        return False
+    highwater = slot_peek(runtime, PERCEPTION_WRITER_HIGHWATER_SLOT, None)
+    if not isinstance(highwater, dict):
+        return False
+    prev = highwater.get((str(ep_id or ""), str(camera_id)))
+    if not isinstance(prev, dict):
+        return False
+    prev_seq = prev.get("capture_seq")
+    if not isinstance(prev_seq, int) or isinstance(prev_seq, bool):
+        return False
+    prev_epoch = int(prev.get("epoch", 0)) if isinstance(prev.get("epoch"), int) else 0
+    return (epoch, capture_seq) < (prev_epoch, prev_seq)
+
+
+def _advance_writer_highwater(
+    runtime,
+    ep_id: str | None,
+    camera_id: str,
+    epoch: int,
+    capture_seq: int | None,
+    observation_id: str,
+    *,
+    force: bool = False,
+) -> None:
+    """仅由实时主视角有状态写入成功后推进 `(episode_id, camera_id)` 高水位。"""
+    if capture_seq is None:
+        return
+    try:
+        highwater = slot_get(runtime, PERCEPTION_WRITER_HIGHWATER_SLOT)
+    except Exception:
+        return
+    if not isinstance(highwater, dict):
+        return
+    key = (str(ep_id or ""), str(camera_id))
+    prev = highwater.get(key)
+    prev_seq = prev.get("capture_seq") if isinstance(prev, dict) else None
+    prev_epoch = int(prev.get("epoch", 0)) if isinstance(prev, dict) and isinstance(prev.get("epoch"), int) else 0
+    if force or not isinstance(prev_seq, int) or (epoch, capture_seq) >= (prev_epoch, prev_seq):
+        highwater[key] = {
+            "epoch": int(epoch),
+            "capture_seq": int(capture_seq),
+            "observation_id": str(observation_id),
+        }
+
+
+def _try_reuse_historical_snapshot(
+    runtime,
+    observation_id: str,
+    camera_id: str,
+    request: dict,
+    req_labels: list[str],
+    max_objects_eff: int,
+    include_overlay: bool,
+    started: float,
+):
+    """历史默认 `object_table` 查询优先命中观测快照，零 RPC 且绝不触碰持久 `/track` 会话。"""
+    if request.get("pixels") or request.get("target_camera_ids") or request.get("query_intent") is not None:
+        return None
+    from .obs3d import _memo
+
+    entry = _memo(runtime, observation_id).get("object_table")
+    if not (isinstance(entry, tuple) and len(entry) == 3):
+        return None
+    _, overlay_tuple, cached_res = entry
+    if not isinstance(cached_res, dict) or cached_res.get("status") != "conditional":
+        return None
+    cached_val = cached_res.get("value")
+    if not isinstance(cached_val, dict) or cached_val.get("camera_id") != camera_id:
+        return None
+    cached_labels = [str(t).strip()[:80] for t in (cached_res.get("object_labels") or []) if str(t).strip()]
+    if cached_labels != req_labels:
+        return None
+    cached_rows = cached_val.get("rows") or []
+    cached_omitted = int(cached_val.get("omitted") or 0)
+    if cached_omitted > 0 and max_objects_eff > len(cached_rows):
+        return None
+    if include_overlay and overlay_tuple is None:
+        return None
+    reused_res = deepcopy(cached_res)
+    reused_diag = dict(reused_res.get("diagnostics") or {})
+    reused_diag["snapshot_reused"] = True
+    reused_diag["writer_mode"] = "snapshot"
+    reused_res["diagnostics"] = reused_diag
+    reused_res["duration_s"] = time.monotonic() - started
+    overlays = [(camera_id, overlay_tuple[0], overlay_tuple[1])] if (include_overlay and overlay_tuple is not None) else []
+    return reused_res, overlays
+
+
 def object_table_query(
     runtime,
     request,
@@ -1787,6 +1913,29 @@ def object_table_query(
         if not request.get("camera_id"):
             camera_id = default_camera(runtime, observation)
             full["camera_id"] = camera_id
+        ep_id = (getattr(runtime, "identity", None) or {}).get("episode_id")
+        eff_reanchor = reanchor if isinstance(reanchor, dict) and reanchor else (
+            request.get("reanchor") if isinstance(request.get("reanchor"), dict) and request.get("reanchor") else None
+        )
+        req_labels = [str(text).strip()[:80] for text in request.get("labels") or [] if str(text).strip()]
+        max_objects_eff = int(features.object_table_max_objects if max_objects is None else max_objects)
+        obs_epoch, obs_capture_seq = _extract_writer_seq(runtime, observation)
+        is_historical = _is_historical_observation(runtime, obs_id_req, ep_id, camera_id, obs_epoch, obs_capture_seq)
+        is_primary_camera = camera_id == default_camera(runtime, observation)
+        if is_historical and eff_reanchor is None:
+            snap = _try_reuse_historical_snapshot(
+                runtime,
+                obs_id_req,
+                camera_id,
+                request,
+                req_labels,
+                max_objects_eff,
+                include_overlay,
+                started,
+            )
+            if snap is not None:
+                _notify_before_send()
+                return snap
         camera = tools.camera(full, full["observation_id"], camera_id)
         targets = []
         for target_id in request.get("target_camera_ids") or []:
@@ -1799,6 +1948,7 @@ def object_table_query(
             raise ValueError("unknown_artifact") from exc
         rectified = rectified_cached(camera, image_bytes)   # pinhole service: distorted cameras are sent undistorted
         image_bytes = rectified.image_bytes
+        pixel_domain = "rectified" if rectified.active else "raw"
         prepared, held_error = None, None
         if held_perception_enabled(runtime):   # features.held_perception: FK robot pixel mask + held rows
             try:
@@ -1813,8 +1963,9 @@ def object_table_query(
         cache_key = make_image_cache_key(rectified.sha256, camera["K"], camera["T"], support_z)
         body = dict(image_b64=base64.b64encode(image_bytes).decode("ascii"), K=np.asarray(camera["K"]).tolist(),
                     T_world_camera=np.asarray(camera["T"]).tolist(), support_z_m=support_z,
+                    pixel_domain=pixel_domain,
                     robot_segments_m=segments, robot_radius_m=LINK_RADIUS_M,
-                    max_objects=int(features.object_table_max_objects if max_objects is None else max_objects),
+                    max_objects=max_objects_eff,
                     max_object_height_m=float(features.object_table_max_height_m), timeout_s=limit,
                     params={
                         "min_above": float(getattr(features, "obs3d_min_above_m", 0.002)),
@@ -1831,16 +1982,28 @@ def object_table_query(
         prior_surfaces = camera_prior_support_surfaces(camera)
         if prior_surfaces:
             body["prior_support_surfaces"] = list(prior_surfaces)
-        ep_id = (getattr(runtime, "identity", None) or {}).get("episode_id")
-        eff_reanchor = reanchor if isinstance(reanchor, dict) and reanchor else (
-            request.get("reanchor") if isinstance(request.get("reanchor"), dict) and request.get("reanchor") else None
-        )
-        if persistent_tracking_enabled(runtime) and ep_id:
-            body["session_id"] = str(ep_id)
+        writer_mode = "stateless"
+        is_full_reset = bool(isinstance(eff_reanchor, dict) and eff_reanchor.get("reset"))
         if eff_reanchor is not None:
             body["reanchor"] = eff_reanchor
-            if "session_id" not in body:
-                body["session_id"] = str(ep_id or "default")
+            body["session_id"] = str(ep_id or "default")
+            body["camera_id"] = camera_id
+            if obs_capture_seq is not None:
+                body["epoch"] = obs_epoch
+                body["capture_seq"] = obs_capture_seq
+            writer_mode = "stateful_reanchor"
+        elif persistent_tracking_enabled(runtime) and ep_id:
+            if is_historical or not is_primary_camera:
+                # 历史观测重算或非主视角相机严禁修改持久 /track 会话状态
+                body["stateless"] = True
+                writer_mode = "stateless_historical" if is_historical else "stateless_secondary_camera"
+            else:
+                body["session_id"] = str(ep_id)
+                body["camera_id"] = camera_id
+                if obs_capture_seq is not None:
+                    body["epoch"] = obs_epoch
+                    body["capture_seq"] = obs_capture_seq
+                writer_mode = "stateful_primary"
         box = str(getattr(features, "object_table_head_exclude_px", "") or "")
         if camera_id == DEFAULT_CAMERA and box.strip():   # the X5 head-camera mount; never another camera
             body["exclude_boxes_px"] = [[int(float(v)) for v in box.split(",")]]
@@ -1857,7 +2020,7 @@ def object_table_query(
             ):
                 raise ValueError("invalid_pixels")
             body["pixels"] = [[float(u), float(v)] for u, v in rectified.to_rectified(raw_pixels)]
-        labels = [str(text).strip()[:80] for text in request.get("labels") or [] if str(text).strip()]
+        labels = req_labels
         if labels:
             body["labels"] = labels
         raw_qi = request.get("query_intent")
@@ -1911,6 +2074,18 @@ def object_table_query(
             upload_ok = True
             if track_upload:
                 note_image_upload_finished(endpoint, cache_key, ok=True, answer=answer)
+            if writer_mode in ("stateful_primary", "stateful_reanchor") and not bool(
+                (answer.get("tracking") or {}).get("stale_frame_stateless")
+            ):
+                _advance_writer_highwater(
+                    runtime,
+                    ep_id,
+                    camera_id,
+                    obs_epoch,
+                    obs_capture_seq,
+                    obs_id_req,
+                    force=is_full_reset,
+                )
         finally:
             if upload_started and not upload_ok:
                 note_image_upload_finished(endpoint, cache_key, ok=False)
@@ -2182,9 +2357,15 @@ def object_table_query(
             "surface_slices_m": o.get("surface_slices_m"),
         }
         diagnostics_objects.append(item_diag)
+    svc_timing = answer.get("timing")
+    queue_wait_s = answer.get("queue_wait_s")
+    if queue_wait_s is None and isinstance(svc_timing, dict):
+        queue_wait_s = svc_timing.get("queue_wait_s")
     result["diagnostics"] = dict(service_version=answer.get("version"), backend=answer.get("backend"),
                                  latency_s=round(time.monotonic() - started, 3),
-                                 service_timing=answer.get("timing"), dropped=answer.get("dropped"),
+                                 queue_wait_s=round(float(queue_wait_s), 4) if _finite_num(queue_wait_s) else None,
+                                 service_timing=svc_timing, dropped=answer.get("dropped"),
+                                 writer_mode=writer_mode, pixel_domain=pixel_domain,
                                  n_prompts=answer.get("n_prompts"), robot_segments=len(segments),
                                  support_fit=answer.get("support_fit"), scale=_r(answer.get("scale")),
                                  objects=diagnostics_objects)

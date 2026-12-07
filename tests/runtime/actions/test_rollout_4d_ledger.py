@@ -2245,6 +2245,346 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         self.assertFalse(has_visual_tracks_content({"frames_evaluated": 3, "held_co_motion": {}, "stationary_other_count": 0, "collateral_motion": []}))
         self.assertTrue(has_visual_tracks_content({"frames_evaluated": 3, "held_co_motion": {}, "stationary_other_count": 2, "collateral_motion": []}))
 
+    def test_s2_physical_grounding_keepalive_visual_ledger_protected_budget_and_stream_max_hz(self) -> None:
+        """全面验证 S2 四项 SAM 3.1 物理基准修复、Rendezvous+Keep-Alive、零重复重建、<250 tok 3D visual_ledger、顶层受保护槽位与 stream_max_hz 限频。"""
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ni_rua.core.presentation import reply_budget
+        from ni_rua.perception.external._service_http import close_pool, route_endpoint
+        from ni_rua.perception.rollout_tracker import (
+            ProprioSample,
+            VisualFramePacket,
+            VisualRolloutTracker,
+            _extract_held_track_map,
+            _select_affinity_endpoint,
+            build_visual_ledger,
+            classify_visibility,
+            compute_arm_overlap_frac,
+            compute_l1_measurements,
+            estimate_json_tokens,
+            make_sam31_stream_step_fn,
+            project_world_point,
+            proprio_sample_from_robot_state,
+            resolve_stream_max_hz,
+        )
+        from ni_rua.perception.world_model import WorldObservation3D, record_world_observation
+        from ni_rua.runtime.actions import compact_trajectory_summary as cts
+
+        K, T = self._camera_mats()
+
+        # 1) 统一 Rendezvous 路由 + HTTP/1.1 Keep-Alive 单连接复用
+        multi_ep = "http://127.0.0.1:28331,http://127.0.0.1:28332,http://127.0.0.1:28341,http://127.0.0.1:28342"
+        for i in range(30):
+            sid = f"ep-rendezvous-{i}"
+            self.assertEqual(_select_affinity_endpoint(multi_ep, sid), route_endpoint(multi_ep, sid))
+
+        accepted_conns = {"n": 0}
+        seen_stream_reqs: list[dict] = []
+
+        class _KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_stream_reqs.append(dict(path=self.path, body=body))
+                resp = json.dumps(
+                    {"status": "ok", "instances": [{"track_id": "o1", "box_xyxy": [10, 10, 30, 30], "area": 400, "object_score_logit": 4.0}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(resp)
+
+        class _CountingServer(ThreadingHTTPServer):
+            def get_request(self):
+                conn, addr = super().get_request()
+                accepted_conns["n"] += 1
+                return conn, addr
+
+        ka_srv = _CountingServer(("127.0.0.1", 0), _KeepAliveHandler)
+        ka_srv.daemon_threads = True
+        ka_port = ka_srv.server_address[1]
+        threading.Thread(target=ka_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(close_pool)
+        self.addCleanup(ka_srv.server_close)
+        self.addCleanup(ka_srv.shutdown)
+
+        step_fn = make_sam31_stream_step_fn(f"http://127.0.0.1:{ka_port}", session_id="ep-ka", epoch=2, timeout_s=3.0)
+        for s_idx in range(4):
+            insts = step_fn(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0 + s_idx * 0.2, sim_step=10 + s_idx, image_bytes=b"FAKEPNG"))
+            self.assertEqual(len(insts), 1)
+        self.assertEqual(accepted_conns["n"], 1)
+        self.assertEqual(seen_stream_reqs[0]["body"]["pixel_domain"], "raw")
+        self.assertEqual(seen_stream_reqs[0]["body"]["epoch"], 2)
+        self.assertEqual(seen_stream_reqs[0]["body"]["capture_seq"], 10)
+
+        # 2) Bug 1: _extract_held_track_map 绝不误读 AABB 碰撞代理盒，正确读取显式/阶段/WorldObservation3D 真实目标 ID
+        aabb_only_action = {
+            "held_object": {"arm": "left", "center_m": [0.3, 0.0, 0.8], "half_extents_m": [0.02, 0.02, 0.02], "id": "proxy_box"},
+            "stages": [{"id": "place", "arm": "left", "kind": "place_at", "target_ref": {"id": "o9"}}],
+        }
+        self.assertEqual(_extract_held_track_map(aabb_only_action), {})
+
+        explicit_action = {
+            "stages": [
+                {"id": "grasp", "arm": "left", "kind": "grasp_at", "target_ref": {"id": "o3"}},
+                {"id": "move_r", "arm": "right", "kind": "move", "continue_if": {"target_id": "o5", "require_tracked": True}},
+            ]
+        }
+        self.assertEqual(_extract_held_track_map(explicit_action), {"left": "o3", "right": "o5"})
+
+        rt_world = SimpleNamespace(latest={"observation_id": "obs-w1"})
+        wobs = WorldObservation3D.from_parts(
+            "obs-w1",
+            table={"columns": ["id", "centre_m", "support"], "rows": [["o4", [0.3, 0.0, 0.9], "held_left"]]},
+        )
+        record_world_observation(rt_world, wobs)
+        self.assertEqual(_extract_held_track_map({"stages": [{"id": "carry", "arm": "left"}]}, runtime=rt_world), {"left": "o4"})
+
+        # 3) Bug 3: proprio_sample_from_robot_state 同源投影 +15cm 指垫中心 grasp_center_m + 解析 gripper.position_m
+        # 绕固定指垫中心 [0.40, 0.0, 0.80] 旋转 90°：link6 移动 ~21cm 但 grasp_center_m 保持完全不动（0 假漂移）
+        off_m = float(cts.GRASP_CENTER_OFFSET_M)
+        gc_fixed = np.array([0.40, 0.0, 0.80])
+        rs_rot0 = {
+            "sim_step": 1,
+            "arms": {
+                "left": {
+                    "ee_pose": {"position_m": (gc_fixed - np.array([off_m, 0.0, 0.0])).tolist(), "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]},
+                    "gripper": {"position_m": [0.014, 0.016], "goal_normalized": 0.0},
+                }
+            },
+        }
+        # 绕 z 轴旋转 +90°：局部 +x 指向世界 +y，故 link6 = gc_fixed - [0, off_m, 0]
+        s_half = math.sqrt(0.5)
+        rs_rot90 = {
+            "sim_step": 2,
+            "arms": {
+                "left": {
+                    "ee_pose": {"position_m": (gc_fixed - np.array([0.0, off_m, 0.0])).tolist(), "quaternion_xyzw": [0.0, 0.0, s_half, s_half]},
+                    "gripper": {"position_m": [0.015, 0.015], "goal_normalized": 0.0},
+                }
+            },
+        }
+        p0 = proprio_sample_from_robot_state(rs_rot0, executed_step=1)
+        p90 = proprio_sample_from_robot_state(rs_rot90, executed_step=2)
+        np.testing.assert_allclose(p0.arms["left"]["grasp_center_m"], gc_fixed, atol=1e-6)
+        np.testing.assert_allclose(p90.arms["left"]["grasp_center_m"], gc_fixed, atol=1e-6)
+        self.assertAlmostEqual(p0.arms["left"]["aperture_m"], 0.030, places=5)
+        self.assertEqual(p0.arms["left"]["jaw_goal_normalized"], 0.0)
+
+        # 4) Bug 4: link_segments_m 真实 arm_overlap_frac；缺省诚实回报 None / "unknown"，绝不伪造 0.0
+        self.assertIsNone(compute_arm_overlap_frac((300.0, 220.0, 340.0, 260.0), None, K, T))
+        self.assertIsNone(compute_arm_overlap_frac((300.0, 220.0, 340.0, 260.0), [], K, T))
+        self.assertEqual(classify_visibility(-2.0, 0, arm_overlap_frac=None), "unknown")
+        # 适配 robot_worker 上报的 [[ax,ay,az],[bx,by,bz]] 格式
+        nested_seg = [[[0.0, 0.0, 0.65], [0.0, 0.0, 0.85]]]
+        proj_c = project_world_point([0.0, 0.0, 0.75], K, T)
+        ov_real = compute_arm_overlap_frac((proj_c[0] - 12.0, proj_c[1] - 12.0, proj_c[0] + 12.0, proj_c[1] + 12.0), nested_seg, K, T, image_size_wh=(640, 480))
+        self.assertIsNotNone(ov_real)
+        self.assertGreaterEqual(ov_real, 0.75)
+        self.assertEqual(classify_visibility(-2.0, 0, arm_overlap_frac=ov_real), "occluded_by_arm")
+
+        # 5) Bug 2: anchor_du 严格按 grasp_settled -> release 阶段门控，彻底消除 approach 与 retreat 假漂移
+        pick_place_action = {
+            "stages": [
+                {"id": "approach", "arm": "left", "kind": "move", "goal_normalized": 1.0},
+                {"id": "grasp", "arm": "left", "kind": "gripper", "goal_normalized": 0.0},
+                {"id": "lift", "arm": "left", "kind": "move"},
+                {"id": "transport", "arm": "left", "kind": "move"},
+                {"id": "release", "arm": "left", "kind": "gripper", "goal_normalized": 1.0},
+                {"id": "retreat", "arm": "left", "kind": "move"},
+            ]
+        }
+        vt_gate = VisualRolloutTracker(camera_id="cam_head", held_track_by_arm={"left": "o3"}, action=pick_place_action, async_worker=False)
+        self.addCleanup(vt_gate.close)
+        # approach(0,1): 手臂大范围逼近、物体静止；grasp(2): 闭合稳态；lift(3)/transport(4): 完美共动；release(5)/retreat(6): 放开撤离
+        frames_spec = [
+            (0, "approach", [-0.25, 0.0, 0.90], [0.0, 0.0, 0.78], 0.088, 1.0),
+            (5, "approach", [-0.08, 0.0, 0.82], [0.0, 0.0, 0.78], 0.088, 1.0),
+            (10, "grasp", [0.0, 0.0, 0.78], [0.0, 0.0, 0.78], 0.024, 0.0),
+            (15, "lift", [0.0, 0.0, 0.88], [0.0, 0.0, 0.88], 0.024, 0.0),
+            (20, "transport", [0.15, 0.05, 0.88], [0.15, 0.05, 0.88], 0.024, 0.0),
+            (25, "release", [0.15, 0.05, 0.80], [0.15, 0.05, 0.78], 0.088, 1.0),
+            (30, "retreat", [0.15, -0.20, 0.98], [0.15, 0.05, 0.78], 0.088, 1.0),
+        ]
+        for idx_f, (st_n, stage_name, ee_w, obj_w, ap_m, jaw_g) in enumerate(frames_spec):
+            t_s = 100.0 + idx_f * 0.2
+            ou, ov, _ = project_world_point(obj_w, K, T)
+            vt_gate.record_proprio(
+                ProprioSample(
+                    monotonic_s=t_s,
+                    executed_step=st_n,
+                    sim_step=st_n,
+                    stage_id=stage_name,
+                    arms={"left": {"grasp_center_m": ee_w, "tcp_position_m": ee_w, "aperture_m": ap_m, "jaw_goal_normalized": jaw_g}},
+                )
+            )
+            vt_gate.submit_frame(
+                VisualFramePacket(
+                    camera_id="cam_head",
+                    monotonic_s=t_s,
+                    executed_step=st_n,
+                    sim_step=st_n,
+                    stage_id=stage_name,
+                    K=K,
+                    T_world_camera=T,
+                    image_size_wh=(640, 480),
+                    precomputed_tracks=[{"track_id": "o3", "centroid_uv": [ou, ov], "box_xyxy": [ou - 10, ov - 10, ou + 10, ov + 10], "area": 400, "object_score_logit": 4.5}],
+                )
+            )
+        vt_summary = vt_gate.finalize()
+        cm = vt_summary["held_co_motion"]["left"]
+        self.assertEqual(cm["anchor_step"], 10)
+        self.assertEqual(cm["anchor_stage"], "grasp")
+        self.assertEqual(cm["release_step"], 25)
+        self.assertEqual(cm["tracked_frames"], 3)
+        self.assertAlmostEqual(cm["peak_ee_drift_px"], 0.0, places=2)
+        self.assertEqual(cm["co_moved_frac"], 1.0)
+
+        # 6) 消除 compact_trajectory_summary 重复调用 build_process_trajectory
+        existing_pt = {
+            "co_motion": {"left": {"aperture_start_m": 0.024, "aperture_min_m": 0.024, "aperture_end_m": 0.024, "transport_aperture_drop_m": 0.0, "slip_detected": False}},
+            "in_place_motion": {},
+            "event_keyframes": [
+                {"event": "start", "stage_id": "s0", "executed_step": 0, "observation_id": "obs-0", "tcp_position_m": [0.3, 0.0, 0.8], "aperture_m": 0.024},
+                {"event": "terminal", "stage_id": "s1", "executed_step": 2, "observation_id": "obs-2", "tcp_position_m": [0.35, 0.0, 0.8], "aperture_m": 0.024},
+            ],
+            "visual_tracks": vt_summary,
+        }
+        meas_s = [
+            {"native_step": 0, "arms": {"left": {"link6_pose": {"position_m": [0.15, 0.0, 0.8], "rotation_matrix": np.eye(3).tolist()}, "measured_jaw": {"position_m": [0.012, 0.012]}}}},
+            {"native_step": 1, "arms": {"left": {"link6_pose": {"position_m": [0.18, 0.03, 0.8], "rotation_matrix": np.eye(3).tolist()}, "measured_jaw": {"position_m": [0.012, 0.012]}}}},
+            {"native_step": 2, "arms": {"left": {"link6_pose": {"position_m": [0.20, 0.0, 0.8], "rotation_matrix": np.eye(3).tolist()}, "measured_jaw": {"position_m": [0.012, 0.012]}}}},
+        ]
+        plan_s = [
+            {"native_step": 0, "arms": {"left": {"stage_id": "s0", "link6_pose": {"position_m": [0.15, 0.0, 0.8]}}}},
+            {"native_step": 1, "arms": {"left": {"stage_id": "s1", "link6_pose": {"position_m": [0.18, 0.0, 0.8]}}}},
+            {"native_step": 2, "arms": {"left": {"stage_id": "s1", "link6_pose": {"position_m": [0.20, 0.0, 0.8]}}}},
+        ]
+        with mock.patch.object(cts, "build_process_trajectory", wraps=cts.build_process_trajectory) as spy_bpt:
+            c_sum = cts.build_compact_trajectory_summary(
+                {"measured": {"frame_id": "env_origin", "executed_native_steps": 2, "samples": meas_s}, "planned": {"frame_id": "env_origin", "samples": plan_s}},
+                {"type": "BatchAction", "stages": []},
+                {"status": "completed", "process_trajectory": existing_pt, "execution_start_observation_id": "obs-0", "result_observation_id": "obs-2"},
+            )
+            self.assertEqual(spy_bpt.call_count, 0)
+        kf_events = [k["event"] for k in c_sum["process_trajectory"]["event_keyframes"]]
+        self.assertEqual(kf_events, ["start", "peak_error_or_slip", "terminal"])
+        self.assertEqual(c_sum["process_trajectory"]["visual_tracks"], vt_summary)
+
+        # 7) 紧凑 <250 tok 标定 3D visual_ledger + 未采样区间显式标缺测 + reply_budget 顶层受保护槽位
+        before_tbl = {"columns": ["id", "centre_m", "yaw_deg", "support"], "rows": [["o3", [0.0, 0.0, 0.78], 0.0, "table"]], "track_meta": {"persistent_ids": True}}
+        after_tbl = {"columns": ["id", "centre_m", "yaw_deg", "support"], "rows": [["o3", [0.15, 0.05, 0.78], 10.0, "table"]], "track_meta": {"persistent_ids": True}}
+        vl = vt_gate.build_visual_ledger(total_native_steps=50, before_table=before_tbl, after_table=after_tbl, process_trajectory=c_sum["process_trajectory"])
+        self.assertLess(estimate_json_tokens(vl), 250)
+        self.assertLess(reply_budget.text_cost_tokens(json.dumps({"visual_ledger": vl}, separators=(",", ":"))), 250)
+        self.assertEqual(vl["sampling"]["unsampled_step_ranges"], [[31, 50]])
+        self.assertEqual(vl["endpoint_delta_3d_m"]["objects"][0]["id"], "o3")
+        self.assertEqual(vl["endpoint_delta_3d_m"]["objects"][0]["d_m"], [0.15, 0.05, 0.0])
+
+        # 无绑定且未采样区间显式标缺测
+        vl_unbound = build_visual_ledger(camera_id="cam_head", samples=[], l1={}, total_native_steps=40)
+        self.assertEqual(vl_unbound["held_binding"], "unknown")
+        self.assertEqual(vl_unbound["sampling"]["status"], "unsampled")
+        self.assertEqual(vl_unbound["sampling"]["unsampled_step_ranges"], [[0, 40]])
+        self.assertEqual(vl_unbound["endpoint_delta_3d_m"]["objects_status"], "unknown")
+
+        # reply_budget 紧预算裁剪全大块时，顶层受保护槽位 head["visual_ledger"] 必须 100% 存活且 <250 tok
+        big_samples = [{"native_step": i, "arms": {"left": {"q_rad": [0.1 * i] * 6}}} for i in range(40)]
+        reply_obj = {
+            "action_id": "act-vl-1",
+            "receipt": {"action_id": "act-vl-1", "status": "completed", "batch_status": "completed", "process_trajectory": {"visual_ledger": vl}},
+            "stages": {f"st{i}": {"status": "completed", "note": "x" * 120} for i in range(6)},
+            "trajectory_feedback": {
+                "trajectory_feedback_ref": "art-tf-1",
+                "planned": {"samples": big_samples},
+                "measured": {"samples": big_samples},
+                "compact_3d_trajectory": {"process_trajectory": {"visual_ledger": vl}, "padding": "y" * 1500},
+            },
+        }
+        items = [{"type": "inputText", "text": json.dumps(reply_obj)}]
+        fitted, rep = reply_budget.fit_reply_report(items, budget_bytes=2200)
+        self.assertIn("compact_3d_trajectory", rep["by_reference"])
+        self.assertIn("stages", rep["by_reference"])
+        self.assertEqual(rep.get("protected_slots"), ["visual_ledger"])
+        head_doc = json.loads(fitted[0]["text"])
+        self.assertIn("visual_ledger", head_doc)
+        self.assertEqual(head_doc["visual_ledger"]["endpoint_delta_3d_m"]["objects"][0]["id"], "o3")
+        self.assertNotIn("visual_ledger", head_doc["receipt"]["process_trajectory"])
+        self.assertLess(reply_budget.text_cost_tokens(json.dumps({"visual_ledger": head_doc["visual_ledger"]}, separators=(",", ":"))), 250)
+
+        # 8) stream_max_hz 显式限频旋钮：默认 None 不额外限频；限频开启后中间帧受控、终态/边界帧永远免限频立即执行
+        self.assertIsNone(resolve_stream_max_hz(None))
+        self.assertIsNone(resolve_stream_max_hz(0))
+        self.assertEqual(resolve_stream_max_hz(8.0), 8.0)
+        with mock.patch.dict(os.environ, {"NI_RUA_SAM31_STREAM_MAX_HZ": "7.5"}):
+            self.assertEqual(resolve_stream_max_hz(None), 7.5)
+
+        fake_clock = {"t": 0.0}
+        dispatched_steps: list[int] = []
+        vt_rl = VisualRolloutTracker(
+            camera_id="cam_head",
+            track_step_fn=lambda pkt: (dispatched_steps.append(int(pkt.executed_step or 0)) or []),
+            async_worker=False,
+            stream_max_hz=10.0,  # min_interval = 0.10 s
+            clock_fn=lambda: fake_clock["t"],
+        )
+        self.addCleanup(vt_rl.close)
+        # 首帧 (t=0.00) 立即执行；t=0.03/0.06 中间帧受限频抑制；t=0.07 终态/边界帧必须绕过限频立即执行；t=0.11 新窗口放行
+        for t_now, step_no, must_deliv, bypass in [
+            (0.00, 1, False, False),
+            (0.03, 2, False, False),
+            (0.06, 3, False, False),
+            (0.07, 4, False, True),   # 显式阶段边界帧
+            (0.08, 5, True, False),   # 终态必达帧
+            (0.11, 6, False, False),  # 窗口打开后的最新中间帧
+        ]:
+            fake_clock["t"] = t_now
+            vt_rl.submit_frame(
+                VisualFramePacket(
+                    camera_id="cam_head",
+                    monotonic_s=t_now,
+                    executed_step=step_no,
+                    must_deliver=must_deliv,
+                    bypass_rate_limit=bypass,
+                )
+            )
+        self.assertEqual(dispatched_steps, [1, 4, 5, 6])
+        self.assertGreaterEqual(vt_rl.frames_rate_limited, 2)
+
+        # 异步工作线程限频：高刷推入期间终态 must_deliver=True 仍立即抢占送达且不空等冷却
+        async_steps: list[int] = []
+        vt_async_rl = VisualRolloutTracker(
+            camera_id="cam_head",
+            track_step_fn=lambda pkt: (async_steps.append(int(pkt.executed_step or 0)) or []),
+            async_worker=True,
+            stream_max_hz=5.0,  # min_interval = 0.20 s
+        )
+        self.addCleanup(vt_async_rl.close)
+        vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, executed_step=10))
+        deadline = time.monotonic() + 1.0
+        while 10 not in async_steps and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertIn(10, async_steps)
+        # 在 200ms 冷却期内连发中间帧 11/12 与终态帧 99，终态帧必须快速送达（<100ms）
+        t_term0 = time.monotonic()
+        vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.02, executed_step=11))
+        vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.04, executed_step=12))
+        vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.05, executed_step=99, must_deliver=True))
+        vt_async_rl.finalize(flush_timeout_s=0.5)
+        self.assertIn(99, async_steps)
+        self.assertLess(time.monotonic() - t_term0, 0.18)
+
 
 if __name__ == "__main__":
     unittest.main()

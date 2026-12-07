@@ -706,6 +706,255 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
             with vggt_svc.CLOCK:
                 vggt_svc.CACHE.pop(key, None)
 
+    def test_sam31_wait_does_not_block_other_vggt_and_points_cache_hit_bypasses_queue(self) -> None:
+        """S0 解阻塞验证：object_table 内 VGGT GPU 与远程 SAM 3.1 真正并发、慢 SAM 3.1 不堵死另一帧 VGGT、/points 缓存命中绕过阻塞队列。"""
+        import base64
+        import hashlib
+        import io
+        import numpy as np
+        from PIL import Image
+
+        # 确认高并发 HTTP 服务类显式提升 listen backlog 与连接复用配置
+        self.assertGreaterEqual(vggt_svc.VggtHTTPServer.request_queue_size, 128)
+        self.assertTrue(vggt_svc.VggtHTTPServer.allow_reuse_address)
+        self.assertTrue(vggt_svc.VggtHTTPServer.daemon_threads)
+
+        H, W = 16, 16
+        K = np.array([[50.0, 0.0, 8.0], [0.0, 50.0, 8.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+        T[:3, 3] = np.array([0.0, 0.0, 1.4])
+        support_z = 0.765
+
+        def _make_png(val: int) -> tuple[bytes, str, str]:
+            buf = io.BytesIO()
+            Image.fromarray(np.full((H, W, 3), val, dtype=np.uint8)).save(buf, format="PNG")
+            raw = buf.getvalue()
+            return raw, base64.b64encode(raw).decode("ascii"), hashlib.sha256(raw).hexdigest()
+
+        raw_a, b64_a, sha_a = _make_png(111)
+        raw_b, b64_b, sha_b = _make_png(222)
+        key_a = vggt_svc.image_key(raw_a, K)
+        key_b = vggt_svc.image_key(raw_b, K)
+
+        orig_run = vggt_svc._run_vggt_batch
+        orig_recon = vggt_svc._reconstruct_from_depth
+        orig_seg = vggt_svc.sam31_segment
+        orig_handle = vggt_svc.handle
+        orig_mode = vggt_svc.OT.get("seg_backend")
+
+        sam_a_started = threading.Event()
+        vggt_a_entered = threading.Event()
+        release_sam_a = threading.Event()
+        vggt_b_done = threading.Event()
+        overlap_observed = {"vggt_while_sam_inflight": False}
+
+        def _fake_run(images_rgb):
+            # 识别图 A（111）与图 B（222）
+            is_a = int(images_rgb[0][0, 0, 0]) < 160
+            if is_a:
+                vggt_a_entered.set()
+                if sam_a_started.wait(timeout=1.5):
+                    overlap_observed["vggt_while_sam_inflight"] = True
+            else:
+                vggt_b_done.set()
+            depths = [np.ones((H, W), dtype=np.float32) * 0.635 for _ in images_rgb]
+            confs = [np.ones((H, W), dtype=np.float32) * 2.0 for _ in images_rgb]
+            return depths, confs, "mock", 0.01
+
+        def _fake_recon(depth, conf, K_in, T_in, sz, vggt_s=0.01, backend="mock", **kwargs):
+            yy, xx = np.mgrid[0:H, 0:W]
+            X = np.zeros((H, W, 3), dtype=np.float32)
+            X[..., 0] = (xx - 8.0) * 0.02
+            X[..., 1] = (yy - 8.0) * 0.02
+            X[..., 2] = float(sz) + 0.04
+            return dict(
+                X=X,
+                conf=conf,
+                conf_p10=0.1,
+                s=1.0,
+                hw=(H, W),
+                table={"n": 100, "z_m": float(sz), "rms_m": 0.001},
+                vggt_s=float(vggt_s),
+                surfaces=[],
+                sigma_fit_m=0.002,
+                scale_uncertainty_rel=0.0,
+            )
+
+        def _fake_sam_segment(img_b64, phrases, cfg, h_in, w_in, timeout_s=60.0, **kwargs):
+            if img_b64 == b64_a:
+                sam_a_started.set()
+                release_sam_a.wait(timeout=3.0)
+            m = np.zeros((h_in, w_in), dtype=bool)
+            m[4:12, 4:12] = True
+            return [(m, 0, 0.9)], [1], {"total_s": 0.01}, 12.0, [0.9]
+
+        srv = vggt_svc.VggtHTTPServer(("127.0.0.1", 0), vggt_svc.H)
+        port = srv.server_address[1]
+        url = f"http://127.0.0.1:{port}"
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        vggt_svc._run_vggt_batch = _fake_run
+        vggt_svc._reconstruct_from_depth = _fake_recon
+        vggt_svc.sam31_segment = _fake_sam_segment
+        vggt_svc.OT["seg_backend"] = "sam31"
+        try:
+            res_a: dict[str, tuple[int, dict]] = {}
+            t_a = threading.Thread(
+                target=lambda: res_a.__setitem__(
+                    "out",
+                    _http_json(
+                        f"{url}/object_table",
+                        {"image_b64": b64_a, "K": K.tolist(), "T_world_camera": T.tolist(), "support_z_m": support_z, "timeout_s": 5.0},
+                        timeout=6.0,
+                    ),
+                ),
+                daemon=True,
+            )
+            t_a.start()
+            self.assertTrue(sam_a_started.wait(timeout=2.0))
+            self.assertTrue(vggt_a_entered.wait(timeout=2.0))
+            self.assertTrue(overlap_observed["vggt_while_sam_inflight"])
+
+            # 在请求 A 仍卡在慢 SAM 3.1 HTTP 时，请求 B 必须立即完成 VGGT + object_table（零队头阻塞）
+            code_b, ans_b = _http_json(
+                f"{url}/object_table",
+                {"image_b64": b64_b, "K": K.tolist(), "T_world_camera": T.tolist(), "support_z_m": support_z, "timeout_s": 5.0},
+                timeout=3.0,
+            )
+            self.assertEqual(code_b, 200)
+            self.assertEqual(ans_b["status"], "ok")
+            self.assertTrue(vggt_b_done.is_set())
+            self.assertTrue(t_a.is_alive())
+
+            # 释放请求 A 并核验完整七段计时字段
+            release_sam_a.set()
+            t_a.join(timeout=3.0)
+            code_a, ans_a = res_a["out"]
+            self.assertEqual(code_a, 200)
+            for stage_k in (
+                "queue_wait_s",
+                "decode_preprocess_s",
+                "vggt_gpu_s",
+                "sam31_http_s",
+                "held_s",
+                "objects_cpu_s",
+                "points_serialize_s",
+                "total_s",
+            ):
+                self.assertIn(stage_k, ans_a["timing"])
+
+            # 占住 GPU 队列 worker，验证 /points 缓存命中完全绕过阻塞队列（queue_wait_s == 0.0）
+            blocker_entered = threading.Event()
+            blocker_release = threading.Event()
+
+            def _block_gpu(req):
+                blocker_entered.set()
+                blocker_release.wait(timeout=3.0)
+                return {"status": "ok"}
+
+            vggt_svc.handle = _block_gpu
+            t_blk = threading.Thread(
+                target=lambda: _http_json(f"{url}/height", {"timeout_s": 4.0}, timeout=5.0),
+                daemon=True,
+            )
+            t_blk.start()
+            self.assertTrue(blocker_entered.wait(timeout=2.0))
+            try:
+                code_p, ans_p = _http_json(
+                    f"{url}/points",
+                    {"image_sha256": sha_b, "K": K.tolist(), "T_world_camera": T.tolist(), "support_z_m": support_z, "voxel_m": 0.01, "timeout_s": 3.0},
+                    timeout=3.0,
+                )
+                self.assertEqual(code_p, 200)
+                self.assertTrue(ans_p["cache_hit"])
+                self.assertEqual(ans_p["timing"]["queue_wait_s"], 0.0)
+                self.assertIn("points_serialize_s", ans_p["timing"])
+            finally:
+                blocker_release.set()
+                t_blk.join(timeout=3.0)
+        finally:
+            release_sam_a.set()
+            vggt_svc._run_vggt_batch = orig_run
+            vggt_svc._reconstruct_from_depth = orig_recon
+            vggt_svc.sam31_segment = orig_seg
+            vggt_svc.handle = orig_handle
+            vggt_svc.OT["seg_backend"] = orig_mode
+            with vggt_svc.CLOCK:
+                vggt_svc.CACHE.pop(key_a, None)
+                vggt_svc.CACHE.pop(key_b, None)
+
+    def test_obs3d_stage_timing_archive_only_zero_actor_leak(self) -> None:
+        """obs3d 汇总七段计时仅写入内部事件与状态归档，严禁泄露进模型可见 StructuredText。"""
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from ni_rua.core.config import Config
+        from ni_rua.core.storage.store import Store
+        from ni_rua.perception.external import obs3d
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        ident = dict(IDENTITY, episode_id="ep-timing")
+        store = Store(Path(tmp), ident)
+        self.addCleanup(store.close)
+        cfg = Config().with_overrides({"features": {"object_table_observe": True, "scene3d_observe": True, "vggt_endpoint": "http://127.0.0.1:28331"}})
+        rt = SimpleNamespace(config=cfg, store=store, identity=ident, image_settings=None, embodiment=None)
+        bundle = {"observation_id": "obs-stage-1", "cameras": [{"camera_id": "cam_head"}]}
+
+        ot_timing = {
+            "queue_wait_s": 0.012,
+            "decode_preprocess_s": 0.005,
+            "vggt_gpu_s": 0.045,
+            "sam31_http_s": 0.062,
+            "held_s": 0.018,
+            "objects_cpu_s": 0.031,
+            "points_serialize_s": 0.0,
+            "total_s": 0.173,
+        }
+        s3_timing = {
+            "queue_wait_s": 0.001,
+            "decode_preprocess_s": 0.002,
+            "vggt_gpu_s": 0.0,
+            "points_serialize_s": 0.014,
+            "total_s": 0.017,
+        }
+        ot_shown = {"columns": ["id"], "rows": [["o1"]], "table_z": 0.765}
+        ot_res = {"status": "conditional", "diagnostics": {"service_version": "object-table-v5", "service_timing": ot_timing, "objects": []}}
+        s3_res = {"status": "conditional", "value": {"points": 120, "table_z": 0.765}, "diagnostics": {"service_timing": s3_timing, "npz_bytes": 12, "cache_hit": True}}
+
+        with (
+            mock.patch.object(obs3d, "_object_table", return_value=(ot_shown, None, ot_res)),
+            mock.patch.object(obs3d, "_scene3d_fetch", return_value=(s3_res, b"NPZ_FAKE_DATA")),
+        ):
+            parts = obs3d.attachments(rt, bundle, {"tool_call_id": "c-stage-1"}, reply="action")
+
+        self.assertEqual(len(parts), 1)
+        shown = parts[0].value
+        self.assertIsInstance(shown["object_table"], dict)
+        self.assertIsInstance(shown["scene3d"], dict)
+        # 模型可见载荷零计时/诊断泄露
+        for forbidden in ("stage_timing_s", "service_timing", "queue_wait_s", "vggt_gpu_s", "sam31_http_s", "endpoint"):
+            self.assertNotIn(forbidden, shown)
+            self.assertNotIn(forbidden, shown["object_table"])
+            self.assertNotIn(forbidden, shown["scene3d"])
+
+        # 内部归档与内部事件完整保留七段计时
+        rec = store.read_state("perception", "obs-stage-1")
+        self.assertIsInstance(rec, dict)
+        st = rec["stage_timing_s"]
+        self.assertAlmostEqual(st["queue_wait_s"], 0.013, places=4)
+        self.assertAlmostEqual(st["decode_preprocess_s"], 0.007, places=4)
+        self.assertAlmostEqual(st["vggt_gpu_s"], 0.045, places=4)
+        self.assertAlmostEqual(st["sam31_http_s"], 0.062, places=4)
+        self.assertAlmostEqual(st["held_s"], 0.018, places=4)
+        self.assertAlmostEqual(st["objects_cpu_s"], 0.031, places=4)
+        self.assertAlmostEqual(st["points_serialize_s"], 0.014, places=4)
+        self.assertGreaterEqual(st["total_s"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

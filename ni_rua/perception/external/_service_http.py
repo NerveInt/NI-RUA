@@ -356,6 +356,69 @@ def post_json_keepalive(
     raise service_error_cls("http_keepalive_retry_exhausted")
 
 
+def make_feature_cache_key(
+    content_sha256: str,
+    *,
+    preprocess: str,
+    pixel_domain: str = "raw",
+    model: str = "vggt",
+    head: str = "depth",
+) -> tuple[str, str, str, str, str]:
+    """同图同域特征编码复用键：严格按 `(content_sha256, preprocess, pixel_domain, model, head)` 隔离，杜绝跨原图/去畸变图盲共享。"""
+    return (
+        str(content_sha256).strip().lower(),
+        str(preprocess).strip(),
+        str(pixel_domain or "raw").strip().lower(),
+        str(model).strip(),
+        str(head).strip(),
+    )
+
+
+def post_json_endpoint(
+    endpoint: str,
+    path: str,
+    payload: dict,
+    timeout_s: float,
+    *,
+    on_sent=None,
+    service_error_cls=RuntimeError,
+) -> tuple[int, dict]:
+    """面向直连 `http://` 端点复用 Keep-Alive 连接池发送 JSON POST；代理或非 HTTP 场景透明回退 `urllib.request.urlopen`。"""
+    payload_bytes = json.dumps(payload).encode("utf-8")
+    target_info = parse_http_endpoint(endpoint, path) if isinstance(endpoint, str) else None
+    if target_info is not None:
+        host, port, target = target_info
+        return post_json_keepalive(
+            host,
+            port,
+            target,
+            payload_bytes,
+            timeout_s,
+            on_sent=on_sent,
+            service_error_cls=service_error_cls,
+        )
+    req = urllib.request.Request(
+        str(endpoint).rstrip("/") + path,
+        data=payload_bytes,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    if callable(on_sent):
+        on_sent()
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        with contextlib.closing(err):
+            raw = err.read()
+        try:
+            return int(err.code), json.loads(raw.decode("utf-8", errors="ignore"))
+        except ValueError:
+            raise service_error_cls(f"http_{err.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as err:
+        raise service_error_cls(f"{type(err).__name__}:{str(getattr(err, 'reason', err))[:200]}") from None
+
+
 def make_image_cache_key(image_sha256: str, K, T=None, support_z: float | None = None) -> tuple[str, str]:
     """Neural feature LRU cache key decoupled from ``T`` and ``support_z``: strictly ``(image_sha256, K_digest)``."""
     _ = T, support_z

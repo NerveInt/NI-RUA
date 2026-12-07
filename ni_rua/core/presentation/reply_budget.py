@@ -33,6 +33,7 @@ and, only while the text is over budget, the least valuable blocks are replaced 
 ``{"omitted": "by_reference", "read": {...}}`` naming the existing entry that returns them. Nothing is rounded,
 renamed or deleted, and a block without such an entry is never replaced.
 """
+from copy import deepcopy
 import json
 import os
 
@@ -40,6 +41,10 @@ from ..contracts import INSPECT_STEP_LIMIT, canonical
 from .feedback_delivery import is_clean_completed_receipt, is_requested_checkpoint_receipt, is_unexecuted_stage
 
 BYTES_PER_TOKEN = 4  # the host's estimate: one token per started 4 UTF-8 bytes of a text item
+# 顶层受保护 3D 视觉过程账本预算槽位（严格 <250 tokens = 1000 UTF-8 字节），任何裁剪顺序均不得替换为引用
+VISUAL_LEDGER_PROTECTED_BUDGET_TOKENS = 250
+VISUAL_LEDGER_PROTECTED_BUDGET_BYTES = VISUAL_LEDGER_PROTECTED_BUDGET_TOKENS * BYTES_PER_TOKEN
+PROTECTED_TOP_LEVEL_SLOTS = ("visual_ledger",)
 # Explicit per-turn text budget for OpenCode tool outputs (12,000 UTF-8 bytes = 3,000 tokens at 4 B/tok).
 # OpenCode's binary does not truncate MCP tool results up to 16 MB, so without an explicit budget routine action
 # replies retain bulky compact_3d_trajectory, clean stages, and dense object_table rows (~4.3k-5k tok/turn).
@@ -406,6 +411,74 @@ def _trim_scene_group(group):
     return [{"type": text_item["type"], "text": canonical(trimmed_value)}, *images]
 
 
+def _extract_and_trim_visual_ledger(result):
+    """提取动作回复中的标定 3D `visual_ledger` 并强制裁剪至顶层受保护预算槽位（严格 <250 tokens）。"""
+    if not isinstance(result, dict):
+        return None
+    raw = result.get("visual_ledger")
+    if not isinstance(raw, dict):
+        receipt = result.get("receipt")
+        if isinstance(receipt, dict):
+            raw = receipt.get("visual_ledger")
+            if not isinstance(raw, dict) and isinstance(receipt.get("process_trajectory"), dict):
+                raw = receipt["process_trajectory"].get("visual_ledger")
+    if not isinstance(raw, dict):
+        tf = result.get("trajectory_feedback")
+        c3d = tf.get("compact_3d_trajectory") if isinstance(tf, dict) else None
+        pt = c3d.get("process_trajectory") if isinstance(c3d, dict) else None
+        if isinstance(pt, dict):
+            raw = pt.get("visual_ledger")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    vl = deepcopy(raw)
+    max_tok = VISUAL_LEDGER_PROTECTED_BUDGET_TOKENS - 1
+    while text_cost_tokens(canonical({"visual_ledger": vl})) > max_tok:
+        if isinstance(vl.get("transitions"), list) and vl["transitions"]:
+            vl["transitions"] = vl["transitions"][:-1]
+            if not vl["transitions"]:
+                vl.pop("transitions", None)
+        elif (
+            isinstance(vl.get("endpoint_delta_3d_m"), dict)
+            and isinstance(vl["endpoint_delta_3d_m"].get("objects"), list)
+            and len(vl["endpoint_delta_3d_m"]["objects"]) > 1
+        ):
+            vl["endpoint_delta_3d_m"]["objects"] = vl["endpoint_delta_3d_m"]["objects"][:-1]
+        elif (
+            isinstance(vl.get("sampling"), dict)
+            and isinstance(vl["sampling"].get("unsampled_step_ranges"), list)
+            and len(vl["sampling"]["unsampled_step_ranges"]) > 2
+        ):
+            rngs = vl["sampling"]["unsampled_step_ranges"]
+            vl["sampling"]["unsampled_step_ranges"] = [rngs[0], [rngs[1][0], rngs[-1][1]]]
+        elif isinstance(vl.get("endpoint_delta_3d_m"), dict) and vl["endpoint_delta_3d_m"].get("arms_fk") is not None:
+            vl["endpoint_delta_3d_m"]["arms_fk"] = None
+        elif "stationary_others" in vl:
+            vl.pop("stationary_others", None)
+        else:
+            extra_keys = [k for k in vl.keys() if k not in ("sampling", "endpoint_delta_3d_m", "held", "held_binding")]
+            if extra_keys:
+                vl.pop(extra_keys[-1], None)
+            else:
+                break
+    return vl
+
+
+def _strip_nested_visual_ledger(head):
+    """将已提升至顶层受保护槽位 `head['visual_ledger']` 的同项 `receipt` 嵌套副本去重（不改动 `compact_3d_trajectory` 原结构）。"""
+    receipt = head.get("receipt")
+    if isinstance(receipt, dict):
+        need_r_copy = "visual_ledger" in receipt or (
+            isinstance(receipt.get("process_trajectory"), dict) and "visual_ledger" in receipt["process_trajectory"]
+        )
+        if need_r_copy:
+            new_r = {k: v for k, v in receipt.items() if k != "visual_ledger"}
+            if isinstance(new_r.get("process_trajectory"), dict) and "visual_ledger" in new_r["process_trajectory"]:
+                new_r["process_trajectory"] = {
+                    k: v for k, v in new_r["process_trajectory"].items() if k != "visual_ledger"
+                }
+            head["receipt"] = new_r
+
+
 def _render(result, text_type, replaced):
     """(head item, stage item | None, trajectory item | None) with the named blocks replaced."""
     head = {key: value for key, value in result.items() if key not in ("stages", "trajectory_feedback")}
@@ -424,6 +497,10 @@ def _render(result, text_type, replaced):
         trajectory = dict(action_id=action_id, trajectory_feedback=dict(result["trajectory_feedback"]))
     elif "trajectory_feedback" in result:
         head["trajectory_feedback"] = result["trajectory_feedback"]
+    visual_ledger = _extract_and_trim_visual_ledger(result)
+    if visual_ledger is not None:
+        head["visual_ledger"] = visual_ledger
+        _strip_nested_visual_ledger(head)
     blocks = _blocks(result)
     for name in replaced:
         blocks[name](head, stages, trajectory)
@@ -534,6 +611,8 @@ def fit_reply_report(items, budget_bytes, compact=None, profile="full", layout=F
     after = reply_cost_tokens(out)
     report.update(applied=True, budget_tokens=budget, cost_tokens_before=reply_cost_tokens(items),
                   cost_tokens_after=after, fits=budget is None or after <= budget, by_reference=replaced)
+    if _extract_and_trim_visual_ledger(result) is not None:
+        report["protected_slots"] = list(PROTECTED_TOP_LEVEL_SLOTS)
     if profile != "full":
         report.update(profile=profile, routine=routine, fixed=fixed)
     return out, report
