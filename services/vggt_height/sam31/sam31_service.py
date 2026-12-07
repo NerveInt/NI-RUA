@@ -31,6 +31,21 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+_SERVICE_THREAD_ENV_DEFAULTS = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "TORCH_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "OPENCV_FOR_THREADS_NUM": "1",
+    "RAYON_NUM_THREADS": "2",
+}
+if __name__ == "__main__":
+    for _env_k, _env_v in _SERVICE_THREAD_ENV_DEFAULTS.items():
+        os.environ.setdefault(_env_k, _env_v)
+
 import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -1394,8 +1409,37 @@ def _probe_bind_port(host: str, port: int) -> None:
         probe.bind((host, int(port)))
 
 
+def _env_pos_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return int(default)
+    try:
+        val = int(str(raw).strip())
+        if val >= 1:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return int(default)
+
+
+def _configure_cpu_thread_limits() -> dict[str, int]:
+    """限制 SAM 3.1 服务进程的 OpenMP/BLAS/PyTorch/OpenCV 线程数，防止高核宿主机线程风暴与 GIL 争抢。"""
+    for env_k, env_v in _SERVICE_THREAD_ENV_DEFAULTS.items():
+        os.environ.setdefault(env_k, env_v)
+    torch_threads = _env_pos_int("TORCH_NUM_THREADS", 1)
+    cv2_threads = _env_pos_int("OPENCV_FOR_THREADS_NUM", 1)
+    if torch is not None:
+        torch.set_num_threads(torch_threads)
+        if hasattr(torch, "set_num_interop_threads"):
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(1)
+    cv2.setNumThreads(cv2_threads)
+    return {"torch_num_threads": torch_threads, "cv2_num_threads": cv2_threads}
+
+
 def main(argv=None):
     global args
+    _configure_cpu_thread_limits()
     args = build_arg_parser().parse_args(argv)
     _probe_bind_port(args.host, args.port)
     load_runtime_model(args)

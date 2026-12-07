@@ -2490,6 +2490,7 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         self.assertLess(estimate_json_tokens(vl), 250)
         self.assertLess(reply_budget.text_cost_tokens(json.dumps({"visual_ledger": vl}, separators=(",", ":"))), 250)
         self.assertEqual(vl["sampling"]["unsampled_step_ranges"], [[31, 50]])
+        self.assertEqual(vl["endpoint_delta_3d_m"]["objects_status"], "ok")
         self.assertEqual(vl["endpoint_delta_3d_m"]["objects"][0]["id"], "o3")
         self.assertEqual(vl["endpoint_delta_3d_m"]["objects"][0]["d_m"], [0.15, 0.05, 0.0])
 
@@ -2646,6 +2647,159 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         vt_async_rl.finalize(flush_timeout_s=0.5)
         self.assertIn(99, async_steps)
         self.assertLess(time.monotonic() - t_term0, 0.18)
+
+    def test_p2_visual_ledger_resolves_based_on_and_inflight_terminal_obs3d_tables(self) -> None:
+        """P2-5 回归：ProcessRolloutTracker.finalize 从 based_on_observation_id 与在途终态 obs3d 扇出汇合起止 3D 物体表，产出 objects_status=='ok' 且严守 <250 tok。"""
+        from types import SimpleNamespace
+        from ni_rua.core.episode_state import slot_peek, slot_set
+        from ni_rua.core.presentation import reply_budget
+        from ni_rua.perception.external import obs3d as obs3d_mod
+        from ni_rua.perception.rollout_tracker import (
+            VisualFramePacket,
+            VisualRolloutTracker,
+            build_visual_ledger,
+            estimate_json_tokens,
+        )
+        from ni_rua.runtime.actions.rollout_tracker import ProcessRolloutTracker
+        from ni_rua.runtime.terminal_fanout import PENDING_TERMINAL_OBS3D_FANOUT_SLOT, TerminalObs3dFanout
+
+        before_tbl = {
+            "columns": ["id", "centre_m", "yaw_deg", "support"],
+            "rows": [
+                ["o1", [0.25, -0.10, 0.78], 0.0, "table"],
+                ["o3", [0.40, 0.00, 0.78], 5.0, "table"],
+            ],
+            "track_meta": {"persistent_ids": True},
+        }
+        after_tbl = {
+            "columns": ["id", "centre_m", "yaw_deg", "support"],
+            "rows": [
+                ["o1", [0.25, -0.10, 0.78], 0.0, "table"],
+                ["o3", [0.55, 0.05, 0.90], 15.0, "held_left"],
+            ],
+            "held": {"o3": {"arm": "left"}},
+            "track_meta": {"persistent_ids": True},
+        }
+
+        # 1) 验证 table -> held_left 抓起场景与原始 objects 列表格式均产出有效 3D 起止位移与 objects_status == "ok"
+        vl_held = build_visual_ledger(
+            camera_id="cam_head",
+            samples=[],
+            l1={"stationary_other_count": 1},
+            total_native_steps=30,
+            before_table=before_tbl,
+            after_table=after_tbl,
+            held_track_by_arm={"left": "o3"},
+        )
+        self.assertEqual(vl_held["endpoint_delta_3d_m"]["objects_status"], "ok")
+        self.assertEqual(vl_held["endpoint_delta_3d_m"]["objects"][0]["id"], "o3")
+        self.assertEqual(vl_held["endpoint_delta_3d_m"]["objects"][0]["d_m"], [0.15, 0.05, 0.12])
+        self.assertTrue(vl_held["endpoint_delta_3d_m"]["objects"][0]["lifted"])
+        self.assertLess(estimate_json_tokens(vl_held), 250)
+        self.assertLess(reply_budget.text_cost_tokens(json.dumps({"visual_ledger": vl_held}, separators=(",", ":"))), 250)
+
+        vl_raw = build_visual_ledger(
+            camera_id="cam_head",
+            samples=[],
+            l1={"stationary_other_count": 1},
+            total_native_steps=20,
+            before_table={"objects": [{"track_id": "o2", "centre_m": [0.1, 0.2, 0.78], "support": "table"}]},
+            after_table={"objects": [{"track_id": "o2", "centre_m": [0.2, 0.2, 0.78], "support": "table"}]},
+        )
+        self.assertEqual(vl_raw["endpoint_delta_3d_m"]["objects_status"], "ok")
+        self.assertEqual(vl_raw["endpoint_delta_3d_m"]["objects"][0]["d_m"], [0.1, 0.0, 0.0])
+
+        # 2) 端到端模拟生产时序：before_table 挂在 based_on_observation_id（而非无 obs3d 的 start_bundle），
+        #    after_table 由后台 TerminalObs3dFanout 异步落库；finalize() 必须汇合并产出 objects_status=="ok"，且不消费扇出槽位。
+        runtime = SimpleNamespace(
+            config=SimpleNamespace(features=SimpleNamespace(obs3d_timeout_s=3.0)),
+            latest={"observation_id": "obs_basis_0", "sim_step": 0},
+            store=None,
+        )
+        obs3d_mod._remember(runtime, "obs_basis_0", "object_table", (before_tbl, None, {"status": "conditional"}))
+
+        vt = VisualRolloutTracker(
+            camera_id="cam_head",
+            held_track_by_arm={"left": "o3"},
+            track_step_fn=lambda _pkt: [
+                {"track_id": "o3", "centroid_uv": [320.0, 240.0], "box_xyxy": [300.0, 220.0, 340.0, 260.0], "area": 1600, "object_score_logit": 4.0},
+                {"track_id": "o1", "centroid_uv": [120.0, 240.0], "box_xyxy": [100.0, 220.0, 140.0, 260.0], "area": 1600, "object_score_logit": 4.0},
+            ],
+            async_worker=False,
+        )
+        self.addCleanup(vt.close)
+        vt.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, executed_step=0, sim_step=0))
+
+        action = {"type": "BatchAction", "based_on_observation_id": "obs_basis_0", "stages": []}
+        tracker = ProcessRolloutTracker(action=action, runtime=runtime, visual_tracker=vt)
+
+        # 模拟动作结束：runtime.latest 已切至 obs_term_1，start_observation 为无 obs3d 的新快照 obs_start_raw
+        runtime.latest = {"observation_id": "obs_term_1", "sim_step": 10}
+        fanout = TerminalObs3dFanout(
+            observation_id="obs_term_1",
+            before_observation_id="obs_basis_0",
+            is_program=False,
+            tool_call_id="tc-p2-5",
+            suppress_overlay=True,
+            started_at=time.monotonic(),
+        )
+        slot_set(runtime, PENDING_TERMINAL_OBS3D_FANOUT_SLOT, fanout)
+
+        def _async_obs3d_attach() -> None:
+            time.sleep(0.03)
+            obs3d_mod._remember(runtime, "obs_term_1", "object_table", (after_tbl, None, {"status": "conditional"}))
+            fanout.healthy = True
+            fanout.done.set()
+
+        bg = threading.Thread(target=_async_obs3d_attach, daemon=True)
+        fanout.thread = bg
+        bg.start()
+
+        before_state = {
+            "sim_step": 0,
+            "arms": {
+                "left": {
+                    "link6_pose": {"position_m": [0.25, 0.0, 0.80], "rotation_matrix": np.eye(3).tolist()},
+                    "measured_jaw": {"position_m": [0.02, 0.02]},
+                }
+            },
+        }
+        actual_trace = [
+            {
+                "sim_step": 10,
+                "state": {
+                    "sim_step": 10,
+                    "arms": {
+                        "left": {
+                            "link6_pose": {"position_m": [0.40, 0.05, 0.92], "rotation_matrix": np.eye(3).tolist()},
+                            "measured_jaw": {"position_m": [0.012, 0.012]},
+                        }
+                    },
+                },
+            }
+        ]
+        pt = tracker.finalize(
+            before_state=before_state,
+            actual_trace=actual_trace,
+            planned_trace=None,
+            receipt={"execution_start_observation_id": "obs_start_raw", "result_observation_id": "obs_term_1"},
+            start_observation={"observation_id": "obs_start_raw", "sim_step": 0},
+            terminal_observation={"observation_id": "obs_term_1", "sim_step": 10},
+        )
+        bg.join(timeout=2.0)
+
+        self.assertIsInstance(pt, dict)
+        vl = pt.get("visual_ledger")
+        self.assertIsInstance(vl, dict)
+        ep = vl["endpoint_delta_3d_m"]
+        self.assertEqual(ep["objects_status"], "ok")
+        self.assertEqual(ep["objects"][0]["id"], "o3")
+        self.assertEqual(ep["objects"][0]["d_m"], [0.15, 0.05, 0.12])
+        self.assertTrue(ep["objects"][0]["lifted"])
+        self.assertLess(estimate_json_tokens(vl), 250)
+        self.assertLess(reply_budget.text_cost_tokens(json.dumps({"visual_ledger": vl}, separators=(",", ":"))), 250)
+        # 确认只读窥探未消耗 PENDING_TERMINAL_OBS3D_FANOUT_SLOT，下游 consume_terminal_obs3d_fanout 仍可正常认领
+        self.assertIs(slot_peek(runtime, PENDING_TERMINAL_OBS3D_FANOUT_SLOT, None), fanout)
 
 
 if __name__ == "__main__":

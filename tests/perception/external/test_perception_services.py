@@ -2370,6 +2370,365 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
         self.assertEqual(pool.stats()["active_sessions"], 2)
         self.assertIsNone(pool.get("ep_real_1", "cam_head"))
 
+    def test_object_table_held_estimate_reuses_tracked_masks_zero_redundant_segment(self) -> None:
+        """P0-2 回归：/object_table 内 held_estimate 优先零 RPC 复用同域 tracked_insts（含机器人掩码过滤前）/chosen_masks，仅未覆盖时回退并透传 priority='terminal'。"""
+        H, W = 96, 128
+        K = np.array([[140.0, 0.0, 64.0], [0.0, 140.0, 48.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T = _look_at_camera([0.40, 0.0, 1.26], [0.40, 0.0, 0.76], up_hint=[0.0, -1.0, 0.0])
+        support_z = 0.76
+        box_3d = dict(x_range=(0.35, 0.45), y_range=(-0.05, 0.05), top_z=0.84, floor_z=None)
+        depth, conf = _render_synthetic_depth(H, W, K, T, support_z, [box_3d], scale_factor=1.0)
+        uu, vv = np.meshgrid(np.arange(W, dtype=np.float64) + 0.5, np.arange(H, dtype=np.float64) + 0.5)
+        dirs_cam = np.stack([(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones_like(uu)], axis=-1)
+        pts_w = T[:3, 3] + depth[..., None] * (dirs_cam @ T[:3, :3].T)
+        box_mask = (
+            (pts_w[..., 0] >= box_3d["x_range"][0])
+            & (pts_w[..., 0] <= box_3d["x_range"][1])
+            & (pts_w[..., 1] >= box_3d["y_range"][0])
+            & (pts_w[..., 1] <= box_3d["y_range"][1])
+        )
+        img = np.full((H, W, 3), 175, dtype=np.uint8)
+        _paint_masked(img, box_mask, (220, 45, 45))
+        img_b64 = _encode_png_b64(img)
+        img_bytes = base64.b64decode(img_b64)
+        key = vggt_svc.image_key(img_bytes, K)
+
+        orig_run = vggt_svc._run_vggt_batch
+        orig_track = vggt_svc.sam31_track
+        orig_seg = vggt_svc.sam31_segment
+        orig_pts = vggt_svc.sam31_points
+        orig_post = vggt_svc._sam31_post_json
+        orig_mode = vggt_svc.OT.get("seg_backend")
+
+        seg_post_calls: list[dict] = []
+
+        def _fake_run(imgs):
+            return [depth.copy() for _ in imgs], [conf.copy() for _ in imgs], "mock", 0.01
+
+        def _fake_track(*_a, **_kw):
+            inst = dict(
+                mask=box_mask.copy(),
+                track_num=1,
+                track_id="o1",
+                track_conf=0.95,
+                track_status="tracked",
+                score=0.95,
+                labels=[["block", 0.95]],
+            )
+            return [inst], [1], [], {"next_track_num": 2}, {"total_s": 0.01}, 10.0, [0.95]
+
+        def _spy_post_json(path: str, body: dict, timeout_s: float, *, return_status: bool = False):
+            seg_post_calls.append({"path": path, "body": dict(body)})
+            # 回退分割在远离中心的左下角区域返回掩码（与中心 box_mask 距离 > 45px）
+            fb_mask = np.zeros((H, W), dtype=bool)
+            fb_mask[78:94, 2:18] = True
+            ans = {
+                "status": "ok",
+                "image_size": [W, H],
+                "phrases": [
+                    {
+                        "phrase": p,
+                        "instances": [
+                            {
+                                "score": 0.88,
+                                "mask_b64": base64.b64encode(np.packbits(fb_mask.reshape(-1)).tobytes()).decode("ascii"),
+                            }
+                        ],
+                        "max_score": 0.88,
+                    }
+                    for p in (body.get("phrases") or [])
+                ],
+                "points": [],
+                "timing": {"total_s": 0.01},
+            }
+            return (200, ans) if return_status else ans
+
+        vggt_svc._run_vggt_batch = _fake_run
+        vggt_svc.sam31_track = _fake_track
+        vggt_svc._sam31_post_json = _spy_post_json
+        vggt_svc.OT["seg_backend"] = "sam31"
+        try:
+            with vggt_svc.CLOCK:
+                vggt_svc.CACHE.pop(key, None)
+
+            # 1) 持物掩码同时在 tracked_insts 与 chosen_masks 中：零 :8333/segment 调用且完整保留 object_index/object_iou 归属
+            ot1 = vggt_svc.object_table(
+                {
+                    "session_id": "ep_held_reuse_1",
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "labels": ["block"],
+                    "held": [{"arm": "left", "grasp_centre_m": [0.40, 0.0, 0.82], "phrases": ["block"]}],
+                }
+            )
+            self.assertEqual(ot1["status"], "ok")
+            self.assertEqual(len(seg_post_calls), 0)
+            self.assertEqual(ot1["held"][0]["status"], "ok")
+            self.assertEqual(ot1["held"][0]["mask_source"], "sam31_track_reuse")
+            self.assertEqual(ot1["held"][0]["object_index"], 0)
+            self.assertGreater(ot1["held"][0]["object_iou"], 0.95)
+
+            # 2) 机器人掩码覆盖该物体 55%（导致 screen() 按 robot_frac=0.5 从 chosen 剔除），仍应零 RPC 复用原始 tracked_insts 掩码
+            ys, xs = np.nonzero(box_mask)
+            rob_mask = np.zeros((H, W), dtype=bool)
+            cut_x = int(np.percentile(xs, 55))
+            rob_mask[ys[xs <= cut_x], xs[xs <= cut_x]] = True
+            rob_b64 = base64.b64encode(np.packbits(rob_mask.reshape(-1)).tobytes()).decode("ascii")
+            ot2 = vggt_svc.object_table(
+                {
+                    "session_id": "ep_held_reuse_1",
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "labels": ["block"],
+                    "robot_mask_b64": rob_b64,
+                    "robot_mask_shape": [H, W],
+                    "held": [{"arm": "left", "grasp_centre_m": [0.40, 0.0, 0.82], "phrases": ["block"]}],
+                }
+            )
+            self.assertEqual(ot2["status"], "ok")
+            self.assertEqual(ot2["objects"], [])
+            self.assertEqual(len(seg_post_calls), 0)
+            self.assertEqual(ot2["held"][0]["status"], "ok")
+            self.assertEqual(ot2["held"][0]["mask_source"], "sam31_track_reuse")
+            self.assertIsNone(ot2["held"][0]["object_index"])
+
+            # 3) 当指垫远离全部候选掩码（> max_dist_px）时，才回退远程 :8333/segment 并透传 priority='terminal'
+            far_dir = T[:3, :3] @ np.array([(10.0 - K[0, 2]) / K[0, 0], (86.0 - K[1, 2]) / K[1, 1], 1.0])
+            far_grasp = (T[:3, 3] + 0.45 * far_dir).tolist()
+            ot3 = vggt_svc.object_table(
+                {
+                    "session_id": "ep_held_reuse_1",
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "labels": ["block"],
+                    "held": [{"arm": "right", "grasp_centre_m": far_grasp, "phrases": ["mug"]}],
+                }
+            )
+            self.assertEqual(ot3["status"], "ok")
+            self.assertEqual(len(seg_post_calls), 1)
+            self.assertEqual(seg_post_calls[0]["path"], "/segment")
+            self.assertEqual(seg_post_calls[0]["body"].get("priority"), "terminal")
+            self.assertEqual(ot3["held"][0]["status"], "ok")
+            self.assertEqual(ot3["held"][0]["mask_source"], "sam31_text")
+        finally:
+            vggt_svc._run_vggt_batch = orig_run
+            vggt_svc.sam31_track = orig_track
+            vggt_svc.sam31_segment = orig_seg
+            vggt_svc.sam31_points = orig_pts
+            vggt_svc._sam31_post_json = orig_post
+            vggt_svc.OT["seg_backend"] = orig_mode
+            with vggt_svc.CLOCK:
+                vggt_svc.CACHE.pop(key, None)
+                vggt_svc._evict_local_session("ep_held_reuse_1")
+
+    def test_multiplex_concurrent_close_and_failed_init_no_none_multiplex_state_crash(self) -> None:
+        """P1-4 竞态回归：并发 /session_close、过期清理与首帧初始化异常绝不触发 multiplex_state=None 的 num_buckets 崩溃，且租约结束后确定性释放状态。"""
+        from services.vggt_height.sam31 import multiplex_tracker as mt
+
+        class _FakeMultiplexState:
+            def __init__(self, n_obj: int) -> None:
+                self.num_buckets = max(1, (n_obj + 15) // 16)
+                self.total_valid_entries = n_obj
+                self.available_slots = 16 - n_obj
+                self.device = "cuda"
+
+        class _FakeController:
+            def get_state(self, *, num_valid_entries: int, **_kw):
+                return _FakeMultiplexState(num_valid_entries)
+
+        class _FakeNativeTracker:
+            def __init__(self) -> None:
+                self.multiplex_controller = _FakeController()
+                self.fail_init = False
+                self.aux_entered = threading.Event()
+                self.aux_release = threading.Event()
+                self.aux_calls = 0
+                self.observed_buckets: list[int] = []
+
+            def track_step(self, *, mask_inputs, multiplex_state, **_kw):
+                if self.fail_init:
+                    raise RuntimeError("simulated_cuda_oom")
+                _ = multiplex_state.num_buckets
+                n = int(mask_inputs.shape[0])
+                h, w = int(mask_inputs.shape[-2]), int(mask_inputs.shape[-1])
+                return {
+                    "pred_masks_high_res": mask_inputs * 4.0 - 2.0,
+                    "object_score_logits": mt.torch.full((n, 1), 4.0, dtype=mt.torch.float32)
+                    if mt.torch is not None
+                    else np.full((n, 1), 4.0, dtype=np.float32),
+                    "conditioning_objects": set(range(n)),
+                }
+
+            def _track_step_aux(self, *, multiplex_state, **_kw):
+                self.aux_calls += 1
+                self.aux_entered.set()
+                self.aux_release.wait(timeout=3.0)
+                # 精确复现生产 multiplex_tracker.py:1056：若 multiplex_state 被并发置空此处即崩 AttributeError
+                self.observed_buckets.append(int(multiplex_state.num_buckets))
+                n = int(multiplex_state.total_valid_entries)
+                arr = (
+                    mt.torch.full((n, 1, 16, 16), 3.0, dtype=mt.torch.float32)
+                    if mt.torch is not None
+                    else np.full((n, 1, 16, 16), 3.0, dtype=np.float32)
+                )
+                lgt = (
+                    mt.torch.full((n, 1), 4.0, dtype=mt.torch.float32)
+                    if mt.torch is not None
+                    else np.full((n, 1), 4.0, dtype=np.float32)
+                )
+                return {
+                    "pred_masks_high_res": arr,
+                    "object_score_logits": lgt,
+                    "conditioning_objects": set(),
+                }, {}
+
+        class _RaceNativeEngine(mt.NativeMultiplexEngine):
+            def __init__(self, tracker):
+                self.detector = None
+                self.tracker = tracker
+                self.device = "cpu"
+                self.resolution = 16
+                self.extract_entered = threading.Event()
+                self.extract_release = threading.Event()
+                self.extract_release.set()
+
+            def extract_trihead(self, img_pil, **kw):
+                self.extract_entered.set()
+                self.extract_release.wait(timeout=3.0)
+                return {"image_tensor": None, "sam3": {}, "interactive": {}, "propagation": {}}
+
+            def _masks_to_input_tensor(self, masks_bool):
+                arr = np.stack([np.asarray(m, dtype=np.float32) for m in masks_bool], axis=0)[:, None, :, :]
+                return mt.torch.from_numpy(arr) if mt.torch is not None else arr
+
+            def _extract_frame_masks_and_logits(self, stage_out, *, H, W):
+                m_src = stage_out["pred_masks_high_res"]
+                if hasattr(m_src, "detach"):
+                    m_np = (m_src.detach().float().cpu().numpy()[:, 0] > 0.0)
+                else:
+                    m_np = np.asarray(m_src)[:, 0] > 0.0
+                if m_np.shape[-2:] != (H, W):
+                    m_np = np.stack([cv2.resize(x.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST).astype(bool) for x in m_np], axis=0)
+                l_src = stage_out["object_score_logits"]
+                l_np = l_src.detach().float().cpu().numpy().reshape(-1) if hasattr(l_src, "detach") else np.asarray(l_src).reshape(-1)
+                return m_np, l_np
+
+        H, W = 16, 16
+        pil = Image.fromarray(np.full((H, W, 3), 120, dtype=np.uint8))
+        mask0 = np.zeros((H, W), dtype=bool)
+        mask0[2:12, 2:12] = True
+
+        tracker = _FakeNativeTracker()
+        tracker.aux_release.set()
+        eng = _RaceNativeEngine(tracker)
+        pool = mt.MultiplexSessionPool(max_sessions=8, max_gpu_hot_sessions=2, gpu_device="cpu")
+        mgr = mt.MultiplexTrackerManager(eng, pool=pool)
+
+        # 1) 竞态一：stream_step 正在 extract_trihead 期间并发执行 close_session -> 必须有序返 session_not_initialized 422 且零调用 _track_step_aux
+        mgr.stream_init(
+            session_id="ep_race_1",
+            camera_id=None,
+            img_pil=pil,
+            image_sha256="sha_r1_0",
+            phrases=[],
+            generic_phrases=set(),
+            init_masks=[{"mask": mask0, "score": 0.95}],
+        )
+        sess1 = pool.get("ep_race_1")
+        self.assertIsNotNone(sess1)
+        self.assertIsNotNone(sess1.multiplex_state)
+
+        eng.extract_entered.clear()
+        eng.extract_release.clear()
+        step1_err: list[BaseException] = []
+
+        def _run_step1():
+            try:
+                mgr.stream_step(session_id="ep_race_1", camera_id=None, img_pil=pil, image_sha256="sha_r1_1")
+            except BaseException as exc:
+                step1_err.append(exc)
+
+        th1 = threading.Thread(target=_run_step1, daemon=True)
+        th1.start()
+        self.assertTrue(eng.extract_entered.wait(timeout=2.0))
+        # close_session 在提取特征中途立即返回 True，且因活跃租约未释放此时 multiplex_state 尚未被暴力置空
+        self.assertTrue(pool.close_session("ep_race_1"))
+        self.assertIsNone(pool.get("ep_race_1"))
+        self.assertIsNotNone(sess1.multiplex_state)
+        eng.extract_release.set()
+        th1.join(timeout=3.0)
+        self.assertEqual(len(step1_err), 1)
+        self.assertIsInstance(step1_err[0], ValueError)
+        self.assertEqual(str(step1_err[0]), "session_not_initialized")
+        self.assertEqual(tracker.aux_calls, 0)
+        # 租约释放后延迟清理已完成，确保零显存/状态泄漏
+        self.assertIsNone(sess1.multiplex_state)
+
+        # 2) 竞态二：stream_step 已进入 _track_step_aux 传播期间并发 close_session -> multiplex_state 完整保活至本次传播结束，零 AttributeError
+        mgr.stream_init(
+            session_id="ep_race_2",
+            camera_id=None,
+            img_pil=pil,
+            image_sha256="sha_r2_0",
+            phrases=[],
+            generic_phrases=set(),
+            init_masks=[{"mask": mask0, "score": 0.95}],
+        )
+        sess2 = pool.get("ep_race_2")
+        tracker.aux_entered.clear()
+        tracker.aux_release.clear()
+        step2_res: dict[str, Any] = {}
+
+        def _run_step2():
+            step2_res["out"] = mgr.stream_step(session_id="ep_race_2", camera_id=None, img_pil=pil, image_sha256="sha_r2_1")
+
+        th2 = threading.Thread(target=_run_step2, daemon=True)
+        th2.start()
+        self.assertTrue(tracker.aux_entered.wait(timeout=2.0))
+        self.assertTrue(pool.close_session("ep_race_2"))
+        self.assertIsNone(pool.get("ep_race_2"))
+        tracker.aux_release.set()
+        th2.join(timeout=3.0)
+        self.assertEqual(len(step2_res["out"]["instances"]), 1)
+        self.assertEqual(tracker.observed_buckets, [1])
+        self.assertIsNone(sess2.multiplex_state)
+
+        # 3) 首帧初始化中途抛异常 -> 原子回滚并从会话池摘除，后续 stream_step 返回 session_not_initialized 而非 NoneType 崩溃
+        tracker.fail_init = True
+        with self.assertRaisesRegex(RuntimeError, "simulated_cuda_oom"):
+            mgr.stream_init(
+                session_id="ep_race_fail_init",
+                camera_id=None,
+                img_pil=pil,
+                image_sha256="sha_fail_0",
+                phrases=[],
+                generic_phrases=set(),
+                init_masks=[{"mask": mask0, "score": 0.95}],
+            )
+        self.assertIsNone(pool.get("ep_race_fail_init"))
+        with self.assertRaisesRegex(ValueError, "session_not_initialized"):
+            mgr.stream_step(session_id="ep_race_fail_init", camera_id=None, img_pil=pil, image_sha256="sha_fail_1")
+
+        # 4) 直接对 multiplex_state=None 的未初始化会话调用 propagate_step -> 抛 ValueError("session_not_initialized")
+        raw_sess = mt.MultiplexSession(
+            session_key="ep_broken",
+            base_session_id="ep_broken",
+            camera_id="",
+            created_at=0.0,
+            last_access=0.0,
+            initialized=True,
+            track_num_to_idx={1: 0},
+            multiplex_state=None,
+        )
+        with self.assertRaisesRegex(ValueError, "session_not_initialized"):
+            eng.propagate_step(raw_sess, {"image_tensor": None, "propagation": {}}, H=H, W=W)
+
 
 if __name__ == "__main__":
     unittest.main()

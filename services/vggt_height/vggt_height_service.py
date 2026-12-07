@@ -47,6 +47,21 @@ from urllib.parse import urlsplit
 import sys
 from pathlib import Path
 
+_SERVICE_THREAD_ENV_DEFAULTS = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "TORCH_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "OPENCV_FOR_THREADS_NUM": "1",
+    "RAYON_NUM_THREADS": "2",
+}
+if __name__ == "__main__":
+    for _env_k, _env_v in _SERVICE_THREAD_ENV_DEFAULTS.items():
+        os.environ.setdefault(_env_k, _env_v)
+
 _SVC_REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _SVC_REPO_ROOT not in sys.path:
     sys.path.insert(0, _SVC_REPO_ROOT)
@@ -120,6 +135,34 @@ def _env_nonneg_float(name: str, default: float) -> float:
     except (TypeError, ValueError):
         pass
     return float(default)
+
+
+def _env_pos_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return int(default)
+    try:
+        val = int(str(raw).strip())
+        if val >= 1:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return int(default)
+
+
+def _configure_cpu_thread_limits() -> dict[str, int]:
+    """限制 VGGT 服务进程的 OpenMP/BLAS/PyTorch/OpenCV 线程数，防止高核宿主机线程风暴与 GIL 争抢。"""
+    for env_k, env_v in _SERVICE_THREAD_ENV_DEFAULTS.items():
+        os.environ.setdefault(env_k, env_v)
+    torch_threads = _env_pos_int("TORCH_NUM_THREADS", 1)
+    cv2_threads = _env_pos_int("OPENCV_FOR_THREADS_NUM", 1)
+    if torch is not None:
+        torch.set_num_threads(torch_threads)
+        if hasattr(torch, "set_num_interop_threads"):
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(1)
+    cv2.setNumThreads(cv2_threads)
+    return {"torch_num_threads": torch_threads, "cv2_num_threads": cv2_threads}
 
 
 def build_arg_parser():
@@ -1868,21 +1911,35 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
     for c in chosen:
         c["floating"] = c["support"] == "unknown" and c["low_z_m"] - support_z > cfg["floating"]
     t_held = time.time()
-    held_out = [
-        held_estimate(
-            dict(entry, rec=rec),
-            req["image_b64"],
-            K,
-            T,
-            support_z,
-            pix_mask,
-            item,
-            [c["mask"] for c in chosen],
-            pixel_domain=eff_pixel_domain,
-            priority=req.get("priority"),
+    if req.get("held"):
+        held_reuse_cands = _build_held_reuse_candidates(
+            chosen,
+            persistent_ids=persistent_ids,
+            tracked_insts=tracked_insts,
+            text_cands=text_cands,
+            labels=labels,
+            auto_phrase=auto_phrase,
         )
-        for item in (req.get("held") or [])[:2]
-    ] if req.get("held") else None
+        held_priority = req.get("priority") or "terminal"
+        chosen_masks_for_held = [c["mask"] for c in chosen]
+        held_out = [
+            held_estimate(
+                dict(entry, rec=rec),
+                req["image_b64"],
+                K,
+                T,
+                support_z,
+                pix_mask,
+                item,
+                chosen_masks_for_held,
+                reuse_cands=held_reuse_cands,
+                pixel_domain=eff_pixel_domain,
+                priority=held_priority,
+            )
+            for item in (req.get("held") or [])[:2]
+        ]
+    else:
+        held_out = None
     t_held = time.time() - t_held
     objects = []
     instance_masks_list = []
@@ -2162,7 +2219,107 @@ def _held_pick(cands, robot, pu, pv, H, W, cfg):
     return best
 
 
-def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(), *, pixel_domain=None, priority=None):
+def _build_held_reuse_candidates(
+    chosen,
+    *,
+    persistent_ids: bool,
+    tracked_insts,
+    text_cands,
+    labels,
+    auto_phrase: str,
+) -> list[tuple[np.ndarray, str, str | None, float]]:
+    """汇总当前同图同域已算出的候选掩码（含被机器人掩码过滤前的原始追踪/文本掩码），供 `held_estimate` 零 RPC 复用。"""
+    cands: list[tuple[np.ndarray, str, str | None, float]] = []
+    seen_ids: set[int] = set()
+    default_phrase = auto_phrase or HELD["generic"]
+    if persistent_ids and tracked_insts:
+        for inst in tracked_insts:
+            m = inst.get("mask")
+            if m is None:
+                continue
+            seen_ids.add(id(m))
+            inst_labs = inst.get("labels") or []
+            phrase = str(inst_labs[0][0]) if inst_labs else default_phrase
+            score = float(inst.get("score", inst.get("track_conf", 0.8)))
+            cands.append((m, "sam31_track_reuse", phrase, score))
+    elif text_cands:
+        for m, li, score in text_cands:
+            seen_ids.add(id(m))
+            phrase = labels[li] if li < len(labels) else default_phrase
+            cands.append((m, "sam31_text_reuse", phrase, float(score)))
+    for c in chosen:
+        m = c.get("mask")
+        if m is None or id(m) in seen_ids:
+            continue
+        seen_ids.add(id(m))
+        c_labs = c.get("labels") or []
+        phrase = str(c_labs[0][0]) if c_labs else default_phrase
+        raw_q = c.get("iou_pred")
+        score = float(raw_q) if raw_q is not None else 0.8
+        cands.append((m, "chosen_mask_reuse", phrase, score))
+    return cands
+
+
+def _held_item_phrases(item: dict, cfg: dict) -> list[str]:
+    phrases = [str(p).strip()[:80] for p in (item.get("phrases") or []) if str(p).strip()][: cfg["max_phrases"]]
+    if cfg["generic"] and cfg["generic"] not in phrases:
+        phrases.append(cfg["generic"])
+    return phrases
+
+
+def _held_fetch_text_cands(
+    image_b64: str,
+    phrases: list[str],
+    cfg: dict,
+    H: int,
+    W: int,
+    timeout_s: float,
+    *,
+    pixel_domain=None,
+    priority=None,
+) -> tuple[list[tuple[np.ndarray, str, str, float]], str | None]:
+    """远程调用 SAM 3.1 文本分割获取持物候选掩码（透传优先级，异常归并至 `err` 由上层兜底）。"""
+    try:
+        if sam31_segment is _DEFAULT_SAM31_SEGMENT:
+            tc, _, _, _, _ = sam31_segment(
+                image_b64,
+                phrases,
+                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+                H,
+                W,
+                float(timeout_s),
+                pixel_domain=pixel_domain,
+                priority=priority,
+            )
+        else:
+            tc, _, _, _, _ = sam31_segment(
+                image_b64,
+                phrases,
+                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+                H,
+                W,
+                float(timeout_s),
+            )
+        return [(m, "sam31_text", phrases[li], s) for m, li, s in tc], None
+    except Exception as ex:
+        return [], f"{type(ex).__name__}: {ex}"[:160]
+
+
+def held_estimate(
+    entry,
+    image_b64,
+    K,
+    T,
+    support_z,
+    robot,
+    item,
+    chosen_masks=(),
+    *,
+    reuse_cands=None,
+    prefetched_text=None,
+    pixel_domain=None,
+    priority=None,
+):
     cfg = dict(HELD, **{k: v for k, v in (item.get("params") or {}).items() if k in HELD})
     rec = entry["rec"]
     H, W = rec["hw"]
@@ -2177,35 +2334,29 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
     pu, pv = K[0, 0] * pc[0] / zg + K[0, 2], K[1, 1] * pc[1] / zg + K[1, 2]
     out.update(grasp_px=[float(pu), float(pv)], grasp_depth_m=zg)
     t = time.time()
-    phrases = [str(p).strip()[:80] for p in (item.get("phrases") or []) if str(p).strip()][:cfg["max_phrases"]]
-    if cfg["generic"] and cfg["generic"] not in phrases:
-        phrases.append(cfg["generic"])
-    cands, err = [], None
-    try:
-        if sam31_segment is _DEFAULT_SAM31_SEGMENT:
-            tc, _, _, _, _ = sam31_segment(
+    eff_priority = priority or "terminal"
+    err = None
+    # 优先从本次同域原始追踪/文本/物体表掩码集合按指垫邻近度匹配，零额外 :8333/segment 请求
+    local_cands = reuse_cands
+    if local_cands is None and chosen_masks:
+        local_cands = [(cm, "chosen_mask_reuse", cfg["generic"], 0.8) for cm in chosen_masks]
+    best = _held_pick(local_cands, robot, pu, pv, H, W, cfg) if local_cands else None
+    if best is None:
+        if prefetched_text is not None:
+            cands, err = prefetched_text
+        else:
+            phrases = _held_item_phrases(item, cfg)
+            cands, err = _held_fetch_text_cands(
                 image_b64,
                 phrases,
-                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
+                cfg,
                 H,
                 W,
                 float(item.get("timeout_s", 30)),
                 pixel_domain=pixel_domain,
-                priority=priority,
+                priority=eff_priority,
             )
-        else:
-            tc, _, _, _, _ = sam31_segment(
-                image_b64,
-                phrases,
-                dict(OT, label_thr=cfg["text_thr"], label_max=cfg["max_per_phrase"]),
-                H,
-                W,
-                float(item.get("timeout_s", 30)),
-            )
-        cands = [(m, "sam31_text", phrases[li], s) for m, li, s in tc]
-    except Exception as ex:
-        err = f"{type(ex).__name__}: {ex}"[:160]
-    best = _held_pick(cands, robot, pu, pv, H, W, cfg)
+        best = _held_pick(cands, robot, pu, pv, H, W, cfg)
     out["text_s"] = time.time() - t
     if best is None and cfg["point_fallback"]:
         # nearest non-robot pixel to the projected grasp centre (within max_dist_px) as a SAM 3.1 point prompt
@@ -2228,7 +2379,7 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
                         W,
                         float(item.get("timeout_s", 30)),
                         pixel_domain=pixel_domain,
-                        priority=priority,
+                        priority=eff_priority,
                     )
                 else:
                     answers = sam31_points(image_b64, [(qu, qv)], H, W, float(item.get("timeout_s", 30)))
@@ -2294,19 +2445,137 @@ def held_estimate(entry, image_b64, K, T, support_z, robot, item, chosen_masks=(
     return out
 
 
-def held(req):
+_DEFAULT_HELD_ESTIMATE = held_estimate
+
+
+def held(req, *, _gpu_scheduler=None):
     """POST /held {image_b64, K, T_world_camera, support_z_m, robot_mask_b64?, robot_mask_shape?, held:[{arm,
-    grasp_centre_m, phrases?}]}: held rows of one image (no object table). A missing support plane is tolerated."""
+    grasp_centre_m, phrases?}]}: 非阻塞处理单图持物估计，仅 VGGT GPU 前向经 `_gpu_scheduler` 短持 `GPU_LOCK`。"""
     t_all = time.time()
+    t_dec0 = time.monotonic()
     data, K, T, support_z = _parse_cam_inputs(req)
-    entry, hit = _entry(data, K, T, support_z, allow_no_table=True)
-    H, W = entry["rec"]["hw"]
+    raw_pixel_domain = req.get("pixel_domain")
+    pixel_domain = (
+        str(raw_pixel_domain).strip().lower()
+        if isinstance(raw_pixel_domain, str) and raw_pixel_domain.strip()
+        else None
+    )
+    eff_pixel_domain = pixel_domain or "raw"
+    eff_priority = req.get("priority") or "terminal"
+    timeout_s = float(req.get("timeout_s", 60))
+    items = list((req.get("held") or [])[:2])
+
+    entry_key = image_key(data, K)
+    img_rgb_decoded = None
+    with CLOCK:
+        cached_probe = _lookup_domain_entry(CACHE.get(entry_key), pixel_domain)
+    if cached_probe is not None:
+        H0, W0 = cached_probe["hw"]
+    else:
+        img_rgb_decoded = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+        H0, W0 = int(img_rgb_decoded.shape[0]), int(img_rgb_decoded.shape[1])
+    decode_preprocess_s = max(0.0, time.monotonic() - t_dec0)
+
+    # 通过 _IO_CPU_POOL 与 VGGT GPU 前向并发执行远程 SAM 3.1 分割，绝不阻塞共享 GPU worker()
+    Ti = np.linalg.inv(T)
+    prefetch_futures: list[concurrent.futures.Future | None] | None = None
+
+    def _launch_held_sam31_async(rem_s: float | None = None):
+        nonlocal prefetch_futures
+        if prefetch_futures is not None or not items or held_estimate is not _DEFAULT_HELD_ESTIMATE:
+            return
+        rem_t = float(timeout_s if rem_s is None else max(0.05, rem_s))
+        futs: list[concurrent.futures.Future | None] = []
+        pool = _io_cpu_pool()
+        for item in items:
+            G = np.asarray(item["grasp_centre_m"], float).reshape(3)
+            pc = Ti[:3, :3] @ G + Ti[:3, 3]
+            if pc[2] <= 0.02:
+                futs.append(None)
+                continue
+            cfg_i = dict(HELD, **{k: v for k, v in (item.get("params") or {}).items() if k in HELD})
+            phrases_i = _held_item_phrases(item, cfg_i)
+            item_t = min(rem_t, float(item.get("timeout_s", rem_t)))
+            futs.append(
+                pool.submit(
+                    _held_fetch_text_cands,
+                    req["image_b64"],
+                    phrases_i,
+                    cfg_i,
+                    H0,
+                    W0,
+                    item_t,
+                    pixel_domain=eff_pixel_domain,
+                    priority=eff_priority,
+                )
+            )
+        prefetch_futures = futs
+
+    entry_timing: dict[str, float] = {}
+    if cached_probe is not None:
+        _launch_held_sam31_async(timeout_s)
+    entry, hit, rec = _entry_with_rec(
+        data,
+        K,
+        T,
+        support_z,
+        allow_no_table=True,
+        pixel_domain=pixel_domain,
+        img_rgb=img_rgb_decoded,
+        gpu_scheduler=_gpu_scheduler,
+        on_gpu_start=_launch_held_sam31_async,
+        timing_out=entry_timing,
+    )
+    H, W = rec["hw"]
     robot = _robot_mask(req, H, W)
-    res = [held_estimate(entry, req["image_b64"], K, T, support_z, robot, item) for item in (req.get("held") or [])[:2]]
+    t_held0 = time.monotonic()
+    prefetched_list = [
+        (fut.result() if fut is not None else None) for fut in prefetch_futures
+    ] if prefetch_futures is not None else [None] * len(items)
+    entry_view = dict(entry, rec=rec)
+    res = []
+    for item, pf in zip(items, prefetched_list):
+        if held_estimate is _DEFAULT_HELD_ESTIMATE:
+            res.append(
+                held_estimate(
+                    entry_view,
+                    req["image_b64"],
+                    K,
+                    T,
+                    support_z,
+                    robot,
+                    item,
+                    prefetched_text=pf,
+                    pixel_domain=eff_pixel_domain,
+                    priority=eff_priority,
+                )
+            )
+        else:
+            res.append(held_estimate(entry_view, req["image_b64"], K, T, support_z, robot, item))
+    held_s = max(0.0, time.monotonic() - t_held0)
+    queue_wait_s = float(entry_timing.get("queue_wait_s", 0.0))
+    vggt_gpu_s = 0.0 if hit else float(entry_timing.get("vggt_gpu_s", rec["vggt_s"] or 0.0))
+    recon_cpu_s = float(entry_timing.get("recon_cpu_s", 0.0))
     total = time.time() - t_all
     STATS["total_s"].append(total)
-    return dict(status="ok", version=OT_VERSION, cache_hit=hit, image_size=[W, H], scale=entry["rec"]["s"],
-                held=res, timing=dict(vggt_s=None if hit else entry["rec"]["vggt_s"], total_s=total))
+    return dict(
+        status="ok",
+        version=OT_VERSION,
+        cache_hit=hit,
+        image_size=[W, H],
+        scale=rec["s"],
+        held=res,
+        queue_wait_s=round(queue_wait_s, 6),
+        timing=dict(
+            queue_wait_s=round(queue_wait_s, 6),
+            decode_preprocess_s=round(decode_preprocess_s, 6),
+            vggt_gpu_s=round(vggt_gpu_s, 6),
+            held_s=round(held_s, 6),
+            objects_cpu_s=round(recon_cpu_s, 6),
+            vggt_s=None if hit else rec["vggt_s"],
+            total_s=total,
+        ),
+    )
 
 
 # ------------------------------------------------------------------ scene3d points (NI-RUA features.scene3d)
@@ -2819,6 +3088,7 @@ STATS = dict(requests=0, images=0, cache_hits=0, rec_cache_hits=0, errors=0, aba
 
 _DEFAULT_OBJECT_TABLE = object_table
 _DEFAULT_POINTS = points
+_DEFAULT_HELD = held
 
 
 def _io_cpu_pool() -> concurrent.futures.ThreadPoolExecutor:
@@ -2826,7 +3096,7 @@ def _io_cpu_pool() -> concurrent.futures.ThreadPoolExecutor:
     if _IO_CPU_POOL is None:
         with _IO_CPU_POOL_LOCK:
             if _IO_CPU_POOL is None:
-                workers = max(4, min(16, (os.cpu_count() or 4)))
+                workers = max(8, min(32, (os.cpu_count() or 8)))
                 _IO_CPU_POOL = concurrent.futures.ThreadPoolExecutor(
                     max_workers=workers, thread_name_prefix="vggt-io-cpu"
                 )
@@ -3296,11 +3566,12 @@ def _entry(data, K, T, support_z, allow_no_table=False, **recon_kwargs):
     return entry, hit
 
 
-def reconstruct_endpoint(req):
+def reconstruct_endpoint(req, *, _gpu_scheduler=None):
     """POST /reconstruct: run or fetch cached VGGT depth + 4-tier SupportSurfaceGraph scale alignment."""
     t_all = time.time()
     data, K, T, support_z = _parse_cam_inputs(req)
     w_min, w_max = _parse_workspace_bounds(req)
+    entry_timing: dict[str, float] = {}
     entry, hit, rec = _entry_with_rec(
         data,
         K,
@@ -3312,9 +3583,12 @@ def reconstruct_endpoint(req):
         workspace_max_m=w_max,
         metric_depth_m=_parse_optional_metric_depth(req),
         cached_scale_hint=req.get("cached_scale_hint"),
+        gpu_scheduler=_gpu_scheduler,
+        timing_out=entry_timing,
     )
     H, W = rec["hw"]
     total = time.time() - t_all
+    queue_wait_s = float(entry_timing.get("queue_wait_s", 0.0))
     STATS["total_s"].append(total)
     recon_surfaces, _ = sanitize_detected_surfaces(
         list(rec.get("surfaces") or []),
@@ -3331,21 +3605,37 @@ def reconstruct_endpoint(req):
         scale_source=rec.get("scale_source", "multi_surface_ransac"),
         support_fit=rec["table"],
         support_surfaces=[s.to_dict() for s in recon_surfaces],
-        timing=dict(vggt_s=None if hit else rec["vggt_s"], total_s=total),
+        queue_wait_s=round(queue_wait_s, 6),
+        timing=dict(
+            queue_wait_s=round(queue_wait_s, 6),
+            vggt_s=None if hit else rec["vggt_s"],
+            total_s=total,
+        ),
     )
 
 
-def handle(req):
+_DEFAULT_RECONSTRUCT_ENDPOINT = reconstruct_endpoint
+
+
+def handle(req, *, _gpu_scheduler=None):
     t_all = time.time()
     data, K, T, support_z = _parse_cam_inputs(req)
     method = req.get("method", "sam_point")
     if method not in ("sam_point", "window"):
         raise ValueError("unsupported_method")
     pixels = np.asarray(req.get("pixels", []), np.float64).reshape(-1, 2)
-    _reset_peak_mem()
-    entry, hit = _entry(data, K, T, support_z)
+    entry_timing: dict[str, float] = {}
+    if _gpu_scheduler is None:
+        _reset_peak_mem()
+    entry, hit, rec = _entry_with_rec(
+        data,
+        K,
+        T,
+        support_z,
+        gpu_scheduler=_gpu_scheduler,
+        timing_out=entry_timing,
+    )
     max_h = float(req.get("max_object_height_m", OT["max_object_height"]))
-    rec = entry["rec"]
     H, W = rec["hw"]
     t_sam = 0.0
     valid_pts = [(float(u), float(v)) for u, v in pixels if 0 <= u < W and 0 <= v < H]
@@ -3387,13 +3677,18 @@ def handle(req):
                         mask_iou_pred=mask_iou, depth_conf_rank=conf_rank,
                         **({"xy_extent_m": est["xy_extent_m"]} if "xy_extent_m" in est else {})))
     total = time.time() - t_all
+    queue_wait_s = float(entry_timing.get("queue_wait_s", 0.0))
     peak = _peak_mem_mb()
     STATS["peak_mb"] = max(STATS["peak_mb"], peak)
     STATS["total_s"].append(total)
     return dict(status="ok", version=VERSION, source="vggt_estimate", image_sha256=hashlib.sha256(data).hexdigest(),
                 cache_hit=hit, image_size=[W, H], vggt_mode=rec["mode"], scale=rec["s"], support_fit=rec["table"],
-                pixels=out, timing=dict(vggt_s=None if hit else rec["vggt_s"], sam_s=t_sam, total_s=total),
+                pixels=out, queue_wait_s=round(queue_wait_s, 6),
+                timing=dict(queue_wait_s=round(queue_wait_s, 6), vggt_s=None if hit else rec["vggt_s"], sam_s=t_sam, total_s=total),
                 gpu_peak_allocated_mb=peak)
+
+
+_DEFAULT_HANDLE = handle
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -3742,16 +4037,24 @@ class H(BaseHTTPRequestHandler):
         t_enq = time.monotonic()
         prio_rank = parse_priority_rank(req.get("priority"))
         deadline = t_enq + timeout_s
-        # 解阻塞路径：未打桩的 /object_table 与 /points 在 HTTP 线程执行 IO/CPU 与并发 SAM 3.1，
-        # 仅在 VGGT 特征缓存未命中时通过 _make_gpu_scheduler 短暂进入 GPU 优先级队列 Q。
-        if (kind == "object_table" and object_table is _DEFAULT_OBJECT_TABLE) or (
-            kind == "points" and points is _DEFAULT_POINTS
-        ):
+        # 解阻塞路径：所有未打桩的计算路由（/object_table、/points、/held、/reconstruct、/height）
+        # 均在 HTTP 线程 + _IO_CPU_POOL 执行解码/CPU 与远程 SAM 3.1，仅 VGGT GPU 前向经 _make_gpu_scheduler 短入 Q。
+        nonblocking_fn = None
+        if kind == "object_table" and object_table is _DEFAULT_OBJECT_TABLE:
+            nonblocking_fn = object_table
+        elif kind == "points" and points is _DEFAULT_POINTS:
+            nonblocking_fn = points
+        elif kind == "held" and held is _DEFAULT_HELD:
+            nonblocking_fn = held
+        elif kind == "reconstruct" and reconstruct_endpoint is _DEFAULT_RECONSTRUCT_ENDPOINT:
+            nonblocking_fn = reconstruct_endpoint
+        elif kind == "height" and handle is _DEFAULT_HANDLE:
+            nonblocking_fn = handle
+        if nonblocking_fn is not None:
             scheduler = _make_gpu_scheduler(priority_rank=prio_rank, timeout_s=timeout_s, deadline=deadline)
             req_run = dict(req, timeout_s=timeout_s)
             try:
-                fn_async = object_table if kind == "object_table" else points
-                res = fn_async(req_run, _gpu_scheduler=scheduler)
+                res = nonblocking_fn(req_run, _gpu_scheduler=scheduler)
                 code = 200 if res.get("status") == "ok" else int(res.get("http_status", 422))
             except _QueueDispatchError as qerr:
                 code, res = qerr.http_status, qerr.payload
@@ -3811,6 +4114,7 @@ def _probe_bind_port(host: str, port: int) -> None:
 
 def main(argv=None):
     global args, Q
+    _configure_cpu_thread_limits()
     args = build_arg_parser().parse_args(argv)
     _probe_bind_port(args.host, args.port)
     Q = _PriorityJobQueue(maxsize=args.max_queue)

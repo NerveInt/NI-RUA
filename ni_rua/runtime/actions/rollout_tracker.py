@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -924,6 +925,14 @@ class ProcessRolloutTracker:
         self.profile = profile if profile is not None else embodiment_of(runtime)
         self.store = store if store is not None else (getattr(runtime, "store", None) if runtime is not None else None)
         self.progress_observations: list[dict[str, Any]] = []
+        latest_obs = getattr(self.runtime, "latest", None) if self.runtime is not None else None
+        self._pre_action_observation_id: str | None = (
+            str(latest_obs["observation_id"])
+            if isinstance(latest_obs, dict)
+            and isinstance(latest_obs.get("observation_id"), str)
+            and latest_obs["observation_id"]
+            else None
+        )
         self.visual_tracker = visual_tracker
         if self.visual_tracker is None and self.runtime is not None:
             factory = getattr(self.runtime, "visual_rollout_tracker_factory", None)
@@ -1012,6 +1021,85 @@ class ProcessRolloutTracker:
                 action_id=bundle.get("last_action_id"),
                 resolve_json=make_artifact_json_resolver(self.runtime, self.store),
             )
+
+    def _resolve_visual_ledger_tables(
+        self,
+        *,
+        start_observation: dict | None,
+        terminal_observation: dict | None,
+        receipt: dict | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """解析动作起止观测的 3D `object_table`：动作前优先 `based_on_observation_id`/动作前 `latest`，终态汇合在途 `obs3d` 扇出。"""
+        if self.runtime is None:
+            return None, None
+        from ...core.episode_state import episode_state_of, slot_peek
+        from ...perception.external.obs3d import attached_table as _obs3d_attached_table
+        from ...perception.world_model import iter_world_observations
+        from ..terminal_fanout import PENDING_TERMINAL_OBS3D_FANOUT_SLOT
+
+        start_oid = (
+            start_observation.get("observation_id")
+            if isinstance(start_observation, dict)
+            else (receipt.get("execution_start_observation_id") if isinstance(receipt, dict) else None)
+        )
+        end_oid = (
+            terminal_observation.get("observation_id")
+            if isinstance(terminal_observation, dict)
+            else (receipt.get("result_observation_id") if isinstance(receipt, dict) else None)
+        )
+        end_oid = str(end_oid) if isinstance(end_oid, str) and end_oid else None
+
+        ep_state = episode_state_of(self.runtime, create_fallback=False)
+        before_table: dict[str, Any] | None = None
+        seen_cands: set[str] = set()
+        candidates: list[tuple[Any, bool]] = [
+            (start_oid, False),
+            (self.action.get("based_on_observation_id") if isinstance(self.action, dict) else None, True),
+            (self._pre_action_observation_id, True),
+        ]
+        for raw_oid, check_basis in candidates:
+            if not isinstance(raw_oid, str) or not raw_oid or raw_oid == end_oid or raw_oid in seen_cands:
+                continue
+            seen_cands.add(raw_oid)
+            if check_basis and ep_state is not None and not ep_state.is_basis(raw_oid):
+                continue
+            tbl = _obs3d_attached_table(self.runtime, raw_oid)
+            if isinstance(tbl, dict):
+                before_table = tbl
+                break
+        if before_table is None:
+            for wobs in iter_world_observations(self.runtime):
+                if wobs.observation_id == end_oid:
+                    continue
+                if ep_state is not None and not ep_state.is_basis(wobs.observation_id):
+                    continue
+                tbl = wobs.table_dict()
+                if isinstance(tbl, dict):
+                    before_table = tbl
+                    break
+
+        after_table: dict[str, Any] | None = None
+        if end_oid is not None:
+            after_table = _obs3d_attached_table(self.runtime, end_oid)
+            if not isinstance(after_table, dict) and before_table is not None:
+                # 仅只读窥探在途终态 obs3d 扇出（不消费槽位），一旦 object_table 落表即刻返回而不等待 scene3d
+                fanout = slot_peek(self.runtime, PENDING_TERMINAL_OBS3D_FANOUT_SLOT, None)
+                if fanout is not None and getattr(fanout, "observation_id", None) == end_oid:
+                    features = getattr(getattr(self.runtime, "config", self.runtime), "features", None)
+                    raw_to = getattr(features, "obs3d_timeout_s", 10.0) if features is not None else 10.0
+                    wait_cap_s = max(0.2, min(float(raw_to or 10.0) + 2.0, 15.0))
+                    deadline = time.monotonic() + wait_cap_s
+                    while time.monotonic() < deadline:
+                        after_table = _obs3d_attached_table(self.runtime, end_oid)
+                        if isinstance(after_table, dict):
+                            break
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        if fanout.done.wait(timeout=min(0.02, rem)):
+                            after_table = _obs3d_attached_table(self.runtime, end_oid)
+                            break
+        return before_table, (after_table if isinstance(after_table, dict) else None)
 
     def finalize(
         self,
@@ -1104,24 +1192,11 @@ class ProcessRolloutTracker:
                     pt = dict(co_motion={}, in_place_motion={}, event_keyframes=[])
                 pt["visual_tracks"] = vt
             if hasattr(self.visual_tracker, "build_visual_ledger"):
-                before_table = after_table = None
-                if self.runtime is not None:
-                    from ...perception.external.obs3d import attached_table as _obs3d_attached_table
-
-                    start_oid = (
-                        start_observation.get("observation_id")
-                        if isinstance(start_observation, dict)
-                        else (receipt.get("execution_start_observation_id") if isinstance(receipt, dict) else None)
-                    )
-                    end_oid = (
-                        terminal_observation.get("observation_id")
-                        if isinstance(terminal_observation, dict)
-                        else (receipt.get("result_observation_id") if isinstance(receipt, dict) else None)
-                    )
-                    if isinstance(start_oid, str) and start_oid:
-                        before_table = _obs3d_attached_table(self.runtime, start_oid)
-                    if isinstance(end_oid, str) and end_oid:
-                        after_table = _obs3d_attached_table(self.runtime, end_oid)
+                before_table, after_table = self._resolve_visual_ledger_tables(
+                    start_observation=start_observation,
+                    terminal_observation=terminal_observation,
+                    receipt=receipt,
+                )
                 vl = self.visual_tracker.build_visual_ledger(
                     total_native_steps=last_step,
                     before_table=before_table,

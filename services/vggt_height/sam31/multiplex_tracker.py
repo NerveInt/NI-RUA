@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import heapq
 import math
 import os
@@ -135,9 +136,9 @@ def estimate_tensor_bytes(obj: Any, *, cuda_only: bool = False, _seen: set[int] 
         _seen.add(key)
         return int(obj.numel()) * int(obj.element_size())
     if isinstance(obj, dict):
-        return sum(estimate_tensor_bytes(v, cuda_only=cuda_only, _seen=_seen) for v in obj.values())
+        return sum(estimate_tensor_bytes(v, cuda_only=cuda_only, _seen=_seen) for v in list(obj.values()))
     if isinstance(obj, (list, tuple, collections.deque)):
-        return sum(estimate_tensor_bytes(v, cuda_only=cuda_only, _seen=_seen) for v in obj)
+        return sum(estimate_tensor_bytes(v, cuda_only=cuda_only, _seen=_seen) for v in list(obj))
     # 兼容 MultiplexState 中的 mux_matrix / demux_matrix
     total = 0
     for attr in ("mux_matrix", "demux_matrix"):
@@ -298,6 +299,8 @@ class MultiplexSession:
     multiplex_state: Any = None
     maskmem_pos_enc_cache: list[Any] | None = None
     last_instances: list[dict[str, Any]] = field(default_factory=list)
+    closed: bool = False
+    _active_ops: int = 0
 
     def allocate_track_num(self) -> int:
         tid = self.next_track_num
@@ -342,7 +345,8 @@ class MultiplexSession:
         self.track_labels.clear()
         self.track_scores.clear()
         self.track_last_geom.clear()
-        self.last_instances.clear()
+        # 重新绑定新列表，避免延迟清理时原地清空已返回给调用方的 instances 引用
+        self.last_instances = []
         self.known_phrases.clear()
         self.frame_idx = -1
         self.initialized = False
@@ -389,7 +393,11 @@ class MultiplexSessionPool:
     def purge_expired(self, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
         with self._lock:
-            expired = [k for k, st in self._sessions.items() if ts - st.last_access > self.session_ttl_s]
+            expired = [
+                k
+                for k, st in self._sessions.items()
+                if st._active_ops == 0 and (ts - st.last_access > self.session_ttl_s)
+            ]
             for k in expired:
                 self._evict_unlocked(k)
             return len(expired)
@@ -399,7 +407,10 @@ class MultiplexSessionPool:
         st = self._sessions.pop(key, None)
         if st is None:
             return False
-        st.reset_tracking_state(reset_track_counter=False)
+        st.closed = True
+        # 若仍有在途推理租约持有该会话，延迟至租约释放时清空张量，杜绝并发置空 multiplex_state
+        if st._active_ops == 0:
+            st.reset_tracking_state(reset_track_counter=False)
         return True
 
     def get(self, session_id: str, camera_id: str | None = None, *, now: float | None = None) -> MultiplexSession | None:
@@ -408,7 +419,7 @@ class MultiplexSessionPool:
         key = self.make_key(session_id, camera_id)
         with self._lock:
             st = self._sessions.get(key)
-            if st is None or (ts - st.last_access > self.session_ttl_s):
+            if st is None or st.closed or (ts - st.last_access > self.session_ttl_s):
                 return None
             return st
 
@@ -420,19 +431,50 @@ class MultiplexSessionPool:
                 st.move_to_device(self.gpu_device)
             self._gpu_hot_lru.pop(key, None)
             self._gpu_hot_lru[key] = None
-            while len(self._gpu_hot_lru) > self.max_gpu_hot_sessions:
-                cold_key, _ = self._gpu_hot_lru.popitem(last=False)
-                if cold_key == key:
-                    continue
-                cold_st = self._sessions.get(cold_key)
-                if cold_st is not None and cold_st.is_on_gpu:
-                    cold_st.move_to_device("cpu")
-                    self.swap_out_count += 1
+            if len(self._gpu_hot_lru) > self.max_gpu_hot_sessions:
+                for cold_key in list(self._gpu_hot_lru.keys()):
+                    if len(self._gpu_hot_lru) <= self.max_gpu_hot_sessions:
+                        break
+                    if cold_key == key:
+                        continue
+                    cold_st = self._sessions.get(cold_key)
+                    if cold_st is None:
+                        self._gpu_hot_lru.pop(cold_key, None)
+                        continue
+                    # 严禁将正在执行 GPU 推理的活跃会话换出至 CPU
+                    if cold_st._active_ops > 0:
+                        continue
+                    self._gpu_hot_lru.pop(cold_key, None)
+                    if cold_st.is_on_gpu:
+                        cold_st.move_to_device("cpu")
+                        self.swap_out_count += 1
         elif not promote_to_gpu or self.max_gpu_hot_sessions == 0:
-            if st.is_on_gpu:
+            if st.is_on_gpu and st._active_ops == 0:
                 st.move_to_device("cpu")
                 self.swap_out_count += 1
             self._gpu_hot_lru.pop(key, None)
+
+    def _acquire_existing_hot_unlocked(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        now: float | None = None,
+        promote_to_gpu: bool = True,
+        require_initialized: bool = False,
+    ) -> MultiplexSession | None:
+        ts = time.time() if now is None else float(now)
+        key = self.make_key(session_id, camera_id)
+        self.purge_expired(ts)
+        st = self._sessions.get(key)
+        if st is None or st.closed:
+            return None
+        if require_initialized and (not st.initialized or not st.track_num_to_idx):
+            return None
+        self._sessions.move_to_end(key)
+        st.last_access = ts
+        self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
+        return st
 
     def acquire_existing_hot(
         self,
@@ -444,19 +486,48 @@ class MultiplexSessionPool:
         require_initialized: bool = False,
     ) -> MultiplexSession | None:
         """仅查询并热激活已存在的会话；不存在、已过期或未初始化时返回 `None`（零分配、零插入、零驱逐）。"""
+        with self._lock:
+            return self._acquire_existing_hot_unlocked(
+                session_id,
+                camera_id,
+                now=now,
+                promote_to_gpu=promote_to_gpu,
+                require_initialized=require_initialized,
+            )
+
+    def _acquire_hot_unlocked(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        now: float | None = None,
+        promote_to_gpu: bool = True,
+    ) -> MultiplexSession:
         ts = time.time() if now is None else float(now)
         key = self.make_key(session_id, camera_id)
-        with self._lock:
-            self.purge_expired(ts)
-            st = self._sessions.get(key)
-            if st is None:
-                return None
-            if require_initialized and (not st.initialized or not st.track_num_to_idx):
-                return None
+        self.purge_expired(ts)
+        if key in self._sessions and not self._sessions[key].closed:
             self._sessions.move_to_end(key)
+            st = self._sessions[key]
             st.last_access = ts
-            self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
-            return st
+        else:
+            if key in self._sessions:
+                self._evict_unlocked(key)
+            while len(self._sessions) >= self.max_sessions:
+                victim = next((k for k, v in self._sessions.items() if v._active_ops == 0), None)
+                if victim is None:
+                    victim = next(iter(self._sessions))
+                self._evict_unlocked(victim)
+            st = MultiplexSession(
+                session_key=key,
+                base_session_id=str(session_id).strip(),
+                camera_id=str(camera_id or "").strip(),
+                created_at=ts,
+                last_access=ts,
+            )
+            self._sessions[key] = st
+        self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
+        return st
 
     def acquire_hot(
         self,
@@ -467,28 +538,68 @@ class MultiplexSessionPool:
         promote_to_gpu: bool = True,
     ) -> MultiplexSession:
         """获取或创建会话，并在需要时从 CPU 冷池换入 GPU 热池（超限时按 LRU 换出冷会话）。"""
-        ts = time.time() if now is None else float(now)
-        key = self.make_key(session_id, camera_id)
         with self._lock:
-            self.purge_expired(ts)
-            if key in self._sessions:
-                self._sessions.move_to_end(key)
-                st = self._sessions[key]
-                st.last_access = ts
-            else:
-                while len(self._sessions) >= self.max_sessions:
-                    oldest_key = next(iter(self._sessions))
-                    self._evict_unlocked(oldest_key)
-                st = MultiplexSession(
-                    session_key=key,
-                    base_session_id=str(session_id).strip(),
-                    camera_id=str(camera_id or "").strip(),
-                    created_at=ts,
-                    last_access=ts,
-                )
-                self._sessions[key] = st
-            self._promote_or_demote_unlocked(key, st, promote_to_gpu=promote_to_gpu)
-            return st
+            return self._acquire_hot_unlocked(session_id, camera_id, now=now, promote_to_gpu=promote_to_gpu)
+
+    @contextlib.contextmanager
+    def use_existing_hot(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        now: float | None = None,
+        promote_to_gpu: bool = True,
+        require_initialized: bool = False,
+    ):
+        """在活跃推理期间持有会话租约，防止并发 `/session_close` 或 `/health` 过期清理中途置空 `multiplex_state`。"""
+        with self._lock:
+            st = self._acquire_existing_hot_unlocked(
+                session_id,
+                camera_id,
+                now=now,
+                promote_to_gpu=promote_to_gpu,
+                require_initialized=require_initialized,
+            )
+            if st is not None:
+                st._active_ops += 1
+        if st is None:
+            yield None
+            return
+        try:
+            yield st
+        finally:
+            with self._lock:
+                st._active_ops = max(0, st._active_ops - 1)
+                if st.closed and st._active_ops == 0:
+                    st.reset_tracking_state(reset_track_counter=False)
+
+    @contextlib.contextmanager
+    def use_hot(
+        self,
+        session_id: str,
+        camera_id: str | None = None,
+        *,
+        now: float | None = None,
+        promote_to_gpu: bool = True,
+    ):
+        """获取/创建会话并持有活跃租约，确保初始化期间不被并发关闭或换出破坏状态一致性。"""
+        with self._lock:
+            st = self._acquire_hot_unlocked(session_id, camera_id, now=now, promote_to_gpu=promote_to_gpu)
+            st._active_ops += 1
+        try:
+            yield st
+        finally:
+            with self._lock:
+                st._active_ops = max(0, st._active_ops - 1)
+                if st.closed and st._active_ops == 0:
+                    st.reset_tracking_state(reset_track_counter=False)
+
+    def evict_if_uninitialized(self, session: MultiplexSession) -> bool:
+        """初始化中途失败时从池中摘除未完成初始化的残缺会话，避免污染后续请求。"""
+        with self._lock:
+            if not session.initialized and self._sessions.get(session.session_key) is session:
+                return self._evict_unlocked(session.session_key)
+            return False
 
     def close_session(self, session_id: str, camera_id: str | None = None) -> bool:
         """关闭指定会话；未传 `camera_id` 时同步关闭该 `session_id` 下全部相机子会话。"""
@@ -505,13 +616,13 @@ class MultiplexSessionPool:
             return bool(keys)
 
     def offload_all_gpu_sessions(self) -> int:
-        """紧急显存回收：将所有 GPU 热会话统一换出至 CPU RAM。"""
+        """紧急显存回收：将所有空闲 GPU 热会话统一换出至 CPU RAM。"""
         with self._lock:
             count = 0
-            self._gpu_hot_lru.clear()
-            for st in self._sessions.values():
-                if st.is_on_gpu:
+            for key, st in list(self._sessions.items()):
+                if st.is_on_gpu and st._active_ops == 0:
                     st.move_to_device("cpu")
+                    self._gpu_hot_lru.pop(key, None)
                     self.swap_out_count += 1
                     count += 1
             return count
@@ -993,8 +1104,8 @@ class NativeMultiplexEngine:
         mask_tensor = self._masks_to_input_tensor(masks_bool)
         m_state = self.tracker.multiplex_controller.get_state(
             num_valid_entries=n_obj,
-            device=torch.device(self.device),
-            dtype=torch.float32,
+            device=(torch.device(self.device) if torch is not None else self.device),
+            dtype=(torch.float32 if torch is not None else np.float32),
             random=False,
             object_ids=list(track_nums),
         )
@@ -1009,30 +1120,35 @@ class NativeMultiplexEngine:
             session.track_num_to_idx[tid] = idx
             session.idx_to_track_num[idx] = tid
 
-        current_out = self.tracker.track_step(
-            frame_idx=0,
-            is_init_cond_frame=True,
-            backbone_features_interactive=trihead["interactive"],
-            backbone_features_propagation=trihead["propagation"],
-            image=trihead["image_tensor"],
-            point_inputs=None,
-            mask_inputs=mask_tensor,
-            gt_masks=None,
-            frames_to_add_correction_pt=[],
-            output_dict=session.output_dict,
-            num_frames=1,
-            track_in_reverse=False,
-            run_mem_encoder=True,
-            multiplex_state=m_state,
-        )
-        out_masks, out_logits = self._extract_frame_masks_and_logits(current_out, H=H, W=W)
-        pruned, session.maskmem_pos_enc_cache = prune_stage_output_for_memory(
-            current_out, maskmem_pos_enc_cache=session.maskmem_pos_enc_cache
-        )
-        session.output_dict["cond_frame_outputs"][0] = pruned
-        trim_output_dict_window(session.output_dict)
-        session.initialized = True
-        return out_masks, out_logits
+        try:
+            current_out = self.tracker.track_step(
+                frame_idx=0,
+                is_init_cond_frame=True,
+                backbone_features_interactive=trihead["interactive"],
+                backbone_features_propagation=trihead["propagation"],
+                image=trihead["image_tensor"],
+                point_inputs=None,
+                mask_inputs=mask_tensor,
+                gt_masks=None,
+                frames_to_add_correction_pt=[],
+                output_dict=session.output_dict,
+                num_frames=1,
+                track_in_reverse=False,
+                run_mem_encoder=True,
+                multiplex_state=m_state,
+            )
+            out_masks, out_logits = self._extract_frame_masks_and_logits(current_out, H=H, W=W)
+            pruned, session.maskmem_pos_enc_cache = prune_stage_output_for_memory(
+                current_out, maskmem_pos_enc_cache=session.maskmem_pos_enc_cache
+            )
+            session.output_dict["cond_frame_outputs"][0] = pruned
+            trim_output_dict_window(session.output_dict)
+            session.initialized = True
+            return out_masks, out_logits
+        except BaseException:
+            # 首帧初始化失败必须原子回滚，杜绝半初始化状态残留在会话池中
+            session.reset_tracking_state(reset_track_counter=False)
+            raise
 
     def propagate_step(
         self,
@@ -1047,6 +1163,9 @@ class NativeMultiplexEngine:
         recondition_track_nums: list[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """执行单帧 `track_step` 传播，按需同帧动态新增目标或重锚定条件掩码，并强制裁剪历史高分掩码。"""
+        m_state = session.multiplex_state
+        if session.closed or not session.initialized or m_state is None or not session.track_num_to_idx:
+            raise ValueError("session_not_initialized")
         next_idx = session.frame_idx + 1
         has_new = bool(new_masks and new_track_nums)
         has_recond = bool(recondition_masks and recondition_track_nums)
@@ -1067,7 +1186,7 @@ class NativeMultiplexEngine:
             num_frames=next_idx + 1,
             track_in_reverse=False,
             run_mem_encoder=not need_modify,
-            multiplex_state=session.multiplex_state,
+            multiplex_state=m_state,
             need_aux_output=need_modify,
         )
 
@@ -1087,14 +1206,13 @@ class NativeMultiplexEngine:
                     obj_idxs_in_mask=recond_idxs,
                     obj_ids_in_mask=recond_ids,
                     prev_output=current_out,
-                    multiplex_state=session.multiplex_state,
+                    multiplex_state=m_state,
                     add_mask_to_memory=not has_new,
                 )
 
         # 可选：同帧动态追加新目标（不重置既有 ID，自动按需扩桶）
         if has_new:
             assert new_masks is not None and new_track_nums is not None
-            m_state = session.multiplex_state
             start_obj_idx = int(m_state.total_valid_entries)
             new_idxs = list(range(start_obj_idx, start_obj_idx + len(new_masks)))
             allow_buckets = int(m_state.available_slots) < len(new_masks)
@@ -1125,7 +1243,7 @@ class NativeMultiplexEngine:
                 object_score_logits=current_out["object_score_logits"],
                 is_mask_from_pts=False,
                 conditioning_objects=current_out["conditioning_objects"],
-                multiplex_state=session.multiplex_state,
+                multiplex_state=m_state,
             )
             current_out["maskmem_features"] = mm_f
             current_out["maskmem_pos_enc"] = mm_p
@@ -1386,41 +1504,45 @@ class MultiplexTrackerManager:
                 timing=dict(image_s=t_img, detect_s=t_det, track_s=time.time() - t2),
             )
 
-        session = self.pool.acquire_hot(session_id, camera_id, promote_to_gpu=True)
-        if min_next_track_num is not None and int(min_next_track_num) > 1:
-            session.reserve_track_num(int(min_next_track_num) - 1)
+        with self.pool.use_hot(session_id, camera_id, promote_to_gpu=True) as session:
+            if min_next_track_num is not None and int(min_next_track_num) > 1:
+                session.reserve_track_num(int(min_next_track_num) - 1)
 
-        track_nums: list[int] = []
-        masks_list: list[np.ndarray] = []
-        for c in cands:
-            tid = c.get("track_num") or session.allocate_track_num()
-            session.reserve_track_num(tid)
-            track_nums.append(tid)
-            masks_list.append(c["mask"])
+            track_nums: list[int] = []
+            masks_list: list[np.ndarray] = []
+            for c in cands:
+                tid = c.get("track_num") or session.allocate_track_num()
+                session.reserve_track_num(tid)
+                track_nums.append(tid)
+                masks_list.append(c["mask"])
 
-        out_masks, out_logits = self.engine.init_session_masks(
-            session, trihead, masks_list, track_nums, H=H, W=W
-        )
-        for tid, c in zip(track_nums, cands):
-            session.track_labels[tid] = list(c.get("labels") or [])
-            session.track_scores[tid] = float(c.get("score", 0.9))
-        session.known_phrases = set(explicit_phrases)
-        session.last_image_sha256 = image_sha256
+            try:
+                out_masks, out_logits = self.engine.init_session_masks(
+                    session, trihead, masks_list, track_nums, H=H, W=W
+                )
+            except BaseException:
+                self.pool.evict_if_uninitialized(session)
+                raise
+            for tid, c in zip(track_nums, cands):
+                session.track_labels[tid] = list(c.get("labels") or [])
+                session.track_scores[tid] = float(c.get("score", 0.9))
+            session.known_phrases = set(explicit_phrases)
+            session.last_image_sha256 = image_sha256
 
-        instances = self._pack_instances(
-            session, out_masks, out_logits, status_by_tid={tid: "new" for tid in track_nums}, min_area=min_area
-        )
-        session.last_instances = instances
-        return dict(
-            instances=instances,
-            phrases=phrase_summaries,
-            detect_reason="turn0_init",
-            ran_detection=not bool(init_masks),
-            frame_idx=session.frame_idx,
-            next_track_num=session.next_track_num,
-            active_tracks=len(session.track_num_to_idx),
-            timing=dict(image_s=t_img, detect_s=t_det, track_s=time.time() - t2),
-        )
+            instances = self._pack_instances(
+                session, out_masks, out_logits, status_by_tid={tid: "new" for tid in track_nums}, min_area=min_area
+            )
+            session.last_instances = list(instances)
+            return dict(
+                instances=instances,
+                phrases=phrase_summaries,
+                detect_reason="turn0_init",
+                ran_detection=not bool(init_masks),
+                frame_idx=session.frame_idx,
+                next_track_num=session.next_track_num,
+                active_tracks=len(session.track_num_to_idx),
+                timing=dict(image_s=t_img, detect_s=t_det, track_s=time.time() - t2),
+            )
 
     def stream_step(
         self,
@@ -1434,51 +1556,54 @@ class MultiplexTrackerManager:
     ) -> dict[str, Any]:
         """纯视频传播步骤（零文本检测！仅 TriHead propagation + `track_step`，单帧 ~49 ms，1–16 目标 O(1)）。"""
         W, H = img_pil.size
-        # 只读校验并热激活已有会话：不存在或已关闭绝不分配空占位、绝不挤出活跃会话
-        session = self.pool.acquire_existing_hot(
+        # 持有活跃推理租约：防止并发 /session_close 或过期驱逐在推理中途置空 multiplex_state
+        with self.pool.use_existing_hot(
             session_id, camera_id, promote_to_gpu=True, require_initialized=True
-        )
-        if session is None:
-            raise ValueError("session_not_initialized")
+        ) as session:
+            if session is None:
+                raise ValueError("session_not_initialized")
 
-        if session.last_image_sha256 == image_sha256 and session.last_instances:
+            if session.last_image_sha256 == image_sha256 and session.last_instances:
+                return dict(
+                    instances=list(session.last_instances),
+                    detect_reason="same_frame_cache",
+                    ran_detection=False,
+                    frame_idx=session.frame_idx,
+                    next_track_num=session.next_track_num,
+                    active_tracks=len(session.track_num_to_idx),
+                    timing=dict(image_s=0.0, detect_s=0.0, track_s=0.0),
+                )
+
+            t0 = time.time()
+            trihead = self.engine.extract_trihead(img_pil, need_sam3=False, need_interactive=False, need_propagation=True)
+            t_img = time.time() - t0
+
+            if session.closed:
+                raise ValueError("session_not_initialized")
+
+            t1 = time.time()
+            out_masks, out_logits = self.engine.propagate_step(session, trihead, H=H, W=W)
+            t_trk = time.time() - t1
+
+            session.last_image_sha256 = image_sha256
+            instances = self._pack_instances(
+                session,
+                out_masks,
+                out_logits,
+                status_by_tid={},
+                min_area=min_area,
+                include_occluded=include_occluded,
+            )
+            session.last_instances = list(instances)
             return dict(
-                instances=session.last_instances,
-                detect_reason="same_frame_cache",
+                instances=instances,
+                detect_reason="pure_track_step",
                 ran_detection=False,
                 frame_idx=session.frame_idx,
                 next_track_num=session.next_track_num,
                 active_tracks=len(session.track_num_to_idx),
-                timing=dict(image_s=0.0, detect_s=0.0, track_s=0.0),
+                timing=dict(image_s=t_img, detect_s=0.0, track_s=t_trk),
             )
-
-        t0 = time.time()
-        trihead = self.engine.extract_trihead(img_pil, need_sam3=False, need_interactive=False, need_propagation=True)
-        t_img = time.time() - t0
-
-        t1 = time.time()
-        out_masks, out_logits = self.engine.propagate_step(session, trihead, H=H, W=W)
-        t_trk = time.time() - t1
-
-        session.last_image_sha256 = image_sha256
-        instances = self._pack_instances(
-            session,
-            out_masks,
-            out_logits,
-            status_by_tid={},
-            min_area=min_area,
-            include_occluded=include_occluded,
-        )
-        session.last_instances = instances
-        return dict(
-            instances=instances,
-            detect_reason="pure_track_step",
-            ran_detection=False,
-            frame_idx=session.frame_idx,
-            next_track_num=session.next_track_num,
-            active_tracks=len(session.track_num_to_idx),
-            timing=dict(image_s=t_img, detect_s=0.0, track_s=t_trk),
-        )
 
     def track_hybrid(
         self,
@@ -1509,7 +1634,8 @@ class MultiplexTrackerManager:
         existing = self.pool.get(session_id, camera_id)
         reset_full = bool(isinstance(reanchor, dict) and reanchor.get("reset") and not reanchor.get("target_track_id"))
         if reset_full and existing is not None:
-            existing.reset_tracking_state(reset_track_counter=True)
+            self.pool.close_session(session_id, camera_id=camera_id)
+            existing = None
 
         need_det, det_reason = should_run_detection(
             existing,
@@ -1552,18 +1678,50 @@ class MultiplexTrackerManager:
             res["phrases"] = [dict(phrase=p, n_instances=0, n_scored=0, max_score=None) for p in phrases]
             return res
 
-        # 事件 2/3/4：增量检测 + 同帧重锚/新增（只复用已有已初始化会话；若并发失效则回落 Turn-0 初始化）
-        session = self.pool.acquire_existing_hot(
+        # 事件 2/3/4：增量检测 + 同帧重锚/新增（持有活跃租约，若会话已失效则回落 Turn-0 初始化）
+        with self.pool.use_existing_hot(
             session_id, camera_id, promote_to_gpu=True, require_initialized=True
-        )
-        if session is None:
-            return self.stream_init(
-                session_id=session_id,
-                camera_id=camera_id,
-                img_pil=img_pil,
-                image_sha256=image_sha256,
+        ) as session:
+            if session is None:
+                return self.stream_init(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    img_pil=img_pil,
+                    image_sha256=image_sha256,
+                    phrases=phrases,
+                    generic_phrases=generic_phrases,
+                    threshold=threshold,
+                    max_per_phrase=max_per_phrase,
+                    dedup_iou=dedup_iou,
+                    min_area=min_area,
+                    max_area_frac=max_area_frac,
+                    ignore_mask=ignore_mask,
+                    ignore_frac=ignore_frac,
+                    min_next_track_num=min_next_track_num,
+                )
+            if min_next_track_num is not None and int(min_next_track_num) > 1:
+                session.reserve_track_num(int(min_next_track_num) - 1)
+
+            reanchor_dict = reanchor if isinstance(reanchor, dict) else {}
+            reanchor_phrases = [str(p).strip()[:120] for p in (reanchor_dict.get("phrases") or []) if str(p).strip()][:16]
+            all_phrases = list(phrases)
+            for rp in reanchor_phrases:
+                if rp not in all_phrases:
+                    all_phrases.append(rp)
+
+            t0 = time.time()
+            trihead = self.engine.extract_trihead(img_pil, need_sam3=True, need_interactive=True, need_propagation=True)
+            t_img = time.time() - t0
+
+            t1 = time.time()
+            cands, phrase_summaries = self._run_text_detection(
+                trihead,
                 phrases=phrases,
-                generic_phrases=generic_phrases,
+                all_phrases=all_phrases,
+                generic_set=generic_phrases,
+                reanchor_phrases=reanchor_phrases,
+                H=H,
+                W=W,
                 threshold=threshold,
                 max_per_phrase=max_per_phrase,
                 dedup_iou=dedup_iou,
@@ -1571,164 +1729,135 @@ class MultiplexTrackerManager:
                 max_area_frac=max_area_frac,
                 ignore_mask=ignore_mask,
                 ignore_frac=ignore_frac,
-                min_next_track_num=min_next_track_num,
             )
-        if min_next_track_num is not None and int(min_next_track_num) > 1:
-            session.reserve_track_num(int(min_next_track_num) - 1)
 
-        reanchor_dict = reanchor if isinstance(reanchor, dict) else {}
-        reanchor_phrases = [str(p).strip()[:120] for p in (reanchor_dict.get("phrases") or []) if str(p).strip()][:16]
-        all_phrases = list(phrases)
-        for rp in reanchor_phrases:
-            if rp not in all_phrases:
-                all_phrases.append(rp)
+            # 显式点击重锚定或未覆盖区域点提示
+            recond_masks: list[np.ndarray] = []
+            recond_tids: list[int] = []
+            new_masks: list[np.ndarray] = []
+            new_tids: list[int] = []
+            new_meta: dict[int, dict[str, Any]] = {}
+            status_by_tid: dict[int, str] = {}
 
-        t0 = time.time()
-        trihead = self.engine.extract_trihead(img_pil, need_sam3=True, need_interactive=True, need_propagation=True)
-        t_img = time.time() - t0
+            target_tid = parse_track_num(reanchor_dict.get("target_track_id"))
+            pos_pts = [
+                [float(u), float(v)]
+                for u, v in np.asarray(reanchor_dict.get("pos_pixels") or [], dtype=np.float64).reshape(-1, 2)
+                if 0 <= u < W and 0 <= v < H
+            ]
+            neg_pts = [
+                [float(u), float(v)]
+                for u, v in np.asarray(reanchor_dict.get("neg_pixels") or [], dtype=np.float64).reshape(-1, 2)
+                if 0 <= u < W and 0 <= v < H
+            ]
+            if pos_pts:
+                pts_np = np.asarray(pos_pts + neg_pts, dtype=np.float32)
+                lbl_np = np.asarray([1] * len(pos_pts) + [0] * len(neg_pts), dtype=np.int32)
+                pmasks, pious = self.engine.predict_points_interactive(trihead, pts_np, lbl_np, H=H, W=W)
+                if len(pmasks) > 0:
+                    best_k = int(np.argmax(pious))
+                    rmask = pmasks[best_k]
+                    if int(rmask.sum()) >= min_area:
+                        if target_tid is not None and target_tid in session.track_num_to_idx:
+                            recond_masks.append(rmask)
+                            recond_tids.append(target_tid)
+                            status_by_tid[target_tid] = "reanchored"
+                        else:
+                            tid_new = target_tid if target_tid is not None else session.allocate_track_num()
+                            new_masks.append(rmask)
+                            new_tids.append(tid_new)
+                            new_meta[tid_new] = dict(
+                                score=float(pious[best_k]),
+                                labels=[[p, round(float(pious[best_k]), 3)] for p in reanchor_phrases],
+                            )
+                            status_by_tid[tid_new] = "reanchored"
 
-        t1 = time.time()
-        cands, phrase_summaries = self._run_text_detection(
-            trihead,
-            phrases=phrases,
-            all_phrases=all_phrases,
-            generic_set=generic_phrases,
-            reanchor_phrases=reanchor_phrases,
-            H=H,
-            W=W,
-            threshold=threshold,
-            max_per_phrase=max_per_phrase,
-            dedup_iou=dedup_iou,
-            min_area=min_area,
-            max_area_frac=max_area_frac,
-            ignore_mask=ignore_mask,
-            ignore_frac=ignore_frac,
-        )
+            # 未覆盖桌面凸起区域点提示增量增物
+            for region in uncovered_regions or []:
+                pt = region.get("point_uv") if isinstance(region, dict) else region
+                if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                    u, v = float(pt[0]), float(pt[1])
+                    if 0 <= u < W and 0 <= v < H:
+                        pmasks, pious = self.engine.predict_points_interactive(
+                            trihead, np.array([[u, v]], dtype=np.float32), np.array([1], dtype=np.int32), H=H, W=W
+                        )
+                        if len(pmasks) > 0:
+                            best_k = int(np.argmax(pious))
+                            rmask = pmasks[best_k]
+                            if int(rmask.sum()) >= min_area:
+                                cands.append(dict(mask=rmask, score=float(pious[best_k]), labels=[], reanchor_match=False))
+            t_det = time.time() - t1
 
-        # 显式点击重锚定或未覆盖区域点提示
-        recond_masks: list[np.ndarray] = []
-        recond_tids: list[int] = []
-        new_masks: list[np.ndarray] = []
-        new_tids: list[int] = []
-        new_meta: dict[int, dict[str, Any]] = {}
-        status_by_tid: dict[int, str] = {}
+            if session.closed:
+                raise ValueError("session_not_initialized")
 
-        target_tid = parse_track_num(reanchor_dict.get("target_track_id"))
-        pos_pts = [
-            [float(u), float(v)]
-            for u, v in np.asarray(reanchor_dict.get("pos_pixels") or [], dtype=np.float64).reshape(-1, 2)
-            if 0 <= u < W and 0 <= v < H
-        ]
-        neg_pts = [
-            [float(u), float(v)]
-            for u, v in np.asarray(reanchor_dict.get("neg_pixels") or [], dtype=np.float64).reshape(-1, 2)
-            if 0 <= u < W and 0 <= v < H
-        ]
-        if pos_pts:
-            pts_np = np.asarray(pos_pts + neg_pts, dtype=np.float32)
-            lbl_np = np.asarray([1] * len(pos_pts) + [0] * len(neg_pts), dtype=np.int32)
-            pmasks, pious = self.engine.predict_points_interactive(trihead, pts_np, lbl_np, H=H, W=W)
-            if len(pmasks) > 0:
-                best_k = int(np.argmax(pious))
-                rmask = pmasks[best_k]
-                if int(rmask.sum()) >= min_area:
-                    if target_tid is not None and target_tid in session.track_num_to_idx:
-                        recond_masks.append(rmask)
+            # 用已有上一帧掩码快速比对增量候选：高度重合的更新标签/重锚，未覆盖的新目标走 add_new_masks_to_existing_state
+            prev_masks_by_tid = {inst["track_num"]: inst["mask"] for inst in session.last_instances if "mask" in inst}
+            for c in cands:
+                best_tid, best_j = None, 0.0
+                for tid, pm in prev_masks_by_tid.items():
+                    j = mask_iou(c["mask"], pm)
+                    if j > best_j:
+                        best_tid, best_j = tid, j
+                if target_tid is not None and c.get("reanchor_match") and target_tid in session.track_num_to_idx:
+                    if target_tid not in recond_tids:
+                        recond_masks.append(c["mask"])
                         recond_tids.append(target_tid)
                         status_by_tid[target_tid] = "reanchored"
-                    else:
-                        tid_new = target_tid if target_tid is not None else session.allocate_track_num()
-                        new_masks.append(rmask)
-                        new_tids.append(tid_new)
-                        new_meta[tid_new] = dict(
-                            score=float(pious[best_k]),
-                            labels=[[p, round(float(pious[best_k]), 3)] for p in reanchor_phrases],
-                        )
-                        status_by_tid[tid_new] = "reanchored"
-
-        # 未覆盖桌面凸起区域点提示增量增物
-        for region in uncovered_regions or []:
-            pt = region.get("point_uv") if isinstance(region, dict) else region
-            if isinstance(pt, (list, tuple)) and len(pt) == 2:
-                u, v = float(pt[0]), float(pt[1])
-                if 0 <= u < W and 0 <= v < H:
-                    pmasks, pious = self.engine.predict_points_interactive(
-                        trihead, np.array([[u, v]], dtype=np.float32), np.array([1], dtype=np.int32), H=H, W=W
-                    )
-                    if len(pmasks) > 0:
-                        best_k = int(np.argmax(pious))
-                        rmask = pmasks[best_k]
-                        if int(rmask.sum()) >= min_area:
-                            cands.append(dict(mask=rmask, score=float(pious[best_k]), labels=[], reanchor_match=False))
-        t_det = time.time() - t1
-
-        # 用已有上一帧掩码快速比对增量候选：高度重合的更新标签/重锚，未覆盖的新目标走 add_new_masks_to_existing_state
-        prev_masks_by_tid = {inst["track_num"]: inst["mask"] for inst in session.last_instances if "mask" in inst}
-        for c in cands:
-            best_tid, best_j = None, 0.0
-            for tid, pm in prev_masks_by_tid.items():
-                j = mask_iou(c["mask"], pm)
-                if j > best_j:
-                    best_tid, best_j = tid, j
-            if target_tid is not None and c.get("reanchor_match") and target_tid in session.track_num_to_idx:
-                if target_tid not in recond_tids:
-                    recond_masks.append(c["mask"])
-                    recond_tids.append(target_tid)
-                    status_by_tid[target_tid] = "reanchored"
-                    if c["labels"]:
-                        session.track_labels[target_tid] = list(c["labels"])
-                continue
-            if best_tid is not None and best_j >= 0.35:
-                # 已追踪目标：补充新短语标签，若为显式重锚短语则刷新条件掩码
-                if c["labels"]:
-                    existing_names = {x[0] for x in session.track_labels.get(best_tid, [])}
-                    for lab in c["labels"]:
-                        if lab[0] not in existing_names:
-                            session.track_labels.setdefault(best_tid, []).append(lab)
-                if c.get("reanchor_match") and best_tid not in recond_tids:
-                    recond_masks.append(c["mask"])
-                    recond_tids.append(best_tid)
-                    status_by_tid[best_tid] = "reanchored"
-            else:
-                # 全新目标：跳过与本帧已排队新增掩码重复的候选
-                if any(mask_iou(c["mask"], nm) >= dedup_iou for nm in new_masks):
+                        if c["labels"]:
+                            session.track_labels[target_tid] = list(c["labels"])
                     continue
-                tid_new = session.allocate_track_num()
-                new_masks.append(c["mask"])
-                new_tids.append(tid_new)
-                new_meta[tid_new] = dict(score=float(c["score"]), labels=list(c.get("labels") or []))
-                status_by_tid[tid_new] = "reanchored" if c.get("reanchor_match") else "new"
+                if best_tid is not None and best_j >= 0.35:
+                    # 已追踪目标：补充新短语标签，若为显式重锚短语则刷新条件掩码
+                    if c["labels"]:
+                        existing_names = {x[0] for x in session.track_labels.get(best_tid, [])}
+                        for lab in c["labels"]:
+                            if lab[0] not in existing_names:
+                                session.track_labels.setdefault(best_tid, []).append(lab)
+                    if c.get("reanchor_match") and best_tid not in recond_tids:
+                        recond_masks.append(c["mask"])
+                        recond_tids.append(best_tid)
+                        status_by_tid[best_tid] = "reanchored"
+                else:
+                    # 全新目标：跳过与本帧已排队新增掩码重复的候选
+                    if any(mask_iou(c["mask"], nm) >= dedup_iou for nm in new_masks):
+                        continue
+                    tid_new = session.allocate_track_num()
+                    new_masks.append(c["mask"])
+                    new_tids.append(tid_new)
+                    new_meta[tid_new] = dict(score=float(c["score"]), labels=list(c.get("labels") or []))
+                    status_by_tid[tid_new] = "reanchored" if c.get("reanchor_match") else "new"
 
-        t2 = time.time()
-        out_masks, out_logits = self.engine.propagate_step(
-            session,
-            trihead,
-            H=H,
-            W=W,
-            new_masks=new_masks or None,
-            new_track_nums=new_tids or None,
-            recondition_masks=recond_masks or None,
-            recondition_track_nums=recond_tids or None,
-        )
-        t_trk = time.time() - t2
+            t2 = time.time()
+            out_masks, out_logits = self.engine.propagate_step(
+                session,
+                trihead,
+                H=H,
+                W=W,
+                new_masks=new_masks or None,
+                new_track_nums=new_tids or None,
+                recondition_masks=recond_masks or None,
+                recondition_track_nums=recond_tids or None,
+            )
+            t_trk = time.time() - t2
 
-        for tid, meta in new_meta.items():
-            session.track_labels[tid] = meta["labels"]
-            session.track_scores[tid] = meta["score"]
-        session.known_phrases.update(p for p in phrases if p not in generic_phrases)
-        session.last_image_sha256 = image_sha256
+            for tid, meta in new_meta.items():
+                session.track_labels[tid] = meta["labels"]
+                session.track_scores[tid] = meta["score"]
+            session.known_phrases.update(p for p in phrases if p not in generic_phrases)
+            session.last_image_sha256 = image_sha256
 
-        instances = self._pack_instances(
-            session, out_masks, out_logits, status_by_tid=status_by_tid, min_area=min_area, include_occluded=False
-        )
-        session.last_instances = instances
-        return dict(
-            instances=instances,
-            phrases=phrase_summaries,
-            detect_reason=det_reason,
-            ran_detection=True,
-            frame_idx=session.frame_idx,
-            next_track_num=session.next_track_num,
-            active_tracks=len(session.track_num_to_idx),
-            timing=dict(image_s=t_img, detect_s=t_det, track_s=t_trk),
-        )
+            instances = self._pack_instances(
+                session, out_masks, out_logits, status_by_tid=status_by_tid, min_area=min_area, include_occluded=False
+            )
+            session.last_instances = list(instances)
+            return dict(
+                instances=instances,
+                phrases=phrase_summaries,
+                detect_reason=det_reason,
+                ran_detection=True,
+                frame_idx=session.frame_idx,
+                next_track_num=session.next_track_num,
+                active_tracks=len(session.track_num_to_idx),
+                timing=dict(image_s=t_img, detect_s=t_det, track_s=t_trk),
+            )

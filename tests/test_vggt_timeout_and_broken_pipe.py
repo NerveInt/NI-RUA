@@ -747,7 +747,7 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
         vggt_a_entered = threading.Event()
         release_sam_a = threading.Event()
         vggt_b_done = threading.Event()
-        overlap_observed = {"vggt_while_sam_inflight": False}
+        overlap_observed = threading.Event()
 
         def _fake_run(images_rgb):
             # 识别图 A（111）与图 B（222）
@@ -755,7 +755,7 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
             if is_a:
                 vggt_a_entered.set()
                 if sam_a_started.wait(timeout=1.5):
-                    overlap_observed["vggt_while_sam_inflight"] = True
+                    overlap_observed.set()
             else:
                 vggt_b_done.set()
             depths = [np.ones((H, W), dtype=np.float32) * 0.635 for _ in images_rgb]
@@ -816,7 +816,7 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
             t_a.start()
             self.assertTrue(sam_a_started.wait(timeout=2.0))
             self.assertTrue(vggt_a_entered.wait(timeout=2.0))
-            self.assertTrue(overlap_observed["vggt_while_sam_inflight"])
+            self.assertTrue(overlap_observed.wait(timeout=2.0))
 
             # 在请求 A 仍卡在慢 SAM 3.1 HTTP 时，请求 B 必须立即完成 VGGT + object_table（零队头阻塞）
             code_b, ans_b = _http_json(
@@ -954,6 +954,249 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
         self.assertAlmostEqual(st["objects_cpu_s"], 0.031, places=4)
         self.assertAlmostEqual(st["points_serialize_s"], 0.014, places=4)
         self.assertGreaterEqual(st["total_s"], 0.0)
+
+    def test_post_held_and_height_slow_sam31_never_blocks_object_table_gpu_task(self) -> None:
+        """P0-1 并发回归：慢 POST /held 与 POST /height 等待远程 SAM 3.1 时，零阻塞 /object_table 与 /reconstruct 的 gpu_task。"""
+        import base64
+        import hashlib
+        import numpy as np
+        from PIL import Image
+
+        H, W = 16, 16
+        K = np.array([[50.0, 0.0, 8.0], [0.0, 50.0, 8.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+        T[:3, 3] = np.array([0.0, 0.0, 1.4])
+        support_z = 0.765
+
+        def _make_png(val: int) -> tuple[bytes, str]:
+            buf = io.BytesIO()
+            Image.fromarray(np.full((H, W, 3), val, dtype=np.uint8)).save(buf, format="PNG")
+            raw = buf.getvalue()
+            return raw, base64.b64encode(raw).decode("ascii")
+
+        raw_h, b64_h = _make_png(55)
+        raw_ot, b64_ot = _make_png(125)
+        raw_ht, b64_ht = _make_png(195)
+        raw_rc, b64_rc = _make_png(235)
+        keys = [vggt_svc.image_key(r, K) for r in (raw_h, raw_ot, raw_ht, raw_rc)]
+
+        orig_run = vggt_svc._run_vggt_batch
+        orig_recon = vggt_svc._reconstruct_from_depth
+        orig_seg = vggt_svc.sam31_segment
+        orig_pts = vggt_svc.sam31_points
+        orig_mode = vggt_svc.OT.get("seg_backend")
+
+        held_sam_entered = threading.Event()
+        held_vggt_entered = threading.Event()
+        held_sam_release = threading.Event()
+        held_overlapped = threading.Event()
+        height_pts_entered = threading.Event()
+        height_pts_release = threading.Event()
+
+        def _fake_run(images_rgb):
+            val = int(images_rgb[0][0, 0, 0])
+            if val == 55:
+                held_vggt_entered.set()
+                if held_sam_entered.wait(timeout=1.5):
+                    held_overlapped.set()
+            depths = [np.ones((H, W), dtype=np.float32) * 0.635 for _ in images_rgb]
+            confs = [np.ones((H, W), dtype=np.float32) * 2.0 for _ in images_rgb]
+            return depths, confs, "mock", 0.01
+
+        def _fake_recon(depth, conf, K_in, T_in, sz, vggt_s=0.01, backend="mock", **kwargs):
+            yy, xx = np.mgrid[0:H, 0:W]
+            X = np.zeros((H, W, 3), dtype=np.float32)
+            X[..., 0] = (xx - 8.0) * 0.02
+            X[..., 1] = (yy - 8.0) * 0.02
+            X[..., 2] = float(sz) + 0.04
+            return dict(
+                X=X,
+                conf=conf,
+                conf_p10=0.1,
+                s=1.0,
+                hw=(H, W),
+                table={"n": 100, "z_m": float(sz), "rms_m": 0.001},
+                vggt_s=float(vggt_s),
+                mode=backend,
+                surfaces=[],
+                sigma_fit_m=0.002,
+                scale_uncertainty_rel=0.0,
+            )
+
+        def _fake_sam_segment(img_b64, phrases, cfg, h_in, w_in, timeout_s=60.0, **kwargs):
+            if img_b64 == b64_h:
+                held_sam_entered.set()
+                held_sam_release.wait(timeout=3.0)
+            m = np.zeros((h_in, w_in), dtype=bool)
+            m[5:11, 5:11] = True
+            return [(m, 0, 0.92)], [1], {"total_s": 0.01}, 12.0, [0.92]
+
+        def _fake_sam_points(img_b64, pts, h_in, w_in, timeout_s=60.0, **kwargs):
+            if img_b64 == b64_ht:
+                height_pts_entered.set()
+                height_pts_release.wait(timeout=3.0)
+            m = np.zeros((1, h_in, w_in), dtype=bool)
+            m[0, 3:13, 3:13] = True
+            return [(m, np.array([0.9], dtype=np.float32)) for _ in pts]
+
+        srv = vggt_svc.VggtHTTPServer(("127.0.0.1", 0), vggt_svc.H)
+        port = srv.server_address[1]
+        url = f"http://127.0.0.1:{port}"
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        vggt_svc._run_vggt_batch = _fake_run
+        vggt_svc._reconstruct_from_depth = _fake_recon
+        vggt_svc.sam31_segment = _fake_sam_segment
+        vggt_svc.sam31_points = _fake_sam_points
+        vggt_svc.OT["seg_backend"] = "sam31"
+        try:
+            # 1) 发起慢 POST /held（远程 sam31_segment 挂起等待事件），验证其与自身 VGGT GPU 并发执行
+            held_res: dict[str, tuple[int, dict]] = {}
+            t_held = threading.Thread(
+                target=lambda: held_res.__setitem__(
+                    "out",
+                    _http_json(
+                        f"{url}/held",
+                        {
+                            "image_b64": b64_h,
+                            "K": K.tolist(),
+                            "T_world_camera": T.tolist(),
+                            "support_z_m": support_z,
+                            "held": [{"arm": "left", "grasp_centre_m": [0.0, 0.0, 0.80], "phrases": ["block"]}],
+                            "timeout_s": 5.0,
+                        },
+                        timeout=6.0,
+                    ),
+                ),
+                daemon=True,
+            )
+            t_held.start()
+            self.assertTrue(held_sam_entered.wait(timeout=2.0))
+            self.assertTrue(held_vggt_entered.wait(timeout=2.0))
+            self.assertTrue(held_overlapped.wait(timeout=2.0))
+
+            # 在 POST /held 仍卡在远程 SAM 3.1 时，POST /object_table 必须立即完成（零饿死 gpu_task）
+            code_ot, ans_ot = _http_json(
+                f"{url}/object_table",
+                {
+                    "image_b64": b64_ot,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "timeout_s": 5.0,
+                },
+                timeout=3.0,
+            )
+            self.assertEqual(code_ot, 200)
+            self.assertEqual(ans_ot["status"], "ok")
+            self.assertTrue(t_held.is_alive())
+
+            # 2) 发起慢 POST /height（远程 sam31_points 挂起），POST /reconstruct 仍立即完成零阻塞
+            ht_res: dict[str, tuple[int, dict]] = {}
+            t_ht = threading.Thread(
+                target=lambda: ht_res.__setitem__(
+                    "out",
+                    _http_json(
+                        f"{url}/height",
+                        {
+                            "image_b64": b64_ht,
+                            "K": K.tolist(),
+                            "T_world_camera": T.tolist(),
+                            "support_z_m": support_z,
+                            "pixels": [[8.0, 8.0]],
+                            "method": "sam_point",
+                            "timeout_s": 5.0,
+                        },
+                        timeout=6.0,
+                    ),
+                ),
+                daemon=True,
+            )
+            t_ht.start()
+            self.assertTrue(height_pts_entered.wait(timeout=2.0))
+            code_rc, ans_rc = _http_json(
+                f"{url}/reconstruct",
+                {
+                    "image_b64": b64_rc,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "timeout_s": 5.0,
+                },
+                timeout=3.0,
+            )
+            self.assertEqual(code_rc, 200)
+            self.assertEqual(ans_rc["status"], "ok")
+            self.assertTrue(t_ht.is_alive())
+
+            held_sam_release.set()
+            height_pts_release.set()
+            t_held.join(timeout=3.0)
+            t_ht.join(timeout=3.0)
+            self.assertEqual(held_res["out"][0], 200)
+            self.assertEqual(held_res["out"][1]["held"][0]["status"], "ok")
+            self.assertIn("queue_wait_s", held_res["out"][1]["timing"])
+            self.assertEqual(ht_res["out"][0], 200)
+        finally:
+            held_sam_release.set()
+            height_pts_release.set()
+            vggt_svc._run_vggt_batch = orig_run
+            vggt_svc._reconstruct_from_depth = orig_recon
+            vggt_svc.sam31_segment = orig_seg
+            vggt_svc.sam31_points = orig_pts
+            vggt_svc.OT["seg_backend"] = orig_mode
+            with vggt_svc.CLOCK:
+                for k in keys:
+                    vggt_svc.CACHE.pop(k, None)
+
+    def test_service_thread_limits_in_start_sh_and_entrypoints(self) -> None:
+        """P0-3 回归：start.sh 与两项感知服务启动入口默认注入 256 核线程限流且允许显式环境变量覆写。"""
+        import subprocess
+        import cv2
+        from services.vggt_height.sam31 import sam31_service as sam31_svc
+
+        start_sh = Path(__file__).resolve().parents[1] / "services" / "vggt_height" / "start.sh"
+        script_text = start_sh.read_text(encoding="utf-8")
+        for var in (
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "TORCH_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+            "RAYON_NUM_THREADS",
+        ):
+            self.assertIn(f"{var}=${{{var}:-", script_text)
+            self.assertIn(f'{var}="${var}"', script_text)
+        proc = subprocess.run(["bash", "-n", str(start_sh)], check=False, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        orig_cv2_n = cv2.getNumThreads()
+        orig_torch_n = vggt_svc.torch.get_num_threads() if vggt_svc.torch is not None else None
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for k in ("TORCH_NUM_THREADS", "OPENCV_FOR_THREADS_NUM", "OMP_NUM_THREADS"):
+                    os.environ.pop(k, None)
+                lim_vggt = vggt_svc._configure_cpu_thread_limits()
+                self.assertEqual(lim_vggt, {"torch_num_threads": 1, "cv2_num_threads": 1})
+                self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "1")
+                self.assertEqual(cv2.getNumThreads(), 1)
+                if vggt_svc.torch is not None:
+                    self.assertEqual(vggt_svc.torch.get_num_threads(), 1)
+
+            with mock.patch.dict(os.environ, {"TORCH_NUM_THREADS": "2", "OPENCV_FOR_THREADS_NUM": "2"}, clear=False):
+                lim_sam = sam31_svc._configure_cpu_thread_limits()
+                self.assertEqual(lim_sam, {"torch_num_threads": 2, "cv2_num_threads": 2})
+                self.assertEqual(cv2.getNumThreads(), 2)
+                if sam31_svc.torch is not None:
+                    self.assertEqual(sam31_svc.torch.get_num_threads(), 2)
+        finally:
+            cv2.setNumThreads(orig_cv2_n)
+            if orig_torch_n is not None and vggt_svc.torch is not None:
+                vggt_svc.torch.set_num_threads(orig_torch_n)
 
 
 if __name__ == "__main__":

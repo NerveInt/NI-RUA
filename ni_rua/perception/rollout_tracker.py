@@ -1216,6 +1216,58 @@ def _compute_unsampled_step_ranges(
     return status, gaps
 
 
+def _normalize_table_for_endpoint_delta(table: Any) -> dict[str, Any] | None:
+    """规范化起止观测 3D 物体表：同时支持标准 `columns`/`rows` 与原始 `objects` 列表格式。"""
+    if not isinstance(table, dict):
+        return None
+    if isinstance(table.get("columns"), list) and isinstance(table.get("rows"), list):
+        return table
+    raw_objects = table.get("objects")
+    if isinstance(raw_objects, list):
+        rows: list[list[Any]] = []
+        persistent = False
+        for idx, obj in enumerate(raw_objects):
+            if not isinstance(obj, dict):
+                continue
+            oid = str(obj.get("track_id") or obj.get("id") or f"o{idx + 1}")
+            if obj.get("track_id"):
+                persistent = True
+            centre = obj.get("centre_m")
+            if not isinstance(centre, (list, tuple)) or len(centre) != 3:
+                continue
+            rows.append([oid, [float(v) for v in centre], obj.get("yaw_deg"), obj.get("support") or "unknown"])
+        track_meta = dict(table.get("track_meta") or {})
+        if persistent and "persistent_ids" not in track_meta:
+            track_meta["persistent_ids"] = True
+        return dict(
+            columns=["id", "centre_m", "yaw_deg", "support"],
+            rows=rows,
+            track_meta=track_meta,
+            **({"held": table["held"]} if isinstance(table.get("held"), dict) else {}),
+        )
+    return None
+
+
+def _extract_table_centres_by_id(table: dict[str, Any]) -> dict[str, list[float]]:
+    """提取物体表中所有有效 3D `centre_m`（包含 `held_*` 持物行），用于补齐抓起/搬运/放下起止位移。"""
+    cols = list(table.get("columns") or [])
+    if "id" not in cols or "centre_m" not in cols:
+        return {}
+    id_i, cen_i = cols.index("id"), cols.index("centre_m")
+    out: dict[str, list[float]] = {}
+    for row in table.get("rows") or []:
+        if not isinstance(row, (list, tuple)) or len(row) <= max(id_i, cen_i):
+            continue
+        oid = row[id_i]
+        cen = row[cen_i]
+        if not isinstance(oid, str) or not oid or not isinstance(cen, (list, tuple)) or len(cen) != 3:
+            continue
+        coords = [float(v) for v in cen]
+        if all(math.isfinite(v) for v in coords):
+            out[oid] = coords
+    return out
+
+
 def _endpoint_3d_deltas(
     *,
     before_table: dict[str, Any] | None,
@@ -1227,31 +1279,53 @@ def _endpoint_3d_deltas(
     """从端点标定 `obs3d` 表与 FK 轨迹构建严格米制 3D 端点差分（缺标定/缺表诚实回报 `unknown`）。"""
     out: dict[str, Any] = {}
     held_tids = set((held_track_by_arm or {}).values())
-    if isinstance(before_table, dict) and isinstance(after_table, dict):
+    b_tbl = _normalize_table_for_endpoint_delta(before_table)
+    a_tbl = _normalize_table_for_endpoint_delta(after_table)
+    if b_tbl is not None and a_tbl is not None:
         from .external.object_table import compute_object_table_delta
 
-        delta = compute_object_table_delta(before_table, after_table)
-        moved_list: list[dict[str, Any]] = []
-        if isinstance(delta, dict):
-            raw_moved = list(delta.get("moved") or [])
-            raw_moved.sort(
-                key=lambda item: (
-                    0 if (item.get("before_id") in held_tids or item.get("after_id") in held_tids) else 1,
-                    -float(item.get("displacement_m") or 0.0),
-                )
-            )
-            for item in raw_moved[:4]:
-                dm = item.get("delta_m")
-                if isinstance(dm, list) and len(dm) == 3:
-                    entry = dict(
-                        id=str(item.get("after_id") or item.get("before_id")),
-                        d_m=[round(float(v), 3) for v in dm],
-                        disp_m=round(float(item.get("displacement_m") or 0.0), 3),
+        delta = compute_object_table_delta(b_tbl, a_tbl)
+        raw_moved = list(delta.get("moved") or []) if isinstance(delta, dict) else []
+        seen_ids = {str(item.get("after_id") or item.get("before_id")) for item in raw_moved}
+        # 补齐被 `compute_object_table_delta` 跳过的同 ID 持物/抓起/放下物体 3D 起止位移
+        b_centres = _extract_table_centres_by_id(b_tbl)
+        a_centres = _extract_table_centres_by_id(a_tbl)
+        for oid in sorted(set(b_centres.keys()) & set(a_centres.keys())):
+            if oid in seen_ids:
+                continue
+            bc, ac = b_centres[oid], a_centres[oid]
+            dv = [ac[0] - bc[0], ac[1] - bc[1], ac[2] - bc[2]]
+            disp = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
+            if disp >= 0.015 or abs(dv[2]) >= 0.015:
+                raw_moved.append(
+                    dict(
+                        before_id=oid,
+                        after_id=oid,
+                        delta_m=[round(v, 4) for v in dv],
+                        displacement_m=round(disp, 4),
+                        lifted=bool(dv[2] >= 0.020),
                     )
-                    if item.get("lifted"):
-                        entry["lifted"] = True
-                    moved_list.append(entry)
+                )
+        raw_moved.sort(
+            key=lambda item: (
+                0 if (item.get("before_id") in held_tids or item.get("after_id") in held_tids) else 1,
+                -float(item.get("displacement_m") or 0.0),
+            )
+        )
+        moved_list: list[dict[str, Any]] = []
+        for item in raw_moved[:4]:
+            dm = item.get("delta_m")
+            if isinstance(dm, list) and len(dm) == 3:
+                entry = dict(
+                    id=str(item.get("after_id") or item.get("before_id")),
+                    d_m=[round(float(v), 3) for v in dm],
+                    disp_m=round(float(item.get("displacement_m") or 0.0), 3),
+                )
+                if item.get("lifted"):
+                    entry["lifted"] = True
+                moved_list.append(entry)
         out["objects"] = moved_list
+        out["objects_status"] = "ok"
     else:
         out["objects"] = None
         out["objects_status"] = "unknown"
