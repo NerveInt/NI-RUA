@@ -113,15 +113,53 @@ class ProgramBrokerError(RuntimeError):
             super().__init__(error)
 
 
+class _ChannelState:
+    """进程内单个 NI_RUA_PROGRAM_FD 通道共享的管道、互斥锁与单调递增序列号。"""
+
+    def __init__(self, fd: int):
+        raw = os.fdopen(os.dup(fd), "r+b", buffering=0)
+        self.pipe = io.BufferedRWPair(raw, raw)
+        self.lock = threading.RLock()
+        self.sequence = 0
+
+
+_CHANNELS_LOCK = threading.Lock()
+_CHANNELS = {}
+
+
+def _channel_state(fd: int) -> _ChannelState:
+    """按 `(pid, fd, st_dev, st_ino)` 复用同通道状态，跨进程或换新通道时自动从 0 起算。"""
+    st = os.fstat(fd)
+    key = (os.getpid(), fd, st.st_dev, st.st_ino)
+    with _CHANNELS_LOCK:
+        state = _CHANNELS.get(key)
+        if state is None:
+            state = _ChannelState(fd)
+            _CHANNELS[key] = state
+        return state
+
+
 class NiRuaClient:
     def __init__(self):
-        raw = os.fdopen(os.dup(int(os.environ["NI_RUA_PROGRAM_FD"])),"r+b",buffering=0)
-        self.pipe = io.BufferedRWPair(raw, raw)
-        self.sequence=0
-        self.lock=threading.RLock()
-        self._failure_acknowledged=False
-        self._unacknowledged_failed_action=None
-        self._last_response_physical=False
+        self._channel = _channel_state(int(os.environ["NI_RUA_PROGRAM_FD"]))
+        self.pipe = self._channel.pipe
+        self.lock = self._channel.lock
+        self._failure_acknowledged = False
+        self._unacknowledged_failed_action = None
+        self._last_response_physical = False
+
+    @property
+    def sequence(self) -> int:
+        ch = getattr(self, "_channel", None)
+        return ch.sequence if ch is not None else getattr(self, "_sequence", 0)
+
+    @sequence.setter
+    def sequence(self, value: int) -> None:
+        ch = getattr(self, "_channel", None)
+        if ch is not None:
+            ch.sequence = int(value)
+        else:
+            self._sequence = int(value)
 
     def acknowledge_failure(self):
         """显式确认已知悉上一次未完成物理动作，允许下一次物理动作继续发起。"""

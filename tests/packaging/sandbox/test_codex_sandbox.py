@@ -235,6 +235,66 @@ class CodexSandboxTests(unittest.TestCase):
             finally:
                 sandbox.close()
 
+    def test_sandbox_exposes_readonly_numpy_and_scipy_without_host_leakage(self):
+        """回归测试：真实 bwrap CodexSandbox 内 python3/python 可直接 import numpy/scipy 且严格保持只读与隔离边界。"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            actor, home, ipc, private = (root / name for name in ("actor", "codex", "ipc", "private"))
+            for path in (actor, home, ipc, private):
+                path.mkdir(mode=0o700)
+            sandbox = CodexSandbox(private, ipc, actor, home, self._python(), packages=True)
+            prefix, env = sandbox.prepare()
+            try:
+                self.assertTrue(sandbox.prebuilt_python_mounts, "同 ABI 宿主机应自动只读挂载 numpy")
+                mounted_targets = {str(target) for _, target in sandbox.prebuilt_python_mounts}
+                self.assertIn("/opt/ni-rua-py/numpy", mounted_targets)
+                res_np = subprocess.run(
+                    prefix + ["python3", "-c", "import numpy as np; print(np.__version__, np.linalg.norm([3,4]))"],
+                    env={**os.environ, **env}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(res_np.returncode, 0, res_np.stderr)
+                parts = res_np.stdout.strip().split()
+                self.assertEqual(len(parts), 2, res_np.stdout)
+                self.assertEqual(float(parts[1]), 5.0)
+
+                probe_code = (
+                    "from pathlib import Path; import errno, numpy as np, scipy, sysconfig\n"
+                    "from scipy.spatial.transform import Rotation\n"
+                    "assert np.__file__.startswith('/opt/ni-rua-py/numpy/'), np.__file__\n"
+                    "assert scipy.__file__.startswith('/opt/ni-rua-py/scipy/'), scipy.__file__\n"
+                    "q = Rotation.from_euler('z', 90.0, degrees=True).as_quat()\n"
+                    "assert abs(float(q[2]) - 0.70710678) < 1e-5\n"
+                    f"assert not Path({str(Path.home())!r}).exists()\n"
+                    "pkg_dirs = [Path(sysconfig.get_path(n)) for n in ('purelib', 'platlib')]\n"
+                    "assert not any(p.exists() for p in pkg_dirs)\n"
+                    "try:\n"
+                    "    Path('/opt/ni-rua-py/numpy/_write_probe').write_text('x')\n"
+                    "    raise AssertionError('mounted numpy must be read-only')\n"
+                    "except OSError as exc:\n"
+                    "    assert exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM), exc\n"
+                )
+                res_iso = subprocess.run(
+                    prefix + ["python", "-c", probe_code],
+                    env={**os.environ, **env}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(res_iso.returncode, 0, res_iso.stderr)
+            finally:
+                sandbox.close()
+
+            # packages=False 时不挂载预装科学计算包
+            sandbox_no_pkg = CodexSandbox(private, ipc, actor, home, self._python(), packages=False)
+            prefix_no_pkg, env_no_pkg = sandbox_no_pkg.prepare()
+            try:
+                self.assertEqual(sandbox_no_pkg.prebuilt_python_mounts, ())
+                self.assertNotIn("PYTHONPATH", env_no_pkg)
+                res_none = subprocess.run(
+                    prefix_no_pkg + ["python3", "-c", "from pathlib import Path; assert not Path('/opt/ni-rua-py').exists()"],
+                    env={**os.environ, **env_no_pkg}, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(res_none.returncode, 0, res_none.stderr)
+            finally:
+                sandbox_no_pkg.close()
+
     def test_host_environment_is_cleared_before_namespace_processes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); actor, home, ipc, private = (root / name for name in ("actor", "codex", "ipc", "private"))

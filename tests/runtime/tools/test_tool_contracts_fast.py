@@ -2142,6 +2142,58 @@ class ToolCatalogProfileTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             Config.from_dict({'features': {'robot_urdf_delivery': 'bogus'}})
 
+    def test_turn0_instructions_and_layered_catalog_expose_p3a_capabilities_per_embodiment(self):
+        from ni_rua.apps.evaluation.robot_matrix import build_registered_run_contracts
+        from ni_rua.cortex.context.actor_instructions import (
+            CALIBRATED_OBSERVATION_INSTRUCTIONS,
+            instructions as build_instructions,
+        )
+        from ni_rua.runtime.tools.catalog_guide import share_lines
+
+        arx_inst = build_instructions(CALIBRATED_OBSERVATION_INSTRUCTIONS, "Autonomous run.")
+        for symbol in (
+            "check_reachability_batch",
+            "reachability_grid",
+            "pose_alternatives",
+            "approach_tilt_deg",
+            "allow_approach_tilt",
+            "reachability_probe",
+        ):
+            self.assertIn(symbol, arx_inst, f"missing Turn-0 contract symbol: {symbol}")
+
+        cfg = Config.load(environ={})
+        f = cfg.features
+        for (env_id, robot_id), (prof, contract) in build_registered_run_contracts().items():
+            with self.subTest(env_id=env_id, robot_id=robot_id):
+                tools = share_lines(
+                    public_definitions(
+                        profile=prof,
+                        contract=contract,
+                        vggt_height=f.vggt_height_mode,
+                        object_table=f.object_table,
+                        scene3d=f.scene3d,
+                        observe3d=(f.object_table_observe, f.scene3d_observe, f.obs3d_action_overlay),
+                        pose_skill=f.pose_skill,
+                        reanchor_tracks=f.persistent_object_tracking,
+                        context_delivery="delta",
+                        catalog_profile="layered_v3",
+                        allow_shell=True,
+                        strip_schema_descriptions=True,
+                    )
+                )
+                ra_head = next(t for t in tools if t["name"] == "robot_action")["description"].splitlines()[0]
+                pr_head = next(t for t in tools if t["name"] == "program_run")["description"].splitlines()[0]
+                self.assertIn("check_reachability_batch", pr_head)
+                self.assertIn("reachability_grid", pr_head)
+                self.assertIn("pose_alternatives", ra_head)
+                self.assertIn("reachability_probe", ra_head)
+                if "allow_approach_tilt" in contract.backend.implemented_stage_fields:
+                    self.assertIn("allow_approach_tilt", ra_head)
+                    self.assertIn("approach_tilt_deg", ra_head)
+                else:
+                    self.assertNotIn("allow_approach_tilt", ra_head)
+                    self.assertNotIn("approach_tilt_deg", ra_head)
+
 
 if __name__ == "__main__":
     unittest.main()

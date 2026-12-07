@@ -920,19 +920,30 @@ _LAYERED_DESCRIPTIONS = {
 }
 
 
-def _layered_robot_action_head(profile):
+def _layered_robot_action_head(profile, *, contract=None):
     """Concise layered prose head for ``robot_action`` under ``layered_v2`` / ``layered_v3``."""
     profile = _profile(profile)
     arms_txt = "/".join(profile.arms)
+    grasp_angles = "grasp_angles" in profile.pose_inputs
+    has_approach_tilt = grasp_angles and (
+        contract is None or "allow_approach_tilt" in contract.backend.implemented_stage_fields
+    )
     pose_txt = (
         f"grasp_position_m ({profile.frame_id} m) + angles_deg ([pitch,roll,yaw] from top-down) + optional contact_region/contact_depth_m, OR position_m + quaternion_xyzw of {profile.tcp_label}"
-        if "grasp_angles" in profile.pose_inputs
+        if grasp_angles
         else f"position_m ({profile.frame_id} m) + quaternion_xyzw of {profile.tcp_label}"
     )
     if "jaw_grasp_centre" in profile.pose_inputs and getattr(profile.gripper, "jaw_grasp", None) is not None:
         # the same alternative the robot_action schema offers a fixed-jaw gripper (robot_action_schema jaw_grasp)
         pose_txt += (f", OR grasp_centre_m ({profile.frame_id} m) + object_width_m (m) + quaternion_xyzw or "
                      "fixed_jaw_yaw_deg (deg)")
+    alt_hint = (
+        "optional move pose_alternatives (<=8; supports group, approach_tilt_deg)"
+        + (" and allow_approach_tilt=true" if has_approach_tilt else "")
+        + " handle constrained/angled moves inline (keep default reachability_probe enabled); "
+        if grasp_angles
+        else "optional move pose_alternatives (<=8; supports group) handles constrained moves inline (keep default reachability_probe enabled); "
+    )
     raw_wrist = getattr(profile, "wrist_cameras", ()) or ()
     wrist_list = tuple(raw_wrist.values()) if isinstance(raw_wrist, dict) else tuple(raw_wrist)
     example_cam = wrist_list[0] if wrist_list else (profile.overview_camera or _camera_example(profile))
@@ -944,7 +955,7 @@ def _layered_robot_action_head(profile):
         f"Move stages take {pose_txt}, optional arm speed and optional gripper_goal_normalized (+ gripper_motion to ramp during motion). "
         "Gripper stage requires goal_normalized (0 closed, 1 open). Observe stage requires reason and pauses at checkpoint (resume via mode='execute' + plan_id, or continue via source_plan_id + start_from_stage_id + stage_overrides). "
         "Optional plan_update submits/updates task_plan inline (prefer plan_update={'ledger_ops':[{'id':'L1','status':'supported','note':'...'}]} over standalone task_plan calls); "
-        "optional stage_defaults shares arm/speed/tolerance/guard knobs; optional move pose_alternatives (<=8) tries declared poses strictly in order; "
+        f"optional stage_defaults shares arm/speed/tolerance/guard knobs; {alt_hint}"
         f"optional post_measure ([{{'kind':'focus_view','camera_id':'{example_cam}'}}|{{'kind':'focus_view','camera_id':'{example_cam}','roi':[x,y,w,h],'scale':2}}|{{'kind':'focus_view','track':'o3'}}|{{'kind':'track_geometry'|'geometry_query',...}}]) attaches terminal full camera frames, ROI crops, or 2D/3D geometry in the same reply; "
         "optional grip_guard_preset/tolerance_preset/stall_guard_preset tune contact guards. "
         "Arrival or closed-jaw commands do not prove object contact or retention."
@@ -952,12 +963,19 @@ def _layered_robot_action_head(profile):
 
 
 def _layered_descriptions(profile, *, context_delivery="delta"):
+    from ...perception.external.scene3d import ik_prefilter_staged
+
     profile = _profile(profile)
     simulated = profile.clock == "simulated_steps"
     hz = profile.control_hz
     overview = profile.overview_camera or _camera_example(profile)
     still = "without advancing simulation" if simulated else "without capturing a new frame"
     out = dict(_LAYERED_DESCRIPTIONS)
+    if ik_prefilter_staged(profile):
+        out["program_run"] += (
+            " For batch IK/reachability use vectorized scene3d_helpers.check_reachability_batch / "
+            "reachability_grid rather than scalar loops or mode='preflight'."
+        )
     out["robot_observe"] = (
         f"Capture current permitted RGB, measured joint/EE/gripper state and budgets. "
         f"image_delivery selects 'none', 'focus_roi' (1:1 local crops around focus_3d), 'head_only' ({overview}), or 'all'. "
@@ -1179,7 +1197,7 @@ def public_definitions(*, profile=None, contract=None, vggt_height=False, object
                                          allow_shell=allow_shell, strip_schema_descriptions=strip_schema_descriptions))
     robot_action_item = deepcopy(robot_action_contract(profile, contract=contract).tool)
     if use_layered_heads:
-        robot_action_item["description"] = _layered_robot_action_head(profile)
+        robot_action_item["description"] = _layered_robot_action_head(profile, contract=contract)
     selected.append(_publish(robot_action_item, catalog_profile,
                              profile.robot_model_id, allow_shell=allow_shell,
                              strip_schema_descriptions=strip_schema_descriptions))

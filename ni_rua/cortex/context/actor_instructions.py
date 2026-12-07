@@ -140,14 +140,14 @@ def _tools_section(arm_count, source_root, external_agent=False, *, pose_form="g
                                               allow_external_read=allow_external_read))
     if pose_form == "grasp_angles" and supports_6r_ik:
         ik_screening = (
-            "6R source-to-destination reachability screening (`s3.check_source_to_dest`, `s3.solve_reachable_pose`), "
+            "vectorized batch IK (`s3.check_reachability_batch` / `s3.reachability_grid` over scalar loops or `mode='preflight'`; `s3.check_source_to_dest`, `s3.solve_reachable_pose`), "
             if arm_count > 1
-            else "reachability screening (`s3.solve_reachable_pose`), "
+            else "vectorized batch IK (`s3.check_reachability_batch` / `s3.reachability_grid` over scalar loops or `mode='preflight'`; `s3.solve_reachable_pose`), "
         )
         program_sentence = (
             "Use program_run (`import scene3d_helpers as s3`) on demand for fast 3D point-cloud queries, "
             + ik_screening
-            + "multi-candidate `mode='preflight'` screening, repetitive multi-cycle manipulation loops, or coordinating "
+            + "repetitive multi-cycle manipulation loops, or coordinating "
             "multi-step 3D geometry and actions; call top-level `robot_action` directly when you want immediate rendered "
             "trajectory overlays and post-action RGB views in the main turn. Physical actions must go through the supplied Harness tools.\n"
         )
@@ -192,8 +192,10 @@ and executes immediately when `blocking_risks` is empty while non-blocking `advi
 (returning cached `plan_id` without moving if `blocking_risks` is non-empty). Pass `obstacle_object_ids=[...]` only for
 non-target intermediate objects to route over/around (each listed ID becomes an observation-scoped solid world AABB
 cuboid; never pass the target object or hollow racks, hooks, slots, or open containers being entered). Reserve two-turn `mode='preview'` -> `mode='execute'` for inspecting rendered
-trajectory overlays when swept-arm clearance around complex 3D structures is genuinely ambiguous, and use zero-image
-`mode='preflight'` (or `program_run`) for fast multi-candidate kinematic checks. Omit `image_delivery` on physical
+trajectory overlays when swept-arm clearance around complex 3D structures is genuinely ambiguous; on constrained or
+angled moves pass inline `pose_alternatives` (supports `group` coupling and `approach_tilt_deg`) or
+`allow_approach_tilt=true` directly on `robot_action` (keep `reachability_probe` enabled by default—zero overhead
+when `execute_if_clean` passes) instead of separate `mode='preflight'` probing or scalar IK loops. Omit `image_delivery` on physical
 `robot_action` calls so post-action `cam_head`, both close-range wrist RGB views, and trajectory feedback arrive
 together automatically.
 Omit redundant `observe` checkpoints on jaw opening, open-area release-and-retract, or at the end of a batch (every
@@ -472,8 +474,10 @@ def _contract_grasp_angles_motion_instructions(profile, contract=None):
         "conditional `grip_guard_preset` and execute in a single turn via `robot_action(mode='execute_if_clean', "
         "plan_update={...}, observation_id=..., stages=[...])` (or `mode='direct'` / `program_run(allow_direct_actions=True)`)."
         f"{obs_clause} Reserve two-turn `mode='preview'` -> `mode='execute'` for inspecting rendered trajectory overlays "
-        "when swept-arm clearance around complex 3D structures is genuinely ambiguous, and use zero-image `mode='preflight'` "
-        f"for fast multi-candidate kinematic checks. Omit `image_delivery` on physical `robot_action` calls so post-action "
+        "when swept-arm clearance around complex 3D structures is genuinely ambiguous; on constrained or angled moves pass "
+        "inline `pose_alternatives` (supports `group`, `approach_tilt_deg`) or `allow_approach_tilt=true` directly on "
+        "`robot_action` (keep `reachability_probe` enabled by default—zero overhead when `execute_if_clean` passes) instead "
+        f"of separate `mode='preflight'` probing. Omit `image_delivery` on physical `robot_action` calls so post-action "
         f"`{overview}`, {wrist_label}, and trajectory feedback arrive together automatically.\n"
         "Omit redundant `observe` checkpoints on jaw opening, open-area release-and-retract, or at the end of a batch "
         f"(every physical `robot_action` already returns updated `{overview}`, {wrist_label}, `grip_facts`, and `obs3d`). "

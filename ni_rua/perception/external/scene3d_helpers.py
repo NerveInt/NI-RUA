@@ -15,6 +15,7 @@ import io
 import itertools
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -67,6 +68,32 @@ _DEFAULT_SOURCE: str | None = None
 _DEFAULT_STAMP: tuple | None = None
 _CLEARED_STAMP: tuple | None = None
 _DEFAULT_FIELD = None
+_DEFAULT_CLIENT = None
+_DEFAULT_CLIENT_TOKEN = None
+
+
+def _default_client_token(client_cls):
+    """生成默认客户端复用键：同进程、同客户端类且同底层 IPC 通道时复用，跨进程/换通道/单测桩切换时重置。"""
+    fd_env = os.environ.get("NI_RUA_PROGRAM_FD")
+    fd_identity = None
+    if fd_env is not None:
+        try:
+            st = os.fstat(int(fd_env))
+            fd_identity = (st.st_dev, st.st_ino)
+        except (OSError, ValueError):
+            fd_identity = fd_env
+    return (os.getpid(), client_cls, fd_env, fd_identity)
+
+
+def _get_default_client():
+    """获取进程内复用的默认 `NiRuaClient` 实例，避免重复实例化导致 `operation_id` 序列重置冲突。"""
+    global _DEFAULT_CLIENT, _DEFAULT_CLIENT_TOKEN
+    from ni_rua_client import NiRuaClient  # type: ignore[import-not-found]
+    token = _default_client_token(NiRuaClient)
+    if _DEFAULT_CLIENT is None or _DEFAULT_CLIENT_TOKEN != token:
+        _DEFAULT_CLIENT = NiRuaClient()
+        _DEFAULT_CLIENT_TOKEN = token
+    return _DEFAULT_CLIENT
 
 
 class CloudNotLoadedError(ValueError, RuntimeError):
@@ -210,8 +237,7 @@ def load(artifact, client=None):
         if isinstance(artifact, dict) and "artifact" in artifact:
             artifact = artifact["artifact"]
         if client is None:
-            from ni_rua_client import NiRuaClient
-            client = NiRuaClient()
+            client = _get_default_client()
         data = client.artifact(artifact)
         _DEFAULT = data if isinstance(data, Cloud) else Cloud.from_npz(data)
     _DEFAULT_SOURCE = "pinned"
@@ -841,8 +867,13 @@ class Camera:
         uv[z_cam <= 0.0] = np.nan
         return uv[0] if single else uv
 
-    def pixel_ray(self, u: float, v: float) -> tuple[np.ndarray, np.ndarray]:
-        """求像素 `(u, v)`（单位 `px`）对应的世界系射线 `(origin_m, unit_dir)`（光心单位 `m`，方向为单位向量）。"""
+    def pixel_ray(self, u: float, v: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """求像素 `(u, v)`（单位 `px`，亦兼容二元序列 `pixel_ray([u, v])`）对应的世界系射线 `(origin_m, unit_dir)`（光心单位 `m`，方向为单位向量）。"""
+        if v is None:
+            if isinstance(u, (tuple, list, np.ndarray)) and len(u) == 2:
+                u, v = float(u[0]), float(u[1])
+            else:
+                raise TypeError("Camera.pixel_ray() requires (u, v) or a 2-element [u, v] pixel sequence")
         return self.position_m.copy(), _camera_unit_ray_world(u, v, self.K, self.T_world_camera, self.D)
 
     def backproject(self, u: float, v: float, depth_m: float) -> np.ndarray:
@@ -891,8 +922,7 @@ def _fetch_camera_via_client(observation_id: str, camera_id: str, client=None):
         return _CAMERA_QUERY_CACHE[key]
     if client is None:
         try:
-            from ni_rua_client import NiRuaClient  # type: ignore[import-not-found]
-            client = NiRuaClient()
+            client = _get_default_client()
         except Exception:
             return None
     resp = client.call(

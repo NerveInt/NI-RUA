@@ -25,7 +25,9 @@ Network: the namespace has no network interfaces besides loopback.
 
 from __future__ import annotations
 
+import functools
 import os
+import importlib.machinery
 import importlib.util
 import http.client
 import ipaddress
@@ -35,6 +37,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 from urllib.parse import urlsplit, unquote
 
@@ -132,6 +135,155 @@ _SUPERVISOR_INBOUND = (_SUPERVISOR_PRELUDE + _SUPERVISOR_RELAYS + _SUPERVISOR_IN
 ACTOR_ISOLATION = "bubblewrap_namespaces_package_egress_v1"
 # In-namespace directory of the inbound Unix sockets (host side: ``<ipc>/inbound``).
 INBOUND_SOCKET_DIR = "/run/ni-rua-inbound"
+# 沙盒内只读预装科学计算包的固定挂载根目录（隔离宿主机路径，避免暴露 $HOME）。
+SANDBOX_PYTHON_PACKAGES_DIR = Path("/opt/ni-rua-py")
+# 白名单预装包及其 manylinux 同级动态库目录（仅在 ABI 与依赖完全匹配时只读挂载）。
+_PREBUILT_PYTHON_PACKAGES = (
+    ("numpy", ("numpy.libs",)),
+    ("scipy", ("scipy.libs",)),
+)
+_LDD_PATH_RE = re.compile(r"(/[^()\s]+)\s+\(0x[0-9a-fA-F]+\)\s*$")
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_python_extension_suffix(python_path: str, mtime_ns: int, size: int) -> str | None:
+    """探测沙盒系统 python3 的 C 扩展 ABI 后缀（如 `.cpython-312-x86_64-linux-gnu.so`）。"""
+    del mtime_ns, size
+    try:
+        result = subprocess.run(
+            [python_path, "-I", "-S", "-c",
+             "import importlib.machinery; print(importlib.machinery.EXTENSION_SUFFIXES[0])"],
+            capture_output=True, text=True, timeout=5, check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    suffix = result.stdout.strip()
+    return suffix if suffix.startswith(".") and suffix.endswith(".so") else None
+
+
+def _scan_package_elf_objects(root: Path) -> tuple[bool, list[Path]]:
+    """校验包目录无越界软链接并收集其中全部 ELF 动态库文件。"""
+    if root.is_symlink() or not root.is_dir():
+        return False, []
+    resolved_root = root.resolve(strict=True)
+    elf_files: list[Path] = []
+    stack = [str(resolved_root)]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    try:
+                        target = Path(entry.path).resolve(strict=True)
+                    except OSError:
+                        return False, []
+                    if not target.is_relative_to(resolved_root):
+                        return False, []
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif ".so" in entry.name and entry.is_file(follow_symlinks=False):
+                    candidate = Path(entry.path)
+                    try:
+                        with candidate.open("rb") as stream:
+                            if stream.read(4) == b"\x7fELF":
+                                elf_files.append(candidate)
+                    except OSError:
+                        return False, []
+    return True, elf_files
+
+
+def _elf_dependencies_within_boundary(
+    ldd: str,
+    elf_files: list[Path],
+    local_roots: tuple[Path, ...],
+    system_targets: frozenset[str],
+) -> bool:
+    """核验包内全部 ELF 仅依赖自身同级目录或沙盒已挂载系统库，绝不引入宿主机隔离外路径。"""
+    if not elf_files:
+        return False
+    try:
+        result = subprocess.run(
+            [ldd, *(str(path) for path in elf_files)],
+            capture_output=True, text=True, timeout=15, check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    output = result.stdout + result.stderr
+    if result.returncode != 0 or "=> not found" in output:
+        return False
+    for line in result.stdout.splitlines():
+        segment = line.split("=>", 1)[1] if "=>" in line else line
+        match = _LDD_PATH_RE.search(segment.strip())
+        if not match:
+            continue
+        raw_dep = Path(match.group(1))
+        try:
+            resolved_dep = raw_dep.resolve(strict=True)
+        except OSError:
+            return False
+        if any(resolved_dep.is_relative_to(local_root) for local_root in local_roots):
+            continue
+        if str(raw_dep) in system_targets or str(resolved_dep) in system_targets:
+            continue
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_prebuilt_python_mounts(
+    python_path: str,
+    mtime_ns: int,
+    size: int,
+    host_executable: str,
+    system_targets: frozenset[str],
+) -> tuple[tuple[Path, Path], ...]:
+    """发现可安全只读挂载到 `/opt/ni-rua-py` 的同 ABI 白名单科学计算包。"""
+    del host_executable
+    sandbox_suffix = _cached_python_extension_suffix(python_path, mtime_ns, size)
+    host_suffix = importlib.machinery.EXTENSION_SUFFIXES[0] if importlib.machinery.EXTENSION_SUFFIXES else None
+    if not sandbox_suffix or sandbox_suffix != host_suffix:
+        return ()
+    ldd = shutil.which("ldd", path=os.defpath)
+    if not ldd:
+        return ()
+    mounts: list[tuple[Path, Path]] = []
+    for pkg_name, lib_names in _PREBUILT_PYTHON_PACKAGES:
+        spec = importlib.util.find_spec(pkg_name)
+        if spec is None or not spec.origin or not spec.submodule_search_locations:
+            continue
+        pkg_dir = Path(spec.origin).parent
+        ok, pkg_elfs = _scan_package_elf_objects(pkg_dir)
+        if not ok or not any(
+            elf.name.endswith(sandbox_suffix) or elf.name.endswith(".abi3.so") for elf in pkg_elfs
+        ):
+            continue
+        lib_dirs: list[Path] = []
+        all_elfs = list(pkg_elfs)
+        libs_ok = True
+        for lib_name in lib_names:
+            candidate = pkg_dir.parent / lib_name
+            if not candidate.exists():
+                continue
+            dir_ok, lib_elfs = _scan_package_elf_objects(candidate)
+            if not dir_ok:
+                libs_ok = False
+                break
+            lib_dirs.append(candidate.resolve(strict=True))
+            all_elfs.extend(lib_elfs)
+        if not libs_ok:
+            continue
+        resolved_pkg = pkg_dir.resolve(strict=True)
+        local_roots = (resolved_pkg, *lib_dirs)
+        if not _elf_dependencies_within_boundary(ldd, all_elfs, local_roots, system_targets):
+            continue
+        mounts.append((resolved_pkg, SANDBOX_PYTHON_PACKAGES_DIR / pkg_name))
+        for lib_dir in lib_dirs:
+            mounts.append((lib_dir, SANDBOX_PYTHON_PACKAGES_DIR / lib_dir.name))
+    return tuple(mounts)
 # Variables the sandbox itself owns; a backend ``env`` entry with one of these names is refused.
 RESERVED_ENVIRONMENT = frozenset({
     "TMPDIR", "NI_RUA_OWNER_SOCKET", "NI_RUA_RELAY_PORTS", "NI_RUA_INBOUND_PORTS", "NI_RUA_PACKAGE_PROXY_PORT",
@@ -302,6 +454,7 @@ class AgentSandbox:
         self.owner_connections_lock = threading.Lock()
         self.owner_accept_stop = threading.Event()
         self.mounts = ()
+        self.prebuilt_python_mounts = ()
         self.prepared = False
 
     def _accept_owner_connections(self):
@@ -336,6 +489,15 @@ class AgentSandbox:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(cls.error_prefix + "_system_python3_not_executable")
         return path
+
+    @classmethod
+    def _prebuilt_python_package_mounts(cls, python_runtime: Path, system_runtime):
+        """解析可安全挂载到 `/opt/ni-rua-py` 的只读预装科学计算包（与系统 python3 严格同 ABI）。"""
+        st = python_runtime.stat()
+        system_targets = frozenset(str(target) for _, target in system_runtime)
+        return _cached_prebuilt_python_mounts(
+            str(python_runtime), st.st_mtime_ns, st.st_size, sys.executable, system_targets
+        )
 
     @staticmethod
     def _probe_user_namespace(bwrap, python, uid, gid, runtime_mounts=None):
@@ -502,6 +664,12 @@ class AgentSandbox:
                     self.setpriv_target = "/opt/ni-rua-bin/setpriv"
             if self.rg_executable:
                 mounts.append((self.rg_executable, Path("/opt/ni-rua-bin/rg"), True))
+            prebuilt_python_mounts = (
+                self._prebuilt_python_package_mounts(self.python_runtime, self.system_runtime)
+                if self.packages
+                else ()
+            )
+            mounts.extend((source, target, True) for source, target in prebuilt_python_mounts)
             mounts.extend((source, target, True) for source, target in self.read_paths)
             destinations = [target for _, target, _ in mounts]
             parents = set()
@@ -534,10 +702,13 @@ class AgentSandbox:
                 env["NI_RUA_INBOUND_PORTS"] = ",".join(map(str, self.inbound_ports))
             env["NI_RUA_PACKAGE_PROXY_PORT"] = str(self.package_proxy_port if self.packages else 0)
             if self.packages:
+                pythonpath_entries = [str(self.actor_dir / ".python-bootstrap"), str(self.actor_dir / ".packages")]
+                if prebuilt_python_mounts:
+                    pythonpath_entries.append(str(SANDBOX_PYTHON_PACKAGES_DIR))
                 env.update(PIP_INDEX_URL=f"http://127.0.0.1:{self.package_proxy_port}/simple",
                            PIP_TRUSTED_HOST="127.0.0.1", PIP_CONFIG_FILE="/dev/null",
                            PIP_TARGET=str(self.actor_dir / ".packages"),
-                           PYTHONPATH=str(self.actor_dir / ".python-bootstrap") + os.pathsep + str(self.actor_dir / ".packages"))
+                           PYTHONPATH=os.pathsep.join(pythonpath_entries))
             env.update(self._backend_environment())
             for key, value in env.items(): bwrap_argv.extend(["--setenv", key, value])
             bwrap_argv.extend(["--chdir", str(self.actor_dir)])
@@ -550,6 +721,7 @@ class AgentSandbox:
                             "--ambient-caps=-all", "--no-new-privs", str(self.python_runtime), "-c", supervisor]
             bwrap_argv.extend(["--", *launcher])
             self.mounts = tuple(mounts)
+            self.prebuilt_python_mounts = prebuilt_python_mounts
             self.command_prefix = bwrap_argv
             self.env_overrides = {key: value for key, value in env.items() if key not in _SUPERVISOR_CONTROL}
             self.prepared = True

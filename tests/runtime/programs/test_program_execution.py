@@ -908,6 +908,127 @@ print(json.dumps(denied))
         self.assertEqual(job_allow['status'], 'succeeded', job_allow.get('stderr_text'))
         self.assertEqual(job_allow['on_incomplete_action'], 'allow')
 
+    def test_scene3d_camera_reuses_default_client_and_monotonic_sequence(self):
+        """同脚本连续查多相机且混用独立 NiRuaClient() 时 sequence 严格递增，零 program_operation_content_conflict。"""
+        from dataclasses import replace
+        from ni_rua.core.observation_policy import ACTOR_PROFILE
+        from ni_rua.core.tool_output import ToolResponse
+
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        identity = dict(run_id='run-cam-seq', episode_id='ep-1', env_instance_id='env-1', env_generation=1)
+        store = Store(Path(temp) / 'run', identity)
+        self.addCleanup(store.close)
+
+        k_mat = [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]
+        t_head = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.5], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+        t_wrist = [[1.0, 0.0, 0.0, 0.2], [0.0, 0.0, -1.0, 0.3], [0.0, 1.0, 0.0, 0.9], [0.0, 0.0, 0.0, 1.0]]
+        camera_map = {'cam_head': t_head, 'cam_left_wrist': t_wrist}
+
+        def fake_dispatch(name, args, correlation):
+            if name == 'geometry_query':
+                req = args['request']
+                cam_id = req['camera_id']
+                t_wc = camera_map[cam_id]
+                val = {'K': k_mat, 'T_world_camera': t_wc, 'width': 640, 'height': 480}
+                return ToolResponse(
+                    [dict(type='inputText', text='{}')],
+                    data=dict(status='supported', frame_id='env_origin', value=val),
+                    kind='geometry',
+                )
+            if name == 'robot_capabilities':
+                return ToolResponse([dict(type='inputText', text='{}')], data=dict(ok=True), kind='capabilities')
+            raise AssertionError(f'unexpected tool {name}')
+
+        host = SimpleNamespace(
+            store=store,
+            lock=threading.RLock(),
+            cancel=threading.Event(),
+            active_context=None,
+            latest={'observation_id': 'obs_1'},
+            observation_profile=ACTOR_PROFILE,
+            dispatch=fake_dispatch,
+        )
+        services = replace(
+            program_services(host),
+            sandbox_enabled=False,
+            workspace_modules=('scene3d_helpers.py',),
+            current_identity=lambda: dict(identity),
+        )
+        runner = ProgramRunner(services)
+        self.addCleanup(runner.close)
+
+        script = (
+            "import json\n"
+            "import numpy as np\n"
+            "from ni_rua_client import NiRuaClient\n"
+            "import scene3d_helpers as s3\n"
+            "cam1 = s3.camera('obs_1', 'cam_head')\n"
+            "c_default = s3._get_default_client()\n"
+            "seq1 = c_default.sequence\n"
+            "cam2 = s3.camera('obs_1', 'cam_left_wrist')\n"
+            "assert s3._get_default_client() is c_default\n"
+            "seq2 = c_default.sequence\n"
+            "# 同相机命中进程内缓存，不递增 sequence\n"
+            "cam1_cached = s3.camera('obs_1', 'cam_head')\n"
+            "assert c_default.sequence == seq2\n"
+            "# 独立新建 NiRuaClient() 共享同通道 sequence，无 operation_id 冲突\n"
+            "c_user = NiRuaClient()\n"
+            "cap = c_user.call('robot_capabilities')\n"
+            "assert cap['success'] is True\n"
+            "seq3 = c_user.sequence\n"
+            "assert c_default.sequence == seq3\n"
+            "# pixel_ray 同时兼容 (u, v) 与二元序列 [u, v]\n"
+            "o_a, d_a = cam1.pixel_ray(320.0, 240.0)\n"
+            "o_b, d_b = cam1.pixel_ray([320.0, 240.0])\n"
+            "assert np.allclose(o_a, o_b) and np.allclose(d_a, d_b)\n"
+            "# 支持显式 client= 参数覆盖默认客户端\n"
+            "explicit_calls = []\n"
+            "class _Explicit:\n"
+            "    def call(self, tool, arguments):\n"
+            "        explicit_calls.append((tool, arguments['request']['camera_id']))\n"
+            "        return {'success': True, 'data': {'status': 'supported', 'frame_id': 'env_origin', "
+            "'value': {'K': cam1.K.tolist(), 'T_world_camera': cam1.T_world_camera.tolist(), 'width': 640, 'height': 480}}}\n"
+            "cam_exp = s3.camera('obs_1', 'cam_head', client=_Explicit())\n"
+            "assert explicit_calls == [('geometry_query', 'cam_head')] and cam_exp.width == 640\n"
+            "print(json.dumps({'seqs': [seq1, seq2, seq3], 'pos1': cam1.position_m.tolist(), 'pos2': cam2.position_m.tolist()}))\n"
+        )
+        job1 = runner.run(
+            dict(source=script, allow_direct_actions=False, timeout_s=20),
+            dict(thread_id='t', turn_id='u', tool_call_id='cam-seq-1'),
+        )
+        self.assertEqual(job1['status'], 'succeeded', job1.get('stderr_text'))
+        out1 = json.loads(job1['stdout_text'].strip())
+        self.assertEqual(out1['seqs'], [1, 2, 3])
+        self.assertEqual(out1['pos1'], [0.0, 0.5, 1.0])
+        self.assertEqual(out1['pos2'], [0.2, 0.3, 0.9])
+        ops1 = sorted(
+            int(rec['operation_id'])
+            for rec in store.states('program_call')
+            if rec.get('program_id') == job1['job_id']
+        )
+        self.assertEqual(ops1, [1, 2, 3])
+
+        # 跨不同进程调用状态保持干净：新脚本从 operation_id=1 起算
+        script2 = (
+            "import json\n"
+            "import scene3d_helpers as s3\n"
+            "s3.camera('obs_1', 'cam_head')\n"
+            "s3.camera('obs_1', 'cam_left_wrist')\n"
+            "print(json.dumps({'seq': s3._get_default_client().sequence}))\n"
+        )
+        job2 = runner.run(
+            dict(source=script2, allow_direct_actions=False, timeout_s=20),
+            dict(thread_id='t', turn_id='u', tool_call_id='cam-seq-2'),
+        )
+        self.assertEqual(job2['status'], 'succeeded', job2.get('stderr_text'))
+        self.assertEqual(json.loads(job2['stdout_text'].strip()), {'seq': 2})
+        ops2 = sorted(
+            int(rec['operation_id'])
+            for rec in store.states('program_call')
+            if rec.get('program_id') == job2['job_id']
+        )
+        self.assertEqual(ops2, [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()
