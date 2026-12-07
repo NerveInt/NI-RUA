@@ -1216,6 +1216,43 @@ class KinematicsPinkAndDlsFallbackTests(unittest.TestCase):
             lo, hi = limits[f"joint{j_idx + 1}"]
             self.assertFalse(lo <= val <= hi, f"expected {tag} ({val}) outside [{lo}, {hi}]")
 
+        # 4) 沙盒独立导入 _reachability（not __package__，加载原始 ±10 rad 的 _x5_kinematics.json）必须与单源物理限位 100% 一致
+        import importlib.util
+        import json
+        import shutil
+        import sys
+        import tempfile
+
+        ws = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutil.copy2(ROOT / "ni_rua" / "robot" / "model" / "kinematics.py", ws / "kinematics.py")
+        shutil.copy2(ROOT / "ni_rua" / "robot" / "motion" / "reachability.py", ws / "_reachability.py")
+        (ws / "_x5_kinematics.json").write_text(
+            json.dumps(physical_facts("arx_x5")["kinematics"]),
+            encoding="utf-8",
+        )
+        old_path = list(sys.path)
+        old_mods = {name: sys.modules.get(name) for name in ("kinematics", "_reachability")}
+        try:
+            sys.path.insert(0, str(ws))
+            sys.modules.pop("kinematics", None)
+            sys.modules.pop("_reachability", None)
+            spec = importlib.util.spec_from_file_location("_reachability", ws / "_reachability.py")
+            assert spec is not None and spec.loader is not None
+            sandbox_mod = importlib.util.module_from_spec(spec)
+            sys.modules["_reachability"] = sandbox_mod
+            spec.loader.exec_module(sandbox_mod)
+            self.assertEqual(sandbox_mod._SANDBOX_X5_LIMITS_RAD, limits)
+            sb_chain = sandbox_mod.arx_x5_chain()
+            self.assertEqual(sb_chain.joint_names, chain.joint_names)
+            np.testing.assert_allclose(sb_chain.joint_limits_rad, chain.joint_limits_rad, atol=1e-9)
+        finally:
+            sys.path[:] = old_path
+            for name, prev in old_mods.items():
+                if prev is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = prev
+
 
 if __name__ == "__main__":
     unittest.main()
