@@ -1725,6 +1725,125 @@ class PreflightAndExecuteIfCleanTests(unittest.TestCase):
         self.assertEqual(default_mode_res.kind, "action")
         self.assertEqual(self.robot.execute.call_count, 2)
 
+    def test_robodojo_default_mode_execute_if_clean_and_program_guards(self):
+        """验证真实 RoboDojoAdapter.capabilities 省略 mode 默认直通 execute_if_clean，同时守住显式 preview、SO-101 与 program_run 门禁。"""
+        from ni_rua.apps.evaluation.robot_matrix import build_registered_run_contracts
+        from ni_rua.runtime.actions.unified_actions import _default_action_mode
+        from ni_rua.runtime.programs.ni_rua_client import NiRuaClient
+        from support.embodiment_golden import x5_worker_capabilities
+
+        self.set_preview_stub()
+        self.h.capabilities = x5_worker_capabilities(observation_profile=self.h.observation_profile)
+        ua_modes = self.h.capabilities["unified_action"]["modes"]
+        self.assertIn("preflight", ua_modes)
+        self.assertIn("execute_if_clean", ua_modes)
+        self.assertEqual(_default_action_mode(self.h), "execute_if_clean")
+
+        # 实机 SO-101（clock='real_time'）即使能力含 execute_if_clean，省略 mode 仍坚守 preview
+        so101_profile, _ = build_registered_run_contracts()[("so101_real", "so101")]
+        self.assertEqual(_default_action_mode(so101_profile), "preview")
+
+        move_stage = [
+            dict(
+                id="clean_move",
+                kind="move",
+                arm="right",
+                grasp_position_m=[0.12, -0.18, 0.84],
+                angles_deg=[0.0, 0.0, 0.0],
+            )
+        ]
+
+        # 1) 省略 mode 且规划干净 -> 自动走 execute_if_clean 单回合直通执行
+        obs_id = self.h.latest["observation_id"]
+        res_default = self.h.invoke(
+            "robot_action",
+            dict(observation_id=obs_id, stages=move_stage),
+            {"tool_call_id": "rd-default-1"},
+            role="actor",
+        )
+        self.assertEqual(res_default.kind, "action")
+        self.assertEqual(self.robot.execute.call_count, 1)
+
+        # 2) 显式 mode='preview' 与 mode='preflight' 保持只规划不执行
+        obs_id = self.h.latest["observation_id"]
+        for explicit_mode in ("preview", "preflight"):
+            res_plan = self.h.invoke(
+                "robot_action",
+                dict(mode=explicit_mode, observation_id=obs_id, stages=move_stage),
+                {"tool_call_id": f"rd-explicit-{explicit_mode}"},
+                role="actor",
+            )
+            self.assertEqual(res_plan.kind, "plan")
+        self.assertEqual(self.robot.execute.call_count, 1)
+
+        # 3) ProgramRunner：省略 mode（含 auto_execute_if_clean=False）不得绕过物理动作门禁；显式 preview/preflight 仍为非物理
+        from dataclasses import replace as dc_replace
+        runner = ProgramRunner(
+            dc_replace(
+                self.h.program_services(),
+                sandbox_enabled=expect(program_isolation, "program_run runs under the Landlock + seccomp sandbox"),
+            )
+        )
+        self.h.programs = runner
+        self.addCleanup(runner.close)
+
+        self.assertTrue(runner._is_physical_action_call("robot_action", dict(observation_id=obs_id, stages=move_stage)))
+        self.assertTrue(
+            runner._is_physical_action_call(
+                "robot_action",
+                dict(observation_id=obs_id, stages=move_stage, auto_execute_if_clean=False),
+            )
+        )
+        self.assertFalse(runner._is_physical_action_call("robot_action", dict(mode="preview", observation_id=obs_id, stages=move_stage)))
+        self.assertFalse(runner._is_physical_action_call("robot_action", dict(mode="preflight", observation_id=obs_id, stages=move_stage)))
+        self.assertTrue(
+            runner._is_physical_action_call(
+                "robot_action",
+                dict(mode="preview", auto_execute_if_clean=True, observation_id=obs_id, stages=move_stage),
+            )
+        )
+
+        # 4) NiRuaClient.call：省略 mode 视作物理调用提示（异常后消费 _failure_acknowledged），显式 preview 则保留
+        client = object.__new__(NiRuaClient)
+        import threading
+        client.lock = threading.Lock()
+        client.sequence = 0
+        client._last_response_physical = False
+        client._unacknowledged_failed_action = False
+        client._failure_acknowledged = True
+        client._request = Mock(side_effect=RuntimeError("broker_reject"))
+        with self.assertRaises(RuntimeError):
+            client.call("robot_action", dict(mode="preview", observation_id=obs_id, stages=move_stage))
+        self.assertTrue(client._failure_acknowledged)
+        with self.assertRaises(RuntimeError):
+            client.call("robot_action", dict(observation_id=obs_id, stages=move_stage))
+        self.assertFalse(client._failure_acknowledged)
+
+        # 5) program_run(allow_direct_actions=False) 省略 mode 必须挂起待主智能体审批，零未审批物理执行
+        src = (
+            "from ni_rua_client import NiRuaClient\n"
+            f"res = NiRuaClient().call('robot_action', {{'observation_id': {obs_id!r}, 'stages': {move_stage!r}}})\n"
+            "print(res['kind'])\n"
+        )
+        start_resp = self.h.invoke(
+            "program_run",
+            dict(operation="start", source=src, allow_direct_actions=False, timeout_s=30),
+            {"thread_id": "thread-default-mode", "turn_id": "turn-1", "tool_call_id": "prog-default-review-1"},
+            role="actor",
+        )
+        job = start_resp.data
+        self.assertEqual(job["status"], "awaiting_review", job)
+        self.assertEqual(self.robot.execute.call_count, 1)
+        review_id = job["pending_review"]["review_id"]
+        resume_resp = self.h.invoke(
+            "program_run",
+            dict(operation="resume", job_id=job["job_id"], review_id=review_id, decision="approve"),
+            {"thread_id": "thread-default-mode", "turn_id": "turn-2", "tool_call_id": "prog-default-review-2"},
+            role="actor",
+        )
+        self.assertEqual(resume_resp.data["status"], "succeeded", resume_resp.data)
+        self.assertEqual(self.robot.execute.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

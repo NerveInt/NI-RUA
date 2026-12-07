@@ -328,7 +328,10 @@ class RoboDojoAdapter:
                 "motion_preview": {"available": has_calibration(self.observation_profile) and not feedback,
                                    "max_waypoints": 1, "execution_reference": "preview_plan_id",
                                    "semantics": "read-only native planning; exact cached resampled plan, single use, rejected after state changes; cached after_motion jaw rows are never rebased and can stop with gripper_start_state_changed after arm motion"},
-                "unified_action": {"available": not feedback, "modes": ["preview", "execute", "inspect", "direct"],
+                "unified_action": {
+                    "available": not feedback,
+                    # 与 robodojo.py::backend_execution_spec 及 robot_action_schema 对齐：非 feedback 模式补齐 preflight 与 execute_if_clean
+                    "modes": ["preview", "preflight", "execute", "inspect", "direct", *([] if feedback else ["execute_if_clean"])],
                     "max_stages": 32, "max_stages_per_arm": 16, "max_native_steps": int(self.np.ceil(10*self.control_hz)),
                     "checkpoint_resume": "validate current measured state then retain exact cached suffix; never replan",
                     "planning": "complete stage graph, future starts from prior commanded endpoints without physics"},

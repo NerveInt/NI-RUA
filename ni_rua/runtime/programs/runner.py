@@ -416,6 +416,14 @@ class ProgramRunner:
         from ...core.action_validation import embodiment_or_default
         return embodiment_or_default(self.services.embodiment)
 
+    def _effective_action_mode(self, arguments):
+        """解析 robot_action 省略 mode 时的默认模式（复用 unified_actions._default_action_mode）。"""
+        raw_mode = arguments.get('mode') if isinstance(arguments, dict) else None
+        if raw_mode is not None:
+            return raw_mode
+        from ..actions.unified_actions import _default_action_mode
+        return _default_action_mode(self._embodiment())
+
     def _action_timeout(self, entry, tool, arguments):
         """``arguments`` with an omitted robot_action preview/preflight/direct/execute_if_clean or robot_wait deadline
         capped to the remaining work time: min(the embodiment's default deadline in s, remaining - action reserve - dispatch margin)."""
@@ -424,7 +432,8 @@ class ProgramRunner:
             return arguments
         entry.pop('_explicit_timeout', None)
         profile = self._embodiment()
-        if tool == 'robot_action' and arguments.get('mode', 'preview') in {
+        eff_mode = self._effective_action_mode(arguments) if tool == 'robot_action' else None
+        if tool == 'robot_action' and eff_mode in {
             'preview', 'preflight', 'direct', 'execute_if_clean',
         }:
             default = profile.default_action_timeout_s
@@ -438,7 +447,7 @@ class ProgramRunner:
         if available < .1:
             if (
                 tool == 'robot_action'
-                and arguments.get('mode', 'preview') in {'preview', 'preflight'}
+                and eff_mode in {'preview', 'preflight'}
                 and not arguments.get('auto_execute_if_clean')
             ):
                 return arguments  # Read-only planning need not reserve execution time.
@@ -620,7 +629,7 @@ class ProgramRunner:
         """审核投影前对原始 robot_action 请求做模式字段与 6 类预设纯校验，防止缩写请求吞没非法参数。"""
         from ..actions.unified_actions import validate_raw_action_presets
         profile = self._embodiment()
-        mode = arguments.get('mode', 'preview')
+        mode = self._effective_action_mode(arguments)
         is_cached = mode == 'execute' or (
             mode == 'execute_if_clean'
             and 'plan_id' in arguments
@@ -726,7 +735,7 @@ class ProgramRunner:
         from ...core.presentation.actor_presentation import ActorPresentation
         from ...core.tool_output import ToolResponse
         self._validate_raw_review_action(arguments)
-        mode = arguments.get('mode', 'preview')
+        mode = self._effective_action_mode(arguments)
         is_clean_request = mode == 'execute_if_clean' or bool(arguments.get('auto_execute_if_clean'))
         is_cached_plan = mode == 'execute' or (
             mode == 'execute_if_clean'
@@ -935,15 +944,17 @@ class ProgramRunner:
         if tool in LEGACY_ACTION_TOOLS:
             return True
         if tool == 'robot_action':
-            if 'mode' in arguments or 'auto_execute_if_clean' in arguments:
-                mode = arguments.get('mode', 'preview')
-                return mode in ('execute', 'direct', 'execute_if_clean') or bool(arguments.get('auto_execute_if_clean'))
+            raw_mode = arguments.get('mode')
+            if raw_mode is not None:
+                return raw_mode in ('execute', 'direct', 'execute_if_clean') or bool(arguments.get('auto_execute_if_clean'))
             if 'operation' in arguments:
                 return arguments.get('operation') not in ('preview', 'preflight', 'inspect', 'reach')
+            if bool(arguments.get('auto_execute_if_clean')):
+                return True
             try:
                 return self._tool_effect(tool, arguments) == 'physical'
             except Exception:
-                return False
+                return self._effective_action_mode(arguments) in ('execute', 'direct', 'execute_if_clean')
         if tool in ('robot_wait', 'robot_policy_step'):
             return True
         try:
@@ -1220,7 +1231,7 @@ class ProgramRunner:
                             entry['visual_feedback'][:] = [
                                 item for item in entry['visual_feedback']
                                 if not (item.get('tool') == 'robot_action'
-                                        and item.get('arguments', {}).get('mode', 'preview') == 'preview')
+                                        and self._effective_action_mode(item.get('arguments') or {}) == 'preview')
                             ]
                 is_crop_view = bool(arguments.get('camera_id') or arguments.get('focus_3d') or arguments.get('roi'))
                 observed = obs_id_grounded if obs_grounded and not is_crop_view else None
@@ -1238,11 +1249,11 @@ class ProgramRunner:
                 if evidence is None and not observed and any(
                         item.get('type') == 'inputImage' for item in result.get('contentItems', [])):
                     visuals = entry.setdefault('visual_feedback', [])
-                    if value['tool'] == 'robot_action' and arguments.get('mode', 'preview') == 'preview':
+                    if value['tool'] == 'robot_action' and self._effective_action_mode(arguments) == 'preview':
                         # 候选搜索循环中仅保留最新一次 robot_action preview 的叠加图，避免向主模型重复推送已淘汰候选图
                         visuals[:] = [item for item in visuals
                                       if not (item.get('tool') == 'robot_action'
-                                              and item.get('arguments', {}).get('mode', 'preview') == 'preview')]
+                                              and self._effective_action_mode(item.get('arguments') or {}) == 'preview')]
                     visuals.append(dict(call_id=identifier,
                         tool=value['tool'], arguments=deepcopy(arguments),
                         reply_ref=self.store.put_artifact(canonical(result).encode(),

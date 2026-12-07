@@ -470,6 +470,41 @@ class CiContractGatesTests(unittest.TestCase):
                             },
                         }
 
+                        from ni_rua.robot.backends.robodojo.robot_worker import RoboDojoAdapter
+                        from ni_rua.runtime.actions.unified_actions import _default_action_mode
+
+                        def _real_robodojo_ua_cap(motion_mode: str = "resampled") -> dict:
+                            """直接调用真实 RoboDojoAdapter.capabilities()，取消对 arx-x5 的静默豁免。"""
+                            adapter = object.__new__(RoboDojoAdapter)
+                            adapter.__dict__.update(
+                                motion_execution_mode=motion_mode,
+                                motion_safety_guard_enabled=True,
+                                trajectory_preview_enabled=True,
+                                observation_profile=LEGACY_ACTOR_PROFILE,
+                                np=np,
+                                env=SimpleNamespace(step_lim=700, dt=0.004),
+                                control_hz=25.0,
+                                native_step_ticks=10,
+                                arm_step_limits={a: np.full(6, 0.05) for a in ("left", "right")},
+                                arm_joint_limits={a: [[-3.14, 3.14]] * 6 for a in ("left", "right")},
+                                arm_joint_names={a: [f"joint{i}" for i in range(1, 7)] for a in ("left", "right")},
+                                gripper_step_limit=0.25,
+                                eef_gripper_dwell_step=0.18,
+                                versions={"fixture": "gate2"},
+                            )
+                            return RoboDojoAdapter.capabilities(adapter)["unified_action"]
+
+                        if robot_id == "arx-x5":
+                            ua_cap_start = _real_robodojo_ua_cap("resampled")
+                            fb_ua_cap = _real_robodojo_ua_cap("feedback")
+                            self.assertFalse(fb_ua_cap["available"])
+                            self.assertNotIn("execute_if_clean", fb_ua_cap["modes"])
+                        else:
+                            ua_cap_start = {
+                                "available": True,
+                                "modes": ["preview", "execute", "inspect", "direct"],
+                            }
+
                         class _DriverStub:
                             def embodiment_profile(self_inner):
                                 return profile
@@ -485,10 +520,7 @@ class CiContractGatesTests(unittest.TestCase):
                                     "frame_id": profile.frame_id,
                                     "tcp_config_id": profile.tcp_config_id,
                                     "limits_profile": profile.limits_profiles[0],
-                                    "unified_action": {
-                                        "available": True,
-                                        **({"modes": ["preview", "execute", "inspect", "direct"]} if robot_id != "arx-x5" else {}),
-                                    },
+                                    "unified_action": ua_cap_start,
                                 }
 
                             def observe(self_inner):
@@ -503,6 +535,12 @@ class CiContractGatesTests(unittest.TestCase):
                         cap_modes = h.capabilities["unified_action"]["modes"]
                         self.assertEqual(schema_modes, cap_modes)
                         self.assertEqual(set(cap_modes) - {"inspect"}, set(contract.backend.supported_modes))
+                        expected_default = (
+                            "execute_if_clean"
+                            if ("execute_if_clean" in contract.backend.supported_modes and profile.clock == "simulated_steps")
+                            else "preview"
+                        )
+                        self.assertEqual(_default_action_mode(h), expected_default)
                     finally:
                         store.close()
 

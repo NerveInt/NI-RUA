@@ -188,11 +188,20 @@ class NiRuaClient:
         args = dict(arguments or {})
         allow_from_args = bool(args.pop("allow_after_failure", False))
         effective_allow = bool(allow_after_failure or allow_from_args or self._failure_acknowledged)
+        # 省略 mode 时与 builtins.action_effect 默认 'execute_if_clean' 对齐，显式规划/只读模式仍判为非物理
+        raw_mode = args.get("mode")
         is_physical_hint = (
             (tool_name == "robot_action" and (
-                args.get("mode", "preview") in ("execute", "direct", "execute_if_clean")
+                raw_mode in ("execute", "direct", "execute_if_clean")
                 or bool(args.get("auto_execute_if_clean"))
-                or ("mode" not in args and "operation" in args and args.get("operation") not in ("preview", "preflight", "inspect", "reach"))
+                or (
+                    raw_mode is None
+                    and (
+                        args.get("operation") not in ("preview", "preflight", "inspect", "reach")
+                        if "operation" in args
+                        else True
+                    )
+                )
             ))
             or tool_name in ("robot_wait", "robot_policy_step", "robot_move", "robot_grasp", "robot_gripper", "robot_batch")
         )
