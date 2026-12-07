@@ -144,11 +144,20 @@ class AlignedVisualSample:
     image_size_wh: tuple[int, int] | None = None
 
 
+def _packet_is_not_newer_than(candidate: VisualFramePacket, ref: VisualFramePacket) -> bool:
+    """判定候选中间帧是否早于或等于参考优先帧（避免终态/边界帧抢占后倒序派发过时中间帧）。"""
+    if candidate.sim_step is not None and ref.sim_step is not None:
+        return int(candidate.sim_step) <= int(ref.sim_step)
+    if candidate.executed_step is not None and ref.executed_step is not None:
+        return int(candidate.executed_step) <= int(ref.executed_step)
+    return float(candidate.monotonic_s) <= float(ref.monotonic_s)
+
+
 class LatestFrameQueue:
     """有界非阻塞 `Latest-Frame-Wins` 队列（默认 `maxsize=2`）。
 
-    - 普通中间帧（`must_deliver=False`）入队时若队列已满，立即丢弃最旧的非必达中间帧并记录 `frames_dropped`。
-    - 起止/终态帧（`must_deliver=True`）绝不丢弃，保证关键边界完整送达。
+    - 普通中间帧（`must_deliver=False` 且 `bypass_rate_limit=False`）入队时若队列已满，立即丢弃最旧的普通中间帧并记录 `frames_dropped`。
+    - 必达/免限频帧（`must_deliver=True` 或 `bypass_rate_limit=True`）绝不丢弃，保证关键边界完整送达。
     """
 
     def __init__(self, maxsize: int = DEFAULT_QUEUE_MAXSIZE) -> None:
@@ -163,22 +172,26 @@ class LatestFrameQueue:
         self._inflight_total = 0
         self._inflight_priority = 0
 
+    @staticmethod
+    def _is_priority(packet: VisualFramePacket) -> bool:
+        return bool(packet.must_deliver or packet.bypass_rate_limit)
+
     def push(self, packet: VisualFramePacket) -> bool:
         """非阻塞压入一帧；返回是否成功入队（队列已关闭时返回 False）。"""
         with self._cond:
             if self._closed:
                 return False
-            if not packet.must_deliver and len(self._buf) >= self.maxsize:
-                # 丢弃最旧的非必达中间帧，保留起止必达帧与最新帧
+            if (not self._is_priority(packet)) and len(self._buf) >= self.maxsize:
+                # 丢弃最旧的普通中间帧，保留必达/显式边界帧与最新帧
                 dropped = False
                 for idx, existing in enumerate(self._buf):
-                    if not existing.must_deliver:
+                    if not self._is_priority(existing):
                         del self._buf[idx]
                         self.frames_dropped += 1
                         dropped = True
                         break
                 if not dropped:
-                    # 队列中全是必达帧时，丢弃当前普通中间帧避免无限膨胀
+                    # 队列中全是优先帧时，丢弃当前普通中间帧避免无限膨胀
                     self.frames_dropped += 1
                     return False
             self._buf.append(packet)
@@ -194,7 +207,7 @@ class LatestFrameQueue:
                 return None
             item = self._buf.popleft()
             self._inflight_total += 1
-            if item.must_deliver or item.bypass_rate_limit:
+            if self._is_priority(item):
                 self._inflight_priority += 1
             return item
 
@@ -207,7 +220,7 @@ class LatestFrameQueue:
         with self._cond:
             while True:
                 for idx, item in enumerate(self._buf):
-                    if item.must_deliver or item.bypass_rate_limit:
+                    if self._is_priority(item):
                         del self._buf[idx]
                         self._inflight_total += 1
                         self._inflight_priority += 1
@@ -226,7 +239,7 @@ class LatestFrameQueue:
         with self._cond:
             kept: collections.deque[VisualFramePacket] = collections.deque()
             for item in self._buf:
-                if item.must_deliver or item.bypass_rate_limit:
+                if self._is_priority(item):
                     kept.append(item)
                 else:
                     chosen = item
@@ -235,6 +248,21 @@ class LatestFrameQueue:
             if dropped > 0:
                 self.frames_dropped += dropped
         return chosen, dropped
+
+    def drop_stale_progress_up_to(self, ref: VisualFramePacket) -> int:
+        """丢弃队列中所有早于或等于已执行优先帧 `ref` 的普通中间帧，杜绝倒序派发。"""
+        dropped = 0
+        with self._cond:
+            kept: collections.deque[VisualFramePacket] = collections.deque()
+            for item in self._buf:
+                if (not self._is_priority(item)) and _packet_is_not_newer_than(item, ref):
+                    dropped += 1
+                else:
+                    kept.append(item)
+            self._buf = kept
+            if dropped > 0:
+                self.frames_dropped += dropped
+        return dropped
 
     def mark_done(self, *, is_priority: bool) -> None:
         with self._cond:
@@ -246,9 +274,7 @@ class LatestFrameQueue:
     def has_work(self, *, priority_only: bool = False) -> bool:
         with self._cond:
             if priority_only:
-                return self._inflight_priority > 0 or any(
-                    item.must_deliver or item.bypass_rate_limit for item in self._buf
-                )
+                return self._inflight_priority > 0 or any(self._is_priority(item) for item in self._buf)
             return self._inflight_total > 0 or len(self._buf) > 0
 
     def is_empty(self) -> bool:
@@ -1762,6 +1788,10 @@ class VisualRolloutTracker:
         if self._async_worker:
             return self.queue.push(packet)
         if self._min_progress_interval_s is None or self._bypasses_rate_limit(packet):
+            # 若已有更旧或同期的冷却暂存中间帧，优先帧直接将其作废并补齐 frames_dropped，杜绝漏计与倒序
+            if self._deferred_sync_progress is not None and _packet_is_not_newer_than(self._deferred_sync_progress, packet):
+                self._deferred_sync_progress = None
+                self.queue.frames_dropped += 1
             now_s = float(self._clock_fn())
             is_first = self._last_progress_dispatch_s is None
             self._process_packet(packet)
@@ -1806,9 +1836,13 @@ class VisualRolloutTracker:
             is_priority = bool(pkt.must_deliver or pkt.bypass_rate_limit)
             if is_priority or self._min_progress_interval_s is None or self._last_progress_dispatch_s is None:
                 self._dispatch_worker_packet(pkt, is_progress=(not is_priority))
+                if is_priority:
+                    stale_q = self.queue.drop_stale_progress_up_to(pkt)
+                    if stale_q > 0:
+                        self.frames_rate_limited += stale_q
                 continue
 
-            # 普通中间过程帧受 stream_max_hz 限频：窗口未到前保留最新候选，若终态/边界帧到达立即抢占放行
+            # 普通中间过程帧受 stream_max_hz 限频：窗口未到前保留最新候选，若终态/边界帧到达立即抢占放行并作废更旧候选
             pending_prog = pkt
             dispatched = False
             try:
@@ -1824,6 +1858,14 @@ class VisualRolloutTracker:
                     prio_pkt = self.queue.wait_for_priority_or_deadline(deadline, self._clock_fn)
                     if prio_pkt is not None:
                         self._dispatch_worker_packet(prio_pkt, is_progress=False)
+                        stale_q = self.queue.drop_stale_progress_up_to(prio_pkt)
+                        if stale_q > 0:
+                            self.frames_rate_limited += stale_q
+                        if _packet_is_not_newer_than(pending_prog, prio_pkt):
+                            # 优先帧已推进时间/步序，作废被超越的旧中间候选，杜绝倒序派发污染终态
+                            self.frames_rate_limited += 1
+                            self.queue.frames_dropped += 1
+                            break
                         continue
                     if self.queue.is_closed():
                         self.frames_rate_limited += 1
@@ -1980,6 +2022,9 @@ class VisualRolloutTracker:
                 self.held_track_by_arm.update({str(k): str(v) for k, v in held_track_by_arm.items() if k and v})
         self.flush(timeout_s=flush_timeout_s)
         self.close()
+        if self._deferred_sync_progress is not None:
+            self._deferred_sync_progress = None
+            self.queue.frames_dropped += 1
         samples, l1 = self._compute_l1_snapshot()
         self._last_snapshot = (samples, l1)
         return build_visual_tracks_summary(

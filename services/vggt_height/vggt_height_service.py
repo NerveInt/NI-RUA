@@ -2897,6 +2897,9 @@ def _is_stale_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[
     return prev is not None and seq_key < prev
 
 
+SESSION_WRITER_WATERMARK_CAP = max(512, MAX_SESSION_META * 4)
+
+
 def _advance_session_writer_seq(
     session_id: str,
     camera_id: str | None,
@@ -2912,8 +2915,9 @@ def _advance_session_writer_seq(
         if force or prev is None or seq_key >= prev:
             SESSION_WRITER_WATERMARK[w_key] = seq_key
             SESSION_WRITER_WATERMARK.move_to_end(w_key)
-            while len(SESSION_WRITER_WATERMARK) > MAX_SESSION_META * 4:
-                SESSION_WRITER_WATERMARK.popitem(last=False)
+            while len(SESSION_WRITER_WATERMARK) > SESSION_WRITER_WATERMARK_CAP:
+                old_k, _ = SESSION_WRITER_WATERMARK.popitem(last=False)
+                _SESSION_WRITER_LOCKS.pop(old_k, None)
 
 
 def _clear_session_writer_watermarks(session_id: str, camera_id: str | None = None) -> bool:

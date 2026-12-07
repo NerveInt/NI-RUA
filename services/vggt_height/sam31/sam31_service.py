@@ -284,16 +284,30 @@ def _is_stale_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[
     return prev is not None and seq_key < prev
 
 
+WRITER_WATERMARK_MIN_CAP = 256
+
+
+def _writer_watermark_cap() -> int:
+    """水位表容量下限 >= 256，并与当前 128+ 并发 Multiplex 会话池规模同步扩展。"""
+    pool_max = (
+        int(MULTIPLEX_MANAGER.pool.max_sessions)
+        if MULTIPLEX_MANAGER is not None and getattr(MULTIPLEX_MANAGER, "pool", None) is not None
+        else 128
+    )
+    return max(WRITER_WATERMARK_MIN_CAP, pool_max * 2)
+
+
 def _advance_writer_seq(session_id: str, camera_id: str | None, seq_key: tuple[int, int] | None, *, force: bool = False) -> None:
     if seq_key is None:
         return
     w_key = _writer_key(session_id, camera_id)
+    cap = _writer_watermark_cap()
     with _WATERMARK_LOCK:
         prev = WRITER_WATERMARK.get(w_key)
         if force or prev is None or seq_key >= prev:
             WRITER_WATERMARK[w_key] = seq_key
             WRITER_WATERMARK.move_to_end(w_key)
-            while len(WRITER_WATERMARK) > MAX_SESSIONS * 2:
+            while len(WRITER_WATERMARK) > cap:
                 WRITER_WATERMARK.popitem(last=False)
 
 

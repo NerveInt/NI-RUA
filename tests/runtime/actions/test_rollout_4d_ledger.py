@@ -2561,6 +2561,67 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
             )
         self.assertEqual(dispatched_steps, [1, 4, 5, 6])
         self.assertGreaterEqual(vt_rl.frames_rate_limited, 2)
+        self.assertEqual(vt_rl.queue.frames_dropped, 2)
+
+        # 同步模式在冷却暂存未清时直接 finalize()，必须将暂存丢弃帧计入 frames_dropped 并置空
+        sync_clock = {"t": 0.0}
+        vt_rl_tail = VisualRolloutTracker(
+            camera_id="cam_head",
+            track_step_fn=lambda _pkt: [],
+            async_worker=False,
+            stream_max_hz=10.0,
+            clock_fn=lambda: sync_clock["t"],
+        )
+        self.addCleanup(vt_rl_tail.close)
+        for t_now, st_no in [(0.00, 1), (0.03, 2), (0.06, 3)]:
+            sync_clock["t"] = t_now
+            vt_rl_tail.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=t_now, executed_step=st_no))
+        fin_tail = vt_rl_tail.finalize()
+        self.assertEqual(fin_tail["frames_dropped"], 2)
+        self.assertIsNone(vt_rl_tail._deferred_sync_progress)
+
+        # LatestFrameQueue.push 必须保护 bypass_rate_limit=True 显式边界帧不被普通帧驱逐，满优先帧时亦拒丢新优先帧
+        from ni_rua.perception.rollout_tracker import LatestFrameQueue
+
+        q_prio = LatestFrameQueue(maxsize=2)
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=1.0, executed_step=5, bypass_rate_limit=True)))
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=1.1, executed_step=6)))
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=1.2, executed_step=7)))
+        popped_steps = [q_prio.pop().executed_step, q_prio.pop().executed_step]
+        self.assertEqual(popped_steps, [5, 7])
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=2.0, executed_step=20, bypass_rate_limit=True)))
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=2.1, executed_step=21, bypass_rate_limit=True)))
+        self.assertTrue(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=2.2, executed_step=22, bypass_rate_limit=True)))
+        self.assertFalse(q_prio.push(VisualFramePacket(camera_id="cam_head", monotonic_s=2.3, executed_step=23)))
+
+        # 异步工作线程限频：冷却期内被更新的边界帧抢占后，必须作废更旧中间候选（绝不倒序派发 step=5 污染终态与 clock_sync）
+        preempt_steps: list[int] = []
+        vt_preempt = VisualRolloutTracker(
+            camera_id="cam_head",
+            track_step_fn=lambda pkt: (preempt_steps.append(int(pkt.executed_step or 0)) or [{"track_id": "o1", "centroid_uv": [320, 240], "box_xyxy": [310, 230, 330, 250], "area": 400, "object_score_logit": 4.0}]),
+            async_worker=True,
+            stream_max_hz=5.0,  # min_interval = 0.20 s
+        )
+        self.addCleanup(vt_preempt.close)
+        for st_p, ts_p in [(0, 10.00), (5, 10.04), (10, 10.08)]:
+            vt_preempt.record_proprio(ProprioSample(monotonic_s=ts_p, executed_step=st_p, sim_step=st_p, arms={"left": {"tcp_position_m": [0.4, 0.0, 0.8]}}))
+        vt_preempt.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=10.00, executed_step=0, sim_step=0))
+        deadline = time.monotonic() + 1.0
+        while 0 not in preempt_steps and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(preempt_steps, [0])
+        vt_preempt.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=10.04, executed_step=5, sim_step=5))
+        time.sleep(0.02)
+        vt_preempt.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=10.08, executed_step=10, sim_step=10, bypass_rate_limit=True))
+        deadline = time.monotonic() + 1.0
+        while 10 not in preempt_steps and time.monotonic() < deadline:
+            time.sleep(0.005)
+        # 故意等过整个 200ms 冷却窗口，验证已作废的 step=5 绝不会倒序补发
+        time.sleep(0.24)
+        vt_preempt_res = vt_preempt.finalize(flush_timeout_s=0.5)
+        self.assertEqual(preempt_steps, [0, 10])
+        self.assertEqual(vt_preempt_res["clock_sync_status"], "matched")
+        self.assertGreaterEqual(vt_preempt_res["frames_dropped"], 1)
 
         # 异步工作线程限频：高刷推入期间终态 must_deliver=True 仍立即抢占送达且不空等冷却
         async_steps: list[int] = []
@@ -2576,7 +2637,7 @@ class TestVisualRolloutTrackerL0L1L2(unittest.TestCase):
         while 10 not in async_steps and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertIn(10, async_steps)
-        # 在 200ms 冷却期内连发中间帧 11/12 与终态帧 99，终态帧必须快速送达（<100ms）
+        # 在 200ms 冷却期内连发中间帧 11/12 与终态帧 99，终态帧必须快速送达（<180ms）
         t_term0 = time.monotonic()
         vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.02, executed_step=11))
         vt_async_rl.submit_frame(VisualFramePacket(camera_id="cam_head", monotonic_s=1.04, executed_step=12))

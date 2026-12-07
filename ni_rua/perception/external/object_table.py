@@ -1987,7 +1987,9 @@ def object_table_query(
         if eff_reanchor is not None:
             body["reanchor"] = eff_reanchor
             body["session_id"] = str(ep_id or "default")
-            body["camera_id"] = camera_id
+            # 主视角省略 camera_id，与 5Hz /stream_step 共享同一 bare session_id 记忆库与单写者水位
+            if not is_primary_camera:
+                body["camera_id"] = camera_id
             if obs_capture_seq is not None:
                 body["epoch"] = obs_epoch
                 body["capture_seq"] = obs_capture_seq
@@ -1999,7 +2001,6 @@ def object_table_query(
                 writer_mode = "stateless_historical" if is_historical else "stateless_secondary_camera"
             else:
                 body["session_id"] = str(ep_id)
-                body["camera_id"] = camera_id
                 if obs_capture_seq is not None:
                     body["epoch"] = obs_epoch
                     body["capture_seq"] = obs_capture_seq

@@ -2193,6 +2193,85 @@ class TestSam31NativeMultiplexContracts(unittest.TestCase):
             self.assertNotIn("session_id", sent_bodies[1])
             self.assertEqual(res_wrist["diagnostics"]["writer_mode"], "stateless_secondary_camera")
 
+            # 主视角实时有状态查询：携带 session_id/epoch/capture_seq 且省略 camera_id，与 5Hz /stream_step 共享同一会话键与水位
+            res_live, _ = ot_mod.object_table_query(
+                rt, {"kind": "object_table", "observation_id": "obs-hist-1", "camera_id": "cam_head"}, include_overlay=False
+            )
+            self.assertEqual(len(sent_bodies), 3)
+            live_body = sent_bodies[2]
+            self.assertEqual(live_body.get("session_id"), "ep_hist_client")
+            self.assertNotIn("camera_id", live_body)
+            self.assertEqual(live_body.get("capture_seq"), 10)
+            self.assertEqual(res_live["diagnostics"]["writer_mode"], "stateful_primary")
+
+        # 5) 端到端共享会话键与水位：主视角 /track(无 camera_id) 初始化后，5Hz /stream_step 零 422 直接命中同一会话且共享 WRITER_WATERMARK
+        sam31_svc.CACHE.clear()
+        sam31_svc.WRITER_WATERMARK.clear()
+        pool_shared = mt.MultiplexSessionPool(max_sessions=128, max_gpu_hot_sessions=128, gpu_device="cuda")
+        mgr_shared = mt.MultiplexTrackerManager(_FakeMultiplexEngine(), pool=pool_shared)
+        try:
+            sam31_svc.MULTIPLEX_ENGINE = mgr_shared.engine
+            sam31_svc.MULTIPLEX_MANAGER = mgr_shared
+
+            tr_live = sam31_svc.track(
+                dict(
+                    session_id="ep_shared_wire",
+                    image_b64=img_b64,
+                    pixel_domain="raw",
+                    phrases=["object"],
+                    epoch=0,
+                    capture_seq=10,
+                )
+            )
+            self.assertEqual(tr_live["status"], "ok")
+            self.assertEqual(pool_shared.stats()["active_sessions"], 1)
+
+            # 同 ep_shared_wire 的 5Hz /stream_step (camera_id=None) 零 422 直接命中已有会话，不新建第二会话
+            step_ok = sam31_svc.stream_step(
+                dict(
+                    session_id="ep_shared_wire",
+                    image_b64=img_b64,
+                    pixel_domain="raw",
+                    epoch=0,
+                    capture_seq=12,
+                )
+            )
+            self.assertEqual(step_ok["status"], "ok")
+            self.assertFalse(step_ok.get("skipped", False))
+            self.assertEqual(pool_shared.stats()["active_sessions"], 1)
+
+            # 迟到帧 (capture_seq=8 < 12) 经同一共享水位被直接跳过
+            step_stale = sam31_svc.stream_step(
+                dict(
+                    session_id="ep_shared_wire",
+                    image_b64=img_b64,
+                    pixel_domain="raw",
+                    epoch=0,
+                    capture_seq=8,
+                )
+            )
+            self.assertTrue(step_stale["skipped"])
+            self.assertEqual(step_stale["reason"], "stale_capture_seq")
+
+            # 6) 水位表容量 >= 256，150 个并发 episode 水位零提前驱逐
+            self.assertGreaterEqual(sam31_svc._writer_watermark_cap(), 256)
+            self.assertGreaterEqual(vggt_svc.SESSION_WRITER_WATERMARK_CAP, 256)
+            for idx_w in range(150):
+                sam31_svc._advance_writer_seq(f"ep_wm_{idx_w}", None, (0, 100))
+                vggt_svc._advance_session_writer_seq(f"ep_wm_{idx_w}", None, (0, 100))
+            self.assertGreaterEqual(len(sam31_svc.WRITER_WATERMARK), 150)
+            self.assertTrue(sam31_svc._is_stale_writer_seq("ep_wm_0", None, (0, 50)))
+            self.assertGreaterEqual(len(vggt_svc.SESSION_WRITER_WATERMARK), 150)
+            self.assertTrue(vggt_svc._is_stale_writer_seq("ep_wm_0", None, (0, 50)))
+        finally:
+            sam31_svc.MULTIPLEX_MANAGER = orig_mgr
+            sam31_svc.MULTIPLEX_ENGINE = orig_eng
+            sam31_svc.CACHE.clear()
+            sam31_svc.WRITER_WATERMARK.clear()
+            with vggt_svc.CLOCK:
+                for idx_w in range(150):
+                    vggt_svc._clear_session_writer_watermarks(f"ep_wm_{idx_w}")
+
     def test_multiplex_pool_no_placeholder_eviction_hot_default_128_and_http_backlog(self) -> None:
         """验证 P0 禁空占位挤爆真实会话池、P1 热池默认 128 + 环境变量覆写、P1 HTTP request_queue_size >= 128 与 4 事件边界。"""
         from unittest import mock
