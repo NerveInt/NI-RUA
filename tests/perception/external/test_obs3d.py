@@ -105,11 +105,12 @@ class Obs3dCheck(unittest.TestCase):
         self.scene.import_observation(self.bundle)
 
     def runtime(self, ot=False, s3o=False, endpoint="http://127.0.0.1:9", timeout=5.0, rows=10, bundle=None,
-                action_overlay=False, truth_log=False):
+                action_overlay=False, truth_log=False, multiview=False):
         config = Config().with_overrides({"features": {
             "tool_catalog_profile": "full_v1",   # the off-switch tests compare with create_registry(): the prose catalogue
             "external_perception": False,
-            "object_table_observe": ot, "scene3d_observe": s3o, "vggt_endpoint": endpoint, "vggt_support_z_m": TABLE,
+            "object_table_observe": ot, "scene3d_observe": s3o, "multiview_scene3d": multiview,
+            "vggt_endpoint": endpoint, "vggt_support_z_m": TABLE,
             "vggt_timeout_s": 60.0, "obs3d_timeout_s": timeout, "obs3d_max_objects": rows,
             "obs3d_action_overlay": action_overlay, "trajectory_preview": False},
             "analysis": {"scene_truth_log": truth_log}})
@@ -295,7 +296,8 @@ class Obs3dCheck(unittest.TestCase):
                 self.assertEqual(isinstance(record["scene3d"], dict), cloud)
                 self.assertEqual(bool(record["overlay_ref"]), ot)
                 self.assertEqual(record["diagnostics"]["object_table"]["status"], "conditional" if ot else "disabled")
-                self.assertEqual(record["diagnostics"]["scene3d"]["status"], "conditional" if cloud else "disabled")
+                expected_s3_status = ("lazy" if ot else "conditional") if cloud else "disabled"
+                self.assertEqual(record["diagnostics"]["scene3d"]["status"], expected_s3_status)
                 self.assertNotIn("perception", self.artifacts.observation_view(self.bundle))
                 if ot:
                     raw = obs3d._memo(runtime, self.bundle["observation_id"])["object_table"][2]
@@ -327,11 +329,30 @@ class Obs3dCheck(unittest.TestCase):
 
     def test_both(self):
         fake = FakeService(); self.addCleanup(fake.close)
-        value, images = self.attached(self.observe(self.runtime(ot=True, s3o=True, endpoint=fake.url)))
+        rt = self.runtime(ot=True, s3o=True, endpoint=fake.url)
+        value, images = self.attached(self.observe(rt))
         self.assertEqual(len(images), 1)
         self.assertIsInstance(value["object_table"], dict)
         self.assertIsInstance(value["scene3d"], dict)
-        self.assertCountEqual([path for path, _ in fake.requests], ["/object_table", "/points"])
+        # 默认双开懒拉模式：附着期仅调 /object_table（零 /points），scene3d 仅附轻量懒句柄且不泄露内部元数据
+        self.assertEqual(value["scene3d"]["status"], "lazy")
+        self.assertEqual(value["scene3d"]["table_z"], TABLE)
+        self.assertNotIn("endpoint", value["scene3d"])
+        self.assertEqual([path for path, _ in fake.requests], ["/object_table"])
+        # 首次点云查询透明水合 /points 一次并落盘，二次查询零重复 HTTP
+        q_res, q_data = scene3d.scene3d_query(
+            rt,
+            {"kind": "scene3d", "observation_id": self.bundle["observation_id"], "queries": [{"op": "info"}]},
+        )
+        self.assertEqual(q_res["status"], "conditional")
+        self.assertIsNone(q_data)
+        self.assertEqual([path for path, _ in fake.requests], ["/object_table", "/points"])
+        q_res2, _ = scene3d.scene3d_query(
+            rt,
+            {"kind": "scene3d", "observation_id": self.bundle["observation_id"], "queries": [{"op": "table_z"}]},
+        )
+        self.assertEqual(q_res2["status"], "conditional")
+        self.assertEqual([path for path, _ in fake.requests], ["/object_table", "/points"])
         bodies = [json.loads(body) for body, in self.artifacts.db.execute("SELECT body FROM events")]
         attached = [b for b in bodies if "geometry.obs3d_attached" in json.dumps(b)]
         self.assertEqual(len(attached), 1)
@@ -384,14 +405,23 @@ class Obs3dCheck(unittest.TestCase):
         from ni_rua.core.presentation.actor_presentation import ActorPresentation
         from ni_rua.cortex.session.wire.openai_responses import present_responses_request
         fake = FakeService(); self.addCleanup(fake.close)
-        response = self.observe(self.runtime(ot=True, s3o=True, endpoint=fake.url))
+        rt = self.runtime(ot=True, s3o=True, endpoint=fake.url)
+        response = self.observe(rt)
         presentation = ActorPresentation(self.artifacts)
         shown = ActorOutput(self.artifacts, presentation, payload_profile="lean_v2", compact=True).present(response, tool="robot_observe")
         items = shown["contentItems"]
         text = json.loads(items[1 + len(self.bundle["cameras"])]["text"])
-        self.assertTrue(text["scene3d"]["artifact"].startswith("artifact:ref_"))
+        self.assertEqual(text["scene3d"]["status"], "lazy")
+        self.assertNotIn("endpoint", text["scene3d"])
+        # 水合后的再观测携带脱敏短引用 artifact:ref_
+        obs3d.ensure_scene3d_hydrated(rt, self.bundle["observation_id"])
+        hydrated_resp = self.observe(rt)
+        hydrated_shown = ActorOutput(self.artifacts, presentation, payload_profile="lean_v2", compact=True).present(hydrated_resp, tool="robot_observe")
+        h_items = hydrated_shown["contentItems"]
+        h_text = json.loads(h_items[1 + len(self.bundle["cameras"])]["text"])
+        self.assertTrue(h_text["scene3d"]["artifact"].startswith("artifact:ref_"))
         output = [dict(type="input_text", text=i["text"]) if i["type"] == "inputText" else
-                  dict(type="input_image", image_url=i["imageUrl"]) for i in items]
+                  dict(type="input_image", image_url=i["imageUrl"]) for i in h_items]
         scrubbed = present_responses_request(
             {"input": [dict(type="function_call_output", call_id="c", output=output)]},
             presentation,
@@ -446,12 +476,13 @@ class Obs3dCheck(unittest.TestCase):
             values, after, images = self.obs3d_parts(response)
             self.assertEqual(len(values), 1, reply.__name__)
             self.assertEqual([row[0] for row in values[0]["object_table"]["rows"]], ["o1", "o2"])
-            self.assertEqual(values[0]["scene3d"]["points"], 3000)
+            self.assertEqual(values[0]["scene3d"]["status"], "lazy")
+            self.assertEqual(values[0]["scene3d"]["table_z"], TABLE)
             self.assertEqual(after, [])
             self.assertEqual(len(images), len(self.bundle["cameras"]))  # the observation's own frames only
             self.assertEqual(response.content[-1].value, values[0])
             self.assertEqual(response.data["receipt"]["result_observation_id"], self.bundle["observation_id"])
-            self.assertCountEqual([path for path, _ in fake.requests], ["/object_table", "/points"])
+            self.assertEqual([path for path, _ in fake.requests], ["/object_table"])
             bodies = [json.loads(body) for body, in self.artifacts.db.execute("SELECT body FROM events")]
             self.assertIn('"reply": "action"', json.dumps([b for b in bodies if "obs3d_attached" in json.dumps(b)][-1]))
 
@@ -500,8 +531,8 @@ class Obs3dCheck(unittest.TestCase):
         self.assertNotEqual(*notes)
         without_note = lambda values: [dict(value, object_table={k: v for k, v in value["object_table"].items() if k != "note"})
                                        for value in values]
-        self.assertEqual(without_note(observe_values), without_note(action_values))  # same rows, same artifact handle
-        self.assertCountEqual([path for path, _ in fake.requests], ["/object_table", "/points"])  # one call per kind
+        self.assertEqual(without_note(observe_values), without_note(action_values))  # same rows, same scene3d handle
+        self.assertEqual([path for path, _ in fake.requests], ["/object_table"])  # zero eager /points; single /object_table reused
 
     def test_object_table_note_follows_the_delivered_overlay(self):
         """The note's overlay clause is present exactly when this reply carries the overlay image: not for a default
@@ -564,15 +595,22 @@ class Obs3dCheck(unittest.TestCase):
         from ni_rua.core.presentation.actor_presentation import ActorPresentation
         from ni_rua.cortex.session.wire.openai_responses import present_responses_request
         fake = FakeService(); self.addCleanup(fake.close)
-        response = self.action_reply(self.action_runtime(ot=True, s3o=True, endpoint=fake.url))
+        rt = self.action_runtime(ot=True, s3o=True, endpoint=fake.url)
+        response = self.action_reply(rt)
         presentation = ActorPresentation(self.artifacts)
         shown = ActorOutput(self.artifacts, presentation, payload_profile="lean_v2", compact=True).present(response, tool="robot_action")
         items = shown["contentItems"]
         self.assertEqual(sum(i["type"] == "inputImage" for i in items), len(self.bundle["cameras"]))
         full = json.loads(items[-1]["text"])
         self.assertEqual(full["object_table"]["rows"][0][0], "o1")
+        self.assertEqual(full["scene3d"]["status"], "lazy")
+        # 水合后的动作回执同样经脱敏映射输出 artifact:ref_
+        obs3d.ensure_scene3d_hydrated(rt, self.bundle["observation_id"])
+        hydrated_resp = self.action_reply(rt)
+        h_shown = ActorOutput(self.artifacts, presentation, payload_profile="lean_v2", compact=True).present(hydrated_resp, tool="robot_action")
+        h_items = h_shown["contentItems"]
         output = [dict(type="input_text", text=i["text"]) if i["type"] == "inputText" else
-                  dict(type="input_image", image_url=i["imageUrl"]) for i in items]
+                  dict(type="input_image", image_url=i["imageUrl"]) for i in h_items]
         scrubbed = present_responses_request(
             {"input": [dict(type="function_call_output", call_id="c", output=output)]},
             presentation,
@@ -666,7 +704,8 @@ class Obs3dCheck(unittest.TestCase):
     def test_concurrent_object_table_and_scene3d_requests_overlap_in_flight(self):
         fake = FakeService(delay_s=1.0)
         self.addCleanup(fake.close)
-        runtime = self.runtime(ot=True, s3o=True, endpoint=fake.url)
+        # eager 场景（multiview_scene3d=True）保持 /object_table 与 /points 并发在途重叠
+        runtime = self.runtime(ot=True, s3o=True, endpoint=fake.url, multiview=True)
         parts = obs3d.attachments(runtime, self.bundle, {})
         self.assertCountEqual([path for path, _ in fake.requests], ["/object_table", "/points"])
         (first_start, first_end), (second_start, second_end) = fake.windows
@@ -881,6 +920,10 @@ class Obs3dCheck(unittest.TestCase):
         )
         with mock.patch("cv2.undistort", wraps=cv2.undistort) as m_undistort:
             parts_dist = obs3d.attachments(rt_dist, dist_obs, {}, reply="action")
+            # 附着期懒拉不发 /points，仅执行 1 次去畸变；按需水合时复用去畸变缓存并通过 image_sha256 命中服务端缓存
+            self.assertEqual([p for p, _ in fake.requests], ["/object_table"])
+            h_cloud, _, _ = obs3d.ensure_scene3d_hydrated(rt_dist, dist_obs["observation_id"])
+            self.assertIsInstance(h_cloud, dict)
         self.assertEqual(m_undistort.call_count, 1)
         self.assertIsInstance(parts_dist[0].value["object_table"], dict)
         self.assertIsInstance(parts_dist[0].value["scene3d"], dict)
@@ -891,10 +934,10 @@ class Obs3dCheck(unittest.TestCase):
         self.assertNotIn("image_b64", by_path["/points"])
         self.assertEqual(by_path["/points"]["image_sha256"], hashlib.sha256(ot_bytes).hexdigest())
 
-        # 2) Deterministic event-gated stepped clock proves s3_latency_s = fetch_s + post_join_store_s (zero join double-count)
+        # 2) Deterministic event-gated stepped clock proves s3_latency_s = fetch_s + post_join_store_s (zero join double-count) under eager prefetch
         fake_fast = FakeService()
         self.addCleanup(fake_fast.close)
-        rt_lat = self.runtime(ot=True, s3o=True, endpoint=fake_fast.url, timeout=5.0)
+        rt_lat = self.runtime(ot=True, s3o=True, endpoint=fake_fast.url, timeout=5.0, multiview=True)
         prebuilt_s3 = obs3d._scene3d_fetch(rt_lat, self.bundle["observation_id"], 5.0, camera_id="cam_head")
         prebuilt_ot = obs3d._object_table(rt_lat, self.bundle["observation_id"], 5.0, 10, camera_id="cam_head")
 
@@ -953,7 +996,7 @@ class Obs3dCheck(unittest.TestCase):
         self.addCleanup(hang_evt.set)
         obs_to = dict(self.bundle, observation_id="obs-s3-timeout")
         self.scene.import_observation(obs_to)
-        base_rt_to = self.runtime(ot=True, s3o=True, endpoint=fake_fast.url, timeout=1.0, bundle=obs_to)
+        base_rt_to = self.runtime(ot=True, s3o=True, endpoint=fake_fast.url, timeout=1.0, bundle=obs_to, multiview=True)
         short_features = SimpleNamespace(
             **{k: getattr(base_rt_to.features, k) for k in dir(base_rt_to.features) if not k.startswith("_")}
         )
@@ -1253,6 +1296,114 @@ class Obs3dCheck(unittest.TestCase):
         wire_val = q_resp.content[0].value["value"]
         self.assertNotIn("surface_slices_m", wire_val)
         self.assertEqual([s["id"] for s in wire_val["support_surfaces"]], ["surf_1", "surf_2"])
+
+    def test_lazy_scene3d_hydration_caching_cloud_free_ops_and_stale_cloud_isolation(self):
+        """回归测试：obs3d 懒拉 /points 全链路透明水合、纯元数据/运动学零 HTTP、缓存复用及跨帧过期点云清理。"""
+        from copy import deepcopy
+        from ni_rua.perception.world_model import get_world_observation
+
+        fake = FakeService()
+        self.addCleanup(fake.close)
+        rt = self.action_runtime(ot=True, s3o=True, endpoint=fake.url)
+        obs1_id = self.bundle["observation_id"]
+
+        # 1) 附着期仅调 /object_table，零 /points HTTP，不写 scene3d_points artifact，且不泄露内部元数据
+        parts = obs3d.attachments(rt, self.bundle, {"tool_call_id": "tc-lazy-1"}, reply="observe")
+        shown = parts[0].value
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table"])
+        self.assertEqual(shown["scene3d"]["status"], "lazy")
+        self.assertEqual(shown["scene3d"]["table_z"], TABLE)
+        self.assertNotIn("endpoint", shown["scene3d"])
+        self.assertNotIn("priority", shown["scene3d"])
+        snap1 = self.artifacts.read_state("perception", "spatial_snapshot")
+        self.assertEqual(snap1["observation_id"], obs1_id)
+        self.assertIsNone(snap1["cloud_artifact"])
+        wobs1 = get_world_observation(rt, obs1_id)
+        self.assertIsNotNone(wobs1)
+        self.assertIsNone(wobs1.cloud_artifact_ref)
+
+        # 2) 纯元数据与纯运动学查询（surface_slices / support_surfaces / check_reachability / se3_screw）零 /points HTTP
+        cf_res, cf_data = scene3d.scene3d_query(
+            rt,
+            {
+                "kind": "scene3d",
+                "observation_id": obs1_id,
+                "queries": [
+                    {"op": "surface_slices"},
+                    {"op": "support_surfaces"},
+                    {"op": "check_reachability", "arm": "right", "position_m": [0.22, -0.18, 0.85], "angles_deg": [0, 0, 0]},
+                    {"op": "se3_screw", "start_pose": ([0.2, -0.1, 0.85], [0, 0, 0]), "axis": [1, 0, 0], "angle_rad": 0.5, "n_steps": 2},
+                ],
+            },
+        )
+        self.assertEqual(cf_res["status"], "conditional")
+        self.assertIsNone(cf_data)
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table"])
+
+        # 3) 首次显式点云查询（top_z）透明水合 /points 一次，并同步回填 artifact、WorldObservation3D、spatial_snapshot 与 PointCloudSpatialField
+        q1_resp = handlers.geometry_query(
+            rt,
+            {
+                "request": {
+                    "kind": "scene3d",
+                    "observation_id": obs1_id,
+                    "queries": [{"op": "top_z", "region": {"center": [-0.10, 0.10], "radius": 0.03}}],
+                }
+            },
+            {"tool_call_id": "tc-q1"},
+        )
+        self.assertEqual(q1_resp.data["status"], "conditional")
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table", "/points"])
+        art_ref = q1_resp.data["value"]["artifact"]
+        self.assertTrue(isinstance(art_ref, str) and art_ref.startswith("artifact:"))
+        self.assertAlmostEqual(q1_resp.data["value"]["query_results"][0]["top_z"], TABLE + 0.10, places=3)
+        # 仅写入 1 次 scene3d_stored 事件（严禁重复落盘）
+        stored_evs = self.artifacts.events_by_type(["geometry.scene3d_stored"])
+        self.assertEqual(len(stored_evs), 1)
+        self.assertEqual(get_world_observation(rt, obs1_id).cloud_artifact_ref, art_ref)
+        self.assertEqual(self.artifacts.read_state("perception", "spatial_snapshot")["cloud_artifact"], art_ref)
+        vf1 = obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+        self.assertIsNotNone(getattr(vf1, "_cloud_data", None))
+
+        # 4) 二次点云查询与无 queries 的 artifact 句柄读取 100% 复用本地缓存，零重复 /points HTTP
+        q2_resp = handlers.geometry_query(
+            rt,
+            {"request": {"kind": "scene3d", "observation_id": obs1_id, "queries": [{"op": "info"}]}},
+            {"tool_call_id": "tc-q2"},
+        )
+        self.assertEqual(q2_resp.data["status"], "conditional")
+        self.assertEqual(q2_resp.data["value"]["artifact"], art_ref)
+        q3_resp = handlers.geometry_query(
+            rt,
+            {"request": {"kind": "scene3d", "observation_id": obs1_id}},
+            {"tool_call_id": "tc-q3"},
+        )
+        self.assertEqual(q3_resp.data["status"], "conditional")
+        self.assertEqual(q3_resp.data["value"]["artifact"], art_ref)
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table", "/points"])
+        self.assertEqual(len(self.artifacts.events_by_type(["geometry.scene3d_stored"])), 1)
+
+        # 5) 切换到新观测 obs-lazy-2（尚未水合）时，PointCloudSpatialField 必须清空 obs1 过期 _cloud_data
+        obs2_bundle = dict(deepcopy(self.bundle), observation_id="obs-lazy-2")
+        self.artifacts.save("observation", "obs-lazy-2", obs2_bundle)
+        self.scene.import_observation(obs2_bundle)
+        parts2 = obs3d.attachments(rt, obs2_bundle, {"tool_call_id": "tc-lazy-2"}, reply="action")
+        self.assertEqual(parts2[0].value["scene3d"]["status"], "lazy")
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table", "/points", "/object_table"])
+        vf2 = obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+        self.assertEqual(vf2.observation_id, "obs-lazy-2")
+        self.assertIsNone(getattr(vf2, "_cloud_data", None))
+
+        # 6) 无 queries 直接调用 geometry_query(kind='scene3d', observation_id='obs-lazy-2') 透明水合并返回完整 artifact 句柄
+        q4_resp = handlers.geometry_query(
+            rt,
+            {"request": {"kind": "scene3d", "observation_id": "obs-lazy-2"}},
+            {"tool_call_id": "tc-q4"},
+        )
+        self.assertEqual(q4_resp.data["status"], "conditional")
+        self.assertTrue(str(q4_resp.data["value"]["artifact"]).startswith("artifact:"))
+        self.assertEqual([p for p, _ in fake.requests], ["/object_table", "/points", "/object_table", "/points"])
+        self.assertIsNotNone(getattr(obs3d.slot_peek(rt, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field"), "_cloud_data", None))
 
 
 if __name__ == "__main__":

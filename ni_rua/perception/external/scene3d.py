@@ -887,6 +887,15 @@ def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
 
 
 _TABLE_METADATA_OPS = frozenset({"surface_slices", "support_surfaces"})
+_CLOUD_FREE_OPS = frozenset({
+    "surface_slices",
+    "support_surfaces",
+    "check_reachability",
+    "check_pose_reachability",
+    "solve_reachable_pose",
+    "triangulate_rays",
+    "se3_screw",
+})
 
 
 def _resolve_full_object_table(runtime, observation_id, q):
@@ -1219,11 +1228,21 @@ def _collect_wrist_extra_views(
     return extra_views, progress_obs_ids
 
 
-def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_wrist_views=False, priority=None):
+def scene3d_query(
+    runtime,
+    request,
+    *,
+    timeout_s=None,
+    slack_s=5.0,
+    auto_filter_wrist_views=False,
+    priority=None,
+    _skip_lazy_hydrate=False,
+):
     """Returns (result, npz bytes or None). The caller stores the bytes and fills value.artifact.
 
     ``priority``：服务端 GPU 队列优先级（``_service_http.PRIORITY_*``，越大越先出队）；None/0 不写入请求体（普通）。
     ``/points`` 发往 ``runtime_endpoint(runtime)``（多副本按 episode_id 亲和，与同帧 ``/object_table`` 同副本）。"""
+    from copy import deepcopy
     from ...robot.model.geometry import GeometryTools
     from .object_table import robot_segments, LINK_RADIUS_M, persistent_tracking_enabled
     from .sensor_frame_contract import select_primary_fixed_camera_id
@@ -1241,26 +1260,13 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
     result = {"schema_version": "0.1", **runtime.identity, "world_kind": "internal", "query_type": KIND,
               "observation_ids": [obs_id] if obs_id else [], "status": "supported", "frame_id": profile.frame_id,
               "unit": "m", "value": None}
-    # Fast path: in-process query against an existing scene3d artifact or memoized obs3d point cloud.
+    # Fast path 1: 纯元数据 / 纯运动学 / 射线三角化查询无需 3D 点云，零 `/points` HTTP 调用直接进程内执行
     artifact_ref = request.get("artifact")
     if (
         artifact_ref is None
         and raw_queries
-        and obs_id
-        and requested_camera_id in (None, default_cam)
-        and not request.get("voxel_m")
-        and "include_wrist_views" not in request
-        and "include_progress_wrist_views" not in request
-    ):
-        from .obs3d import _memo
-        cached = _memo(runtime, obs_id).get("scene3d")
-        if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], dict):
-            artifact_ref = cached[0].get("artifact")
-    if (
-        artifact_ref is None
-        and raw_queries
         and all(
-            isinstance(item, dict) and str(item.get("op") or item.get("fn") or "").strip() in _TABLE_METADATA_OPS
+            isinstance(item, dict) and str(item.get("op") or item.get("fn") or "").strip() in _CLOUD_FREE_OPS
             for item in raw_queries
         )
     ):
@@ -1280,20 +1286,64 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
                 status="unknown",
                 value=value,
                 reason="all_cloud_queries_failed:" + str(query_results[0].get("error", "error"))[:160],
-                assumptions=["Full object_table slices and support surfaces queried in-process from cached observation state."],
+                assumptions=["In-process geometry/kinematic query resolved without fetching dense point cloud."],
             )
         else:
             result.update(
                 status="conditional",
                 value=value,
-                assumptions=["Full object_table slices and support surfaces queried in-process from cached observation state."],
+                assumptions=["In-process geometry/kinematic query resolved without fetching dense point cloud."],
             )
         result["duration_s"] = time.monotonic() - started
         return result, None
+
+    # Fast path 2: 复用已水合 obs3d 点云，或对 obs3d 懒句柄按需透明水合（单次命中服务端缓存并落盘回填）
+    hydrated_bytes = None
+    can_use_memo = (
+        artifact_ref is None
+        and not _skip_lazy_hydrate
+        and bool(obs_id)
+        and requested_camera_id in (None, default_cam)
+        and not request.get("voxel_m")
+        and "include_wrist_views" not in request
+        and "include_progress_wrist_views" not in request
+    )
+    if can_use_memo:
+        from .obs3d import _memo, ensure_scene3d_hydrated
+        memo_entry = _memo(runtime, obs_id)
+        cached = memo_entry.get("scene3d")
+        if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], dict) and cached[0].get("artifact"):
+            if raw_queries:
+                artifact_ref = cached[0]["artifact"]
+            elif isinstance(cached[1], dict) and cached[1].get("status") == "conditional" and isinstance(cached[1].get("value"), dict) and cached[1]["value"].get("artifact"):
+                reused_res = deepcopy(cached[1])
+                reused_res["duration_s"] = time.monotonic() - started
+                return reused_res, None
+        elif isinstance(memo_entry.get("scene3d_lazy"), dict):
+            h_cloud, h_bytes, h_res = ensure_scene3d_hydrated(
+                runtime,
+                obs_id,
+                camera_id=requested_camera_id,
+                timeout_s=timeout_s,
+                priority=priority,
+            )
+            if isinstance(h_cloud, dict) and h_cloud.get("artifact"):
+                if not raw_queries and isinstance(h_res, dict) and isinstance(h_res.get("value"), dict):
+                    out_res = deepcopy(h_res)
+                    out_res["duration_s"] = time.monotonic() - started
+                    return out_res, None
+                artifact_ref = h_cloud["artifact"]
+                hydrated_bytes = h_bytes
+            else:
+                reason = (h_res.get("reason") if isinstance(h_res, dict) else None) or "scene3d_unavailable:lazy_hydrate_failed"
+                result.update(status="unknown", reason=str(reason)[:200])
+                result["duration_s"] = time.monotonic() - started
+                return result, None
+
     if artifact_ref is not None:
         import zipfile
         try:
-            data = _resolve_cloud_artifact(runtime, artifact_ref)
+            data = hydrated_bytes if hydrated_bytes is not None else _resolve_cloud_artifact(runtime, artifact_ref)
             cloud, query_results = execute_cloud_queries(runtime, data, raw_queries or [{"op": "info"}], observation_id=obs_id)
             info = cloud.info()
         except (ServiceError, ValueError, OSError, zipfile.BadZipFile, EOFError) as error:
@@ -1750,6 +1800,12 @@ def compute_placement_candidates(
                     if art_ref is not None:
                         cloud_obj = s3.from_bytes(_resolve_cloud_artifact(rt, art_ref))
                         cloud_source = "vggt_scene3d"
+                    elif isinstance(memo_entry.get("scene3d_lazy"), dict):
+                        from .obs3d import ensure_scene3d_hydrated
+                        _, h_bytes, _ = ensure_scene3d_hydrated(rt, obs_id)
+                        if h_bytes is not None:
+                            cloud_obj = s3.from_bytes(h_bytes)
+                            cloud_source = "vggt_scene3d"
                     elif getattr(getattr(getattr(rt, "config", None), "features", None), "vggt_endpoint", None):
                         q_res, q_bytes = scene3d_query(rt, {"observation_id": obs_id})
                         if q_bytes is not None:

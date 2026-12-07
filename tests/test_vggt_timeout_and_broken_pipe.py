@@ -501,6 +501,10 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
             mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
         ):
             parts_action = obs3d.attachments(rt_action, self.bundle, {"turn": 1}, reply="action")
+            # 默认懒拉模式下附着期零 `/points` 请求，按需水合时沿用同一亲和副本与 priority="terminal"
+            self.assertEqual(len(ot_calls), 1)
+            self.assertEqual(len(s3_calls), 0)
+            obs3d.ensure_scene3d_hydrated(rt_action, self.bundle["observation_id"])
             notify_session_close(multi, ep_id)
 
         self.assertEqual(len(ot_calls), 1)
@@ -516,6 +520,8 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
         self.assertNotIn("endpoint", shown)
         self.assertNotIn("endpoint_pool_size", shown)
         self.assertNotIn("priority", shown)
+        self.assertNotIn("endpoint", shown["scene3d"])
+        self.assertNotIn("priority", shown["scene3d"])
 
         # 内部诊断事件（world_kind=internal）记录了实际路由副本与优先级
         attached_events = self.store.events_by_type(["geometry.obs3d_attached"])
@@ -527,7 +533,7 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
         self.assertEqual(payload.get("endpoint_pool_size"), 3)
         self.assertEqual(payload.get("priority"), "terminal")
 
-        # reply="observe" 保持向后兼容：不写入 priority 字段
+        # reply="observe" 保持向后兼容：不写入 priority 字段（含按需水合与 eager 路径）
         ot_calls.clear()
         s3_calls.clear()
         rt_obs = self._make_runtime(endpoint=single, episode_id=ep_id)
@@ -536,9 +542,27 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
             mock.patch.object(scene3d, "query_service", side_effect=_fake_s3),
         ):
             obs3d.attachments(rt_obs, self.bundle, {"turn": 2}, reply="observe")
+            self.assertEqual(len(s3_calls), 0)
+            obs3d.ensure_scene3d_hydrated(rt_obs, self.bundle["observation_id"])
         self.assertEqual(ot_calls[0][0], single)
         self.assertNotIn("priority", ot_calls[0][1])
         self.assertNotIn("priority", s3_calls[0][1])
+
+        # eager 场景（multiview_scene3d=True）附着期立即同步拉取 `/points` 且保持同亲和副本与 priority
+        ot_calls.clear()
+        s3_calls.clear()
+        rt_eager = self._make_runtime(endpoint=multi, episode_id=ep_id)
+        rt_eager.config = rt_eager.config.with_overrides({"features": {"multiview_scene3d": True}})
+        rt_eager.features = rt_eager.config.features
+        with (
+            mock.patch.object(object_table, "query_service", side_effect=_fake_ot),
+            mock.patch.object(scene3d, "query_service", side_effect=_fake_s3),
+        ):
+            obs3d.attachments(rt_eager, self.bundle, {"turn": 3}, reply="action")
+        self.assertEqual(len(ot_calls), 1)
+        self.assertEqual(len(s3_calls), 1)
+        self.assertEqual(s3_calls[0][0], chosen_ep)
+        self.assertEqual(s3_calls[0][1].get("priority"), "terminal")
 
     def test_server_priority_queue_ordering_and_fifo_within_level(self) -> None:
         """服务端队列按 terminal > normal(缺省) > low 出队，同优先级严格保持入队 FIFO 顺序。"""
@@ -928,21 +952,34 @@ class TestVggtPriorityRoutingAndReuse(unittest.TestCase):
 
         with (
             mock.patch.object(obs3d, "_object_table", return_value=(ot_shown, None, ot_res)),
-            mock.patch.object(obs3d, "_scene3d_fetch", return_value=(s3_res, b"NPZ_FAKE_DATA")),
+            mock.patch.object(obs3d, "_scene3d_fetch", return_value=(s3_res, b"NPZ_FAKE_DATA")) as m_s3,
         ):
             parts = obs3d.attachments(rt, bundle, {"tool_call_id": "c-stage-1"}, reply="action")
+            self.assertEqual(m_s3.call_count, 0)
 
-        self.assertEqual(len(parts), 1)
-        shown = parts[0].value
-        self.assertIsInstance(shown["object_table"], dict)
-        self.assertIsInstance(shown["scene3d"], dict)
-        # 模型可见载荷零计时/诊断泄露
-        for forbidden in ("stage_timing_s", "service_timing", "queue_wait_s", "vggt_gpu_s", "sam31_http_s", "endpoint"):
-            self.assertNotIn(forbidden, shown)
-            self.assertNotIn(forbidden, shown["object_table"])
-            self.assertNotIn(forbidden, shown["scene3d"])
+            self.assertEqual(len(parts), 1)
+            shown = parts[0].value
+            self.assertIsInstance(shown["object_table"], dict)
+            self.assertIsInstance(shown["scene3d"], dict)
+            self.assertEqual(shown["scene3d"].get("status"), "lazy")
+            # 模型可见载荷零计时/诊断泄露
+            for forbidden in ("stage_timing_s", "service_timing", "queue_wait_s", "vggt_gpu_s", "sam31_http_s", "endpoint"):
+                self.assertNotIn(forbidden, shown)
+                self.assertNotIn(forbidden, shown["object_table"])
+                self.assertNotIn(forbidden, shown["scene3d"])
 
-        # 内部归档与内部事件完整保留七段计时
+            # 附着期归档记录 object_table 计时且 points_serialize_s 尚未触发
+            rec_lazy = store.read_state("perception", "obs-stage-1")
+            self.assertIsInstance(rec_lazy, dict)
+            self.assertAlmostEqual(rec_lazy["stage_timing_s"]["queue_wait_s"], 0.012, places=4)
+            self.assertIsNone(rec_lazy["stage_timing_s"]["points_serialize_s"])
+
+            # 按需水合后内部归档完整补齐七段计时（含 points_serialize_s）
+            h_cloud, h_bytes, _ = obs3d.ensure_scene3d_hydrated(rt, "obs-stage-1")
+            self.assertEqual(m_s3.call_count, 1)
+            self.assertIsInstance(h_cloud, dict)
+            self.assertEqual(h_bytes, b"NPZ_FAKE_DATA")
+
         rec = store.read_state("perception", "obs-stage-1")
         self.assertIsInstance(rec, dict)
         st = rec["stage_timing_s"]

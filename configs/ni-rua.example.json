@@ -78,7 +78,7 @@
     "persistent_object_tracking": false,
     "multiview_scene3d": false,
     "obs3d_timeout_s": 60.0,
-    "obs3d_max_objects": 10,
+    "obs3d_max_objects": 20,
     "obs3d_action_overlay": false,
     "obs3d_min_above_m": 0.002,
     "obs3d_min_relief_m": 0.002,

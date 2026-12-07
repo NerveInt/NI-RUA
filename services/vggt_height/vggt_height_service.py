@@ -1007,7 +1007,7 @@ OT = dict(stride=8, min_above=0.002, bg_height=0.45, max_area_frac=0.08, min_are
           contact_margin=0.03, max_object_height=0.30, low_conf_rank=0.25, support_gap=0.02, order="area",
           floating=0.03, reanchor=1, reanchor_mode="thickness", reanchor_margin=0.0, reuse_iou=0.5, mask_core=0,
           seg_backend="sam31", label_thr=0.4, label_max=20, label_iou=0.5, text_max_area_frac=0.08, auto_with_labels=0,
-          auto_phrase="object", part_frac=0.5)
+          auto_phrase="object", part_frac=0.5, geom_fallback=True)
 # object-table-v5 (2026-10-20): optional request field labels:[str] (phrases chosen by the CALLER, never by this service).
 # seg_backend "sam31" (default): each phrase -> SAM 3.1 text-prompted instance masks (sam31_service.py, label_thr) -> the
 # same filters and geometry as the automatic masks; an instance overlapping an already chosen object (IoU >= label_iou)
@@ -1324,6 +1324,181 @@ def object_table(req, *, _gpu_scheduler=None):
     finally:
         if inflight_box[0] is not None:
             _finish_inflight_masks(inflight_box[0])
+
+
+def _support_plane_height_grid(rec: dict, support_z: float) -> np.ndarray:
+    """计算每个像素 3D 点相对拟合主支撑平面的正交高度（单位 m）；无有效拟合平面时回退 `z - support_z`。
+
+    单目 VGGT 桌面重建存在约 1-2 deg 缓倾角，直接比较全局 `z - support_z` 会把倾斜远端桌面误判为前景；
+    采用已拟合主支撑平面的正交投影 `(X - origin) @ normal` 可零魔法阈值消除桌面倾斜漂移。
+    """
+    X = rec["X"].astype(np.float64)
+    surfaces = list(rec.get("surfaces") or [])
+    chosen = None
+    for sf in surfaces:
+        sid = getattr(sf, "surface_id", None) if not isinstance(sf, dict) else sf.get("surface_id")
+        kind = getattr(sf, "kind", "horizontal") if not isinstance(sf, dict) else sf.get("kind", "horizontal")
+        if kind != "horizontal":
+            continue
+        if sid is not None and is_table_prior_id(str(sid)):
+            chosen = sf
+            break
+    if chosen is None and surfaces:
+        horiz = [
+            sf for sf in surfaces
+            if (getattr(sf, "kind", "horizontal") if not isinstance(sf, dict) else sf.get("kind", "horizontal")) == "horizontal"
+        ]
+        if horiz:
+            chosen = max(
+                horiz,
+                key=lambda sf: int(getattr(sf, "inlier_count", 0) if not isinstance(sf, dict) else sf.get("inlier_count", 0)),
+            )
+    if chosen is not None:
+        raw_o = getattr(chosen, "origin_m", None) if not isinstance(chosen, dict) else chosen.get("origin_m")
+        raw_n = getattr(chosen, "normal_world", None) if not isinstance(chosen, dict) else chosen.get("normal_world")
+        if raw_o is not None and raw_n is not None:
+            o_w = np.asarray(raw_o, dtype=np.float64).reshape(-1)
+            n_w = np.asarray(raw_n, dtype=np.float64).reshape(-1)
+            if o_w.size == 3 and n_w.size == 3 and np.isfinite(o_w).all() and np.isfinite(n_w).all():
+                norm = float(np.linalg.norm(n_w))
+                if norm > 1e-6:
+                    n_w = n_w / norm
+                    if n_w[2] < 0.0:
+                        n_w = -n_w
+                    if n_w[2] >= 0.85 and abs(float(o_w[2]) - float(support_z)) <= 0.08:
+                        return np.einsum("hwk,k->hw", X - o_w, n_w)
+    return X[..., 2] - float(support_z)
+
+
+def _geom_3d_foreground_fallback(
+    rec: dict,
+    *,
+    support_z: float,
+    cfg: dict,
+    eff_min_above: float,
+    z_ceil_rel: float,
+    eff_min_area: int,
+    img_border_np: np.ndarray,
+    exclude_np: np.ndarray,
+    pix_mask: np.ndarray | None,
+    robot_img: np.ndarray,
+    rejected_robot_mask: np.ndarray | None,
+    segments: list,
+    radius: float,
+    query_intent,
+    screen_fn,
+    dropped: collections.Counter,
+    persistent_ids: bool = False,
+    session_id: str | None = None,
+) -> tuple[list[dict], dict]:
+    """SAM 3.1 零检出时的纯 3D 几何前景连通域兜底（零降低 SAM 阈值、无单题启发式）。
+
+    利用当前帧已重建的 VGGT 3D 点云相对主支撑平面的正交高度、置信度掩码与机械臂 3D 胶囊扣除，
+    经 3x3 形态学开运算与 8-连通域分割产出候选掩码，并完整复用既有夹具保留与 `screen()` 质检流程；
+    所有产出候选透明标注 `source="geom_3d_fallback"` 与低置信 `track_conf`，绝不伪装成高置信 SAM 掩码。
+    """
+    H, W = rec["hw"]
+    h_plane = _support_plane_height_grid(rec, support_z)
+    above_plane = (h_plane > eff_min_above) & (h_plane < z_ceil_rel) & (rec["conf"] > rec["conf_p10"])
+    fg_pre = above_plane & (~exclude_np)
+    if pix_mask is not None:
+        fg_pre &= ~pix_mask
+    if rejected_robot_mask is not None:
+        fg_pre &= ~rejected_robot_mask
+
+    if int(fg_pre.sum()) < eff_min_area:
+        return [], dict(triggered=True, source="geom_3d_fallback", n_candidates=0, n_accepted=0)
+
+    # 仅扣除 3D 机械臂胶囊而非 2D 投影，避免悬停机械臂的 2D 轮廓遮蔽下方桌面上的真实物体
+    min_seg_d = None
+    if segments:
+        fg_pts = rec["X"][fg_pre].astype(np.float64)
+        d_fg = np.min([_seg_dist(fg_pts, a, b) for a, b in segments], axis=0)
+        min_seg_d = np.full((H, W), np.inf, dtype=np.float64)
+        min_seg_d[fg_pre] = d_fg
+        fg = fg_pre & (min_seg_d >= radius)
+    else:
+        fg = fg_pre
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    fg_clean = cv2.morphologyEx(fg.astype(np.uint8), cv2.MORPH_OPEN, kernel) > 0
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(fg_clean.astype(np.uint8), connectivity=8)
+    comp_ids = [
+        cid for cid in range(1, int(n_cc))
+        if int(cc_stats[cid, cv2.CC_STAT_AREA]) >= eff_min_area
+    ]
+    comp_ids.sort(key=lambda cid: -int(cc_stats[cid, cv2.CC_STAT_AREA]))
+    comp_ids = comp_ids[:64]
+
+    accepted: list[dict] = []
+    robot_frac = float(cfg["robot_frac"])
+    floating_thr = float(cfg["floating"])
+    has_conf_spread = float(np.max(rec["conf"]) - np.min(rec["conf"])) > 1e-6
+    for cid in comp_ids:
+        m_np = cc_labels == cid
+        area = float(cc_stats[cid, cv2.CC_STAT_AREA])
+        ok_fix, why_fix, inferred_role = should_retain_fixture_candidate(
+            area_px=area,
+            image_hw=(H, W),
+            touches_image_border=bool((m_np & img_border_np).any()),
+            touches_excluded_box=bool((m_np & exclude_np).any()),
+            above_support_frac=float((m_np & above_plane).sum()) / max(area, 1.0),
+            query_intent=query_intent,
+            explicit_label=False,
+            legacy_max_area_frac=float(cfg["text_max_area_frac"]),
+            legacy_above_frac=float(cfg["above_frac"]),
+        )
+        if not ok_fix:
+            dropped["geom_" + str(why_fix)] += 1
+            continue
+        st, why, _ = screen_fn(m_np, explicit=False)
+        if st is None:
+            dropped["geom_" + str(why)] += 1
+            continue
+        if has_conf_spread and float(st["conf_rank_p50"]) < float(cfg["low_conf_rank"]):
+            dropped["geom_low_conf"] += 1
+            continue
+        if min_seg_d is not None and segments:
+            # 过滤紧邻机械臂骨架且位于机械臂 2D 轮廓内的底座/连杆边缘残片，以及半空无支撑的近臂光晕
+            if float((min_seg_d[m_np] < 1.5 * radius).mean()) >= robot_frac and float(robot_img[m_np].mean()) >= robot_frac:
+                dropped["geom_robot"] += 1
+                continue
+            if (st["low_z_m"] - float(support_z)) > floating_thr and float(np.median(min_seg_d[m_np])) < 3.0 * radius:
+                dropped["geom_robot_halo"] += 1
+                continue
+        conf_val = round(min(0.45, float(np.clip(st["conf_rank_p50"], 0.0, 1.0))), 4)
+        extra = {}
+        if persistent_ids and session_id:
+            with CLOCK:
+                new_tid = max([SESSION_MAX_TRACK_NUM.get(session_id, 0)] + [int(c.get("track_num", 0)) for c in accepted]) + 1
+                SESSION_MAX_TRACK_NUM[session_id] = new_tid
+            extra = dict(
+                track_num=new_tid,
+                track_id=f"o{new_tid}",
+                track_conf=conf_val,
+                track_status="geom_fallback",
+            )
+        accepted.append(
+            dict(
+                mask=m_np,
+                iou_pred=None,
+                stability=None,
+                auto=False,
+                text=False,
+                source="geom_3d_fallback",
+                entity_role=inferred_role,
+                labels=[],
+                **extra,
+                **st,
+            )
+        )
+    meta = dict(
+        triggered=True,
+        source="geom_3d_fallback",
+        n_candidates=len(comp_ids),
+        n_accepted=len(accepted),
+    )
+    return accepted, meta
 
 
 def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
@@ -1659,6 +1834,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
 
     label_drop = [collections.Counter() for _ in labels]
     label_idx_map = {lab_name: idx_l for idx_l, lab_name in enumerate(labels)}
+    rejected_robot_mask: np.ndarray | None = None
 
     if persistent_ids:
         ordered_tracked = sorted(
@@ -1726,6 +1902,8 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                         )
                     )
                     continue
+                if why == "robot":
+                    rejected_robot_mask = m_np.copy() if rejected_robot_mask is None else (rejected_robot_mask | m_np)
             for nm, _ in inst_labs:
                 label_drop[label_idx_map[nm]][why] += 1
             dropped["text_" + str(why)] += 1
@@ -1775,6 +1953,8 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                                        entity_role=inferred_role,
                                        labels=[] if generic else [[labels[li], round(score, 3)]], **st))
                     continue
+                if why == "robot":
+                    rejected_robot_mask = m_np.copy() if rejected_robot_mask is None else (rejected_robot_mask | m_np)
             if not generic:
                 label_drop[li][str(why)] += 1
             dropped["text_" + str(why)] += 1
@@ -1875,6 +2055,34 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
             filtered_chosen.append(cand_a)
         chosen = filtered_chosen
 
+    # 仅当常规 SAM 3.1 最终产生 0 个有效物体时触发纯 3D 几何前景兜底（已有 >=1 个有效物体时零触发、零开销）
+    geom_fallback_meta = None
+    if len(chosen) == 0 and bool(auto_phrase) and cfg["seg_backend"] == "sam31" and bool(cfg.get("geom_fallback", True)):
+        geom_cands, geom_meta = _geom_3d_foreground_fallback(
+            rec,
+            support_z=support_z,
+            cfg=cfg,
+            eff_min_above=eff_min_above,
+            z_ceil_rel=z_ceil_rel,
+            eff_min_area=eff_min_area,
+            img_border_np=img_border_np,
+            exclude_np=exclude_np,
+            pix_mask=pix_mask,
+            robot_img=robot_img,
+            rejected_robot_mask=rejected_robot_mask,
+            segments=segments,
+            radius=radius,
+            query_intent=query_intent,
+            screen_fn=screen,
+            dropped=dropped,
+            persistent_ids=persistent_ids,
+            session_id=session_id,
+        )
+        if geom_cands:
+            chosen.extend(geom_cands)
+            geom_fallback_meta = geom_meta
+            backend = f"{backend}+geom_3d_fallback"
+
     # model-requested pixels: SAM 3.1 point prompt each; reuse an existing object only when the pixel lies in its mask core and
     # the point-prompt mask is the same object (IoU >= reuse_iou); otherwise the point-prompt mask is a new object
     requested = []
@@ -1954,7 +2162,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
         np.savez_compressed(os.path.join(DEBUG_DIR, f"ot_{hashlib.sha256(data).hexdigest()[:12]}_{int(time.time()*1000)}.npz"),
                             masks=np.stack([c["mask"] for c in chosen]) if chosen else np.zeros((0, H, W), bool),
                             auto=np.array([c["auto"] for c in chosen]), requested=json.dumps(requested))
-    # cap: requested objects always kept; then by predicted mask quality
+    # cap: requested objects always kept; then by predicted mask quality (fallback candidates tie-break by mask area)
     order = sorted(
         range(len(chosen)),
         key=lambda i: (
@@ -1962,6 +2170,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
             chosen[i].get("track_status") != "reanchored",
             not chosen[i].get("labels"),
             -(chosen[i]["iou_pred"] or 0),
+            -int(chosen[i]["mask"].sum()),
         ),
     )
     cap_n = max(max_objects, sum(1 for c in chosen if c.get("requested")))
@@ -2127,6 +2336,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
         )
         surface_slices_m = compute_surface_slices(clean_pts, max_slices=3, max_vertices=12) if clean_pts is not None else []
 
+        is_geom_fallback = c.get("source") == "geom_3d_fallback"
         if persistent_ids:
             t_num = int(c.pop("track_num"))
             t_id = str(c.pop("track_id"))
@@ -2139,9 +2349,22 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
             c.pop("track_status", None)
             t_num = idx_c + 1
             t_id = f"o{t_num}"
-            raw_q = c.get("iou_pred")
-            t_conf = round(float(np.clip(raw_q if raw_q is not None else 0.8, 0.0, 1.0)), 4)
-            t_status = "stateless"
+            if is_geom_fallback:
+                t_conf = round(min(0.45, float(np.clip(c["conf_rank_p50"], 0.0, 1.0))), 4)
+                t_status = "geom_fallback"
+            else:
+                raw_q = c.get("iou_pred")
+                t_conf = round(float(np.clip(raw_q if raw_q is not None else 0.8, 0.0, 1.0)), 4)
+                t_status = "stateless"
+
+        if is_geom_fallback:
+            if flags:
+                flags = ["geom_3d_fallback", *flags]
+                obj_quality = "low"
+            else:
+                obj_quality = "geom_3d_fallback"
+        else:
+            obj_quality = "low" if flags else "ok"
 
         cand_id_to_tid[cand_obj_id] = t_id
         if parent_cand_obj is not None:
@@ -2165,7 +2388,7 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                    if snap_info["support_snapped_centre_m"] is not None else {}),
                 height_m=c["top_z_m"] - c["bottom_z_m"],
                 flags=flags,
-                quality="low" if flags else "ok",
+                quality=obj_quality,
                 label_px=_label_px(mask),
                 contour_px=_contour(mask),
                 labels=lab,
@@ -2241,10 +2464,13 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
                 support_surfaces=[s.to_dict() for s in det_surfaces],
                 query_intent=query_intent.value,
                 objects=objects, suppressed_parts=suppressed_parts,
-                tracking=tracking_out, requested=requested, omitted=omitted, dropped=dict(dropped),
+                tracking=tracking_out, requested=requested, omitted=omitted,
+                **({"truncated_count": int(omitted)} if omitted > 0 else {}),
+                dropped=dict(dropped),
                 rejected=dict(reject), n_prompts=len(grid), n_candidates=n_cands,
                 params=dict(cfg, max_objects=max_objects, max_object_height=max_h),
                 backend=backend, labels=label_report, **({"generic": generic_report} if generic_report else {}),
+                **({"geom_fallback": geom_fallback_meta} if geom_fallback_meta else {}),
                 **({"backend_error": diag_err} if diag_err else {}),
                 **({"held": held_out, "held_s": t_held} if held_out is not None else {}),
                 **({"robot_mask": "pixels"} if pix_mask is not None else {}),

@@ -145,6 +145,11 @@ SCENE3D_USE = (
     "geometry_query(kind='scene3d', queries=[{'op':...}]) (<5ms in-process), "
     "or program_run: import scene3d_helpers as s3; s3.load(artifact) (s3.API)"
 )
+SCENE3D_USE_LAZY = (
+    "lazy on-demand 3D point cloud: call geometry_query(kind='scene3d', observation_id=..., "
+    "queries=[{'op':...}]) to auto-fetch and query (<50ms cached), or geometry_query(kind='scene3d', "
+    "observation_id=...) to get an artifact handle for s3.load(artifact) (s3.API)"
+)
 _CATALOGUE_PREFIX = " {camera}-camera observations here and in robot_action / robot_wait replies also carry the frame's "
 # Default-robot (ARX-X5) renderings under their historical names; the code renders per profile.
 CAMERA = "cam_head"
@@ -746,6 +751,15 @@ def attached_table_view(value):
         shown["support_snapped_centres_m"] = value["support_snapped_centres_m"]
     if value.get("omitted"):
         shown["omitted"] = value["omitted"]
+    truncated_count = int(value.get("truncated_count") or value.get("omitted") or 0)
+    if truncated_count > 0:
+        shown["truncated_count"] = truncated_count
+        if isinstance(shown.get("spatial_meta"), dict):
+            shown["spatial_meta"] = dict(shown["spatial_meta"], truncated_count=truncated_count)
+        else:
+            shown["spatial_meta"] = {"truncated_count": truncated_count}
+    if isinstance(value.get("geom_fallback"), dict) and value["geom_fallback"]:
+        shown["geom_fallback"] = value["geom_fallback"]
     if value.get("held"):   # features.held_perception only
         shown["held"] = value["held"]
     if value.get("robot_occlusion") is not None:   # profile tag robot_occlusion (SO-101)
@@ -761,6 +775,22 @@ def attached_table_view(value):
     return shown
 
 
+def _should_lazy_scene3d(runtime, *, object_table_on: bool, scene3d_on: bool, is_program: bool) -> bool:
+    """判定当前 obs3d 附着是否应延后 `/points` 拉取（仅保存轻量句柄，首次读点云时按需透明水合）。
+
+    仅在主模型常规双开模式（`object_table_observe=True` 且 `scene3d_observe=True`）启用懒拉：
+    - 单开 `scene3d_observe`（未跑 `/object_table`）无预热深度缓存且点云是唯一 3D 载体，保持立即拉取；
+    - `multiview_scene3d=True` 显式请求逐帧多视角腕部融合，保持立即拉取；
+    - `program_run` 内直调 `robot_observe` 时脚本通常立即调用 `s3.load(obs_data["scene3d"])`，保持立即水合。
+    """
+    if not (object_table_on and scene3d_on) or is_program:
+        return False
+    features = getattr(getattr(runtime, "config", runtime), "features", runtime)
+    if bool(getattr(features, "multiview_scene3d", False)):
+        return False
+    return True
+
+
 def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None, priority="normal"):
     from .scene3d import scene3d_query
     features = getattr(getattr(runtime, "config", runtime), "features", runtime)
@@ -769,7 +799,160 @@ def _scene3d_fetch(runtime, observation_id, timeout_s, *, camera_id=None, priori
     return scene3d_query(runtime, {"kind": "scene3d", "observation_id": observation_id,
                                    "camera_id": camera_id or camera_of(runtime),
                                    "include_wrist_views": include_wrist},
-                         timeout_s=timeout_s, slack_s=slack_s, auto_filter_wrist_views=True, priority=priority)
+                         timeout_s=timeout_s, slack_s=slack_s, auto_filter_wrist_views=True, priority=priority,
+                         _skip_lazy_hydrate=True)
+
+
+def ensure_scene3d_hydrated(
+    runtime,
+    observation_id: str,
+    *,
+    camera_id: str | None = None,
+    timeout_s: float | None = None,
+    priority: str | None = None,
+    correlation: dict | None = None,
+):
+    """按需透明水合指定观测的 3D 点云（优先复用已水合本地缓存；未水合时从 `/points` 命中缓存拉取并落盘回填）。
+
+    返回 `(cloud_dict_or_none, npz_bytes_or_none, scene3d_result_dict)`。
+    """
+    if not observation_id:
+        return None, None, {}
+    memo = _memo(runtime, observation_id)
+    lazy_meta = memo.get("scene3d_lazy") if isinstance(memo.get("scene3d_lazy"), dict) else {}
+    eff_cam = camera_id or lazy_meta.get("camera_id") or camera_of(runtime)
+
+    # 1) 已水合快速路径：零 HTTP，直接从 Store 读取已落盘 NPZ
+    cached_s3 = memo.get("scene3d")
+    if isinstance(cached_s3, tuple) and len(cached_s3) == 2 and isinstance(cached_s3[0], dict):
+        cached_cloud, cached_res = cached_s3
+        cached_cam = ((cached_res.get("value") or {}).get("camera_id") if isinstance(cached_res, dict) else None) or lazy_meta.get("camera_id")
+        if cached_cloud.get("artifact") and (camera_id is None or cached_cam in (None, eff_cam)):
+            resolve_art = getattr(getattr(runtime, "store", None), "resolve_artifact", None)
+            if callable(resolve_art):
+                try:
+                    _, data_bytes = resolve_art(cached_cloud["artifact"])
+                    return cached_cloud, data_bytes, cached_res
+                except Exception:
+                    pass
+
+    # 2) 按需向同一亲和 VGGT 副本拉取 `/points`（复用 image_sha256 与服务端 VGGT_CACHE=128）
+    features = getattr(getattr(runtime, "config", runtime), "features", runtime)
+    eff_timeout = float(
+        timeout_s
+        if timeout_s is not None
+        else lazy_meta.get("timeout_s", getattr(features, "obs3d_timeout_s", 60.0))
+    )
+    eff_priority = priority if priority is not None else lazy_meta.get("priority", "normal")
+    eff_corr = dict(correlation) if isinstance(correlation, dict) else dict(lazy_meta.get("correlation") or {})
+    bundle = lazy_meta.get("bundle") if isinstance(lazy_meta.get("bundle"), dict) else {"observation_id": observation_id}
+
+    t0 = _monotonic()
+    try:
+        s3_result, s3_data_bytes = _scene3d_fetch(
+            runtime,
+            observation_id,
+            eff_timeout,
+            camera_id=eff_cam,
+            priority=eff_priority,
+        )
+        cloud, stored_res = _scene3d_store(
+            runtime,
+            observation_id,
+            eff_corr,
+            s3_result,
+            s3_data_bytes,
+            camera_id=eff_cam,
+        )
+    except Exception as error:
+        reason = short_reason(type(error).__name__ + ":" + str(error))
+        return None, None, {"status": "unknown", "reason": f"scene3d_unavailable:{reason}"}
+    s3_latency_s = max(0.0, _monotonic() - t0)
+
+    if not isinstance(cloud, dict) or s3_data_bytes is None:
+        return None, None, stored_res if isinstance(stored_res, dict) else {}
+
+    _remember(runtime, observation_id, "scene3d", (cloud, stored_res), bundle=bundle if "cameras" in bundle else None)
+
+    ot_entry = _memo(runtime, observation_id).get("object_table")
+    cached_table = ot_entry[0] if isinstance(ot_entry, tuple) and ot_entry and isinstance(ot_entry[0], dict) else None
+    cached_ot_res = ot_entry[2] if isinstance(ot_entry, tuple) and len(ot_entry) > 2 and isinstance(ot_entry[2], dict) else None
+    raw_objs = (cached_ot_res.get("diagnostics") or {}).get("objects") if isinstance(cached_ot_res, dict) else None
+    _sync_virtual_field(runtime, bundle, cached_table, cloud_npz=s3_data_bytes, raw_objects=raw_objs)
+
+    # 回填内部 perception 归档（补齐 scene3d 句柄与七段计时中的 points_serialize_s）及 spatial_snapshot
+    store = getattr(runtime, "store", None)
+    read_state = getattr(store, "read_state", None)
+    set_state = getattr(store, "set_state", None)
+    s3_diag = dict(
+        status=stored_res.get("status") or "conditional",
+        reason=stored_res.get("reason"),
+        artifact=cloud.get("artifact"),
+        points=cloud.get("points"),
+        latency_s=round(s3_latency_s, 3),
+        service_timing=(stored_res.get("diagnostics") or {}).get("service_timing"),
+        npz_bytes=(stored_res.get("diagnostics") or {}).get("npz_bytes"),
+        cache_hit=(stored_res.get("diagnostics") or {}).get("cache_hit"),
+        hydrated_on_demand=True,
+    )
+    if callable(read_state) and callable(set_state):
+        try:
+            perc_rec = read_state("perception", observation_id)
+            if isinstance(perc_rec, dict):
+                updated_perc = deepcopy(perc_rec)
+                updated_perc["scene3d"] = dict(cloud)
+                diag = dict(updated_perc.get("diagnostics") or {})
+                diag["scene3d"] = s3_diag
+                prev_total = float(diag.get("latency_s") or 0.0)
+                diag["stage_timing_s"] = _collect_obs3d_stage_timing(
+                    (diag.get("object_table") or {}).get("service_timing"),
+                    s3_diag.get("service_timing"),
+                    total_s=prev_total + s3_latency_s,
+                )
+                updated_perc["diagnostics"] = diag
+                updated_perc["stage_timing_s"] = diag["stage_timing_s"]
+                set_state("perception", observation_id, updated_perc)
+        except Exception:
+            pass
+        try:
+            snap = read_state("perception", "spatial_snapshot")
+            if isinstance(snap, dict) and snap.get("observation_id") == observation_id:
+                updated_snap = dict(snap, cloud_artifact=cloud.get("artifact"))
+                set_state("perception", "spatial_snapshot", updated_snap)
+        except Exception:
+            pass
+    try:
+        if store is not None and callable(getattr(store, "event", None)):
+            store.event(
+                "geometry.scene3d_hydrated",
+                {
+                    "observation_id": observation_id,
+                    "camera_id": eff_cam,
+                    "artifact": cloud.get("artifact"),
+                    "points": cloud.get("points"),
+                    "latency_s": round(s3_latency_s, 3),
+                    "cache_hit": s3_diag.get("cache_hit"),
+                },
+                eff_corr,
+                world_kind="internal",
+            )
+    except Exception:
+        pass
+    return cloud, s3_data_bytes, stored_res
+
+
+def attached_scene3d(runtime, observation_id, *, hydrate: bool = False):
+    """读取与 `observation_id` 关联的 scene3d 句柄；`hydrate=True` 时对懒句柄按需透明水合。"""
+    if not observation_id:
+        return None
+    memo = _memo(runtime, observation_id)
+    entry = memo.get("scene3d")
+    if isinstance(entry, tuple) and entry and isinstance(entry[0], dict):
+        return entry[0]
+    if hydrate and isinstance(memo.get("scene3d_lazy"), dict):
+        cloud, _, _ = ensure_scene3d_hydrated(runtime, observation_id)
+        return cloud
+    return None
 
 
 def _scene3d_store(runtime, observation_id, correlation, result, data, *, camera_id=None):
@@ -964,6 +1147,10 @@ def _sync_virtual_field(runtime, bundle, table, *, cloud_npz=None, raw_objects=N
             next_vf = prev_vf.clone()
             prev_ingested = getattr(prev_vf, "_ingested_table_obs_id", None)
             same_obs_ingested = bool(obs_id is not None and prev_ingested == obs_id)
+            if obs_id is not None and getattr(prev_vf, "observation_id", None) != obs_id and cloud_npz is None:
+                # 切换到新观测且尚未按需水合点云时，清空旧观测残留点云，避免跨帧复用过期 3D 点
+                next_vf._cloud_data = None
+                next_vf.cloud = None
             eff_table = None if same_obs_ingested else (table if isinstance(table, dict) else None)
             next_vf.update_from_observation(
                 eff_table,
@@ -1216,7 +1403,13 @@ def attachments(
     diagnostics.update(object_table={"status": "disabled"}, scene3d={"status": "disabled"})
     s3_prefetch = None
     ot_dispatched = threading.Event()
-    if object_table_on and scene3d_on and "object_table" not in memo and "scene3d" not in memo:
+    lazy_s3 = _should_lazy_scene3d(
+        runtime,
+        object_table_on=object_table_on,
+        scene3d_on=scene3d_on,
+        is_program=is_program,
+    )
+    if (not lazy_s3) and object_table_on and scene3d_on and "object_table" not in memo and "scene3d" not in memo:
         # 待 /object_table 请求字节已通过 TCP 写入套接字后零睡眠触发 /points 并发飞行，严格保障服务端 FIFO 顺序
         s3_box = {}
         def _run_s3():
@@ -1248,7 +1441,7 @@ def attachments(
             else:
                 try:
                     table, overlay, result = _object_table(runtime, observation_id, timeout_s,
-                                                           int(getattr(features, "obs3d_max_objects", 10)),
+                                                           int(getattr(features, "obs3d_max_objects", 20)),
                                                            camera_id=cam_id,
                                                            targets=attached_targets(
                                                                embodiment_of(runtime),
@@ -1376,6 +1569,36 @@ def attachments(
                     s3_latency_s = float(elapsed) + max(0.0, _monotonic() - t_joined)
                 else:
                     s3_latency_s = max(0.0, _monotonic() - float(s3_box.get("t_start", t0)))
+            elif lazy_s3:
+                # 懒拉模式：附着期跳过 `/points`，仅保存轻量句柄与内部水合元信息（endpoint/priority 严禁进入模型可见载荷）
+                if isinstance(table, dict):
+                    cloud = dict(
+                        status="lazy",
+                        camera_id=cam_id,
+                        table_z=table.get("table_z"),
+                        use=SCENE3D_USE_LAZY,
+                    )
+                    result = {"status": "lazy"}
+                    lazy_meta = dict(
+                        observation_id=observation_id,
+                        camera_id=cam_id,
+                        endpoint=routed_ep,
+                        timeout_s=timeout_s,
+                        priority=req_priority,
+                        table_z=table.get("table_z"),
+                        correlation=dict(correlation),
+                        bundle=bundle,
+                        reply=reply,
+                    )
+                    try:
+                        _remember(runtime, observation_id, "scene3d_lazy", lazy_meta, bundle=bundle)
+                    except Exception as error:
+                        _record_postprocess_error(runtime, diagnostics, correlation, "remember_scene3d_lazy", error)
+                else:
+                    # 当同副本 `/object_table` 本身不可用时诚实同步回报不可用，绝不伪装为可用懒句柄
+                    cloud = table if isinstance(table, str) else "unavailable: object_table_unavailable"
+                    result = {}
+                s3_latency_s = 0.0
             else:
                 try:
                     s3_result, s3_data_bytes = _scene3d_fetch(

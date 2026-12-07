@@ -122,11 +122,11 @@ class TestB5HandlesAndThinPlateRetention(unittest.TestCase):
 
 
 class TestC3Obs3dMaxObjects20(unittest.TestCase):
-    def test_config_and_obs3d_request_default_max_objects_10_and_supports_override_20(self) -> None:
+    def test_config_and_obs3d_request_default_max_objects_20_and_reports_truncated_count(self) -> None:
         cfg_default = Config()
         cfg_loaded = Config.load(environ={}, ignore_local=True)
-        self.assertEqual(cfg_default.features.obs3d_max_objects, 10)
-        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 10)
+        self.assertEqual(cfg_default.features.obs3d_max_objects, 20)
+        self.assertEqual(cfg_loaded.features.obs3d_max_objects, 20)
 
         captured_reqs: list[dict] = []
 
@@ -139,13 +139,15 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                     fake_object((0.2 + 0.01 * i, 0.0, 0.04), 0.08, 0.0, label=(100 + i, 120))
                     for i in range(15)
                 ]
+                omitted = max(0, len(objs) - body["max_objects"])
                 resp = {
                     "status": "ok",
                     "version": "object-table-v5",
                     "support_z_m": body["support_z_m"],
                     "objects": objs[: body["max_objects"]],
                     "requested": [],
-                    "omitted": max(0, len(objs) - body["max_objects"]),
+                    "omitted": omitted,
+                    **({"truncated_count": omitted} if omitted > 0 else {}),
                     "timing": {"total_s": 0.01},
                 }
                 raw = json.dumps(resp).encode("utf-8")
@@ -159,7 +161,7 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                 return None
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -190,6 +192,7 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                         identity=dict(IDENTITY),
                         embodiment=ARX_X5_PROFILE,
                     )
+                    # 默认 obs3d_max_objects=20：15 个候选零截断，不注入 truncated_count
                     table, _overlay, _raw = obs3d._object_table(
                         runtime,
                         bundle["observation_id"],
@@ -198,24 +201,199 @@ class TestC3Obs3dMaxObjects20(unittest.TestCase):
                         camera_id="cam_head",
                     )
                     self.assertEqual(len(captured_reqs), 1)
-                    self.assertEqual(captured_reqs[0]["max_objects"], 10)
-                    self.assertEqual(len(table["rows"]), 10)
-                    # 显式覆写 obs3d_max_objects=20 时完整透传上限 20 并返回全部 15 行
-                    table_20, _overlay_20, _raw_20 = obs3d._object_table(
+                    self.assertEqual(captured_reqs[0]["max_objects"], 20)
+                    self.assertEqual(len(table["rows"]), 15)
+                    self.assertNotIn("truncated_count", table)
+                    self.assertNotIn("truncated_count", table.get("spatial_meta") or {})
+                    # 显式收紧上限至 10 时截断 5 个物体，表顶层与 spatial_meta 均透明透出 truncated_count=5
+                    table_10, _overlay_10, _raw_10 = obs3d._object_table(
                         runtime,
                         bundle["observation_id"],
                         5.0,
-                        20,
+                        10,
                         camera_id="cam_head",
                     )
                     self.assertEqual(len(captured_reqs), 2)
-                    self.assertEqual(captured_reqs[1]["max_objects"], 20)
-                    self.assertEqual(len(table_20["rows"]), 15)
+                    self.assertEqual(captured_reqs[1]["max_objects"], 10)
+                    self.assertEqual(len(table_10["rows"]), 10)
+                    self.assertEqual(table_10["truncated_count"], 5)
+                    self.assertEqual(table_10["spatial_meta"]["truncated_count"], 5)
                 finally:
                     store.close()
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class TestGeom3dFallbackZeroDetection(unittest.TestCase):
+    """回归测试：SAM 3.1 零检出纯 3D 几何前景兜底（倾斜桌面正交高度、3D 机械臂胶囊扣除、光晕/低置信过滤与非盲帧零触发）。"""
+
+    def _build_tilted_table_scene(self, *, H: int = 120, W: int = 160, support_z: float = 0.765):
+        """构造含 1.8 deg 倾斜桌面、2 个桌面真实物体、悬停机械臂 3D 胶囊、低置信背景条与标定相机的合成重建场景。"""
+        K = np.array([[180.0, 0.0, W / 2.0], [0.0, 180.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        # 俯视偏前相机位于 (0.0, -0.55, 1.35) 朝向桌面中心
+        cam_pos = np.array([0.0, -0.55, 1.35], dtype=np.float64)
+        z_cam = np.array([0.0, 0.55, -0.585], dtype=np.float64)
+        z_cam /= np.linalg.norm(z_cam)
+        x_cam = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        y_cam = np.cross(z_cam, x_cam)
+        y_cam /= np.linalg.norm(y_cam)
+        x_cam = np.cross(y_cam, z_cam)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = np.column_stack([x_cam, y_cam, z_cam])
+        T[:3, 3] = cam_pos
+
+        # 倾斜 1.8 deg 的桌面平面（绕 x 轴倾斜，y 方向高程线性漂移 > 0.015m，检验正交平面高度消倾）
+        tilt_rad = np.radians(1.8)
+        n_w = np.array([0.0, -np.sin(tilt_rad), np.cos(tilt_rad)], dtype=np.float64)
+        o_w = np.array([0.0, 0.0, support_z], dtype=np.float64)
+
+        us, vs = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+        dirs_cam = np.stack([(us - K[0, 2]) / K[0, 0], (vs - K[1, 2]) / K[1, 1], np.ones_like(us)], axis=-1)
+        dirs_w = np.einsum("ij,hwj->hwi", T[:3, :3], dirs_cam)
+        denom = np.einsum("hwi,i->hw", dirs_w, n_w)
+        t_hit = np.dot(o_w - cam_pos, n_w) / np.where(np.abs(denom) > 1e-6, denom, -1.0)
+        t_hit = np.clip(t_hit, 0.2, 2.5)
+        X = cam_pos[None, None, :] + dirs_w * t_hit[..., None]
+        # 模拟真实 VGGT 连续深度置信度分布（近景桌面高、远景边缘低）
+        conf = np.linspace(0.20, 0.85, H, dtype=np.float32)[:, None] * np.ones((1, W), dtype=np.float32)
+
+        # 物体 1（桌面左侧，高度 +0.05m）与物体 2（桌面右侧，高度 +0.04m）
+        m_obj1 = np.zeros((H, W), dtype=bool)
+        m_obj1[45:65, 35:58] = True
+        X[m_obj1] += n_w[None, :] * 0.050
+        conf[m_obj1] = 0.92
+
+        m_obj2 = np.zeros((H, W), dtype=bool)
+        m_obj2[52:70, 100:124] = True
+        X[m_obj2] += n_w[None, :] * 0.040
+        conf[m_obj2] = 0.90
+
+        # 机械臂 3D 线段悬停在物体 1 上方 0.16m（2D 投影会遮挡物体 1，但 3D 胶囊在上方不重合）
+        p1_cen = X[m_obj1].mean(axis=0)
+        seg_a = p1_cen + np.array([-0.06, -0.02, 0.16])
+        seg_b = p1_cen + np.array([0.06, 0.02, 0.16])
+        # 在像素空间放置一段与该机械臂重合的 3D 臂块（须被 3D 胶囊扣除）
+        m_arm = np.zeros((H, W), dtype=bool)
+        m_arm[18:30, 35:58] = True
+        X[m_arm] = 0.5 * (seg_a + seg_b)
+        conf[m_arm] = 0.88
+
+        # 远端低置信背景噪点块（conf_rank < 0.25，须被 geom_low_conf 过滤）
+        m_bg_low = np.zeros((H, W), dtype=bool)
+        m_bg_low[8:20, 125:145] = True
+        X[m_bg_low] += n_w[None, :] * 0.060
+        conf[m_bg_low] = 0.22
+
+        # 顶部边沿低置信区，确保 conf_p10 约为 0.21 左右
+        conf[:4, :] = 0.05
+        # 转换为深度图（沿相机 Z 轴）
+        Ti = np.linalg.inv(T)
+        Xc = np.einsum("ij,hwj->hwi", Ti[:3, :3], X) + Ti[:3, 3]
+        depth_m = np.clip(Xc[..., 2], 0.1, 3.0).astype(np.float32)
+
+        img_rgb = np.full((H, W, 3), 120, dtype=np.uint8)
+        img_rgb[m_obj1] = [190, 60, 60]
+        img_rgb[m_obj2] = [60, 170, 70]
+        return img_rgb, K, T, support_z, depth_m, conf, [[seg_a.tolist(), seg_b.tolist()]], m_obj1, m_obj2, m_arm
+
+    def test_geom_3d_fallback_triggers_only_on_zero_sam_and_filters_robot_and_low_conf(self) -> None:
+        vggt_svc = vggt_height_service
+        img_rgb, K, T, support_z, depth_m, conf, segments, m_obj1, m_obj2, m_arm = self._build_tilted_table_scene()
+        img_b64 = _encode_rgb_b64(img_rgb)
+
+        orig_run = vggt_svc._run_vggt_batch
+        orig_seg = vggt_svc.sam31_segment
+        orig_mode = vggt_svc.OT["seg_backend"]
+        key = vggt_svc.image_key(base64.b64decode(img_b64), K)
+        try:
+            vggt_svc.OT["seg_backend"] = "sam31"
+            vggt_svc._run_vggt_batch = lambda _imgs: ([depth_m], [conf], "fake", 0.001)
+
+            # 1) SAM 3.1 返回 0 实例（模拟 store_tools_in_toolbox 全盲帧）-> 触发纯 3D 几何兜底
+            vggt_svc.sam31_segment = lambda *_a, **_kw: ([], [0], {"total_s": 0.0}, 0.0, [0.18])
+            ans_fb = vggt_svc.object_table(
+                {
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "robot_segments_m": segments,
+                    "robot_radius_m": 0.06,
+                    "max_objects": 20,
+                }
+            )
+            self.assertEqual(ans_fb["status"], "ok")
+            self.assertTrue(ans_fb["backend"].endswith("+geom_3d_fallback"))
+            self.assertTrue(ans_fb["geom_fallback"]["triggered"])
+            self.assertEqual(ans_fb["geom_fallback"]["source"], "geom_3d_fallback")
+            self.assertEqual(len(ans_fb["objects"]), 2, ans_fb["objects"])
+            self.assertNotIn("truncated_count", ans_fb)
+            for obj in ans_fb["objects"]:
+                self.assertEqual(obj.get("source"), "geom_3d_fallback")
+                self.assertIsNone(obj.get("iou_pred"))
+                self.assertLessEqual(float(obj["track_conf"]), 0.45)
+                self.assertEqual(obj["track_status"], "geom_fallback")
+                self.assertTrue(obj["quality"] == "geom_3d_fallback" or "geom_3d_fallback" in obj["flags"])
+                # 确认检出的两个物体均在桌面高度附近，绝无半空机械臂幽灵
+                self.assertLess(obj["top_z_m"], support_z + 0.10)
+
+            # 2) max_objects=1 时截断 1 个物体，透明透出 truncated_count=1
+            ans_trunc = vggt_svc.object_table(
+                {
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "robot_segments_m": segments,
+                    "robot_radius_m": 0.06,
+                    "max_objects": 1,
+                }
+            )
+            self.assertEqual(len(ans_trunc["objects"]), 1)
+            self.assertEqual(ans_trunc["omitted"], 1)
+            self.assertEqual(ans_trunc["truncated_count"], 1)
+
+            # 3) SAM 3.1 已有 >=1 个有效物体时，几何兜底 100% 零触发（防跷跷板）
+            vggt_svc.sam31_segment = lambda *_a, **_kw: ([(m_obj1, 0, 0.88)], [1], {"total_s": 0.0}, 0.0, [0.88])
+            ans_sam = vggt_svc.object_table(
+                {
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "robot_segments_m": segments,
+                    "robot_radius_m": 0.06,
+                    "max_objects": 20,
+                }
+            )
+            self.assertEqual(len(ans_sam["objects"]), 1)
+            self.assertNotIn("geom_fallback", ans_sam)
+            self.assertNotIn("geom_3d_fallback", ans_sam["backend"])
+            self.assertIsNone(ans_sam["objects"][0].get("source"))
+            self.assertEqual(ans_sam["objects"][0]["quality"], "ok")
+
+            # 4) SAM 3.1 仅检出被 screen() 判为 robot 的掩码时，兜底绝不复活机械臂掩码，同时仍能恢复桌面物体
+            vggt_svc.sam31_segment = lambda *_a, **_kw: ([(m_arm, 0, 0.72)], [1], {"total_s": 0.0}, 0.0, [0.72])
+            ans_rob_only = vggt_svc.object_table(
+                {
+                    "image_b64": img_b64,
+                    "K": K.tolist(),
+                    "T_world_camera": T.tolist(),
+                    "support_z_m": support_z,
+                    "robot_segments_m": segments,
+                    "robot_radius_m": 0.06,
+                    "max_objects": 20,
+                }
+            )
+            self.assertEqual(len(ans_rob_only["objects"]), 2)
+            self.assertTrue(all(o["top_z_m"] < support_z + 0.10 for o in ans_rob_only["objects"]))
+        finally:
+            vggt_svc._run_vggt_batch = orig_run
+            vggt_svc.sam31_segment = orig_seg
+            vggt_svc.OT["seg_backend"] = orig_mode
+            with vggt_svc.CLOCK:
+                vggt_svc.CACHE.pop(key, None)
 
 
 def _encode_rgb_b64(img_rgb: np.ndarray) -> str:

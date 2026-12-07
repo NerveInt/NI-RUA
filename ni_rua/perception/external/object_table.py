@@ -2232,6 +2232,9 @@ def object_table_query(
             obs_robot_state = None
     run_contract = extract_run_contract(runtime)
     spatial_meta = derive_table_spatial_meta(objects, answer.get("support_z_m"))
+    truncated_count = int(answer.get("truncated_count") or answer.get("omitted") or 0)
+    if truncated_count > 0:
+        spatial_meta = dict(spatial_meta or {}, truncated_count=truncated_count)
     value = dict(source=SOURCE, measured=False, camera_id=camera_id, support_z_m=_r(answer.get("support_z_m")),
                  columns=COLUMNS + ["label"] if with_label else COLUMNS, rows=rows_from(objects, with_label),
                  grasp_hints=grasp_hints_from(
@@ -2243,6 +2246,14 @@ def object_table_query(
                  ),
                  track_meta=track_meta,
                  omitted=answer.get("omitted", 0), overlay_cameras=[name for name, _, _ in overlays])
+    if truncated_count > 0:
+        value["truncated_count"] = truncated_count
+    geom_fb = answer.get("geom_fallback")
+    if isinstance(geom_fb, dict) and geom_fb.get("triggered"):
+        value["geom_fallback"] = dict(
+            source=str(geom_fb.get("source") or "geom_3d_fallback"),
+            n_accepted=int(geom_fb.get("n_accepted", len(objects))),
+        )
     if sanitized_surfaces or "support_surfaces" in answer:
         value["support_surfaces"] = sanitized_surfaces
     if sanitized_parts or "suppressed_parts" in answer:
@@ -2357,6 +2368,8 @@ def object_table_query(
             "cavity_depth_m": o.get("cavity_depth_m"),
             "surface_slices_m": o.get("surface_slices_m"),
         }
+        if o.get("source"):
+            item_diag["source"] = o["source"]
         diagnostics_objects.append(item_diag)
     svc_timing = answer.get("timing")
     queue_wait_s = answer.get("queue_wait_s")

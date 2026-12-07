@@ -11,11 +11,11 @@ Two configuration switches—both enabled by default under `features.external_pe
 |---|---|---|
 | `features.startup_inline_grounding` | `true` | Embeds initial `obs_1` measured robot state, `cam_head` overview RGB, and `obs3d` (`object_table` + `scene3d` handle) directly into the opening turn |
 | `features.object_table_observe` | `true` | Attaches the head-camera `object_table` JSON to every full observation reply (plus an ID overlay image on explicit `robot_observe` calls) |
-| `features.scene3d_observe` | `true` | Saves the head-camera 3D point cloud as a `scene3d_points` NPZ artifact and attaches its short artifact handle |
+| `features.scene3d_observe` | `true` | Attaches a lightweight lazy `scene3d` handle alongside `object_table_observe` (fetching `/points` and saving the `scene3d_points` NPZ artifact only on demand when 3D point-cloud data is actually read; eager when standalone, `multiview_scene3d=true`, or invoked inside `program_run`) |
 | `features.persistent_object_tracking` | `false` | Opt-in bounded sliding-window SAM 3.1 streaming video tracks (`track_meta.persistent_ids=true`) across observations and exposes `geometry_query(kind="reanchor_tracks")` |
 | `features.multiview_scene3d` | `false` | Opt-in calibrated wrist-camera fusion (`multiview_cluster.py`) into `scene3d_observe` when active wrist cameras have near-field tabletop frustum coverage (within `0.42 m`), sharing `MULTIVIEW_CACHE` with on-demand `scene3d` |
 | `features.obs3d_timeout_s` | `60` | Per-request HTTP timeout (seconds) for the VGGT service attachment calls |
-| `features.obs3d_max_objects` | `10` | Maximum object rows included in the inline attached table (on-demand `geometry_query` calls retain `object_table_max_objects = 20`) |
+| `features.obs3d_max_objects` | `20` | Maximum object rows included in the inline attached table (matches `object_table_max_objects = 20`; when candidates exceed this limit, `truncated_count` is reported in the table and `spatial_meta`) |
 | `features.obs3d_action_overlay` | `false` | Experimental: also attaches the visual ID overlay image to `robot_action` and `robot_wait` replies |
 
 The on-demand tool switches (`features.object_table` and `features.scene3d`) remain independent: when enabled, the model can still call `geometry_query(kind="object_table")` (for custom text labels, point prompts, wrist-camera projections, or, on an embodiment with the `cross_view` support tag such as the SO-101, the [cross-view check](object_table.md#cross-view-check) of the rows against a second camera) and `geometry_query(kind="scene3d")` (for custom voxel resolutions or wrist-camera point clouds). Whenever either `scene3d` or `scene3d_observe` is enabled, `scene3d_helpers.py` is automatically provisioned into every `program_run` workspace.
@@ -35,7 +35,7 @@ Attachments are added **only to primary actor model replies** (never to internal
 
 This split reflects empirical usage patterns: in recorded `insert_tubes` episodes, the actor called `robot_observe` 1.2 times per episode on average, whereas 8.6 `robot_action` / `robot_wait` replies per episode carried a terminal observation. Attaching the compact JSON table to every terminal action observation gives the model continuous 3D state updates, while restricting the `640 × 480` ID overlay image to explicit `robot_observe` calls avoids bloating image counts on every motion step.
 
-For each new observation, the Harness makes at most one service call per enabled kind (`/object_table` followed by `/points`, which reuses the cached VGGT reconstruction on the server). The most recent result is cached in memory by `observation_id`: if the model subsequently calls `robot_observe` at the same paused state covered by the preceding action reply, the cached rows and point-cloud artifact handle are reused immediately (appending the cached ID overlay image without re-querying the GPU service).
+For each new observation under default `object_table_observe=true` + `scene3d_observe=true` (`multiview_scene3d=false`), the Harness sends only `/object_table` during attachment and records a lightweight lazy `scene3d` handle (`status="lazy"`); `/points` is fetched on demand (reusing the cached VGGT reconstruction on the server via `image_sha256` and `VGGT_CACHE=128`) and persisted locally only when a caller actually reads dense point-cloud data (e.g. `geometry_query(kind="scene3d")` with point-cloud ops or without queries to materialize an `artifact` ref, or `compute_placement_candidates`). Standalone `scene3d_observe`, `multiview_scene3d=true`, and `program_run` `robot_observe` calls continue to hydrate `/points` eagerly. The most recent result is cached in memory by `observation_id`: if the model subsequently calls `robot_observe` at the same paused state covered by the preceding action reply, the cached rows and `scene3d` handle are reused immediately (appending the cached ID overlay image without re-querying the GPU service).
 
 ## Attached Reply Format
 
@@ -62,17 +62,30 @@ Immediately after the standard observation JSON and camera images, the response 
   `columns` (retained on every frame so each observation's positional rows stay self-describing) and `rows` follow the standard `object_table` schema (IDs `o1..oN`, 3D center, top/bottom $z$, horizontal length/width/yaw, 3D tilt, support, and quality flags, with no hidden object names or simulator truth). `note` reflects both overlay delivery and ID scope: per-observation tables state `ids are per observation`, whereas when `track_meta.persistent_ids=true` is active it dynamically states `ids are persistent episode tracks (see track_meta)`. `grasp_hints` maps each object ID to precomputed grasp reference geometry (`pad_z_m` set to the object's center $z$ and adjusted for thin tabletop or stacked objects, `fingertip_support_clearance_m`, `opening_check` against the `88.8 mm` jaw opening, `elongated`, principal-branch `across_yaw_deg = yaw_deg ± 90°` for horizontally elongated objects, and `stand_upright_angles_deg` for lying elongated objects). `held` is populated by `features.held_perception` when an arm is holding an object. On `robot_observe`, an overlay image of `cam_head` with object contours and `o1..oN` labels is appended using the active image transport encoding.
   `generic` (SAM 3.1 backend) states the class-agnostic prompt, its score `threshold`, the candidates at or above it (`n_instances`, before the geometric filters) and the best candidate score `max_score` (also below the threshold; `null` when nothing was scored), so a near-empty table with a low `max_score` reads as low detector confidence rather than an empty scene. `object_labels` echoes the model-named phrases this table was segmented with (see [below](#model-named-labels-object_labels)); with a non-empty list the table also carries the `label` column and `labels` (per phrase `status` `ok` / `no_match` / `filtered` and matched `ids`).
 - **With `scene3d_observe=true`**:
-  ```json
-  {
-    "observation_id": "obs-...",
-    "scene3d": {
-      "artifact": "artifact:ref_7",
-      "points": 14820,
-      "table_z": 0.765,
-      "use": "program_run: import scene3d_helpers as s3; s3.load(artifact); print(s3.API) lists the queries"
+  - Under default `object_table_observe=true` + `scene3d_observe=true` (`multiview_scene3d=false`), a lightweight lazy handle is attached without eagerly calling `/points`:
+    ```json
+    {
+      "observation_id": "obs-...",
+      "scene3d": {
+        "status": "lazy",
+        "camera_id": "cam_head",
+        "table_z": 0.765,
+        "use": "lazy on-demand 3D point cloud: call geometry_query(kind='scene3d', observation_id=..., queries=[{'op':...}]) to auto-fetch and query (<50ms cached), or geometry_query(kind='scene3d', observation_id=...) to get an artifact handle for s3.load(artifact) (s3.API)"
+      }
     }
-  }
-  ```
+    ```
+  - When already hydrated (or when `scene3d_observe=true` runs standalone, with `multiview_scene3d=true`, or inside `program_run`), the materialized artifact handle is attached directly:
+    ```json
+    {
+      "observation_id": "obs-...",
+      "scene3d": {
+        "artifact": "artifact:ref_7",
+        "points": 14820,
+        "table_z": 0.765,
+        "use": "geometry_query(kind='scene3d', queries=[{'op':...}]) (<5ms in-process), or program_run: import scene3d_helpers as s3; s3.load(artifact) (s3.API)"
+      }
+    }
+    ```
   To keep inline token overhead minimal, the full bounding boxes and helper docstrings returned by on-demand `geometry_query(kind="scene3d")` are omitted here and remain accessible via `scene3d_helpers.API`. Within the same actor model-context epoch, the static `scene3d.use` hint is delivered once and omitted on subsequent actor replies (automatically re-delivered after any context reset, under `context_delivery="full"`, and always retained for `program_run` callers and archived `perception` state).
 - **With both switches enabled**: A single JSON text item containing both `"object_table"` and `"scene3d"` keys, followed by the overlay image (on `robot_observe` only).
 - **Graceful degradation on service error or timeout**: If the VGGT service is unreachable, times out, or returns an error, the corresponding key is set to `"unavailable: <reason>"` (`service_down`, `timeout`, or the service error code) and the observation and action receipt are delivered normally. Any unexpected exception during action-reply attachment is caught and logged so a completed physical action never fails due to an auxiliary perception error.
