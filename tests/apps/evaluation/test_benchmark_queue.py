@@ -1967,19 +1967,56 @@ if lease: lease.close()
 
     def test_video_pool_gate_rejects_unconfirmed_cleanup_and_cancels_pending_on_interrupt(self):
         from ni_rua.apps.evaluation.episode import episode_ready_for_video_pool
-        from ni_rua.apps.evaluation.video_export import BoundedVideoExportPool
+        from ni_rua.apps.evaluation.video_export import (
+            BoundedVideoExportPool,
+            VIDEO_EXPORT_QUEUE_HANDOFF_ENV,
+            spawn_async_video_encode,
+        )
 
         handoff = {"job_path": "/tmp/v.json", "run_dir": "/tmp/r"}
+        # 硬前置拒收：空 summary / unknown 终态 / 未封存评分 / 各类未确认清理
         self.assertFalse(episode_ready_for_video_pool(None, {"process_exit_confirmed": True}, handoff))
-        self.assertFalse(episode_ready_for_video_pool({"cleanup_status": "failed"}, {"process_exit_confirmed": True}, handoff))
-        self.assertFalse(episode_ready_for_video_pool({"cleanup_status": "completed"}, {"worker_exit_confirmed": False}, handoff))
+        self.assertFalse(episode_ready_for_video_pool({}, {"gateway_exit_confirmed": True, "worker_exit_confirmed": None}, handoff))
         self.assertFalse(episode_ready_for_video_pool(
-            {"cleanup_status": "completed", "cleanup": {"robot": {"process_exit_confirmed": False}}},
+            {"status": "unknown", "task_success": True, "cleanup_status": "completed"},
+            {"process_exit_confirmed": True, "worker_exit_confirmed": True},
+            handoff,
+        ))
+        self.assertFalse(episode_ready_for_video_pool(
+            {"status": "completed", "task_success": None, "normalized_score": None, "cleanup_status": "completed"},
+            {"process_exit_confirmed": True, "worker_exit_confirmed": True},
+            handoff,
+        ))
+        for bad_cleanup in ("failed", "unknown", "native_close_unconfirmed", "worker_exit_failed"):
+            self.assertFalse(episode_ready_for_video_pool(
+                {"status": "completed", "decision_complete_at": "2026-12-07T06:00:00Z", "cleanup_status": bad_cleanup},
+                {"process_exit_confirmed": True},
+                handoff,
+            ))
+        self.assertFalse(episode_ready_for_video_pool(
+            {"status": "completed", "task_success": False, "cleanup_status": "forced_termination"},
+            {"gateway_exit_confirmed": True, "worker_exit_confirmed": None},
+            handoff,
+        ))
+        self.assertFalse(episode_ready_for_video_pool(
+            {"status": "completed", "task_success": True, "cleanup_status": "completed"},
+            {"worker_exit_confirmed": False},
+            handoff,
+        ))
+        self.assertFalse(episode_ready_for_video_pool(
+            {"status": "completed", "task_success": True, "cleanup_status": "completed", "cleanup": {"robot": {"process_exit_confirmed": False}}},
             {},
             handoff,
         ))
         self.assertTrue(episode_ready_for_video_pool(
-            {"cleanup_status": "completed", "cleanup": {"robot": {"process_exit_confirmed": True}}},
+            {
+                "status": "completed",
+                "decision_complete_at": "2026-12-07T06:00:00Z",
+                "task_success": True,
+                "normalized_score": 1.0,
+                "cleanup_status": "completed",
+                "cleanup": {"robot": {"process_exit_confirmed": True}},
+            },
             {"process_exit_confirmed": True, "worker_exit_confirmed": True},
             handoff,
         ))
@@ -2012,6 +2049,211 @@ if lease: lease.close()
         summary_1 = json.loads((r1 / "summary.json").read_text())
         self.assertEqual(summary_1["video_export"]["status"], "cancelled")
         self.assertIsNone(summary_1["artifact_complete_at"])
+
+        # 端到端校验：当门禁拒收移交（例如 status=unknown + native_close_unconfirmed）时绝不拉起编码且改写 queued -> cancelled
+        bad_run = self.root / "rejected-handoff-run"
+        video_calls = []
+
+        def fake_bad_gateway(args, **kwargs):
+            run_dir = Path(args[args.index("--run-dir") + 1])
+            run_dir.mkdir(parents=True, exist_ok=True)
+            job_path = run_dir / "video_job.json"
+            job_path.write_text("{}")
+            (run_dir / "summary.json").write_text(json.dumps({
+                "status": "unknown",
+                "task_success": None,
+                "normalized_score": None,
+                "artifact_complete_at": None,
+                "cleanup_status": "native_close_unconfirmed",
+                "cleanup": {"robot": {"pid": 51001, "process_exit_confirmed": True, "native_close_acknowledged": False}},
+            }))
+            with mock.patch.dict(os.environ, {VIDEO_EXPORT_QUEUE_HANDOFF_ENV: kwargs["env"][VIDEO_EXPORT_QUEUE_HANDOFF_ENV]}):
+                spawn_async_video_encode(job_path, run_dir, {"run_id": "bad"})
+            return mock.Mock(pid=61001, returncode=0, poll=mock.Mock(return_value=0))
+
+        def make_spy_pool(*, max_workers=None, **kwargs):
+            return BoundedVideoExportPool(
+                max_workers=max_workers,
+                popen_fn=lambda cmd, **kw: video_calls.append(cmd),
+                **kwargs,
+            )
+
+        out_reject = self.root / "reject-handoff-queue"
+        sample = observation(free=30000)
+        with mock.patch.object(queue, "sample_gpus", return_value=sample), \
+             mock.patch.object(queue, "cgroup_pids_headroom", return_value=50000), \
+             mock.patch.object(queue, "COMPLETION_CHECK_INTERVAL_S", 0.01), \
+             mock.patch.object(queue.subprocess, "Popen", side_effect=fake_bad_gateway), \
+             mock.patch.object(queue, "BoundedVideoExportPool", side_effect=make_spy_pool):
+            queue.run_queue({"cases": [{**self.case, "run_dir": str(bad_run)}]}, out_reject)
+        self.assertEqual(video_calls, [])
+        bad_summary = json.loads((bad_run / "summary.json").read_text())
+        self.assertEqual(bad_summary["video_export"]["status"], "cancelled")
+        self.assertEqual(bad_summary["video_export"]["error"], "episode_not_ready_for_video_pool")
+        self.assertIsNone(bad_summary["artifact_complete_at"])
+        bad_status = json.loads((bad_run / "video_export_status.json").read_text())
+        self.assertEqual(bad_status["status"], "cancelled")
+
+    def test_video_pool_drain_kills_process_group_grandchildren_and_interrupt_never_spawns_new_encoder(self):
+        import sys as _sys
+        import time as _time
+        from ni_rua.apps.evaluation.video_export import (
+            BoundedVideoExportPool,
+            VIDEO_EXPORT_QUEUE_HANDOFF_ENV,
+            spawn_async_video_encode,
+        )
+
+        # 1) 真实 start_new_session 子进程派生孙进程（模拟 ffmpeg/ffprobe），drain 超时必须连同进程组清零无孤儿
+        pg_run = self.root / "pg-kill-run"
+        pg_run.mkdir()
+        (pg_run / "summary.json").write_text(json.dumps({"artifact_complete_at": None, "video_export": {"status": "queued"}}))
+        pid_file = pg_run / "grandchild.pid"
+        child_code = (
+            "import pathlib, subprocess, sys, time; "
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid)); "
+            "time.sleep(30)"
+        )
+
+        def spawn_real_pgrp(_cmd, **kwargs):
+            return subprocess.Popen(
+                [_sys.executable, "-c", child_code],
+                stdin=subprocess.DEVNULL,
+                stdout=kwargs["stdout"],
+                stderr=kwargs["stderr"],
+                start_new_session=True,
+                close_fds=True,
+            )
+
+        pool = BoundedVideoExportPool(max_workers=1, popen_fn=spawn_real_pgrp)
+        submitted = pool.submit(0, job_path=pg_run / "video_job.json", run_dir=pg_run, identity={"run_id": "pg"})
+        self.assertEqual(submitted["status"], "running")
+        wait_until = _time.monotonic() + 5.0
+        while not pid_file.is_file() and _time.monotonic() < wait_until:
+            _time.sleep(0.01)
+        self.assertTrue(pid_file.is_file(), "grandchild pid file was not created")
+        gpid = int(pid_file.read_text().strip())
+
+        def _cleanup_gc():
+            try:
+                os.kill(gpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(_cleanup_gc)
+        os.kill(gpid, 0)  # 确认孙进程确已存活
+
+        drained = pool.drain(running_timeout_s=0.05, poll_interval_s=0.01)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "failed")
+        self.assertIsNone(drained[0]["artifact_complete_at"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(gpid, 0)
+
+        # 校验单测 mock 假 PID 不会误调 os.killpg，回退 proc.terminate()
+        mock_run = self.root / "mock-kill-run"
+        mock_run.mkdir()
+        mock_proc = mock.Mock(pid=999999)
+        mock_proc.poll.return_value = None
+        mock_pool = BoundedVideoExportPool(max_workers=1, popen_fn=lambda _c, **_k: mock_proc)
+        mock_pool.submit(0, job_path=mock_run / "job.json", run_dir=mock_run, identity={"run_id": "m"})
+        with mock.patch("ni_rua.apps.evaluation.video_export.os.killpg", side_effect=AssertionError("must_not_killpg_mock")):
+            mock_pool.drain(running_timeout_s=0.0, poll_interval_s=0.01)
+        mock_proc.terminate.assert_called_once()
+
+        # 2) 队列中断（KeyboardInterrupt）收尾期 finish(running) 绝不拉起新的视频编码进程，直接标 cancelled
+        int_run = self.root / "interrupt-no-spawn-run"
+        video_popen_calls = []
+
+        class _GracefulGateway:
+            def __init__(self, run_dir, handoff_env_val):
+                self.pid = 62001
+                self.returncode = None
+                self._run_dir = run_dir
+                self._handoff_env_val = handoff_env_val
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self._run_dir.mkdir(parents=True, exist_ok=True)
+                job_path = self._run_dir / "video_job.json"
+                job_path.write_text("{}")
+                (self._run_dir / "summary.json").write_text(json.dumps({
+                    "status": "completed",
+                    "decision_complete_at": "2026-12-07T06:20:00Z",
+                    "task_success": True,
+                    "normalized_score": 1.0,
+                    "artifact_complete_at": None,
+                    "cleanup_status": "completed",
+                    "cleanup": {"robot": {"pid": 52001, "process_exit_confirmed": True, "native_close_acknowledged": True}},
+                }))
+                with mock.patch.dict(os.environ, {VIDEO_EXPORT_QUEUE_HANDOFF_ENV: self._handoff_env_val}):
+                    spawn_async_video_encode(job_path, self._run_dir, {"run_id": "int"})
+                self.returncode = 0
+
+        class _InterruptOnceEvent(threading.Event):
+            def __init__(self):
+                super().__init__()
+                self._raised = False
+
+            def wait(self, timeout=None):
+                if not self._raised:
+                    self._raised = True
+                    raise KeyboardInterrupt("synthetic_interrupt")
+                return super().wait(timeout)
+
+        class _FakeCleanupTracker:
+            def __init__(self, proc):
+                self.proc = proc
+                self.errors = []
+
+            def wait(self, _deadline):
+                return self.proc.poll() is not None
+
+            def capture(self):
+                pass
+
+            def signal(self, _sig):
+                pass
+
+            def remaining(self):
+                return []
+
+            def close(self):
+                pass
+
+        def launch_interrupt_gw(args, **kwargs):
+            run_dir = Path(args[args.index("--run-dir") + 1])
+            return _GracefulGateway(run_dir, kwargs["env"][VIDEO_EXPORT_QUEUE_HANDOFF_ENV])
+
+        def make_no_spawn_pool(*, max_workers=None, **kwargs):
+            return BoundedVideoExportPool(
+                max_workers=max_workers,
+                popen_fn=lambda cmd, **kw: video_popen_calls.append(cmd),
+                **kwargs,
+            )
+
+        out_int = self.root / "interrupt-no-spawn-queue"
+        sample = observation(free=30000)
+        with mock.patch.object(queue, "sample_gpus", return_value=sample), \
+             mock.patch.object(queue, "cgroup_pids_headroom", return_value=50000), \
+             mock.patch.object(queue.threading, "Event", _InterruptOnceEvent), \
+             mock.patch.object(queue, "GatewayCleanup", _FakeCleanupTracker), \
+             mock.patch.object(queue.subprocess, "Popen", side_effect=launch_interrupt_gw), \
+             mock.patch.object(queue, "BoundedVideoExportPool", side_effect=make_no_spawn_pool):
+            rc = queue.run_queue({"cases": [{**self.case, "run_dir": str(int_run)}]}, out_int)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(video_popen_calls, [])
+        int_state = json.loads((out_int / "state.json").read_text())
+        self.assertEqual(int_state["status"], "interrupted")
+        self.assertEqual(int_state["video_export_pool"]["submitted"], 1)
+        self.assertEqual(int_state["video_export_pool"]["cancelled"], 1)
+        self.assertEqual(int_state["cases"][0]["video_export"]["status"], "cancelled")
+        int_summary = json.loads((int_run / "summary.json").read_text())
+        self.assertEqual(int_summary["video_export"]["status"], "cancelled")
+        self.assertIsNone(int_summary["artifact_complete_at"])
 
 
 if __name__ == "__main__": unittest.main()

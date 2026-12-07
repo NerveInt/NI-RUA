@@ -48,6 +48,7 @@ from .video_export import (
     BoundedVideoExportPool,
     VIDEO_EXPORT_QUEUE_HANDOFF_ENV,
     load_video_export_handoff,
+    record_video_export_terminal,
     resolve_video_export_max_workers,
 )
 
@@ -1297,26 +1298,30 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
         record("case_stop_unconfirmed" if uncertain else "case_exited", case_index=index,
                returncode=entry["returncode"], summary=entry["summary"])
         # 原生评分封存、仿真退出确认且 GPU 租约释放后，再将视频编码移交至独立有界 CPU 导出池
-        if not uncertain:
-            try:
-                handoff = load_video_export_handoff(Path(entry["case"]["run_dir"]))
-            except (OSError, ValueError) as error:
-                entry["video_export"] = {
-                    "audience": "observer_only",
-                    "status": "failed",
-                    "async": True,
-                    "deferred_to_pool": True,
-                    "artifact_complete_at": None,
-                    "error": f"{type(error).__name__}: {error}",
-                }
-                record("case_video_export_failed", case_index=index, status="failed", error=entry["video_export"]["error"])
-                handoff = None
-            if handoff is not None and episode_ready_for_video_pool(summary, report, handoff):
+        run_dir_path = Path(entry["case"]["run_dir"])
+        try:
+            handoff = load_video_export_handoff(run_dir_path)
+        except (OSError, ValueError) as error:
+            failed = record_video_export_terminal(
+                run_dir_path,
+                None,
+                f"{type(error).__name__}: {error}",
+                status_name="failed",
+            )
+            entry["video_export"] = failed
+            if isinstance(entry.get("summary"), dict):
+                entry["summary"]["artifact_complete_at"] = None
+                entry["summary"]["video_export"] = dict(failed)
+            record("case_video_export_failed", case_index=index, status="failed", error=failed["error"])
+            handoff = None
+        if handoff is not None:
+            if not uncertain and episode_ready_for_video_pool(summary, report, handoff):
                 queued = video_pool.submit(
                     index,
                     job_path=handoff["job_path"],
                     run_dir=handoff["run_dir"],
                     identity=handoff.get("identity") or {},
+                    auto_start=not stop.is_set(),
                 )
                 entry["video_export"] = dict(queued)
                 state["video_export_pool"] = video_pool.snapshot()
@@ -1326,7 +1331,28 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
                     job_path=handoff["job_path"],
                     pool=state["video_export_pool"],
                 )
-                apply_video_export_results(video_pool.poll())
+                if not stop.is_set():
+                    apply_video_export_results(video_pool.poll())
+            else:
+                reason = "cleanup_stop_unconfirmed" if uncertain else "episode_not_ready_for_video_pool"
+                rejected = record_video_export_terminal(
+                    run_dir_path,
+                    handoff["job_path"],
+                    reason,
+                    status_name="cancelled",
+                )
+                entry["video_export"] = rejected
+                if isinstance(entry.get("summary"), dict):
+                    entry["summary"]["artifact_complete_at"] = None
+                    entry["summary"]["video_export"] = dict(rejected)
+                record(
+                    "case_video_export_cancelled",
+                    case_index=index,
+                    job_path=handoff["job_path"],
+                    status="cancelled",
+                    artifact_complete_at=None,
+                    error=reason,
+                )
 
     default_launch_cap = QueueConfig().max_parallel
     initial_budget = max(INITIAL_LAUNCH_LIMIT, max_parallel) if INITIAL_LAUNCH_LIMIT >= default_launch_cap else INITIAL_LAUNCH_LIMIT
@@ -1345,7 +1371,7 @@ def run_queue(manifest, output, wait_timeout_s=None, *, recovery=None):
                     deadline = None
                     finish(running)
                     completed_count += 1
-            if video_pool.has_work():
+            if not stop.is_set() and video_pool.has_work():
                 apply_video_export_results(video_pool.poll())
             completed = completed_count > 0
             if completed:

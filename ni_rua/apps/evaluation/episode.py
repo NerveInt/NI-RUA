@@ -394,10 +394,21 @@ def episode_summary(store, identity, session, harness, *, benchmark, final_statu
 
 
 def episode_ready_for_video_pool(summary, queue_cleanup=None, handoff=None):
-    """校验单局是否满足移交独立 CPU 视频导出池的硬前置：评分封存、仿真关闭确认且 GPU/PID 已释放。"""
-    if not isinstance(summary, dict):
+    """校验单局是否满足移交独立 CPU 视频导出池的硬前置：评分/决策封存、仿真关闭确认且 GPU/PID 已释放。"""
+    if not isinstance(summary, dict) or not summary:
         return False
-    if summary.get("cleanup_status") in {"failed", "unknown"}:
+    if summary.get("status") == "unknown":
+        return False
+    # 必须具备已封存的原生评分或决策完成标记，绝不放行空/半截 summary
+    sealed = (
+        summary.get("decision_complete_at") is not None
+        or summary.get("task_success") is not None
+        or summary.get("normalized_score") is not None
+    )
+    if not sealed:
+        return False
+    cleanup_status = summary.get("cleanup_status")
+    if cleanup_status in {"failed", "unknown", "native_close_unconfirmed", "worker_exit_failed"}:
         return False
     if isinstance(queue_cleanup, dict):
         if queue_cleanup.get("gateway_exit_confirmed") is False:
@@ -408,14 +419,20 @@ def episode_ready_for_video_pool(summary, queue_cleanup=None, handoff=None):
             return False
     cleanup = summary.get("cleanup")
     robot_cleanup = cleanup.get("robot") if isinstance(cleanup, dict) else None
+    worker_confirmed = (
+        (isinstance(robot_cleanup, dict) and robot_cleanup.get("process_exit_confirmed") is True)
+        or (isinstance(queue_cleanup, dict) and queue_cleanup.get("worker_exit_confirmed") is True)
+    )
+    if cleanup_status == "forced_termination" and not worker_confirmed:
+        return False
+    if cleanup_status is None and not (
+        worker_confirmed or (isinstance(queue_cleanup, dict) and queue_cleanup.get("process_exit_confirmed") is True)
+    ):
+        return False
     if isinstance(robot_cleanup, dict):
         if robot_cleanup.get("process_exit_confirmed") is False:
             return False
-        if (
-            robot_cleanup.get("pid") is not None
-            and robot_cleanup.get("process_exit_confirmed") is not True
-            and not (isinstance(queue_cleanup, dict) and queue_cleanup.get("worker_exit_confirmed") is True)
-        ):
+        if robot_cleanup.get("pid") is not None and not worker_confirmed:
             return False
     if isinstance(handoff, dict):
         job_path = handoff.get("job_path")

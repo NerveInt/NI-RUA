@@ -6,6 +6,7 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import threading
@@ -61,6 +62,106 @@ def _update_run_summary(run_dir: Path, *, artifact_complete_at: str | None, vide
     summary["artifact_complete_at"] = artifact_complete_at
     summary["video_export"] = dict(video_export)
     _atomic_write_json(summary_path, summary)
+
+
+def record_video_export_terminal(
+    run_dir: str | Path,
+    job_path: str | Path | None,
+    error_text: str,
+    *,
+    status_name: str = "failed",
+) -> dict[str, Any]:
+    """原子落盘终态视频导出状态（failed/cancelled）并同步回写 summary.json，避免遗留 queued 状态。"""
+    root = Path(run_dir)
+    status = {
+        "audience": "observer_only",
+        "status": status_name,
+        "async": True,
+        "deferred_to_pool": True,
+        "job_path": str(job_path) if job_path is not None else None,
+        "artifact_complete_at": None,
+        "error": error_text,
+        "failed_at" if status_name == "failed" else "cancelled_at": utc_now(),
+    }
+    try:
+        _atomic_write_json(root / "video_export_status.json", status)
+        _update_run_summary(root, artifact_complete_at=None, video_export=status)
+    except OSError:
+        pass
+    return status
+
+
+def _reap_pgrp_zombies(pgid: int) -> None:
+    """在 subreaper 宿主下回收已被该进程组过继的僵尸孙进程，绝不触碰其他进程组。"""
+    while True:
+        try:
+            pid, _ = os.waitpid(-pgid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    _reap_pgrp_zombies(pgid)
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_video_process(proc: Any) -> None:
+    """终止视频导出子进程及其独立进程组（含 ffmpeg/ffprobe 孙进程），mock 进程回退单对象终止。"""
+    pgid: int | None = None
+    if isinstance(proc, subprocess.Popen) and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        try:
+            if os.getpgid(proc.pid) == proc.pid:
+                pgid = proc.pid
+        except OSError:
+            pgid = None
+
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        # 若主进程先退但组内孙进程尚未退出或忽略 SIGTERM，短等后补发 SIGKILL 杜绝孤儿进程
+        grace_end = time.monotonic() + 0.2
+        while _pgrp_alive(pgid) and time.monotonic() < grace_end:
+            time.sleep(0.02)
+        if _pgrp_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            kill_end = time.monotonic() + 0.5
+            while _pgrp_alive(pgid) and time.monotonic() < kill_end:
+                time.sleep(0.02)
+        return
+
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
 
 
 def _build_video_encode_env() -> dict[str, str]:
@@ -287,8 +388,9 @@ class BoundedVideoExportPool:
         job_path: str | Path,
         run_dir: str | Path,
         identity: dict[str, Any],
+        auto_start: bool = True,
     ) -> dict[str, Any]:
-        """非阻塞提交单局视频导出任务并按有界并发上限拉起。"""
+        """非阻塞提交单局视频导出任务；`auto_start=False` 时仅入队不拉起（供中断收尾统一取消）。"""
         job = {
             "case_index": int(case_index),
             "job_path": Path(job_path),
@@ -298,7 +400,8 @@ class BoundedVideoExportPool:
         }
         self._pending.append(job)
         self.submitted += 1
-        self._start_available()
+        if auto_start:
+            self._start_available()
         active = self._running.get(job["case_index"])
         if active is not None:
             return {
@@ -321,24 +424,12 @@ class BoundedVideoExportPool:
         }
 
     def _record_terminal_failure(self, job: dict[str, Any], error_text: str, *, status_name: str = "failed") -> dict[str, Any]:
-        root = job["run_dir"]
-        job_file = job["job_path"]
-        status = {
-            "audience": "observer_only",
-            "status": status_name,
-            "async": True,
-            "deferred_to_pool": True,
-            "job_path": str(job_file),
-            "artifact_complete_at": None,
-            "error": error_text,
-            "failed_at" if status_name == "failed" else "cancelled_at": utc_now(),
-        }
-        try:
-            _atomic_write_json(root / "video_export_status.json", status)
-            _update_run_summary(root, artifact_complete_at=None, video_export=status)
-        except OSError:
-            pass
-        return status
+        return record_video_export_terminal(
+            job["run_dir"],
+            job["job_path"],
+            error_text,
+            status_name=status_name,
+        )
 
     def _start_available(self) -> None:
         popen = subprocess.Popen if self._popen_fn is None else self._popen_fn
@@ -505,15 +596,7 @@ class BoundedVideoExportPool:
             if deadline is not None and time.monotonic() >= deadline:
                 for case_index, item in list(self._running.items()):
                     proc = item["process"]
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            pass
+                    _terminate_video_process(proc)
                     self._running.pop(case_index, None)
                     status = self._record_terminal_failure(
                         item,
