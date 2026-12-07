@@ -24,7 +24,7 @@ from .stage_boundary_gate import (
 )
 from .visual_guard import VisualGuardMonitor, resolve_visual_guard, source_effective_hz
 from ...core.config import motion_thresholds
-from .contact_diagnostics import build_contact_block_summary
+from .contact_diagnostics import build_contact_block_summary, enrich_path_infeasible_feedback
 from .contact_reanchor import (
     EXACT_CACHED_SEMANTICS,
     REANCHORED_CACHED_SEMANTICS,
@@ -902,7 +902,6 @@ def preview_batch(adapter, action):
                     if plan is None:
                         feedback = adapter._failure_feedback(own, arm, 0, local_diagnostics)
                         if isinstance(feedback, dict):
-                            from ...runtime.actions.pose_alternatives import enrich_path_infeasible_feedback
                             enrich_path_infeasible_feedback(feedback)
                         feasible_tilts = []
                         if (

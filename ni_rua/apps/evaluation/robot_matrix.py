@@ -65,7 +65,7 @@ def run_checks(harness, report, *, displacement_m=.005, jaw_goal=.8, save=lambda
 
     def preview(name, stages):
         before = harness.current_observation()
-        plan = call('robot_action', dict(observation_id=before['observation_id'], stages=stages))
+        plan = call('robot_action', dict(mode='preview', observation_id=before['observation_id'], stages=stages))
         after = harness.robot.observe()
         check(name + '_preview', plan.get('status') == 'planned' and after['sim_step'] == before['sim_step'],
             plan_id=plan.get('plan_id'), before_sim_step=before['sim_step'], after_sim_step=after['sim_step'])
