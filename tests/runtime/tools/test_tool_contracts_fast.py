@@ -1836,6 +1836,14 @@ class ToolCatalogProfileTests(unittest.TestCase):
         no_prog_doc = reference_document([item for item in catalog if item['name'] != 'program_run'], 'arx-x5')
         self.assertIsNotNone(no_prog_doc)
         self.assertNotIn('## Program sandbox helpers', no_prog_doc)
+        # 未注册未知本体字符串不输出 IK_API（与 scene3d.ik_prefilter_staged 一致）
+        unreg_doc = reference_document(catalog, 'unregistered-rig')
+        self.assertIsNotNone(unreg_doc)
+        self.assertIn('## Program sandbox helpers (ni_rua_client & scene3d_helpers)', unreg_doc)
+        for entry in scene3d_helpers.api_for(False):
+            self.assertIn(f'- `{entry}`', unreg_doc)
+        for ik_entry in scene3d_helpers.IK_API:
+            self.assertNotIn(f'- `{ik_entry}`', unreg_doc)
 
     def test_share_lines_references_only_earlier_loaded_tools_with_identical_lines(self):
         from ni_rua.runtime.tools.catalog_guide import share_lines

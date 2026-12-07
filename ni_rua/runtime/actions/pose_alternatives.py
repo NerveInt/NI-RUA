@@ -47,32 +47,90 @@ _JAW_CENTRE_POSE_FIELDS = (
 )
 
 
-def _apply_closing_axis_tilt_deg(angles_deg: list[float], tilt_deg: float) -> list[float]:
-    """绕夹爪局部闭合轴 ``Y_local=(0,1,0)`` 倾斜 ``tilt_deg``（单位 ``deg``），保持接触中心与指间闭合线不变。
+def _compose_closing_axis_tilt_angles_deg(
+    angles_deg: list[float],
+    tilt_deg: float,
+    *,
+    jaw_flip_180: bool = False,
+) -> list[float]:
+    """按非交换精确顺序 ``q_cand = q_0 * q_tilt(Y_local) * q_sym(X_local)`` 计算倾斜及可选 180° 平行夹爪对称姿态。
 
-    与 ``ToolFrameBasis.compose_candidate_pose`` 保持同源旋转代数：``q_cand = q_0 * q_tilt(Y_local)``。
+    与 ``ToolFrameBasis.compose_candidate_pose`` 保持 100% 同源旋转代数：先绕局部闭合轴 ``Y_local=(0,1,0)``
+    倾斜 ``tilt_deg``（单位 ``deg``），再在 ``jaw_flip_180=True`` 时右乘局部接近轴 ``X_local=(1,0,0)`` 的 180°
+    旋转 ``[0, 1, 0, 0]``，保证任意水平/倾斜位姿下 ``jaw_flip_180=True/False`` 朝同一世界接近方向倾斜且零偏差。
     """
     from ...core.pose_math import angles_deg_to_quat_wxyz, quat_wxyz_to_angles_deg
 
     q0 = angles_deg_to_quat_wxyz(float(angles_deg[0]), float(angles_deg[1]), float(angles_deg[2]))
     half = 0.5 * math.radians(float(tilt_deg))
     c, s = math.cos(half), math.sin(half)
-    # 右乘局部闭合轴 Y_local=(0,1,0) 的单位四元数 [c, 0, s, 0]（wxyz）
+    # 1) 右乘局部闭合轴 Y_local=(0,1,0) 单位四元数 [c, 0, s, 0]（wxyz）
     w0, x0, y0, z0 = float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3])
-    q_cand = np.array(
-        [
-            w0 * c - y0 * s,
-            x0 * c - z0 * s,
-            y0 * c + w0 * s,
-            z0 * c + x0 * s,
-        ],
-        dtype=np.float64,
-    )
+    w1 = w0 * c - y0 * s
+    x1 = x0 * c - z0 * s
+    y1 = y0 * c + w0 * s
+    z1 = z0 * c + x0 * s
+    # 2) 可选右乘局部接近轴 X_local=(1,0,0) 180° 对称四元数 [0, 1, 0, 0]（wxyz）
+    if jaw_flip_180:
+        q_cand = np.array([-x1, w1, z1, -y1], dtype=np.float64)
+    else:
+        q_cand = np.array([w1, x1, y1, z1], dtype=np.float64)
     p_deg, r_deg, y_deg = quat_wxyz_to_angles_deg(q_cand)
     r_round = round(float(r_deg), 4) + 0.0
     if not (-90.0 <= r_round <= 90.0):
         raise ValueError("pose_alternative_roll_out_of_bounds")
     return [wrap_deg_principal(p_deg), r_round, wrap_deg_principal(y_deg)]
+
+
+def _apply_closing_axis_tilt_deg(angles_deg: list[float], tilt_deg: float) -> list[float]:
+    """绕夹爪局部闭合轴 ``Y_local=(0,1,0)`` 倾斜 ``tilt_deg``（单位 ``deg``），保持接触中心与指间闭合线不变。"""
+    return _compose_closing_axis_tilt_angles_deg(angles_deg, tilt_deg, jaw_flip_180=False)
+
+
+def _profile_has_180_jaw_symmetry(profile: Any, *, arm: str | None = None) -> bool:
+    """判断给定具身夹爪是否具有 180° 旋转对称性（``rotational_symmetry_order == 0`` 或偶整数 ``>= 2``）。"""
+    order = getattr(profile, "rotational_symmetry_order", None)
+    if order is None:
+        gripper = getattr(profile, "gripper", None)
+        order = getattr(gripper, "rotational_symmetry_order", None)
+    if order is None:
+        chains = getattr(profile, "chains", None)
+        if chains:
+            ee = next(
+                (
+                    ch.end_effector
+                    for ch in chains
+                    if getattr(ch, "end_effector", None) is not None
+                    and (arm is None or getattr(ch, "chain_id", None) == arm)
+                ),
+                None,
+            )
+            if ee is None:
+                ee = next((ch.end_effector for ch in chains if getattr(ch, "end_effector", None) is not None), None)
+            if ee is not None:
+                order = getattr(getattr(ee, "tool_basis", None), "rotational_symmetry_order", None)
+    if order is None:
+        rid = getattr(profile, "robot_model_id", None)
+        if isinstance(rid, str) and rid.strip():
+            from ...core.embodiment import get_embodiment_spec, registered_robot_model_ids
+            from ...robot import embodiments as _embodiments  # noqa: F401
+            if rid.strip() in registered_robot_model_ids():
+                spec = get_embodiment_spec(rid.strip())
+                ee = next(
+                    (
+                        ch.end_effector
+                        for ch in spec.chains
+                        if ch.end_effector is not None and (arm is None or ch.chain_id == arm)
+                    ),
+                    None,
+                )
+                if ee is None:
+                    ee = next((ch.end_effector for ch in spec.chains if ch.end_effector is not None), None)
+                if ee is not None:
+                    order = ee.tool_basis.rotational_symmetry_order
+    if isinstance(order, int) and not isinstance(order, bool):
+        return order == 0 or (order >= 2 and order % 2 == 0)
+    return False
 
 
 def wrap_deg_principal(angle_deg: float) -> float:
@@ -973,6 +1031,7 @@ def classify_path_infeasible_feedback(feedback: Any) -> dict[str, Any] | None:
     best_ik_ori_err: float | None = None
 
     candidates = feedback.get("candidates")
+    ik_cand_reachable = False
     if isinstance(candidates, list):
         for cand in candidates:
             if not isinstance(cand, Mapping):
@@ -984,6 +1043,23 @@ def classify_path_infeasible_feedback(feedback: Any) -> dict[str, Any] | None:
                     best_ik_pos_err = float(pe) if best_ik_pos_err is None else min(best_ik_pos_err, float(pe))
                 if isinstance(oe, (int, float)) and math.isfinite(float(oe)):
                     best_ik_ori_err = float(oe) if best_ik_ori_err is None else min(best_ik_ori_err, float(oe))
+                # 仅依据求解器真实成功/可行标志，或候选自身携带的显式容差（严禁写死全局魔法数）
+                cand_succ = cand.get("solver_success")
+                cand_feas = cand.get("solver_feasible")
+                if cand_succ is True or cand_feas is True or bool(cand.get("feasible_q_rads")):
+                    ik_cand_reachable = True
+                elif cand_succ is not False and cand_feas is not False:
+                    cand_ptol = cand.get("position_tolerance_m")
+                    cand_otol = cand.get("orientation_tolerance_rad")
+                    if (
+                        isinstance(cand_ptol, (int, float))
+                        and isinstance(cand_otol, (int, float))
+                        and isinstance(pe, (int, float))
+                        and isinstance(oe, (int, float))
+                        and float(pe) <= float(cand_ptol)
+                        and float(oe) <= float(cand_otol)
+                    ):
+                        ik_cand_reachable = True
             witness = cand.get("constraint_witness")
             if not isinstance(witness, Mapping):
                 continue
@@ -1047,16 +1123,12 @@ def classify_path_infeasible_feedback(feedback: Any) -> dict[str, Any] | None:
             cause_status = "ik_unconverged"
             hint = "Endpoint IK did not converge within tolerances; adjust target pose, contact_region, or arm."
     else:
-        # path_planning 阶段失败
-        ik_ok_by_err = (
-            best_ik_pos_err is not None
-            and best_ik_pos_err <= 0.005
-            and best_ik_ori_err is not None
-            and best_ik_ori_err <= 0.05
+        # path_planning 阶段失败：仅凭求解器真实 IK 成功/可行证人判定 endpoint_ik_reachable，零魔法数
+        endpoint_ik_reachable = bool(
+            (ik_succ > 0 or ik_feas > 0 or ik_cand_reachable)
             and not colliding_link_pairs
             and not limit_viol_joints
         )
-        endpoint_ik_reachable = bool(ik_succ > 0 or ik_feas > 0 or ik_ok_by_err)
         if colliding_link_pairs:
             kind = "path_planning_self_collision"
             cause_status = "self_collision_witnessed"
@@ -1294,7 +1366,7 @@ def build_path_infeasible_reachability_grid(
     requested_angles: list[float] | None = None
     roll_deg = cfg["roll_deg"]
     if isinstance(stage.get("angles_deg"), (list, tuple)) and len(stage["angles_deg"]) == 3:
-        requested_pitch_deg = round(float(stage["angles_deg"][0]), 4) + 0.0
+        requested_pitch_deg = wrap_deg_principal(float(stage["angles_deg"][0]))
         requested_roll_deg = round(float(stage["angles_deg"][1]), 4) + 0.0
         requested_yaw_deg = wrap_deg_principal(float(stage["angles_deg"][2]))
         requested_angles = [requested_pitch_deg, requested_roll_deg, requested_yaw_deg]
@@ -1303,7 +1375,7 @@ def build_path_infeasible_reachability_grid(
     elif roll_deg is None:
         roll_deg = 0.0
 
-    # 显式边界原样生效；缺省边界锚定在失败阶段请求的 pitch_0 / yaw_0 邻域（必含原始 yaw_0 与 yaw_0+180°）
+    # 显式边界原样生效；缺省边界按 pitch_deg 规范域 [-180, 180) 与 yaw_deg 规范域 [-180, 180) 锚定失败阶段请求姿态
     if explicit_yaw:
         yaws = _sweep_values(tuple(cfg["yaw_range_deg"]), float(cfg["yaw_step_deg"]), wrap_360=True)
     else:
@@ -1312,12 +1384,7 @@ def build_path_infeasible_reachability_grid(
     if explicit_pitch:
         pitches = _sweep_values(tuple(cfg["pitch_range_deg"]), float(cfg["pitch_step_deg"]), wrap_360=False)
     else:
-        pitches = sorted(
-            {
-                round(max(-90.0, min(90.0, requested_pitch_deg + d)), 4) + 0.0
-                for d in _DEFAULT_ANCHORED_PITCH_DELTAS_DEG
-            }
-        )
+        pitches = sorted({wrap_deg_principal(requested_pitch_deg + d) for d in _DEFAULT_ANCHORED_PITCH_DELTAS_DEG})
 
     robot_state = _read_obs_json_field(harness, observation, "robot_state", "robot_state_ref")
     robot_model = _read_obs_json_field(harness, observation, "robot_model", "robot_model_ref")
@@ -1389,13 +1456,16 @@ def build_path_infeasible_reachability_grid(
                 reason_counts[r_code] = reason_counts.get(r_code, 0) + 1
         feasible_mask.append(row_flags)
 
-    # 纯确定性距离排序（距失败阶段请求 pitch/yaw 最近优先），不引入启发式打分
+    # 纯确定性距离排序（距失败阶段请求 pitch/yaw 最近优先，按主值分支圆周角距计算），不引入启发式打分
+    def _pitch_dist(p_deg: float) -> float:
+        return abs(wrap_deg_principal(p_deg - requested_pitch_deg))
+
     def _yaw_dist(y_deg: float) -> float:
         return abs(wrap_deg_principal(y_deg - requested_yaw_deg))
 
     feasible_angles.sort(
         key=lambda triple: (
-            round(abs(triple[0] - requested_pitch_deg), 4),
+            round(_pitch_dist(triple[0]), 4),
             round(_yaw_dist(triple[2]), 4),
             abs(triple[0]),
             triple[2],
@@ -1432,17 +1502,16 @@ def build_path_infeasible_reachability_grid(
     if is_default_probe and pose_kind == "grasp" and requested_angles is not None:
         grid_out["requested_angles_deg"] = list(requested_angles)
 
-        # 1) 绕局部闭合轴 approach_tilt 事实探针（含 180° 对称翻转）
+        # 1) 绕局部闭合轴 approach_tilt 事实探针（严格按 q_0 * q_tilt(Y_local) * q_sym(X_local)；仅对称夹爪探测 jaw_flipped=True）
+        has_jaw_sym = _profile_has_180_jaw_symmetry(profile, arm=arm)
+        flip_modes = (False, True) if has_jaw_sym else (False,)
         tilt_meta: list[tuple[float, bool, list[float]]] = []
         for tilt_deg in _DEFAULT_APPROACH_TILT_PROBES_DEG:
-            for jaw_flipped, yaw_add in ((False, 0.0), (True, 180.0)):
-                seed_ang = [
-                    requested_angles[0],
-                    requested_angles[1],
-                    wrap_deg_principal(requested_angles[2] + yaw_add),
-                ]
+            for jaw_flipped in flip_modes:
                 try:
-                    cand_ang = _apply_closing_axis_tilt_deg(seed_ang, tilt_deg)
+                    cand_ang = _compose_closing_axis_tilt_angles_deg(
+                        requested_angles, tilt_deg, jaw_flip_180=jaw_flipped
+                    )
                 except ValueError:
                     continue
                 tilt_meta.append((tilt_deg, jaw_flipped, cand_ang))

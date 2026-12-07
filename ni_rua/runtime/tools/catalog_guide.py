@@ -975,16 +975,18 @@ def _sandbox_helpers_reference_section(catalog, robot=EVIDENCE_ROBOT):
         '`{kind, status, action_id, observation_id, result_observation_id, object_table, object_state_delta, visual_tracks}`.'
     )
 
-    # 2. 同源复用 scene3d_helpers.api_for（按当前本体是否注入 N-DoF IK 预筛裁切）
-    ik_staged = True
-    if hasattr(robot, 'pose_inputs'):
+    # 2. 同源复用 scene3d_helpers.api_for（按当前本体是否注入 N-DoF IK 预筛裁切；未注册未知本体保守视为 False）
+    if robot is None:
+        ik_staged = scene3d.ik_prefilter_staged(None)
+    elif hasattr(robot, 'pose_inputs') or hasattr(robot, 'pose_input_forms'):
         ik_staged = scene3d.ik_prefilter_staged(robot)
     elif isinstance(robot, str) and robot.strip():
         from ...core.embodiment import get_embodiment_spec, registered_robot_model_ids
         from ...robot import embodiments as _embodiments  # noqa: F401
         rid = robot.strip()
-        if rid in registered_robot_model_ids():
-            ik_staged = scene3d.ik_prefilter_staged(get_embodiment_spec(rid))
+        ik_staged = scene3d.ik_prefilter_staged(get_embodiment_spec(rid)) if rid in registered_robot_model_ids() else False
+    else:
+        ik_staged = False
     lines.append('### scene3d_helpers (s3)')
     for entry in scene3d_helpers.api_for(ik_staged):
         lines.append(f'- `{entry}`')

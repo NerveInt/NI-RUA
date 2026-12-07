@@ -975,6 +975,111 @@ class P1ContractsRegressionTests(unittest.TestCase):
         self.assertEqual(fb_pp["reachability_grid"]["status"], "skipped")
         self.assertEqual(fb_pp["reachability_grid"]["reason"], "endpoint_ik_already_reachable")
 
+        # 3) 紧容差下 IK 明确失败（err=0.004m > tol=0.001m, succ=0, solver_success=False）严禁按魔法数误判 endpoint_ik_reachable=True
+        def _fail_tight_tol(_action):
+            return {
+                "status": "failed",
+                "reason": "path_infeasible",
+                "failed_stage_id": "grasp",
+                "failed_arm": "right",
+                "failure_feedback": {
+                    "failure_stage": "path_planning",
+                    "cause_status": "undetermined",
+                    "solver_summary": [{"stage": "ik", "successful_seed_count": 0, "feasible_seed_count": 0, "min_position_error_m": 0.004, "min_orientation_error_rad": 0.02}],
+                    "candidates": [
+                        {
+                            "stage": "ik",
+                            "solver_success": False,
+                            "solver_feasible": False,
+                            "position_error_m": 0.004,
+                            "orientation_error_rad": 0.02,
+                            "position_tolerance_m": 0.001,
+                            "orientation_tolerance_rad": 0.01,
+                            "constraint_witness": {"collision_model_witnesses": [], "joint_limit_violations": []},
+                        }
+                    ],
+                },
+                "physics_advanced": False,
+                "executed_native_steps": 0,
+            }
+
+        harness_tight = self._make_harness(_fail_tight_tol)
+        with patch.object(ik_prefilter, "check_poses_reachability_batch", _fake_batch_ik, create=True):
+            resp_tight = dispatch(
+                harness_tight,
+                {
+                    "mode": "preflight",
+                    "observation_id": "obs_1",
+                    "stages": [
+                        {"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [110.0, 0.0, -30.0]}
+                    ],
+                },
+            )
+        fb_tight = resp_tight.data["failure_feedback"]
+        self.assertIs(fb_tight["endpoint_ik_reachable"], False)
+        self.assertEqual(fb_tight["cause_status"], "path_planning_failed")
+        grid_tight = fb_tight["reachability_grid"]
+        self.assertEqual(grid_tight["status"], "ok")
+        # 4) 验证大 pitch（110°）按规范域 [-180, 180) 锚定，不截断至 90°
+        self.assertEqual(grid_tight["pitch_deg_values"], [80.0, 95.0, 110.0, 125.0, 140.0])
+
+        # 5) 验证水平侧抓 [90,0,0] 与俯视 [0,0,0] 严格遵循 q_0 * q_tilt(Y_local) * q_sym(X_local) 且非对称夹爪禁用 jaw_flipped
+        import math
+        from types import SimpleNamespace
+        import numpy as np
+        from ni_rua.core.pose_math import angles_deg_to_quat_wxyz, quat_wxyz_to_matrix
+        from ni_rua.runtime.actions.pose_alternatives import build_path_infeasible_reachability_grid
+        from ni_rua.robot.model.embodiments import ARX_X5_PROFILE
+
+        for req_ang, expected_tilt in (([90.0, 0.0, 0.0], 15.0), ([0.0, 0.0, 0.0], 30.0)):
+            with patch.object(ik_prefilter, "check_poses_reachability_batch", _fake_batch_ik, create=True):
+                g_sym = build_path_infeasible_reachability_grid(
+                    harness_sc,
+                    {"robot_state": {}, "robot_model": {}},
+                    {"stages": [{"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": req_ang}]},
+                    {"reason": "path_infeasible", "failed_stage_id": "grasp", "failed_arm": "right"},
+                    profile=ARX_X5_PROFILE,
+                )
+            a0 = quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(*req_ang))[:, 0]
+            pair_items = [it for it in g_sym["feasible_approach_tilts"] if math.isclose(it["approach_tilt_deg"], expected_tilt)]
+            self.assertEqual({it["jaw_flipped"] for it in pair_items}, {False, True})
+            axes = [quat_wxyz_to_matrix(angles_deg_to_quat_wxyz(*it["angles_deg"]))[:, 0] for it in pair_items]
+            for ax in axes:
+                self.assertAlmostEqual(math.degrees(math.acos(float(np.clip(np.dot(a0, ax), -1.0, 1.0)))), abs(expected_tilt), places=2)
+            # jaw_flipped=False 与 True 必须朝同一世界接近方向倾斜（分离角 0°）
+            self.assertLess(math.degrees(math.acos(float(np.clip(np.dot(axes[0], axes[1]), -1.0, 1.0)))), 1e-2)
+
+        # 非对称夹爪（rotational_symmetry_order=1 及已注册 so101）严禁探测或输出 jaw_flipped=True
+        base_tol_fields = {
+            k: getattr(ARX_X5_PROFILE, k)
+            for k in ("pose_inputs", "default_tolerance", "tolerance_presets", "default_tolerance_preset")
+        }
+        for asym_profile in (
+            SimpleNamespace(
+                **base_tol_fields,
+                robot_model_id="so101",
+                arms=("right",),
+                gripper=SimpleNamespace(contact_sections=None),
+            ),
+            SimpleNamespace(
+                **base_tol_fields,
+                robot_model_id="custom-asym-arm",
+                arms=("right",),
+                rotational_symmetry_order=1,
+                gripper=SimpleNamespace(contact_sections=None, rotational_symmetry_order=1),
+            ),
+        ):
+            with patch.object(ik_prefilter, "check_poses_reachability_batch", _fake_batch_ik, create=True):
+                g_asym = build_path_infeasible_reachability_grid(
+                    harness_sc,
+                    {"robot_state": {}, "robot_model": {}},
+                    {"stages": [{"id": "grasp", "kind": "move", "arm": "right", "grasp_position_m": [0.18, -0.15, 0.82], "angles_deg": [90.0, 0.0, 0.0]}]},
+                    {"reason": "path_infeasible", "failed_stage_id": "grasp", "failed_arm": "right"},
+                    profile=asym_profile,
+                )
+            self.assertTrue(g_asym["feasible_approach_tilts"])
+            self.assertTrue(all(it["jaw_flipped"] is False for it in g_asym["feasible_approach_tilts"]))
+
     def test_dispatch_idempotency_key_matches_default_action_mode(self):
         from ni_rua.runtime.actions.unified_actions import UNIFIED_TOOL_RESULTS_SLOT, dispatch, slot_get
 
