@@ -1478,6 +1478,7 @@ class ProgramRunner:
             'robot_state': rs,
             'cavity_depths_m': deepcopy(raw_snap.get('cavity_depths_m') or {}),
             'surface_slices_m': deepcopy(raw_snap.get('surface_slices_m') or {}),
+            'support_surfaces': deepcopy(raw_snap.get('support_surfaces') or []),
             'persisted_objects': deepcopy(raw_snap.get('persisted_objects') or []),
             'has_cloud': has_cloud,
         }

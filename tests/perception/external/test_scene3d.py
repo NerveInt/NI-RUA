@@ -1328,6 +1328,124 @@ class CameraHandleTests(unittest.TestCase):
                 else:
                     self.assertTrue(out["b_out"], out)
 
+    def test_on_demand_surface_slices_and_support_surfaces_helpers_and_inprocess_queries(self):
+        """验证 surface_slices / support_surfaces 沙盒辅助函数与零 HTTP 进程内 geometry_query(kind='scene3d') 按需读取契约。"""
+        from ni_rua.perception.external import obs3d
+
+        slices = {
+            "o1": [{"z_m": 0.785, "hull_xy_m": [[0.0, 0.0], [0.05, 0.0], [0.05, 0.04], [0.0, 0.04]]}],
+        }
+        surfaces = [
+            {
+                "surface_id": "surf_1",
+                "kind": "horizontal",
+                "origin_m": [0.30, 0.0, 1.005],
+                "normal_world": [0.0, 0.0, 1.0],
+                "axis_u_world": [1.0, 0.0, 0.0],
+                "axis_v_world": [0.0, 1.0, 0.0],
+                "polygon_uv_m": [[-0.2, -0.15], [0.2, -0.15], [0.2, 0.15], [-0.2, 0.15]],
+                "fit_rms_m": 0.002,
+                "tilt_deg": 0.4,
+                "inlier_count": 3200,
+                "parent_entity_id": None,
+            },
+            {
+                "surface_id": "table",
+                "kind": "horizontal",
+                "origin_m": [0.0, 0.0, TABLE],
+                "normal_world": [0.0, 0.0, 1.0],
+                "axis_u_world": [1.0, 0.0, 0.0],
+                "axis_v_world": [0.0, 1.0, 0.0],
+                "polygon_uv_m": [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+                "fit_rms_m": 0.001,
+                "tilt_deg": 0.1,
+                "inlier_count": 98000,
+                "parent_entity_id": None,
+            },
+        ]
+
+        # 1) 沙盒 _spatial_snapshot.json 与显式 objects= 均可读取完整切片与支撑面，返回防御拷贝
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        snap_path = tmp / "_spatial_snapshot.json"
+        snap_path.write_text(json.dumps({
+            "observation_id": "obs-s3",
+            "surface_slices_m": slices,
+            "support_surfaces": surfaces,
+        }), encoding="utf-8")
+        with mock.patch.object(s3, "_snapshot_path", return_value=snap_path):
+            all_sl = s3.surface_slices()
+            self.assertEqual(all_sl, slices)
+            o1_sl = s3.surface_slices("o1")
+            self.assertEqual(o1_sl, slices["o1"])
+            self.assertEqual(s3.surface_slices("o99"), [])
+            all_sf = s3.support_surfaces()
+            self.assertEqual(len(all_sf), 2)
+            self.assertEqual(s3.support_surfaces("surf_1")["origin_m"], [0.30, 0.0, 1.005])
+            self.assertIsNone(s3.support_surfaces("surf_99"))
+            # 篡改返回值不影响下次读取
+            o1_sl[0]["z_m"] = -1.0
+            self.assertEqual(s3.surface_slices("o1")[0]["z_m"], 0.785)
+        self.assertEqual(s3.surface_slices("o1", objects={"surface_slices_m": slices}), slices["o1"])
+        self.assertEqual(s3.support_surfaces("table", objects={"support_surfaces": surfaces})["inlier_count"], 98000)
+
+        # 2) 进程内 geometry_query(kind='scene3d')：无点云 artifact 时零 /points HTTP 调用即可按需取回完整数据
+        cfg = Config().with_overrides({"features": {
+            "external_perception": False, "scene3d": True, "vggt_endpoint": "http://127.0.0.1:9",
+            "vggt_support_z_m": TABLE, "vggt_timeout_s": 5.0,
+        }})
+        store = Store(tmp / "run", IDENTITY)
+        self.addCleanup(store.close)
+        scene_store = SceneStore(tmp / "scene", store.resolve_artifact, store.put_artifact)
+        obs_bundle, _ = two_camera_observation(store)
+        scene_store.import_observation(obs_bundle)
+        obs_id = obs_bundle["observation_id"]
+        rt = SimpleNamespace(config=cfg, scene=scene_store, image_settings=None, identity=dict(IDENTITY),
+                             store=store, features=cfg.features)
+        full_table = {
+            "columns": ["id", "centre_m", "top_z", "bottom_z", "length", "width", "yaw_deg", "tilt_deg", "support", "quality", "label_px"],
+            "rows": [["o1", [0.025, 0.02, 0.79], 0.82, TABLE, 0.05, 0.04, 0.0, None, "table", "ok", [320, 240]]],
+            "table_z": TABLE,
+            "surface_slices_m": slices,
+            "support_surfaces": surfaces,
+        }
+        obs3d._remember(rt, obs_id, "object_table", (full_table, None, {"status": "conditional"}))
+
+        resp = handlers.geometry_query(rt, {"request": {
+            "kind": "scene3d",
+            "observation_id": obs_id,
+            "queries": [
+                {"op": "surface_slices"},
+                {"op": "surface_slices", "object_id": "o1"},
+                {"op": "support_surfaces"},
+                {"op": "support_surfaces", "surface_id": "surf_1"},
+            ],
+        }}, {})
+        self.assertEqual(resp.data["status"], "conditional")
+        qrs = resp.data["value"]["query_results"]
+        self.assertEqual(qrs[0]["surface_slices_m"], slices)
+        self.assertEqual(qrs[1]["object_id"], "o1")
+        self.assertEqual(qrs[1]["surface_slices_m"], slices["o1"])
+        self.assertEqual(len(qrs[2]["support_surfaces"]), 2)
+        self.assertEqual(qrs[3]["surface"]["polygon_uv_m"], surfaces[0]["polygon_uv_m"])
+
+        # 3) 缓存有点云 artifact 时可与点云查询同批次执行
+        art_ref = store.put_artifact(synthetic_cloud(), scene3d.ARTIFACT_KIND, scene3d.ARTIFACT_MIME)
+        obs3d._remember(rt, obs_id, "scene3d", ({"artifact": art_ref, "points": 3000, "table_z": TABLE}, {"status": "conditional"}))
+        mixed = handlers.geometry_query(rt, {"request": {
+            "kind": "scene3d",
+            "observation_id": obs_id,
+            "queries": [
+                {"op": "table_z"},
+                {"op": "surface_slices", "object_id": "o1"},
+                {"op": "support_surfaces", "surface_id": "table"},
+            ],
+        }}, {})
+        self.assertEqual(mixed.data["status"], "conditional")
+        m_qrs = mixed.data["value"]["query_results"]
+        self.assertEqual(m_qrs[0]["table_z"], TABLE)
+        self.assertEqual(m_qrs[1]["surface_slices_m"], slices["o1"])
+        self.assertEqual(m_qrs[2]["surface"]["inlier_count"], 98000)
+
 
 if __name__ == "__main__":
     unittest.main()

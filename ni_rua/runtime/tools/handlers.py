@@ -382,11 +382,13 @@ def object_table_query(context, args, correlation):
     result, overlays = run_object_table(runtime, args['request'])
     val = result.get("value")
     obs_id = args["request"].get("observation_id")
+    from ...perception.external.obs3d import _memo, _remember, attached_table_view, inline_object_table_view
     if isinstance(val, dict) and obs_id:
-        from ...perception.external.obs3d import _memo, _remember, attached_table_view
         if "object_table" not in _memo(runtime, obs_id):
             _remember(runtime, obs_id, "object_table", (attached_table_view(val), None, result))
     model_copy = {key: value for key, value in result.items() if key != "diagnostics"}
+    if isinstance(model_copy.get("value"), dict):
+        model_copy["value"] = inline_object_table_view(model_copy["value"])
     from ...core.storage.images import image_settings
     settings = runtime.image_settings if runtime.image_settings is not None else image_settings(None)
     content = ToolOutput(model_copy, projection="geometry_result").content_parts()
@@ -409,8 +411,8 @@ def reanchor_tracks_query(context, args, correlation):
     result, overlays = run_reanchor_tracks(runtime, args['request'])
     val = result.get("value")
     obs_id = args["request"].get("observation_id")
+    from ...perception.external.obs3d import _memo, _remember, _sync_virtual_field, attached_table_view, inline_object_table_view
     if isinstance(val, dict) and obs_id:
-        from ...perception.external.obs3d import _memo, _remember, _sync_virtual_field, attached_table_view
         shown = attached_table_view(val)
         _remember(runtime, obs_id, "object_table", (shown, None, result))
         raw_objs = (result.get("diagnostics") or {}).get("objects") if isinstance(result, dict) else None
@@ -425,6 +427,8 @@ def reanchor_tracks_query(context, args, correlation):
                     s3_bytes = None
         _sync_virtual_field(runtime, {"observation_id": obs_id}, shown, cloud_npz=s3_bytes, raw_objects=raw_objs)
     model_copy = {key: value for key, value in result.items() if key != "diagnostics"}
+    if isinstance(model_copy.get("value"), dict):
+        model_copy["value"] = inline_object_table_view(model_copy["value"])
     from ...core.storage.images import image_settings
     settings = runtime.image_settings if runtime.image_settings is not None else image_settings(None)
     content = ToolOutput(model_copy, projection="geometry_result").content_parts()

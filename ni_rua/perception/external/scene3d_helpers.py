@@ -10,6 +10,7 @@ image_size) is a VGGT-Omega monocular estimate scaled to the table plane. Functi
 correction is applied here: thin, white or transparent parts can sit above or in front of their true place.
 Only numpy is required; load() reads the artifact through NiRuaClient.
 """
+from copy import deepcopy
 import io
 import itertools
 import json
@@ -36,7 +37,8 @@ API = (  # 与 ni_rua/perception/external/scene3d.py API 逐字符一致（由 t
     "camera(observation_id,camera_id) -> Camera(K,width,height,T_world_camera,T_camera_world,position_m; .project(pts)->px, .pixel_ray(u,v)->(o,d), .backproject(u,v,depth_m)->world_m)",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
     "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
-    "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
+    "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1)->yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
+    "surface_slices(object_id=None)->{oid:[{z_m,hull_xy_m}]}|list(m); support_surfaces(surface_id=None)->list|dict(m,deg)",
     *IK_API,
     "align_feature_to_target(grasp_pos_m,grasp_angles_deg,feature_point_m,feature_axis,target_point_m,target_axis,arm=None) -> target_grasp_position_m,target_pos_m,target_angles_deg,feature_pos_err_m,feature_axis_err_deg (m,deg); arm: +reachability, reachable_roll_about_target_axis_deg",
     "se3_screw(start_pose,axis,pivot_m=None,angle_rad=0.0,distance_m=0.0,pitch_m_per_rad=0.0,n_steps=4,arm=None) -> list[{s,grasp_position_m,angles_deg}] (m,rad,deg; arm: +reachability per waypoint)",
@@ -1144,6 +1146,90 @@ def _load_workspace_snapshot_dict() -> dict | None:
     except (OSError, ValueError):
         return None
     return snap if isinstance(snap, dict) else None
+
+
+def surface_slices(object_id=None, objects=None):
+    """按需读取当前观测各物体的多层水平二维凸包切片 `surface_slices_m`（坐标与高程单位 `m`，观测坐标系）。
+
+    参数:
+        object_id: 可选物体 ID（如 `'o1'`）；传入时返回该物体的切片列表 `[{z_m, hull_xy_m}, ...]`（未命中返回 `[]`），
+            省略（默认 `None`）时返回全部物体的映射 `{oid: [{z_m, hull_xy_m}, ...]}`。
+        objects: 可选显式 `object_table` 字典或含 `surface_slices_m` 的快照字典；
+            省略（默认 `None`）时自动读取沙盒预载快照 `_spatial_snapshot.json`。
+
+    返回:
+        - `object_id is None`: `dict[str, list[dict]]`，每条切片含 `z_m`（高程，单位 `m`）与
+          `hull_xy_m`（二维凸包顶点 `[[x, y], ...]`，单位 `m`）。
+        - `object_id` 非空: 该物体的 `list[dict]`。
+
+    示例:
+        `all_slices = s3.surface_slices()`
+        `o1_slices = s3.surface_slices('o1')`
+    """
+    raw_map = None
+    if isinstance(objects, dict):
+        if isinstance(objects.get("surface_slices_m"), dict):
+            raw_map = objects["surface_slices_m"]
+        elif isinstance(objects.get("object_table"), dict) and isinstance(objects["object_table"].get("surface_slices_m"), dict):
+            raw_map = objects["object_table"]["surface_slices_m"]
+    elif objects is None and not _is_workspace_cleared():
+        snap = _load_workspace_snapshot_dict()
+        if isinstance(snap, dict):
+            if isinstance(snap.get("surface_slices_m"), dict) and snap["surface_slices_m"]:
+                raw_map = snap["surface_slices_m"]
+            elif isinstance(snap.get("object_table"), dict) and isinstance(snap["object_table"].get("surface_slices_m"), dict):
+                raw_map = snap["object_table"]["surface_slices_m"]
+    slices_map = {
+        str(k): deepcopy(v)
+        for k, v in (raw_map.items() if isinstance(raw_map, dict) else ())
+        if isinstance(v, list)
+    }
+    if object_id is not None:
+        return slices_map.get(str(object_id), [])
+    return slices_map
+
+
+def support_surfaces(surface_id=None, objects=None):
+    """按需读取当前观测经校验的完整三维支撑面几何 `support_surfaces`（长度单位 `m`，倾角单位 `deg`）。
+
+    参数:
+        surface_id: 可选公开支撑面 ID（如 `'table'`、`'surf_1'`）；传入时返回匹配的完整平面字典（未命中返回 `None`），
+            省略（默认 `None`）时返回所有支撑面组成的列表。
+        objects: 可选显式 `object_table` 字典、含 `support_surfaces` 的快照字典或支撑面列表；
+            省略（默认 `None`）时自动读取沙盒预载快照 `_spatial_snapshot.json`。
+
+    返回:
+        每个支撑面字典包含 `surface_id`、`kind`（`'horizontal'`/`'sloped'`）、`origin_m`（`[x,y,z]` m）、
+        `normal_world`、`axis_u_world`、`axis_v_world`、`polygon_uv_m`（平面局部切向多边形顶点，单位 `m`）、
+        `fit_rms_m`（m）、`tilt_deg`（deg）、`inlier_count` 及 `parent_entity_id`。
+
+    示例:
+        `planes = s3.support_surfaces()`
+        `shelf = s3.support_surfaces('surf_1')`
+    """
+    raw_list = None
+    if isinstance(objects, (list, tuple)):
+        raw_list = objects
+    elif isinstance(objects, dict):
+        if isinstance(objects.get("support_surfaces"), (list, tuple)):
+            raw_list = objects["support_surfaces"]
+        elif isinstance(objects.get("object_table"), dict) and isinstance(objects["object_table"].get("support_surfaces"), (list, tuple)):
+            raw_list = objects["object_table"]["support_surfaces"]
+    elif objects is None and not _is_workspace_cleared():
+        snap = _load_workspace_snapshot_dict()
+        if isinstance(snap, dict):
+            if isinstance(snap.get("support_surfaces"), list) and snap["support_surfaces"]:
+                raw_list = snap["support_surfaces"]
+            elif isinstance(snap.get("object_table"), dict) and isinstance(snap["object_table"].get("support_surfaces"), list):
+                raw_list = snap["object_table"]["support_surfaces"]
+    surfaces = [deepcopy(item) for item in (raw_list or ()) if isinstance(item, dict)]
+    if surface_id is not None:
+        target = str(surface_id)
+        for item in surfaces:
+            if str(item.get("surface_id") or item.get("id") or "") == target:
+                return item
+        return None
+    return surfaces
 
 
 def _parse_object_map(objects, *, fallback_snap: dict | None = None) -> tuple[dict[str, dict], dict[str, float], float | None]:

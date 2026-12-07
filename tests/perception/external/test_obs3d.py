@@ -1094,6 +1094,166 @@ class Obs3dCheck(unittest.TestCase):
         )
         self.assertNotIn("use", main_2[0].value["scene3d"])
 
+    def test_inline_object_table_slims_slices_and_support_surfaces_while_preserving_internal_state(self):
+        """内联 object_table 默认省略 surface_slices_m 与单平面桌面 support_surfaces、多平面压缩为极简摘要，同时内部场/归档/快照/响应数据 100% 保留完整几何。"""
+        from ni_rua.perception.world_model import get_world_observation
+
+        slices_o1 = [
+            {"z_m": 0.785, "hull_xy_m": [[0.0, 0.0], [0.06, 0.0], [0.06, 0.04], [0.0, 0.04]]},
+            {"z_m": 0.825, "hull_xy_m": [[0.005, 0.005], [0.055, 0.005], [0.055, 0.035], [0.005, 0.035]]},
+        ]
+        table_plane = {
+            "surface_id": "table",
+            "kind": "horizontal",
+            "origin_m": [0.0, 0.0, TABLE],
+            "normal_world": [0.0, 0.0, 1.0],
+            "axis_u_world": [1.0, 0.0, 0.0],
+            "axis_v_world": [0.0, 1.0, 0.0],
+            "polygon_uv_m": [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+            "fit_rms_m": 0.002,
+            "tilt_deg": 0.3,
+            "inlier_count": 120000,
+            "parent_entity_id": None,
+        }
+        shelf_plane = {
+            "surface_id": "surf_shelf_raw",
+            "kind": "horizontal",
+            "origin_m": [0.30, 0.0, TABLE + 0.24],
+            "normal_world": [0.0, 0.0, 1.0],
+            "axis_u_world": [1.0, 0.0, 0.0],
+            "axis_v_world": [0.0, 1.0, 0.0],
+            "polygon_uv_m": [[-0.20, -0.15], [0.20, -0.15], [0.20, 0.15], [-0.20, 0.15]],
+            "fit_rms_m": 0.003,
+            "tilt_deg": 0.5,
+            "inlier_count": 4800,
+            "parent_entity_id": None,
+        }
+        sloped_plane = {
+            "surface_id": "surf_ramp_raw",
+            "kind": "sloped",
+            "origin_m": [-0.10, 0.20, TABLE + 0.10],
+            "normal_world": [0.0, -0.342, 0.9397],
+            "axis_u_world": [1.0, 0.0, 0.0],
+            "axis_v_world": [0.0, 0.9397, 0.342],
+            "polygon_uv_m": [[-0.10, -0.10], [0.10, -0.10], [0.10, 0.10], [-0.10, 0.10]],
+            "fit_rms_m": 0.004,
+            "tilt_deg": 20.0,
+            "inlier_count": 1800,
+            "parent_entity_id": 0,
+        }
+
+        def _serve(surfaces):
+            objs = [
+                dict(fake_object((0.03, 0.02, TABLE + 0.04), TABLE + 0.08, TABLE), surface_slices_m=slices_o1),
+                fake_object((0.12, 0.05, TABLE + 0.05), TABLE + 0.10, TABLE, label=(370, 215)),
+            ]
+            class _H(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    ans = dict(
+                        status="ok", version="fake-ot-slim", objects=objs[:body["max_objects"]],
+                        requested=[], omitted=0, support_z_m=body["support_z_m"],
+                        support_surfaces=surfaces, timing=dict(total_s=0.01),
+                    )
+                    raw = json.dumps(ans).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return "http://127.0.0.1:%d" % srv.server_address[1]
+
+        # 1) 单平面水平 table：内联完全省略 surface_slices_m 与 support_surfaces，但内部状态 100% 完整保留
+        url_single = _serve([table_plane])
+        rt_single = self.runtime(ot=True, endpoint=url_single)
+        value_s, images_s = self.attached(self.observe(rt_single))
+        self.assertEqual(len(images_s), 1)
+        inline_s = value_s["object_table"]
+        self.assertNotIn("surface_slices_m", inline_s)
+        self.assertNotIn("support_surfaces", inline_s)
+        self.assertEqual([r[0] for r in inline_s["rows"]], ["o1", "o2"])
+        self.assertEqual(inline_s["table_z"], TABLE)
+
+        # 内部 WorldObservation3D / attached_table / VirtualField / perception 归档 / spatial_snapshot 均完整保留
+        obs_id = self.bundle["observation_id"]
+        full_tbl = obs3d.attached_table(rt_single, obs_id)
+        self.assertEqual(full_tbl["surface_slices_m"]["o1"], slices_o1)
+        self.assertEqual(len(full_tbl["support_surfaces"]), 1)
+        self.assertEqual(len(full_tbl["support_surfaces"][0]["polygon_uv_m"]), 4)
+        wobs = get_world_observation(rt_single, obs_id)
+        self.assertEqual(len(wobs.surface_slices_m["o1"]), 2)
+        vf = obs3d.slot_peek(rt_single, obs3d.VIRTUAL_FIELD_SLOT, None, legacy_attr="_virtual_spatial_field")
+        self.assertIsNotNone(vf)
+        self.assertEqual(vf.surface_slices_m["o1"], slices_o1)
+        archived = self.artifacts.read_state("perception", obs_id)
+        self.assertEqual(archived["table"]["surface_slices_m"]["o1"], slices_o1)
+        self.assertEqual(archived["table"]["support_surfaces"][0]["inlier_count"], 120000)
+        snap = self.artifacts.read_state("perception", "spatial_snapshot")
+        self.assertEqual(snap["surface_slices_m"]["o1"], slices_o1)
+        self.assertEqual(snap["support_surfaces"][0]["surface_id"], "table")
+        self.assertEqual(len(snap["support_surfaces"][0]["polygon_uv_m"]), 4)
+
+        # 检查点恢复：即便 wire_response 仅含瘦身后内联表，仍从 perception 归档还原完整 surface_slices_m 与 support_surfaces
+        from ni_rua.apps.evaluation.checkpoint import _hydrate_runtime_perception_state
+        from ni_rua.core.presentation.actor_presentation import ActorPresentation
+        from ni_rua.core.presentation.actor_output import ActorOutput
+        wire_payload = {
+            "data": {},
+            "wire_response": {"contentItems": [{"type": "inputText", "text": canonical(value_s)}]},
+        }
+        raw_ref = self.artifacts.put_artifact(canonical(wire_payload).encode("utf-8"), "tool_result_raw", "application/json")
+        self.artifacts.save("tool_result", "tr-slim-1", {"tool": "robot_observe", "raw_ref": raw_ref, "correlation": {"tool_call_id": "tc-1"}})
+        rt_hydrated = SimpleNamespace(store=self.artifacts)
+        _hydrate_runtime_perception_state(rt_hydrated, self.artifacts, ActorOutput(self.artifacts, ActorPresentation(self.artifacts)), None)
+        hydrated_tbl = obs3d.attached_table(rt_hydrated, obs_id)
+        self.assertEqual(hydrated_tbl["surface_slices_m"]["o1"], slices_o1)
+        self.assertEqual(len(hydrated_tbl["support_surfaces"][0]["polygon_uv_m"]), 4)
+
+        # 2) 多支撑面场景（table + 水平架面 + 倾斜面）：内联省略 table 仅保留精简摘要（<200 chars），且严格幂等
+        url_multi = _serve([table_plane, shelf_plane, sloped_plane])
+        rt_multi = self.runtime(ot=True, endpoint=url_multi)
+        value_m, _ = self.attached(self.observe(rt_multi))
+        inline_m = value_m["object_table"]
+        self.assertNotIn("surface_slices_m", inline_m)
+        compact_surfs = inline_m["support_surfaces"]
+        self.assertEqual([s["id"] for s in compact_surfs], ["surf_1", "surf_2"])
+        self.assertEqual(compact_surfs[0], {"id": "surf_1", "z_m": round(TABLE + 0.24, 3), "xy_bbox_m": [0.1, -0.15, 0.5, 0.15]})
+        self.assertEqual(compact_surfs[1]["id"], "surf_2")
+        self.assertEqual(compact_surfs[1]["tilt_deg"], 20.0)
+        self.assertEqual(compact_surfs[1]["parent"], "o1")
+        self.assertNotIn("polygon_uv_m", json.dumps(compact_surfs))
+        self.assertNotIn("axis_u_world", json.dumps(compact_surfs))
+        self.assertLess(len(canonical({"support_surfaces": compact_surfs})), 200)
+        # 幂等性校验与无副作用校验
+        self.assertEqual(obs3d.inline_object_table_view(inline_m), inline_m)
+        # 倾斜 table 或缺失 table_z 时诚实保留 table 摘要
+        sloped_tbl_inline = obs3d.inline_object_table_view({
+            "columns": ["id"], "rows": [], "table_z": TABLE,
+            "support_surfaces": [dict(table_plane, kind="sloped", tilt_deg=14.5)],
+        })
+        self.assertEqual(sloped_tbl_inline["support_surfaces"][0]["id"], "table")
+        self.assertEqual(sloped_tbl_inline["support_surfaces"][0]["tilt_deg"], 14.5)
+
+        # 3) 显式 geometry_query(kind="object_table")：response.data["value"] 保留完整几何，wire content 走精简内联视图
+        cfg_q = Config().with_overrides({"features": {
+            "external_perception": False, "object_table": True, "vggt_endpoint": url_multi,
+            "vggt_support_z_m": TABLE, "vggt_timeout_s": 5.0,
+        }})
+        rt_q = SimpleNamespace(config=cfg_q, scene=self.scene, image_settings=None, identity=dict(IDENTITY),
+                               store=self.artifacts, features=cfg_q.features)
+        q_resp = handlers.geometry_query(rt_q, {"request": {"kind": "object_table", "observation_id": obs_id}}, {})
+        self.assertEqual(q_resp.data["value"]["surface_slices_m"]["o1"], slices_o1)
+        self.assertEqual(len(q_resp.data["value"]["support_surfaces"]), 3)
+        wire_val = q_resp.content[0].value["value"]
+        self.assertNotIn("surface_slices_m", wire_val)
+        self.assertEqual([s["id"] for s in wire_val["support_surfaces"]], ["surf_1", "surf_2"])
+
 
 if __name__ == "__main__":
     unittest.main()

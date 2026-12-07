@@ -206,8 +206,15 @@ def _hydrate_runtime_perception_state(runtime, store: Store, presenter: ActorOut
                         ot = parsed.get("object_table") if isinstance(parsed, dict) else None
                         obs_id = parsed.get("observation_id") if isinstance(parsed, dict) else None
                         if isinstance(ot, dict) and obs_id and ot.get("rows") is not None:
-                            obs_tables[obs_id] = ot
-                            _remember(runtime, obs_id, "object_table", (ot, None, {}))
+                            archived_rec = store.read_state("perception", obs_id) if hasattr(store, "read_state") else None
+                            if isinstance(archived_rec, dict) and isinstance(archived_rec.get("table"), dict):
+                                full_ot = archived_rec["table"]
+                                raw_diag = {"diagnostics": {"objects": archived_rec.get("objects") or []}}
+                                obs_tables[obs_id] = full_ot
+                                _remember(runtime, obs_id, "object_table", (full_ot, None, raw_diag))
+                            else:
+                                obs_tables[obs_id] = ot
+                                _remember(runtime, obs_id, "object_table", (ot, None, {}))
         except Exception:
             pass
 

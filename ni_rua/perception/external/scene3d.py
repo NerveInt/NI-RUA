@@ -64,9 +64,8 @@ FIELD_DESCRIPTIONS = {
     "queries": "<5ms in-process [{op: top_z|cavity_profile|fit_surface_plane|...}].",
 }
 USAGE = (
-    "Fast (<5ms) in-process: geometry_query(request={'kind':'scene3d','observation_id':...,'queries':[{'op':...}]}). "
-    "Or in program_run: import scene3d_helpers as s3; s3.load(artifact). "
-    "Points are VGGT monocular-depth estimates scaled to table_z; robot=True includes points within 6 cm of the arm."
+    "<5ms: geometry_query(kind='scene3d',observation_id=...,queries=[{'op':...}]) or "
+    "program_run: import scene3d_helpers as s3; s3.load(artifact) (VGGT m; robot=True adds <6cm arm)."
 )
 API = [
     "load(artifact)->cloud; info()->n,bbox,table_z,voxel_m; table_z(xy=None,radius=0.08)->z (m)",
@@ -77,7 +76,8 @@ API = [
     "camera(observation_id,camera_id) -> Camera(K,width,height,T_world_camera,T_camera_world,position_m; .project(pts)->px, .pixel_ray(u,v)->(o,d), .backproject(u,v,depth_m)->world_m)",
     "cavity_profile(region_or_obj_id,radius=0.06,min_conf=0.05) -> rim_z_m,floor_z_m,cavity_depth_m,opening_center_xy_m,inner_clearance_radius_m,n_points",
     "fit_surface_plane(region_or_obj_id=None,radius=0.08,min_conf=0.05) -> centroid_m,normal_world,tilt_deg,down_slope_axis_world,across_slope_axis_world,planarity_score,n_points",
-    "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1) -> yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
+    "in_hand_axis(grasp_center_m,radius=0.065,cloud=None,min_conf=0.1)->yaw_deg,tilt_deg,posture,elongation,bottom_point_m,tip_offset_from_grasp_m (robot=True)",
+    "surface_slices(object_id=None)->{oid:[{z_m,hull_xy_m}]}|list(m); support_surfaces(surface_id=None)->list|dict(m,deg)",
     "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
     "check_reachability_batch(arm,positions_m,angles_deg=None)->list; reachability_grid(arm,positions_m,pitch_deg=None,roll_deg=None,yaw_deg=None)->reachable_poses,reason_counts (m,deg)",
     "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
@@ -849,6 +849,23 @@ def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
                 table_z_m=q.get("table_z_m"),
             ),
         )
+    if op == "surface_slices":
+        eff_obs_id = _resolve_observation_id(runtime, observation_id=observation_id, q=q)
+        objs = _resolve_full_object_table(runtime, eff_obs_id, q)
+        oid = q.get("object_id") if "object_id" in q else (q.get("target_id") if "target_id" in q else q.get("id"))
+        slices = s3.surface_slices(object_id=oid, objects=objs if objs is not None else {})
+        out = dict(op=op, observation_id=eff_obs_id, unit="m", surface_slices_m=slices)
+        if oid is not None:
+            out["object_id"] = str(oid)
+        return out
+    if op == "support_surfaces":
+        eff_obs_id = _resolve_observation_id(runtime, observation_id=observation_id, q=q)
+        objs = _resolve_full_object_table(runtime, eff_obs_id, q)
+        sid = q.get("surface_id") if "surface_id" in q else q.get("id")
+        surfs = s3.support_surfaces(surface_id=sid, objects=objs if objs is not None else {})
+        if sid is not None:
+            return dict(op=op, observation_id=eff_obs_id, surface_id=str(sid), unit="m", surface=surfs)
+        return dict(op=op, observation_id=eff_obs_id, unit="m", support_surfaces=surfs)
     if op == "se3_screw":
         start_pose = q.get("start_pose")
         axis = q.get("axis") if "axis" in q else q.get("axis_dir")
@@ -867,6 +884,33 @@ def _execute_one_cloud_query(runtime, cloud, q, observation_id=None):
             ),
         )
     raise ValueError(f"unsupported_scene3d_op:{op}")
+
+
+_TABLE_METADATA_OPS = frozenset({"surface_slices", "support_surfaces"})
+
+
+def _resolve_full_object_table(runtime, observation_id, q):
+    """按需解析完整内部 `object_table`（含完整 `surface_slices_m` 与 `support_surfaces`）。"""
+    objs = q.get("objects") if isinstance(q, dict) else None
+    if objs is None and isinstance(q, dict):
+        objs = q.get("object_table")
+    if objs is not None:
+        return objs
+    if not observation_id:
+        return None
+    from .obs3d import attached_table
+    tbl = attached_table(runtime, observation_id)
+    if isinstance(tbl, dict):
+        return tbl
+    read_state = getattr(getattr(runtime, "store", None), "read_state", None)
+    if callable(read_state):
+        try:
+            rec = read_state("perception", observation_id)
+            if isinstance(rec, dict) and isinstance(rec.get("table"), dict):
+                return rec["table"]
+        except Exception:
+            pass
+    return None
 
 
 def execute_cloud_queries(runtime, data_bytes, raw_queries, observation_id=None):
@@ -1212,6 +1256,40 @@ def scene3d_query(runtime, request, *, timeout_s=None, slack_s=5.0, auto_filter_
         cached = _memo(runtime, obs_id).get("scene3d")
         if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], dict):
             artifact_ref = cached[0].get("artifact")
+    if (
+        artifact_ref is None
+        and raw_queries
+        and all(
+            isinstance(item, dict) and str(item.get("op") or item.get("fn") or "").strip() in _TABLE_METADATA_OPS
+            for item in raw_queries
+        )
+    ):
+        query_results = []
+        for item in raw_queries:
+            try:
+                query_results.append(_execute_one_cloud_query(runtime, None, item, observation_id=obs_id))
+            except Exception as error:
+                err_text = str(error)
+                formatted = err_text[:200] if isinstance(error, ValueError) and err_text else f"{type(error).__name__}: {err_text}"[:200]
+                query_results.append(dict(op=item.get("op"), status="error", error=formatted))
+        value = dict(source=SOURCE, measured=False, camera_id=camera_id, query_results=query_results)
+        if request.get("query") is not None and len(query_results) == 1:
+            value["query_result"] = query_results[0]
+        if all(isinstance(r, dict) and r.get("status") == "error" for r in query_results):
+            result.update(
+                status="unknown",
+                value=value,
+                reason="all_cloud_queries_failed:" + str(query_results[0].get("error", "error"))[:160],
+                assumptions=["Full object_table slices and support surfaces queried in-process from cached observation state."],
+            )
+        else:
+            result.update(
+                status="conditional",
+                value=value,
+                assumptions=["Full object_table slices and support surfaces queried in-process from cached observation state."],
+            )
+        result["duration_s"] = time.monotonic() - started
+        return result, None
     if artifact_ref is not None:
         import zipfile
         try:

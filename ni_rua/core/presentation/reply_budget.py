@@ -390,7 +390,7 @@ def _trim_scene_group(group):
     rows_key = "rows" if isinstance(ot.get("rows"), list) else "objects"
     rows = ot[rows_key]
     read = dict(tool="geometry_query", request=dict(kind="object_table", observation_id=obs_id))
-    kept_ot = {k: v for k, v in ot.items() if k not in ("rows", "objects", "grasp_hints")}
+    kept_ot = {k: v for k, v in ot.items() if k not in ("rows", "objects", "grasp_hints", "surface_slices_m", "support_surfaces")}
     delta_ids = _delta_object_ids(value.get("object_state_delta"))
     if delta_ids:
         active = []

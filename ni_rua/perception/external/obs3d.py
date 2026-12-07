@@ -607,8 +607,124 @@ def _object_table(
     return shown, overlay, result
 
 
+def _finite_scalar(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _surface_xy_bbox_m(surface: dict) -> list[float] | None:
+    """将支撑面投影为观测坐标系下的轴对齐 XY 包围盒 `[x_min, y_min, x_max, y_max]`（单位 `m`）。"""
+    existing = surface.get("xy_bbox_m")
+    if isinstance(existing, (list, tuple)) and len(existing) == 4 and all(_finite_scalar(v) for v in existing):
+        return [round(float(v), 3) for v in existing]
+    poly_xy = surface.get("polygon_xy_m")
+    if isinstance(poly_xy, (list, tuple)) and len(poly_xy) >= 3:
+        pts = [
+            (float(pt[0]), float(pt[1]))
+            for pt in poly_xy
+            if isinstance(pt, (list, tuple)) and len(pt) == 2 and all(_finite_scalar(v) for v in pt)
+        ]
+        if len(pts) >= 3:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            return [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
+    orig = surface.get("origin_m")
+    poly_uv = surface.get("polygon_uv_m")
+    au = surface.get("axis_u_world")
+    av = surface.get("axis_v_world")
+    if (
+        isinstance(orig, (list, tuple)) and len(orig) == 3 and all(_finite_scalar(v) for v in orig)
+        and isinstance(au, (list, tuple)) and len(au) == 3 and all(_finite_scalar(v) for v in au)
+        and isinstance(av, (list, tuple)) and len(av) == 3 and all(_finite_scalar(v) for v in av)
+        and isinstance(poly_uv, (list, tuple)) and len(poly_uv) >= 3
+    ):
+        ox, oy = float(orig[0]), float(orig[1])
+        ux, uy = float(au[0]), float(au[1])
+        vx, vy = float(av[0]), float(av[1])
+        xs: list[float] = []
+        ys: list[float] = []
+        for pt in poly_uv:
+            if isinstance(pt, (list, tuple)) and len(pt) == 2 and all(_finite_scalar(v) for v in pt):
+                u, v = float(pt[0]), float(pt[1])
+                xs.append(ox + u * ux + v * vx)
+                ys.append(oy + u * uy + v * vy)
+        if len(xs) >= 3:
+            return [round(min(xs), 3), round(min(ys), 3), round(max(xs), 3), round(max(ys), 3)]
+    return None
+
+
+def compact_support_surfaces_view(surfaces, *, table_z=None) -> list[dict]:
+    """为模型内联上下文构建精简支撑面摘要（零魔法阈值、幂等）。
+
+    - 单平面水平 `table` 且顶层 `table_z` 已给出时省略重复条目（开销 0）；
+    - 多支撑面或倾斜支撑面仅保留操作必要字段：`id`、`z_m`（m）、`xy_bbox_m`（`[x0,y0,x1,y1]` m，缺多边形时回退 `origin_xy_m`）、
+      非水平面可选 `tilt_deg`（deg）及非空 `parent`。完整多边形与法向保留于内部场及按需查询。
+    """
+    if not isinstance(surfaces, (list, tuple)) or not surfaces:
+        return []
+    has_table_z = _finite_scalar(table_z)
+    out: list[dict] = []
+    for item in surfaces:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("surface_id") or item.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        kind = str(item.get("kind") or "horizontal")
+        already_sloped = "kind" not in item and _finite_scalar(item.get("tilt_deg"))
+        if sid == "table" and kind == "horizontal" and not already_sloped and has_table_z:
+            continue
+        orig = item.get("origin_m")
+        cen = item.get("centroid_m")
+        z_val = None
+        if isinstance(orig, (list, tuple)) and len(orig) == 3 and _finite_scalar(orig[2]):
+            z_val = float(orig[2])
+        elif _finite_scalar(item.get("z_m")):
+            z_val = float(item["z_m"])
+        elif isinstance(cen, (list, tuple)) and len(cen) == 3 and _finite_scalar(cen[2]):
+            z_val = float(cen[2])
+        entry: dict = {"id": sid}
+        if z_val is not None:
+            entry["z_m"] = round(z_val, 3)
+        xy_bbox = _surface_xy_bbox_m(item)
+        if xy_bbox is not None:
+            entry["xy_bbox_m"] = xy_bbox
+        else:
+            raw_xy = item.get("origin_xy_m")
+            if isinstance(raw_xy, (list, tuple)) and len(raw_xy) == 2 and all(_finite_scalar(v) for v in raw_xy):
+                entry["origin_xy_m"] = [round(float(raw_xy[0]), 3), round(float(raw_xy[1]), 3)]
+            elif isinstance(orig, (list, tuple)) and len(orig) == 3 and all(_finite_scalar(v) for v in orig[:2]):
+                entry["origin_xy_m"] = [round(float(orig[0]), 3), round(float(orig[1]), 3)]
+            elif isinstance(cen, (list, tuple)) and len(cen) == 3 and all(_finite_scalar(v) for v in cen[:2]):
+                entry["origin_xy_m"] = [round(float(cen[0]), 3), round(float(cen[1]), 3)]
+        if (kind != "horizontal" or already_sloped) and _finite_scalar(item.get("tilt_deg")):
+            entry["tilt_deg"] = round(float(item["tilt_deg"]), 1)
+        parent = item.get("parent_entity_id") or item.get("parent")
+        if isinstance(parent, str) and parent:
+            entry["parent"] = parent
+        out.append(entry)
+    return out
+
+
+def inline_object_table_view(table):
+    """面向模型每轮内联展示的 `object_table` 纯投影（幂等，不修改内部缓存与归档原表）。
+
+    - 省略逐对象多边形切片 `surface_slices_m`（完整切片保留在内部空间场、快照及 `scene3d` 按需查询中）；
+    - 将 `support_surfaces` 投影为 `compact_support_surfaces_view`（单水平桌面时完全省略，多平面时仅保留精简摘要）。
+    """
+    if not isinstance(table, dict):
+        return table
+    projected = {k: v for k, v in table.items() if k not in ("surface_slices_m", "support_surfaces")}
+    tz = table.get("table_z") if table.get("table_z") is not None else table.get("support_z_m")
+    raw_surfaces = table.get("support_surfaces")
+    if isinstance(raw_surfaces, (list, tuple)) and raw_surfaces:
+        compact = compact_support_surfaces_view(raw_surfaces, table_z=tz)
+        if compact:
+            projected["support_surfaces"] = compact
+    return projected
+
+
 def attached_table_view(value):
-    """Formal table estimates shared by inline replies, cached geometry queries and checkpoint replay."""
+    """Formal full table estimates kept for internal world model, virtual field, archive and on-demand queries."""
     shown = dict(columns=value["columns"], rows=value["rows"], table_z=value.get("support_z_m"))
     if isinstance(value.get("track_meta"), dict):
         shown["track_meta"] = value["track_meta"]
@@ -868,15 +984,16 @@ def _sync_virtual_field(runtime, bundle, table, *, cloud_npz=None, raw_objects=N
         )
 
 
-def _persist_spatial_snapshot(runtime, bundle, shown):
-    """将与当前 `observation_id` 严格对齐的轻量空间快照写入 Store 状态，供 `program_run` 零手抄预载。"""
+def _persist_spatial_snapshot(runtime, bundle, shown, *, full_table=None):
+    """将与当前 `observation_id` 严格对齐的空间快照写入 Store 状态，供 `program_run` 零手抄预载完整几何。"""
     set_state = getattr(getattr(runtime, "store", None), "set_state", None)
     if not callable(set_state) or not isinstance(shown, dict):
         return
     obs_id = shown.get("observation_id")
     if not obs_id:
         return
-    table = shown.get("object_table") if isinstance(shown.get("object_table"), dict) else None
+    shown_table = shown.get("object_table") if isinstance(shown.get("object_table"), dict) else None
+    table = full_table if isinstance(full_table, dict) else shown_table
     cloud = shown.get("scene3d") if isinstance(shown.get("scene3d"), dict) else None
     if table is None and cloud is None:
         return
@@ -894,6 +1011,7 @@ def _persist_spatial_snapshot(runtime, bundle, shown):
     persisted_objects = []
     cavity_depths_m = {}
     surface_slices_m = {}
+    support_surfaces = deepcopy(table.get("support_surfaces")) if isinstance(table, dict) and isinstance(table.get("support_surfaces"), list) else []
     table_z = table.get("table_z") if isinstance(table, dict) else (cloud.get("table_z") if isinstance(cloud, dict) else None)
     if vf_aligned:
         if cur_vf.table_z is not None:
@@ -908,6 +1026,8 @@ def _persist_spatial_snapshot(runtime, bundle, shown):
         ]
     else:
         historical_unobserved = []
+    if not surface_slices_m and isinstance(table, dict) and isinstance(table.get("surface_slices_m"), dict):
+        surface_slices_m = deepcopy(table["surface_slices_m"])
     snap_table = deepcopy(table) if table is not None else None
     if isinstance(snap_table, dict) and historical_unobserved:
         snap_table["historical_unobserved_objects"] = historical_unobserved
@@ -919,6 +1039,7 @@ def _persist_spatial_snapshot(runtime, bundle, shown):
         "robot_state": public_rs,
         "cavity_depths_m": cavity_depths_m,
         "surface_slices_m": surface_slices_m,
+        "support_surfaces": support_surfaces,
         "persisted_objects": persisted_objects,
         "historical_unobserved_objects": historical_unobserved,
     }
@@ -1151,7 +1272,7 @@ def attachments(
                         _record_postprocess_error(runtime, diagnostics, correlation, "remember_object_table", error)
                     _sync_virtual_field(runtime, bundle, table, raw_objects=raw_objs)
             ot_result = result
-            shown["object_table"] = table
+            shown["object_table"] = inline_object_table_view(table) if isinstance(table, dict) else table
             shown["object_labels"] = list(current_labels)
             if isinstance(table, dict) and before_observation_id and before_observation_id != observation_id:
                 try:
@@ -1201,7 +1322,7 @@ def attachments(
                         if isinstance(table, dict):   # the memoised table keeps the note without the image claim
                             persistent_ids = bool((table.get("track_meta") or {}).get("persistent_ids"))
                             shown["object_table"] = dict(
-                                table,
+                                inline_object_table_view(table),
                                 note=object_table_note(
                                     embodiment_of(runtime), cam_id, overlay=True, persistent_ids=persistent_ids
                                 ),
@@ -1308,7 +1429,7 @@ def attachments(
         total_s=total_elapsed_s,
     )
     try:
-        _persist_spatial_snapshot(runtime, bundle, shown)
+        _persist_spatial_snapshot(runtime, bundle, shown, full_table=table if isinstance(table, dict) else None)
     except Exception as error:
         _record_postprocess_error(runtime, diagnostics, correlation, "persist_spatial_snapshot", error)
     try:
