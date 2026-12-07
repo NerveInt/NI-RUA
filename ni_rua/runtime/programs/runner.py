@@ -53,6 +53,27 @@ def _scan_directory_tree(source: Path, runtime_objects: set):
                     runtime_objects.add(Path(entry.path))
 
 
+def _ensure_program_python_bin(bin_dir: Path, executable: Path | None = None) -> Path:
+    """在私有只读 bin 目录内建立指向当前受管 Python 解释器的 `python`/`python3` 软链接。"""
+    target = (executable if executable is not None else Path(sys.executable)).resolve()
+    bin_dir = Path(bin_dir)
+    if bin_dir.is_symlink():
+        raise ValueError('program_runtime_link_conflict')
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if not bin_dir.is_dir():
+        raise ValueError('program_runtime_link_conflict')
+    for alias in ('python', 'python3'):
+        link = bin_dir / alias
+        if link.is_symlink():
+            if link.resolve() != target:
+                raise ValueError('program_runtime_link_conflict')
+        elif link.exists():
+            raise ValueError('program_runtime_link_conflict')
+        else:
+            link.symlink_to(target)
+    return bin_dir
+
+
 def program_runtime(root, *, sandbox_enabled=True):
     """Expose Python's runtime and selected computation packages, never its prefix.
 
@@ -66,6 +87,7 @@ def program_runtime(root, *, sandbox_enabled=True):
     packages.mkdir(parents=True, exist_ok=True)
     stdlib = Path(sysconfig.get_path('stdlib')).resolve()
     executable = Path(sys.executable).resolve()
+    _ensure_program_python_bin(root / 'bin', executable)
     read_paths = [str(root), str(executable)]
     runtime_objects = {executable}
     if sandbox_enabled:
@@ -149,12 +171,6 @@ class ProgramServices:
     current_identity: Callable[[], dict | None] | None = None
     action_admitted: Callable[[str, str | None], bool] | None = None
     loop_gate: object = None
-
-
-class _BlindContinuationBlocked(Exception):
-    def __init__(self, payload: dict):
-        super().__init__(payload.get("message") or payload.get("code") or "program_blind_continuation_blocked")
-        self.payload = payload
 
 
 def program_remaining(entry):
@@ -249,6 +265,9 @@ class ProgramRunner:
         self.lock = threading.RLock()
         self.runtime_lock = threading.Lock()
         self.runtime = self.services.shared_runtime
+        from .loop_gate import ProgramLoopGate
+        self._harness_loop_gate = self.services.loop_gate
+        self._loop_gate = self._harness_loop_gate if self._harness_loop_gate is not None else ProgramLoopGate(store=self.store)
         for job in self.store.states('program'):
             if job['status'] not in TERMINAL:
                 job.update(status='unknown', stop_confirmed=False,
@@ -873,7 +892,11 @@ class ProgramRunner:
     def broker(self, connection, entry):
         # Buffered reads avoid one syscall per byte for multi-megabyte geometry
         # artifacts; buffered writes plus flush deliver complete framed replies.
-        from .loop_gate import ProgramGateError, ProgramPhysicalWriteLockedError
+        from .loop_gate import (
+            ProgramBlindContinuationBlockedError,
+            ProgramGateError,
+            ProgramPhysicalWriteLockedError,
+        )
         entry.setdefault('latched_incomplete', None)
         try:
             with connection, connection.makefile("rwb") as pipe:
@@ -890,7 +913,7 @@ class ProgramRunner:
                             "incomplete_action_latched": deepcopy(entry.get("latched_incomplete")),
                             "physical_action": bool(entry.get("_last_call_physical")),
                         }
-                    except (_BlindContinuationBlocked, ProgramPhysicalWriteLockedError, ProgramGateError) as blocked:
+                    except (ProgramPhysicalWriteLockedError, ProgramBlindContinuationBlockedError, ProgramGateError) as blocked:
                         result = {"ok": False, "error": blocked.payload}
                     except Exception as error:
                         result = {"ok": False, "error": str(error)}
@@ -1030,6 +1053,7 @@ class ProgramRunner:
                 # archived result or dispatching the operation again.
                 return presentation.present(previous['result'])
             from .loop_gate import (
+                ProgramBlindContinuationBlockedError,
                 ProgramGateError,
                 ProgramPhysicalWriteLockedError,
                 attach_deterministic_action_data,
@@ -1041,20 +1065,26 @@ class ProgramRunner:
             arguments = value['arguments']
             is_physical = self._is_physical_action_call(tool, arguments)
             entry['_last_call_physical'] = bool(is_physical)
-            loop_gate = getattr(self.services, 'loop_gate', None)
+            loop_gate = self._loop_gate
+            is_harness_gate = self._harness_loop_gate is not None
+            allow_after_failure = bool(value.get('allow_after_failure'))
+            inc_policy = entry.get('on_incomplete_action') or (entry.get('job') or {}).get('on_incomplete_action', 'block')
             gate_corr = {**(entry.get('correlation') or {}), 'program_id': entry.get('job_id'), 'tool_call_id': identifier}
-            if is_physical and loop_gate is not None:
+            recovery_authorized = False
+            if is_physical:
                 try:
-                    # 门禁 1：Harness 侧不可绕过的非 completed 即时锁写检查
+                    # 门禁 1：统一两级写门禁（永久拦截 hard_locked；对 recovery_latched 拦截盲续，显式恢复放行前仍须过门禁 2）
                     loop_gate.check_write_allowed(
                         entry['job_id'],
                         tool=tool,
                         call_id=identifier,
                         action_id=arguments.get('action_id'),
+                        allow_after_failure=allow_after_failure,
+                        on_incomplete_action=inc_policy,
                         correlation=gate_corr,
                     )
-                    # 门禁 2：预检显式传入的幂等 action_id 与终态观测锚点（包括 mode='execute' 带 observation_id 场景）
-                    if 'action_id' in arguments or 'observation_id' in arguments:
+                    # 门禁 2：预检显式传入的幂等 action_id 与终态观测锚点（仅 Harness 持有门禁启用）
+                    if is_harness_gate and ('action_id' in arguments or 'observation_id' in arguments):
                         obs_meta = self.services.observation() or {}
                         loop_gate.check_idempotency_and_anchor(
                             entry['job_id'],
@@ -1066,7 +1096,14 @@ class ProgramRunner:
                             require_observation_id='observation_id' in arguments,
                             correlation=gate_corr,
                         )
-                except (ProgramPhysicalWriteLockedError, ProgramGateError) as gate_err:
+                    if loop_gate.is_recovery_latched(entry['job_id']) and (allow_after_failure or inc_policy == 'allow'):
+                        loop_gate.authorize_recovery_call(
+                            entry['job_id'],
+                            call_id=identifier,
+                            via_ack=allow_after_failure,
+                        )
+                        recovery_authorized = True
+                except (ProgramPhysicalWriteLockedError, ProgramBlindContinuationBlockedError, ProgramGateError) as gate_err:
                     entry.setdefault('call_errors', []).append(dict(
                         call_id=identifier,
                         tool=tool,
@@ -1078,38 +1115,6 @@ class ProgramRunner:
                         ),
                     ))
                     raise
-            allow_after_failure = bool(value.get('allow_after_failure'))
-            inc_policy = entry.get('on_incomplete_action') or (entry.get('job') or {}).get('on_incomplete_action', 'block')
-            if is_physical and loop_gate is None:
-                if allow_after_failure:
-                    entry['latched_incomplete'] = None
-                    entry['_latched_incomplete_meta'] = None
-                elif inc_policy == 'block' and entry.get('latched_incomplete') is not None:
-                    latched = deepcopy(entry['latched_incomplete'])
-                    msg = (
-                        f"Previous physical action ({latched.get('action_id')}) ended incomplete "
-                        f"(status={latched.get('status')}, reason={latched.get('reason')}, "
-                        f"failed_stage_id={latched.get('failed_stage_id')}, "
-                        f"pending_stage_ids={latched.get('pending_stage_ids')}). "
-                        "Call robot_observe to ground on the current world state or pass allow_after_failure=True."
-                    )
-                    payload = {
-                        'code': 'program_blind_continuation_blocked',
-                        'message': msg,
-                        'incomplete_action': latched,
-                    }
-                    entry.setdefault('call_errors', []).append(dict(
-                        call_id=identifier,
-                        tool=tool,
-                        reason='program_blind_continuation_blocked',
-                        incomplete_action=latched,
-                    ))
-                    self.store.event(
-                        'program.blind_continuation_blocked',
-                        payload,
-                        {**(entry.get('correlation') or {}), 'program_id': entry.get('job_id'), 'tool_call_id': identifier},
-                    )
-                    raise _BlindContinuationBlocked(payload)
             entry['calls'] += 1
             record = {'program_id':entry['job_id'],'operation_id':operation,'input_digest':digest(value),'status':'dispatching'}
             self.store.set_state('program_call',identifier,record)
@@ -1141,11 +1146,12 @@ class ProgramRunner:
                         clock=self._embodiment().clock,
                         owner_observation_id=obs_meta.get('observation_id'),
                         current_identity=self._current_identity(),
-                        latched_meta=entry.get('_latched_incomplete_meta'),
+                        latched_meta=loop_gate.latched_meta(entry['job_id']),
                     )
                     if obs_grounded:
-                        entry['latched_incomplete'] = None
-                        entry['_latched_incomplete_meta'] = None
+                        loop_gate.acknowledge_grounded_observation(
+                            entry['job_id'], obs_id_grounded, correlation=gate_corr
+                        )
                 elif raw_kind == 'action':
                     raw_data = getattr(raw, 'data', raw.get('data') if isinstance(raw, dict) else None)
                     if isinstance(raw_data, dict):
@@ -1153,6 +1159,11 @@ class ProgramRunner:
                         req_obj = raw_data.get('request') if isinstance(raw_data.get('request'), dict) else {}
                         phys_adv = rcpt.get('physics_advanced') if 'physics_advanced' in rcpt else raw_data.get('physics_advanced')
                         act_status = rcpt.get('status') if 'status' in rcpt else raw_data.get('status')
+                        if recovery_authorized and phys_adv is not False and act_status != 'rejected':
+                            # 兜底消费非 Harness.execute 路径（如自定义物理插件或独立单测桩）的恢复放行令牌
+                            loop_gate.consume_recovery_authorization(
+                                entry['job_id'], call_id=identifier, correlation=correlation
+                            )
                         act_id = rcpt.get('action_id') or raw_data.get('action_id') or req_obj.get('action_id')
                         cp_reason = rcpt.get('checkpoint_reason')
                         if cp_reason is None:
@@ -1167,43 +1178,26 @@ class ProgramRunner:
                         pending_ids = list(
                             (rcpt.get('pending_stage_ids') if 'pending_stage_ids' in rcpt else raw_data.get('pending_stage_ids')) or []
                         )
-                        if loop_gate is not None:
-                            loop_gate.record_action_outcome(
-                                entry['job_id'],
-                                action_id=act_id,
-                                status=act_status,
-                                reason=rcpt.get('reason') if 'reason' in rcpt else raw_data.get('reason'),
-                                physics_advanced=phys_adv,
-                                checkpoint_reason=cp_reason,
-                                checkpoint_reason_code=cp_code,
-                                failed_stage_id=rcpt.get('failed_stage_id') if 'failed_stage_id' in rcpt else raw_data.get('failed_stage_id'),
-                                pending_stage_ids=pending_ids,
-                                tool=tool,
-                                call_id=identifier,
-                                admitted=(phys_adv is not False and act_status != 'rejected'),
-                                correlation=correlation,
-                            )
-                        if phys_adv is not False and act_status not in ('completed', 'rejected'):
-                            raw_incomplete = {
-                                'action_id': act_id,
-                                'status': act_status,
-                                'reason': rcpt.get('reason') if 'reason' in rcpt else raw_data.get('reason'),
-                                'checkpoint_reason': cp_reason,
-                                'checkpoint_reason_code': cp_code,
-                                'failed_stage_id': rcpt.get('failed_stage_id') if 'failed_stage_id' in rcpt else raw_data.get('failed_stage_id'),
-                                'pending_stage_ids': pending_ids,
-                            }
-                            entry['latched_incomplete'] = presentation.present(raw_incomplete)
-                            raw_res_obs = rcpt.get('result_observation_id')
-                            stop_ok = (
-                                rcpt.get('stop_confirmed') is True
-                                and not bool(rcpt.get('execution_uncertain'))
-                                and act_status != 'unknown'
-                            )
-                            entry['_latched_incomplete_meta'] = dict(
-                                result_observation_id=raw_res_obs if isinstance(raw_res_obs, str) and raw_res_obs else None,
-                                stop_confirmed=stop_ok,
-                            )
+                        raw_res_obs = rcpt.get('result_observation_id') if 'result_observation_id' in rcpt else raw_data.get('result_observation_id')
+                        loop_gate.record_action_outcome(
+                            entry['job_id'],
+                            action_id=act_id,
+                            status=act_status,
+                            reason=rcpt.get('reason') if 'reason' in rcpt else raw_data.get('reason'),
+                            physics_advanced=phys_adv,
+                            checkpoint_reason=cp_reason,
+                            checkpoint_reason_code=cp_code,
+                            failed_stage_id=rcpt.get('failed_stage_id') if 'failed_stage_id' in rcpt else raw_data.get('failed_stage_id'),
+                            pending_stage_ids=pending_ids,
+                            tool=tool,
+                            call_id=identifier,
+                            admitted=(phys_adv is not False and act_status != 'rejected'),
+                            receipt=rcpt,
+                            result_observation_id=raw_res_obs if isinstance(raw_res_obs, str) and raw_res_obs else None,
+                            correlation=correlation,
+                        )
+                raw_latched = loop_gate.latched_incomplete(entry['job_id'])
+                entry['latched_incomplete'] = presentation.present(raw_latched) if raw_latched is not None else None
                 contract_error = getattr(raw, 'contract_error', None)
                 if contract_error is not None:
                     record['output_contract_error'] = deepcopy(contract_error)
@@ -1256,7 +1250,7 @@ class ProgramRunner:
                 self.store.event('program.call_completed',{'tool':value['tool'],'operation_id':operation},correlation)
                 return result
             except Exception as error:
-                if isinstance(error, (ProgramPhysicalWriteLockedError, ProgramGateError)):
+                if isinstance(error, (ProgramPhysicalWriteLockedError, ProgramBlindContinuationBlockedError, ProgramGateError)):
                     entry.setdefault('call_errors', []).append(dict(
                         call_id=identifier,
                         tool=value.get('tool'),
@@ -1298,41 +1292,35 @@ class ProgramRunner:
                             and evidence.get('physics_advanced') is not False
                             and evidence.get('status') not in ('completed', 'rejected', 'not_executed')
                         ):
-                            entry['latched_incomplete'] = presentation.present({
-                                'action_id': evidence.get('action_id'),
-                                'status': evidence.get('status', 'unknown'),
-                                'reason': evidence.get('reason') or str(error),
-                                'checkpoint_reason': evidence.get('checkpoint_reason'),
-                                'checkpoint_reason_code': evidence.get('checkpoint_reason_code'),
-                                'failed_stage_id': evidence.get('failed_stage_id'),
-                                'pending_stage_ids': list(evidence.get('pending_stage_ids') or []),
-                            })
-                            entry['_latched_incomplete_meta'] = dict(
+                            loop_gate.record_action_outcome(
+                                entry['job_id'],
+                                action_id=evidence.get('action_id'),
+                                status=evidence.get('status', 'unknown'),
+                                reason=evidence.get('reason') or str(error),
+                                physics_advanced=evidence.get('physics_advanced'),
+                                checkpoint_reason=evidence.get('checkpoint_reason'),
+                                checkpoint_reason_code=evidence.get('checkpoint_reason_code'),
+                                failed_stage_id=evidence.get('failed_stage_id'),
+                                pending_stage_ids=list(evidence.get('pending_stage_ids') or []),
+                                tool=value.get('tool'),
+                                call_id=identifier,
+                                admitted=True,
                                 result_observation_id=None,
                                 stop_confirmed=False,
+                                require_terminal_observation=True,
+                                correlation=correlation,
                             )
-                            if loop_gate is not None:
-                                loop_gate.record_action_outcome(
-                                    entry['job_id'],
-                                    action_id=evidence.get('action_id'),
-                                    status=evidence.get('status', 'unknown'),
-                                    reason=evidence.get('reason') or str(error),
-                                    physics_advanced=evidence.get('physics_advanced'),
-                                    checkpoint_reason=evidence.get('checkpoint_reason'),
-                                    checkpoint_reason_code=evidence.get('checkpoint_reason_code'),
-                                    failed_stage_id=evidence.get('failed_stage_id'),
-                                    pending_stage_ids=list(evidence.get('pending_stage_ids') or []),
-                                    tool=value.get('tool'),
-                                    call_id=identifier,
-                                    admitted=True,
-                                    correlation=correlation,
-                                )
+                            raw_latched = loop_gate.latched_incomplete(entry['job_id'])
+                            entry['latched_incomplete'] = presentation.present(raw_latched) if raw_latched is not None else None
                     else:
                         record['action_dispatch_attempted'] = False
                 self.store.set_state('program_call',identifier,record)
                 self.store.event('program.call_failed',{'tool':value['tool'],'operation_id':operation,
                     'reason':str(error)},correlation)
                 return record['result']
+            finally:
+                if recovery_authorized:
+                    loop_gate.revoke_recovery_call(entry['job_id'], call_id=identifier)
 
     def cancel(self, identifier):
         with self.lock:
@@ -1426,9 +1414,10 @@ class ProgramRunner:
         entry = {'job_id':identifier,'correlation':correlation,'cancel':threading.Event(),'call_lock':threading.Lock(),'calls':0,
                  'deadline':time.monotonic()+timeout,'budget_lock':threading.RLock(),'model_wait_started_at':None,'model_wait_s':0.0,
                  'review_wait_started_at':None,'review_wait_s':0.0,'allow_direct_actions':allow_direct,
-                 'on_incomplete_action':inc_policy,'latched_incomplete':None,'_latched_incomplete_meta':None,
+                 'on_incomplete_action':inc_policy,'latched_incomplete':None,
                  'condition':threading.Condition(threading.RLock()),'review_event':threading.Event(),
                  'process_ready':threading.Event(),'process_paused':False,'workspace':workspace,'job':job,'action_evidence':[]}
+        self._loop_gate.configure_program(identifier, on_incomplete_action=inc_policy)
         with self.lock: self.entries[identifier]=entry
         worker = threading.Thread(target=self._execute_guarded, args=(entry,), daemon=True)
         entry['worker'] = worker
@@ -1568,15 +1557,18 @@ class ProgramRunner:
                     self.runtime = program_runtime(self.store.root / 'private' / 'program-runtime',
                         sandbox_enabled=True)
                 runtime, packages, read_paths = self.runtime
-            env = {'PATH':os.defpath,'HOME':str(workspace),'TMPDIR':str(workspace),
+                bin_dir = _ensure_program_python_bin(Path(runtime) / 'bin')
+            env = {'PATH':str(bin_dir)+os.pathsep+os.defpath,'HOME':str(workspace),'TMPDIR':str(workspace),
                    'PYTHONHOME':str(runtime),'PYTHONPATH':str(workspace)+os.pathsep+str(packages),
                    'PYTHONDONTWRITEBYTECODE':'1','NI_RUA_PROGRAM_FD':str(child.fileno())}
         else:
             read_paths = []
+            with self.runtime_lock:
+                bin_dir = _ensure_program_python_bin(self.store.root / 'private' / 'program-bin')
             py_path = str(workspace)
             if os.environ.get('PYTHONPATH'):
                 py_path = py_path + os.pathsep + os.environ['PYTHONPATH']
-            env = {'PATH':os.defpath,'HOME':str(workspace),'TMPDIR':str(workspace),
+            env = {'PATH':str(bin_dir)+os.pathsep+os.defpath,'HOME':str(workspace),'TMPDIR':str(workspace),
                    'PYTHONPATH':py_path,
                    'PYTHONDONTWRITEBYTECODE':'1','NI_RUA_PROGRAM_FD':str(child.fileno())}
         from ...core.config import DEFAULT_SUBPROCESS_THREAD_ENV

@@ -912,7 +912,10 @@ class Harness:
             task_plan = self.task_planning.current(self.identity)
             if program_id:
                 self.program_loop_gate.record_action_accepted(
-                    program_id, action_id, tool_call_id=correlation.get("tool_call_id")
+                    program_id,
+                    action_id,
+                    tool_call_id=correlation.get("tool_call_id"),
+                    correlation=correlation,
                 )
             self.store.event("action.accepted", {"task_plan_id": task_plan["plan_id"] if task_plan else None}, correlation)
 
@@ -1016,28 +1019,81 @@ class Harness:
                 acknowledged_receipt = receipt
                 if "hold_native_steps" in action:
                     receipt["wait_observation_ids"] = wait_observations
-                if details.get("before_state"):
-                    details["before_state"] = actor_robot_state(details["before_state"], self.observation_profile,
-                                                                 arms=self.embodiment.arms)
-                for sample in details.get("actual_trace") or []:
-                    if "state" in sample: sample["state"] = actor_robot_state(sample["state"], self.observation_profile,
-                                                                                 arms=self.embodiment.arms)
                 start_bundle = None
                 if before_raw:
                     # Start-frame capture predates progress; keep it as historical evidence.
                     start_bundle = self.publish_observation(before_raw, correlation, make_current=False)
                     receipt["execution_start_observation_id"] = start_bundle["observation_id"]
-                for name in ["planned_trace", "dispatched_trace", "actual_trace", "before_state"]:
-                    value = details[name]
-                    receipt[name + "_ref"] = self.store.put_artifact(canonical(value).encode(), name, "application/json") if value is not None else None
                 terminal = None
                 if terminal_raw:
                     terminal = self.publish_observation(terminal_raw, correlation, action_id)
                     receipt["result_observation_id"] = terminal["observation_id"]
-                    if getattr(self, "_terminal_fanout_depth", 0) > 0:
-                        # 正式终态观测已发布，立即并发扇出 obs3d，与后续诊断/轨迹反馈/视图构建重叠
-                        from .terminal_fanout import start_terminal_obs3d_fanout
-                        start_terminal_obs3d_fanout(self, terminal, action, receipt, correlation)
+                    if self.home_check is not None:
+                        self.home_check.update_current(terminal)
+                else:
+                    receipt.update(result_observation_id=None, observation_unavailable_reason="backend_terminal_capture_unavailable")
+                    if receipt.get('status') != 'rejected' and receipt.get('physics_advanced') is not False:
+                        self.latest = None
+                    if self.home_check is not None:
+                        self.home_check.invalidate_current("backend_terminal_capture_unavailable")
+
+            # robot_lock 内已冻结回执、终态观测与序号；以下纯计算、光流汇总与证据归档全部移出物理锁外，
+            # 并以确定性终态屏障在回执落库与返回前汇合，避免阻塞并发只读/预演调用且零数据竞争。
+            if terminal is not None and getattr(self, "_terminal_fanout_depth", 0) > 0:
+                from .terminal_fanout import start_terminal_obs3d_fanout
+                start_terminal_obs3d_fanout(self, terminal, action, dict(receipt), correlation)
+
+            if details.get("before_state"):
+                details["before_state"] = actor_robot_state(details["before_state"], self.observation_profile,
+                                                             arms=self.embodiment.arms)
+            for sample in details.get("actual_trace") or []:
+                if "state" in sample:
+                    sample["state"] = actor_robot_state(sample["state"], self.observation_profile,
+                                                        arms=self.embodiment.arms)
+
+            finalize_done = threading.Event()
+            finalize_box: dict = {}
+            finalize_thread = None
+            if rollout_tracker is not None:
+                receipt_snapshot = dict(receipt)
+
+                def _run_rollout_finalize():
+                    try:
+                        process_traj = rollout_tracker.finalize(
+                            before_state=details.get("before_state"),
+                            actual_trace=details.get("actual_trace"),
+                            planned_trace=details.get("planned_trace"),
+                            receipt=receipt_snapshot,
+                            start_observation=start_bundle,
+                            terminal_observation=terminal,
+                            store=self.store,
+                        )
+                        if process_traj is not None:
+                            canonical(process_traj)
+                            finalize_box["process_trajectory"] = process_traj
+                    except Exception as err:
+                        finalize_box["process_trajectory"] = dict(
+                            available=False,
+                            reason="diagnostic_unavailable",
+                            error_type=type(err).__name__,
+                        )
+                    finally:
+                        finalize_done.set()
+
+                finalize_thread = threading.Thread(
+                    target=_run_rollout_finalize,
+                    name=f"ni-rua-rollout-finalize-{action_id}",
+                    daemon=True,
+                )
+                finalize_thread.start()
+            else:
+                finalize_done.set()
+
+            try:
+                for name in ["planned_trace", "dispatched_trace", "actual_trace", "before_state"]:
+                    value = details[name]
+                    receipt[name + "_ref"] = self.store.put_artifact(canonical(value).encode(), name, "application/json") if value is not None else None
+                if terminal_raw:
                     has_grasp_pose = bool(action.get("input_grasp_pose")) or (
                         action.get("type") == "BatchAction"
                         and any(
@@ -1065,35 +1121,14 @@ class Harness:
                         except Exception as error:
                             receipt["grasp_contact_feedback"] = dict(available=False,
                                 reason="diagnostic_unavailable", error_type=type(error).__name__)
-                    if self.home_check is not None:
-                        self.home_check.update_current(terminal)
-                else:
-                    receipt.update(result_observation_id=None, observation_unavailable_reason="backend_terminal_capture_unavailable")
-                    if receipt.get('status') != 'rejected' and receipt.get('physics_advanced') is not False:
-                        self.latest = None
-                    if self.home_check is not None:
-                        self.home_check.invalidate_current("backend_terminal_capture_unavailable")
-                # 独立保护运动期 4D 过程轨迹计算：绝不因可选诊断计算异常污染或吞没已确认的物理回执
-                if rollout_tracker is not None:
-                    try:
-                        process_traj = rollout_tracker.finalize(
-                            before_state=details.get("before_state"),
-                            actual_trace=details.get("actual_trace"),
-                            planned_trace=details.get("planned_trace"),
-                            receipt=receipt,
-                            start_observation=start_bundle,
-                            terminal_observation=terminal,
-                            store=self.store,
-                        )
-                        if process_traj is not None:
-                            canonical(process_traj)
-                            receipt["process_trajectory"] = process_traj
-                    except Exception as error:
-                        receipt["process_trajectory"] = dict(
-                            available=False,
-                            reason="diagnostic_unavailable",
-                            error_type=type(error).__name__,
-                        )
+            finally:
+                # 确定性终态完成屏障：确保 rollout_tracker.finalize 在回执写盘与返回前完全收敛
+                finalize_done.wait()
+                if finalize_thread is not None:
+                    finalize_thread.join()
+
+            if "process_trajectory" in finalize_box:
+                receipt["process_trajectory"] = finalize_box["process_trajectory"]
         except Exception as error:
             from .terminal_fanout import drain_terminal_obs3d_fanout
             drain_terminal_obs3d_fanout(self, timeout_s=2.0)
@@ -1135,9 +1170,14 @@ class Harness:
                         or receipt.get("physics_advanced") is False
                     )
                 )
+                settled_obs_id = (
+                    self.latest.get("observation_id")
+                    if settled_continuous and isinstance(self.latest, dict) and self.latest.get("observation_id")
+                    else receipt.get("result_observation_id")
+                )
                 self.episode_state.action_settled(
                     continuous=settled_continuous,
-                    terminal_observation_id=receipt.get("result_observation_id"),
+                    terminal_observation_id=settled_obs_id,
                 )
                 if program_id:
                     cp_reason = receipt.get("checkpoint_reason")
@@ -1159,6 +1199,10 @@ class Harness:
                         tool=correlation.get("tool"),
                         call_id=correlation.get("tool_call_id"),
                         admitted=True,
+                        receipt=receipt,
+                        result_observation_id=receipt.get("result_observation_id"),
+                        harness_accepting=self.accepting,
+                        require_terminal_observation=True,
                         correlation=correlation,
                     )
                 event_type = "action.status_unknown" if status in ("unknown", "status_unknown") else "action." + status

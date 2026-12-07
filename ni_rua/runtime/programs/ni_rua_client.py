@@ -95,6 +95,7 @@ class ProgramBrokerError(RuntimeError):
         if isinstance(error, dict):
             self.payload = dict(error)
             self.code = error.get("code")
+            self.lock_level = error.get("lock_level")
             self.incomplete_action = error.get("incomplete_action")
             self.trigger_action_id = error.get("trigger_action_id")
             self.trigger_status = error.get("trigger_status")
@@ -105,6 +106,7 @@ class ProgramBrokerError(RuntimeError):
         else:
             self.payload = None
             self.code = None
+            self.lock_level = None
             self.incomplete_action = None
             self.trigger_action_id = None
             self.trigger_status = None

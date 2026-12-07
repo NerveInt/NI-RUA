@@ -113,6 +113,8 @@ def observation_grounds_current_world(
     """按本体时钟与采样来源事实统一判定观测是否锚定当前真实世界状态。
 
     返回 `(grounded, observation_id, captured_live)`：
+    - 若锁存元数据表明停稳未确认（`latched_meta['stop_confirmed'] is not True`），即使
+      `captured_live=True`（重新拍照）也不得返回 `grounded=True`，严禁清除 `unknown`/`stop` 门禁；
     - 实时钟（`clock != 'simulated_steps'`）：必须本次真实采样（`captured_live=True`）且与当前有效观测及环境身份一致；
     - 仿真步进时钟（`clock == 'simulated_steps'`）：允许 `captured_live=True`，或锁存动作具备可信终帧且满足
       `latched_result_observation_id == 返回帧 ID == 所有者当前有效 latest ID`（同代且停止已确认）。
@@ -129,6 +131,8 @@ def observation_grounds_current_world(
                 return False, None, captured_live
     if owner_observation_id is not None and obs_id != owner_observation_id:
         return False, None, captured_live
+    if isinstance(latched_meta, dict) and latched_meta.get('stop_confirmed') is not True:
+        return False, obs_id, captured_live
     if captured_live:
         return True, obs_id, True
     if clock == 'simulated_steps' and isinstance(latched_meta, dict):

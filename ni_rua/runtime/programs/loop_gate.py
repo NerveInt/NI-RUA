@@ -1,9 +1,17 @@
-"""Harness 侧程序循环硬门禁与审计指标（P2/D1-B，M7）。
+"""Harness 侧程序循环两级门禁与审计指标（P2/D1-B，M7）。
 
-本模块由 Harness 持有，对 `program_run` 内的嵌套物理写入施加三条不可绕过的服务端硬门禁：
-1. 非 `completed` 即时锁写：单次 `program_run` 内任一已接纳物理动作返回非 `completed`
-   （`stopped`/`failed`/`unknown`/`cancelled` 等）后，立即锁定该程序的物理写权限，
-   强硬拒绝后续任何物理动作请求（`program_physical_write_locked`），确保后续接纳写入严格为 0。
+本模块由 Harness 唯一持有，对 `program_run` 内的嵌套物理写入施加三条服务端门禁：
+1. 两级非 `completed` 写门禁（单一真相源复用 `execution_unconfirmed`）：
+   - `hard_locked`（危险/未确认态，本 `program_run` 内永久不可解锁）：
+     `execution_unconfirmed(receipt)` 为真（`unknown`/`status_unknown`/`execution_uncertain=True`/
+     `stop_confirmed=False`/`stop_confirmation.confirmed=False`），或物理已推进但缺正式
+     `result_observation_id`，或 `Harness.accepting is False`。`robot_observe` 重拍与
+     `allow_after_failure=True` 均严禁解锁，一律拒绝并抛出 `program_physical_write_locked`。
+   - `recovery_latched`（已确认停稳的 `stopped`/`failed`/`cancelled` 且已发布正式终态观测）：
+     默认拒绝盲续（`program_blind_continuation_blocked`），但允许两种显式可控恢复（均绝不碰
+     `hard_locked`）：(a) 经 `observation_grounds_current_world` 锚定当前最新终态的
+     `robot_observe` 调用 `acknowledge_grounded_observation` 解锁；(b) 显式携带
+     `allow_after_failure=True`（或 `client.acknowledge_failure()`）且通过门禁 2 放行。
 2. 强制幂等与终态锚点绑定：嵌套物理动作必须携带唯一幂等 `action_id`，且严格绑定到
    Harness 当前最新正式 `terminal_observation_id`（拒绝过期、预测或 5Hz 中间帧锚点）。
 3. 确定性数值回传与观察者审计计数：为程序侧 `kind='action'` 响应补齐纯数据字典字段
@@ -19,13 +27,14 @@ import threading
 from typing import Any
 
 from ...core.observation_policy import reject_privileged
+from ...core.presentation.feedback_delivery import execution_unconfirmed
 from ...core.tool_output import ToolResponse
 
 NON_COMPLETED_TERMINAL_STATUSES = frozenset({"stopped", "failed", "unknown", "cancelled"})
 
 
 class ProgramPhysicalWriteLockedError(ValueError):
-    """程序内前序物理动作非 `completed` 后触发的 Harness 侧硬锁写错误。"""
+    """程序内触发未确认/危险态后由 Harness 永久锁写抛出的错误（不可在程序内解锁）。"""
 
     def __init__(
         self,
@@ -41,14 +50,55 @@ class ProgramPhysicalWriteLockedError(ValueError):
         trigger_action_id = trigger_copy.get("action_id")
         trigger_reason = trigger_copy.get("reason")
         msg = (
-            f"Physical writes for program {program_id} are locked by Harness after non-completed "
+            f"Physical writes for program {program_id} are hard-locked by Harness after unconfirmed/unsafe "
             f"action {trigger_action_id} (status={trigger_status}, reason={trigger_reason}). "
-            "No further physical actions are permitted in this program_run; return control to the main actor."
+            "Neither robot_observe nor allow_after_failure can unlock this gate; return control to the main actor."
         )
         self.payload = {
             "code": self.code,
             "message": msg,
             "program_id": program_id,
+            "lock_level": "hard",
+            "trigger_action_id": trigger_action_id,
+            "trigger_status": trigger_status,
+            "trigger_reason": trigger_reason,
+            "failed_stage_id": trigger_copy.get("failed_stage_id"),
+            "pending_stage_ids": list(trigger_copy.get("pending_stage_ids") or []),
+            "attempted_tool": attempted_tool,
+            "attempted_action_id": attempted_action_id,
+            "incomplete_action": trigger_copy,
+        }
+        super().__init__(self.code)
+
+
+class ProgramBlindContinuationBlockedError(ValueError):
+    """已确认停稳的非 `completed` 动作后未经重新观测或显式确认即盲续物理动作时抛出的错误。"""
+
+    def __init__(
+        self,
+        *,
+        program_id: str,
+        trigger: dict[str, Any],
+        attempted_tool: str | None = None,
+        attempted_action_id: str | None = None,
+    ) -> None:
+        self.code = "program_blind_continuation_blocked"
+        trigger_copy = deepcopy(trigger)
+        trigger_status = trigger_copy.get("status")
+        trigger_action_id = trigger_copy.get("action_id")
+        trigger_reason = trigger_copy.get("reason")
+        msg = (
+            f"Previous physical action ({trigger_action_id}) ended incomplete "
+            f"(status={trigger_status}, reason={trigger_reason}, "
+            f"failed_stage_id={trigger_copy.get('failed_stage_id')}, "
+            f"pending_stage_ids={list(trigger_copy.get('pending_stage_ids') or [])}). "
+            "Call robot_observe to ground on the current world state or pass allow_after_failure=True."
+        )
+        self.payload = {
+            "code": self.code,
+            "message": msg,
+            "program_id": program_id,
+            "lock_level": "recovery_latched",
             "trigger_action_id": trigger_action_id,
             "trigger_status": trigger_status,
             "trigger_reason": trigger_reason,
@@ -72,8 +122,12 @@ class ProgramGateError(ValueError):
 
 @dataclass
 class _ProgramGateState:
-    write_locked: bool = False
+    on_incomplete_action: str = "block"
+    hard_locked: bool = False
+    recovery_latched: bool = False
     lock_trigger: dict[str, Any] | None = None
+    latched_meta: dict[str, Any] | None = None
+    authorized_recovery_calls: dict[str, bool] = field(default_factory=dict)
     action_ids: dict[str, str | None] = field(default_factory=dict)
     recorded_outcomes: set[tuple[str | None, str | None]] = field(default_factory=set)
     actions_accepted: int = 0
@@ -81,13 +135,16 @@ class _ProgramGateState:
     actions_non_completed: int = 0
     gate_blocks_total: int = 0
     write_lock_blocks: int = 0
+    hard_lock_blocks: int = 0
+    recovery_unlocks_by_observe: int = 0
+    recovery_unlocks_by_ack: int = 0
     anchor_blocks: int = 0
     idempotency_blocks: int = 0
     accepted_after_non_completed: int = 0
 
 
 class ProgramLoopGate:
-    """Harness 持有的程序循环硬门禁状态机与观察者审计计数器。"""
+    """Harness 持有的程序循环两级门禁状态机与观察者审计计数器。"""
 
     def __init__(self, store: Any = None) -> None:
         self._store = store
@@ -112,6 +169,12 @@ class ProgramLoopGate:
     def latest_terminal_observation_id(self) -> str | None:
         with self._lock:
             return self._latest_terminal_observation_id
+
+    def configure_program(self, program_id: str, *, on_incomplete_action: str = "block") -> None:
+        """为程序登记启动期策略（仅影响软锁存 `recovery_latched`，绝不影响 `hard_locked`）。"""
+        policy = on_incomplete_action if on_incomplete_action in ("block", "allow") else "block"
+        with self._lock:
+            self._state(program_id).on_incomplete_action = policy
 
     def register_observation(
         self,
@@ -141,10 +204,131 @@ class ProgramLoopGate:
             self._latest_terminal_observation_id = None
             self._non_terminal_observation_ids.clear()
 
+    def is_hard_locked(self, program_id: str) -> bool:
+        with self._lock:
+            state = self._programs.get(program_id)
+            return bool(state and state.hard_locked)
+
+    def is_recovery_latched(self, program_id: str) -> bool:
+        with self._lock:
+            state = self._programs.get(program_id)
+            return bool(state and state.recovery_latched)
+
     def is_write_locked(self, program_id: str) -> bool:
         with self._lock:
             state = self._programs.get(program_id)
-            return bool(state and state.write_locked)
+            return bool(state and (state.hard_locked or state.recovery_latched))
+
+    def latched_incomplete(self, program_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            state = self._programs.get(program_id)
+            if state is None or not (state.hard_locked or state.recovery_latched) or not state.lock_trigger:
+                return None
+            return deepcopy(state.lock_trigger)
+
+    def latched_meta(self, program_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            state = self._programs.get(program_id)
+            if state is None or not (state.hard_locked or state.recovery_latched) or not state.latched_meta:
+                return None
+            return deepcopy(state.latched_meta)
+
+    def authorize_recovery_call(self, program_id: str, *, call_id: str, via_ack: bool = True) -> None:
+        """为已通过前置门禁的显式恢复调用登记单次 `call_id` 放行令牌（绝不放行 `hard_locked`）。"""
+        with self._lock:
+            state = self._state(program_id)
+            if state.hard_locked:
+                state.gate_blocks_total += 1
+                state.write_lock_blocks += 1
+                state.hard_lock_blocks += 1
+                raise ProgramPhysicalWriteLockedError(
+                    program_id=program_id,
+                    trigger=state.lock_trigger or {},
+                )
+            if state.recovery_latched and call_id:
+                state.authorized_recovery_calls[call_id] = bool(via_ack)
+
+    def revoke_recovery_call(self, program_id: str, *, call_id: str | None) -> None:
+        """清理未消费的单次恢复放行令牌，防止被拒绝的调用污染后续请求。"""
+        if not call_id:
+            return
+        with self._lock:
+            state = self._programs.get(program_id)
+            if state is not None:
+                state.authorized_recovery_calls.pop(call_id, None)
+
+    def consume_recovery_authorization(
+        self,
+        program_id: str,
+        *,
+        call_id: str | None,
+        correlation: dict[str, Any] | None = None,
+    ) -> bool:
+        """消费已登记的显式恢复放行令牌并解除 `recovery_latched`（绝不触碰 `hard_locked`）。"""
+        if not call_id:
+            return False
+        event_payload = None
+        with self._lock:
+            state = self._programs.get(program_id)
+            if state is None or state.hard_locked:
+                return False
+            via_ack = state.authorized_recovery_calls.pop(call_id, None)
+            if via_ack is None or not state.recovery_latched:
+                return False
+            trigger = deepcopy(state.lock_trigger or {})
+            state.recovery_latched = False
+            state.lock_trigger = None
+            state.latched_meta = None
+            if via_ack:
+                state.recovery_unlocks_by_ack += 1
+            event_payload = {
+                "program_id": program_id,
+                "via": "allow_after_failure" if via_ack else "on_incomplete_action_allow",
+                "call_id": call_id,
+                "trigger_action_id": trigger.get("action_id"),
+                "trigger_status": trigger.get("status"),
+            }
+        corr = {**(correlation or {}), "program_id": program_id}
+        corr.setdefault("tool_call_id", call_id)
+        self._emit_internal_event("program.recovery_unlocked", event_payload, corr)
+        return True
+
+    def acknowledge_grounded_observation(
+        self,
+        program_id: str,
+        observation_id: str | None,
+        *,
+        correlation: dict[str, Any] | None = None,
+    ) -> bool:
+        """在 `robot_observe` 经 `observation_grounds_current_world` 锚定最新终态后解除 `recovery_latched`。"""
+        if not isinstance(observation_id, str) or not observation_id:
+            return False
+        event_payload = None
+        with self._lock:
+            state = self._programs.get(program_id)
+            if state is None or state.hard_locked or not state.recovery_latched:
+                return False
+            if (
+                self._latest_terminal_observation_id is not None
+                and observation_id != self._latest_terminal_observation_id
+            ):
+                return False
+            trigger = deepcopy(state.lock_trigger or {})
+            state.recovery_latched = False
+            state.lock_trigger = None
+            state.latched_meta = None
+            state.authorized_recovery_calls.clear()
+            state.recovery_unlocks_by_observe += 1
+            event_payload = {
+                "program_id": program_id,
+                "via": "robot_observe",
+                "observation_id": observation_id,
+                "trigger_action_id": trigger.get("action_id"),
+                "trigger_status": trigger.get("status"),
+            }
+        corr = {**(correlation or {}), "program_id": program_id}
+        self._emit_internal_event("program.recovery_unlocked", event_payload, corr)
+        return True
 
     def check_write_allowed(
         self,
@@ -153,26 +337,49 @@ class ProgramLoopGate:
         tool: str | None = None,
         call_id: str | None = None,
         action_id: str | None = None,
+        allow_after_failure: bool = False,
+        on_incomplete_action: str | None = None,
         correlation: dict[str, Any] | None = None,
     ) -> None:
-        """门禁 1：若程序已因非 `completed` 终态锁写，立即强硬拒绝一切后续物理写入。"""
+        """门禁 1：永久拦截 `hard_locked`；对 `recovery_latched` 拦截盲续，放行已授权显式恢复。"""
+        err: ProgramPhysicalWriteLockedError | ProgramBlindContinuationBlockedError | None = None
+        event_name: str | None = None
         with self._lock:
             state = self._state(program_id)
-            if not state.write_locked:
-                return
-            state.gate_blocks_total += 1
-            state.write_lock_blocks += 1
-            err = ProgramPhysicalWriteLockedError(
-                program_id=program_id,
-                trigger=state.lock_trigger or {},
-                attempted_tool=tool,
-                attempted_action_id=action_id,
-            )
-        corr = {**(correlation or {}), "program_id": program_id}
-        if call_id:
-            corr.setdefault("tool_call_id", call_id)
-        self._emit_internal_event("program.physical_write_locked", err.payload, corr)
-        raise err
+            if state.hard_locked:
+                state.gate_blocks_total += 1
+                state.write_lock_blocks += 1
+                state.hard_lock_blocks += 1
+                err = ProgramPhysicalWriteLockedError(
+                    program_id=program_id,
+                    trigger=state.lock_trigger or {},
+                    attempted_tool=tool,
+                    attempted_action_id=action_id,
+                )
+                event_name = "program.physical_write_locked"
+            elif state.recovery_latched:
+                policy = on_incomplete_action or state.on_incomplete_action
+                authorized = (
+                    bool(allow_after_failure)
+                    or policy == "allow"
+                    or (call_id is not None and call_id in state.authorized_recovery_calls)
+                )
+                if not authorized:
+                    state.gate_blocks_total += 1
+                    state.write_lock_blocks += 1
+                    err = ProgramBlindContinuationBlockedError(
+                        program_id=program_id,
+                        trigger=state.lock_trigger or {},
+                        attempted_tool=tool,
+                        attempted_action_id=action_id,
+                    )
+                    event_name = "program.blind_continuation_blocked"
+        if err is not None and event_name is not None:
+            corr = {**(correlation or {}), "program_id": program_id}
+            if call_id:
+                corr.setdefault("tool_call_id", call_id)
+            self._emit_internal_event(event_name, err.payload, corr)
+            raise err
 
     def check_idempotency_and_anchor(
         self,
@@ -298,20 +505,50 @@ class ProgramLoopGate:
         action_id: str | None,
         *,
         tool_call_id: str | None = None,
+        correlation: dict[str, Any] | None = None,
     ) -> None:
-        """在物理动作正式接纳（`action.accepted`）瞬间登记计数与 `action_id` 绑定。"""
+        """在物理动作正式接纳（`action.accepted`）瞬间登记计数、消费恢复授权并绑定 `action_id`。"""
+        unlocked_payload = None
         with self._lock:
             state = self._state(program_id)
-            if state.write_locked:
+            if state.hard_locked:
                 state.accepted_after_non_completed += 1
                 raise ProgramPhysicalWriteLockedError(
                     program_id=program_id,
                     trigger=state.lock_trigger or {},
                     attempted_action_id=action_id,
                 )
+            if state.recovery_latched:
+                via_ack = state.authorized_recovery_calls.pop(tool_call_id, None) if tool_call_id else None
+                if via_ack is None and state.on_incomplete_action != "allow":
+                    state.accepted_after_non_completed += 1
+                    raise ProgramBlindContinuationBlockedError(
+                        program_id=program_id,
+                        trigger=state.lock_trigger or {},
+                        attempted_action_id=action_id,
+                    )
+                trigger = deepcopy(state.lock_trigger or {})
+                state.recovery_latched = False
+                state.lock_trigger = None
+                state.latched_meta = None
+                if via_ack:
+                    state.recovery_unlocks_by_ack += 1
+                unlocked_payload = {
+                    "program_id": program_id,
+                    "via": "allow_after_failure" if via_ack else "on_incomplete_action_allow",
+                    "call_id": tool_call_id,
+                    "action_id": action_id,
+                    "trigger_action_id": trigger.get("action_id"),
+                    "trigger_status": trigger.get("status"),
+                }
             state.actions_accepted += 1
             if isinstance(action_id, str) and action_id:
                 state.action_ids.setdefault(action_id, tool_call_id)
+        if unlocked_payload is not None:
+            corr = {**(correlation or {}), "program_id": program_id}
+            if tool_call_id:
+                corr.setdefault("tool_call_id", tool_call_id)
+            self._emit_internal_event("program.recovery_unlocked", unlocked_payload, corr)
 
     def record_action_outcome(
         self,
@@ -328,54 +565,108 @@ class ProgramLoopGate:
         tool: str | None = None,
         call_id: str | None = None,
         admitted: bool = True,
+        receipt: dict[str, Any] | None = None,
+        result_observation_id: str | None = None,
+        stop_confirmed: bool | None = None,
+        execution_uncertain: bool | None = None,
+        harness_accepting: bool | None = None,
+        require_terminal_observation: bool = False,
         correlation: dict[str, Any] | None = None,
     ) -> bool:
-        """记录单次嵌套物理动作终态；凡非 `completed` 立即触发写锁并返回 True。"""
+        """记录单次嵌套物理动作终态，按 `execution_unconfirmed` 精确分类 `hard_locked` 与 `recovery_latched`。"""
         if not admitted and (physics_advanced is False or status in ("not_executed", "rejected")):
             return False
         if status == "rejected" and not admitted:
             return False
         outcome_status = status if isinstance(status, str) and status else "unknown"
+        receipt_doc = dict(receipt) if isinstance(receipt, dict) else {}
+        receipt_doc.setdefault("status", outcome_status)
+        if stop_confirmed is not None:
+            receipt_doc["stop_confirmed"] = stop_confirmed
+        if execution_uncertain is not None:
+            receipt_doc["execution_uncertain"] = execution_uncertain
+        res_obs = result_observation_id
+        if res_obs is None and isinstance(receipt, dict):
+            raw_res = receipt.get("result_observation_id")
+            if isinstance(raw_res, str) and raw_res:
+                res_obs = raw_res
+        has_terminal_obs = isinstance(res_obs, str) and bool(res_obs)
+        explicitly_missing_obs = (
+            isinstance(receipt, dict)
+            and (
+                ("result_observation_id" in receipt and not has_terminal_obs)
+                or bool(receipt.get("observation_unavailable_reason"))
+            )
+        )
+        missing_terminal_obs = (
+            physics_advanced is not False
+            and not has_terminal_obs
+            and (require_terminal_observation or explicitly_missing_obs)
+        )
+        unconfirmed = execution_unconfirmed(receipt_doc)
+        is_hard_lock = unconfirmed or missing_terminal_obs or (harness_accepting is False)
+
         dedup_key = (action_id, call_id) if action_id is not None or call_id is not None else None
-        engaged_now = False
-        trigger_payload: dict[str, Any] | None = None
+        engaged_event: tuple[str, dict[str, Any]] | None = None
         with self._lock:
             state = self._state(program_id)
             if (dedup_key is not None and dedup_key in state.recorded_outcomes) or (
                 action_id is not None and (action_id, None) in state.recorded_outcomes
             ):
-                return state.write_locked
+                return state.hard_locked or state.recovery_latched
             if dedup_key is not None:
                 state.recorded_outcomes.add(dedup_key)
                 if action_id is not None:
                     state.recorded_outcomes.add((action_id, None))
             if isinstance(action_id, str) and action_id:
                 state.action_ids.setdefault(action_id, call_id)
-            if outcome_status == "completed":
+            if outcome_status == "completed" and not is_hard_lock:
                 state.actions_completed += 1
-                return False
+                return state.hard_locked or state.recovery_latched
             state.actions_non_completed += 1
-            if not state.write_locked:
-                state.write_locked = True
-                state.lock_trigger = {
-                    "action_id": action_id,
-                    "status": outcome_status,
-                    "reason": reason,
-                    "checkpoint_reason": checkpoint_reason,
-                    "checkpoint_reason_code": checkpoint_reason_code,
-                    "failed_stage_id": failed_stage_id,
-                    "pending_stage_ids": list(pending_stage_ids or []),
-                    "tool": tool,
-                    "call_id": call_id,
+            trigger = {
+                "action_id": action_id,
+                "status": outcome_status,
+                "reason": reason,
+                "checkpoint_reason": checkpoint_reason,
+                "checkpoint_reason_code": checkpoint_reason_code,
+                "failed_stage_id": failed_stage_id,
+                "pending_stage_ids": list(pending_stage_ids or []),
+                "tool": tool,
+                "call_id": call_id,
+            }
+            if is_hard_lock:
+                if not state.hard_locked:
+                    state.hard_locked = True
+                    state.recovery_latched = False
+                    state.authorized_recovery_calls.clear()
+                    state.lock_trigger = trigger
+                    state.latched_meta = {
+                        "result_observation_id": res_obs if has_terminal_obs else None,
+                        "stop_confirmed": False,
+                    }
+                    engaged_event = (
+                        "program.write_lock_engaged",
+                        {"program_id": program_id, "lock_level": "hard", **deepcopy(trigger)},
+                    )
+            elif not state.hard_locked and state.on_incomplete_action == "block":
+                state.recovery_latched = True
+                state.lock_trigger = trigger
+                state.latched_meta = {
+                    "result_observation_id": res_obs if has_terminal_obs else None,
+                    "stop_confirmed": True,
                 }
-                engaged_now = True
-                trigger_payload = {"program_id": program_id, **deepcopy(state.lock_trigger)}
-        if engaged_now and trigger_payload is not None:
+                engaged_event = (
+                    "program.recovery_latch_engaged",
+                    {"program_id": program_id, "lock_level": "recovery_latched", **deepcopy(trigger)},
+                )
+            locked_now = state.hard_locked or state.recovery_latched
+        if engaged_event is not None:
             corr = {**(correlation or {}), "program_id": program_id}
             if call_id:
                 corr.setdefault("tool_call_id", call_id)
-            self._emit_internal_event("program.write_lock_engaged", trigger_payload, corr)
-        return True
+            self._emit_internal_event(engaged_event[0], engaged_event[1], corr)
+        return locked_now
 
     def metrics(self, program_id: str) -> dict[str, Any]:
         """返回供 G0 审计的 `program_loop_metrics` 字典快照。"""
@@ -389,9 +680,14 @@ class ProgramLoopGate:
                     "actions_non_completed": 0,
                     "gate_blocks_total": 0,
                     "write_lock_blocks": 0,
+                    "hard_lock_blocks": 0,
+                    "recovery_unlocks_by_observe": 0,
+                    "recovery_unlocks_by_ack": 0,
                     "anchor_blocks": 0,
                     "idempotency_blocks": 0,
                     "write_locked": False,
+                    "hard_locked": False,
+                    "recovery_latched": False,
                     "lock_trigger_status": None,
                     "lock_trigger_action_id": None,
                     "accepted_after_non_completed": 0,
@@ -404,9 +700,14 @@ class ProgramLoopGate:
                 "actions_non_completed": state.actions_non_completed,
                 "gate_blocks_total": state.gate_blocks_total,
                 "write_lock_blocks": state.write_lock_blocks,
+                "hard_lock_blocks": state.hard_lock_blocks,
+                "recovery_unlocks_by_observe": state.recovery_unlocks_by_observe,
+                "recovery_unlocks_by_ack": state.recovery_unlocks_by_ack,
                 "anchor_blocks": state.anchor_blocks,
                 "idempotency_blocks": state.idempotency_blocks,
-                "write_locked": state.write_locked,
+                "write_locked": state.hard_locked or state.recovery_latched,
+                "hard_locked": state.hard_locked,
+                "recovery_latched": state.recovery_latched,
                 "lock_trigger_status": trigger.get("status"),
                 "lock_trigger_action_id": trigger.get("action_id"),
                 "accepted_after_non_completed": state.accepted_after_non_completed,

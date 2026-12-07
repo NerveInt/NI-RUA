@@ -2156,6 +2156,106 @@ class ProgressArchiverNonBlockingTests(unittest.TestCase):
             result = harness.execute(action, {"tool_call_id": "call-p03-wait"})
         self.assertEqual(len(result["receipt"]["wait_observation_ids"]), 2)
 
+    def test_execute_releases_robot_lock_before_rollout_finalize_and_converges_before_return(self):
+        """S0 物理锁瘦身：rollout_tracker.finalize 在 robot_lock 外执行，不阻塞并发 observe，且在返回与写盘前经确定性屏障收敛。"""
+        from ni_rua.runtime.actions.rollout_tracker import ProcessRolloutTracker
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict(run_id="s0-lock-run", episode_id="s0-lock-ep", env_instance_id="s0-lock-env", env_generation=1)
+        store = Store(root / "run", identity)
+        self.addCleanup(store.close)
+        robot = _HarnessProtocolRobot(root / "robot")
+        harness = Harness(store, robot)
+        self.addCleanup(harness.close)
+        harness.start()
+        harness.task_planning.call(
+            dict(operation="submit", plan="robot_lock slimming", observation_id=harness.latest["observation_id"], ledger=[]),
+            harness.identity,
+            harness.latest,
+            {},
+        )
+
+        finalize_entered = threading.Event()
+        release_finalize = threading.Event()
+        exec_returned = threading.Event()
+        observed_lock_free = {"acquired": False, "concurrent_obs_id": None}
+        finalize_payload = {"available": True, "co_motion": {"left": {"moved": True}}, "event_keyframes": []}
+
+        def gated_finalize(self_tracker, **kwargs):
+            finalize_entered.set()
+            self.assertTrue(release_finalize.wait(timeout=3.0), "finalize 门控超时")
+            return dict(finalize_payload, terminal_id=(kwargs.get("terminal_observation") or {}).get("observation_id"))
+
+        action = dict(
+            schema_version="0.1",
+            **harness.identity,
+            world_kind="observed",
+            action_id="act-s0-robot-lock",
+            based_on_observation_id=harness.latest["observation_id"],
+            frame_id=FRAME_ID,
+            tcp_config_id=TCP_CONFIG_ID,
+            mode="absolute",
+            limits_profile="simulation-slow-v1",
+            timeout_s=5.0,
+            path=dict(
+                kind="backend_free",
+                orientation="backend_free",
+                blend_radius_m=0,
+                position_tolerance_m=0.005,
+                waypoints=[dict(left=dict(position_m=[0.01, 0, 1], quaternion_xyzw=[0, 0, 0, 1]))],
+            ),
+            gripper_events=[],
+        )
+        holder = {}
+
+        def _run_exec():
+            holder["result"] = harness.execute(action, {"tool_call_id": "call-s0-lock"})
+            exec_returned.set()
+
+        with patch.object(ProcessRolloutTracker, "finalize", autospec=True, side_effect=gated_finalize):
+            worker = threading.Thread(target=_run_exec, daemon=True)
+            worker.start()
+            self.assertTrue(finalize_entered.wait(timeout=3.0), "rollout_tracker.finalize 未启动")
+            # 1) finalize 期间 robot_lock 必须已释放，并发非阻塞探测与 harness.observe() 均可立即通过
+            acquired = harness.robot_lock.acquire(blocking=False)
+            if acquired:
+                observed_lock_free["acquired"] = True
+                harness.robot_lock.release()
+            concurrent_obs = harness.observe({"tool_call_id": "concurrent-ro"})
+            observed_lock_free["concurrent_obs_id"] = concurrent_obs["observation_id"]
+            # 2) 在 finalize 完成屏障打开前，execute 绝不提前返回
+            self.assertFalse(exec_returned.is_set())
+            release_finalize.set()
+            worker.join(timeout=3.0)
+            self.assertFalse(worker.is_alive())
+
+        self.assertTrue(observed_lock_free["acquired"], "rollout_tracker.finalize 期间 robot_lock 仍被占用")
+        self.assertIsNotNone(observed_lock_free["concurrent_obs_id"])
+        receipt = holder["result"]["receipt"]
+        self.assertEqual(receipt["status"], "completed")
+        self.assertIsNotNone(receipt["result_observation_id"])
+        self.assertEqual(receipt["process_trajectory"]["available"], True)
+        self.assertEqual(receipt["process_trajectory"]["terminal_id"], receipt["result_observation_id"])
+        # 持久化 action_receipt 与返回回执完全一致，且 episode_state 当前观测不回滚覆盖并发新观测
+        persisted = store.read("action_receipt", "act-s0-robot-lock")
+        self.assertEqual(persisted["process_trajectory"], receipt["process_trajectory"])
+        self.assertEqual(harness.latest["observation_id"], observed_lock_free["concurrent_obs_id"])
+        self.assertEqual(harness.episode_state.current_observation_id, observed_lock_free["concurrent_obs_id"])
+
+        # 3) finalize 抛异常时同样不污染已确认物理回执，且正常落库 diagnostic_unavailable
+        action2 = dict(action, action_id="act-s0-robot-lock-err", based_on_observation_id=harness.latest["observation_id"])
+        with patch.object(ProcessRolloutTracker, "finalize", autospec=True, side_effect=RuntimeError("optical_flow_boom")):
+            res2 = harness.execute(action2, {"tool_call_id": "call-s0-lock-err"})
+        self.assertEqual(res2["receipt"]["status"], "completed")
+        self.assertEqual(
+            res2["receipt"]["process_trajectory"],
+            {"available": False, "reason": "diagnostic_unavailable", "error_type": "RuntimeError"},
+        )
+        self.assertEqual(
+            store.read("action_receipt", "act-s0-robot-lock-err")["process_trajectory"],
+            res2["receipt"]["process_trajectory"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
