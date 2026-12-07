@@ -907,10 +907,11 @@ class NativeMultiplexEngine:
         self.device = str(device)
         self.resolution = int(resolution)
         self._text_cache: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
-        self._text_cache_cap = 128
+        self._text_cache_cap = 256
+        self._active_feat_hw: tuple[int, int] | None = None
+        self._find_stage_cache: dict[int, Any] = {}
 
         if torch is not None:
-            from sam3.model.data_misc import FindStage
             from torchvision.transforms import v2
 
             self._transform = v2.Compose(
@@ -921,18 +922,55 @@ class NativeMultiplexEngine:
                     v2.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
                 ]
             )
-            self._find_stage = FindStage(
-                img_ids=torch.tensor([0], device=self.device, dtype=torch.long),
-                text_ids=torch.tensor([0], device=self.device, dtype=torch.long),
-                input_boxes=None,
-                input_boxes_mask=None,
-                input_boxes_label=None,
-                input_points=None,
-                input_points_mask=None,
-            )
+            self._find_stage = self._get_find_stage(1)
+            self._install_zero_sync_rpb_wrapper()
         else:
             self._transform = None
             self._find_stage = None
+
+    def _get_find_stage(self, num_prompts: int) -> Any:
+        """按短语批大小缓存 `FindStage` 索引张量，避免每帧重复构造小型 GPU 张量。"""
+        n = int(num_prompts)
+        cached = self._find_stage_cache.get(n)
+        if cached is not None:
+            return cached
+        from sam3.model.data_misc import FindStage
+
+        fs = FindStage(
+            img_ids=torch.zeros(n, device=self.device, dtype=torch.long),
+            text_ids=torch.arange(n, device=self.device, dtype=torch.long),
+            input_boxes=None,
+            input_boxes_mask=None,
+            input_boxes_label=None,
+            input_points=None,
+            input_points_mask=None,
+        )
+        self._find_stage_cache[n] = fs
+        return fs
+
+    def _install_zero_sync_rpb_wrapper(self) -> None:
+        """包装解码器 `_get_rpb_matrix`：传入精确 Python 整型 `(H, W)`，消除 6 层共 42 次隐式 CUDA→CPU 同步停顿。"""
+        dec = getattr(getattr(self.detector, "transformer", None), "decoder", None)
+        orig_rpb = getattr(dec, "_get_rpb_matrix", None)
+        if dec is None or orig_rpb is None or getattr(orig_rpb, "_ni_rua_zero_sync", False):
+            return
+        engine = self
+
+        def _zero_sync_rpb(reference_boxes: Any, feat_size: Any) -> Any:
+            if (
+                torch is not None
+                and isinstance(feat_size, tuple)
+                and len(feat_size) == 2
+                and isinstance(feat_size[0], torch.Tensor)
+            ):
+                active_hw = engine._active_feat_hw
+                if active_hw is not None:
+                    return orig_rpb(reference_boxes, active_hw)
+                return orig_rpb(reference_boxes, (int(feat_size[0].item()), int(feat_size[1].item())))
+            return orig_rpb(reference_boxes, feat_size)
+
+        _zero_sync_rpb._ni_rua_zero_sync = True  # type: ignore[attr-defined]
+        dec._get_rpb_matrix = _zero_sync_rpb
 
     def _preprocess_image(self, img_pil: Any) -> Any:
         from torchvision.transforms import v2
@@ -1018,35 +1056,212 @@ class NativeMultiplexEngine:
             self._text_cache.popitem(last=False)
         return out
 
-    def detect_phrase(self, trihead: dict[str, Any], phrase: str, *, H: int, W: int) -> dict[str, Any]:
-        """在共享 TriHead `sam3` 特征上执行单短语文本接地，返回全量分数、高分掩码与边界框。"""
+    @staticmethod
+    def _sam3_active_feat_hw(sam3_out: dict[str, Any]) -> tuple[int, int] | None:
+        fpn = sam3_out.get("backbone_fpn")
+        if isinstance(fpn, (list, tuple)) and fpn:
+            last = fpn[-1]
+            shape = getattr(last, "shape", None)
+            if shape is not None and len(shape) >= 2:
+                return (int(shape[-2]), int(shape[-1]))
+        vf = sam3_out.get("vision_features")
+        shape = getattr(vf, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            return (int(shape[-2]), int(shape[-1]))
+        return None
+
+    def _run_grounding_chunk(
+        self,
+        sam3_out: dict[str, Any],
+        phrases: list[str],
+    ) -> dict[str, Any]:
+        """在共享 TriHead `sam3` 视觉特征上对 1..C 个短语执行单次批处理文本接地。"""
+        n_p = len(phrases)
+        bb = {
+            **sam3_out,
+            "vision_pos_enc": list(sam3_out["vision_pos_enc"]),
+            "backbone_fpn": list(sam3_out["backbone_fpn"]),
+        }
+        if n_p == 1:
+            bb.update(self._encode_text_cached(phrases[0]))
+            find_stage = self._find_stage if self._find_stage is not None else self._get_find_stage(1)
+            geo_prompt = self.detector._get_dummy_prompt()
+        else:
+            txt_list = [self._encode_text_cached(p) for p in phrases]
+            bat_txt: dict[str, Any] = {}
+            for k, v0 in txt_list[0].items():
+                if torch is not None and torch.is_tensor(v0):
+                    # language_mask 为 [B, L]（沿 dim=0 拼接），其余特征为 [L, B, D]（沿 dim=1 拼接）
+                    cat_dim = 0 if k == "language_mask" else 1
+                    bat_txt[k] = torch.cat([t[k] for t in txt_list], dim=cat_dim)
+                else:
+                    bat_txt[k] = v0
+            bb.update(bat_txt)
+            find_stage = self._get_find_stage(n_p)
+            geo_prompt = self.detector._get_dummy_prompt(num_prompts=n_p)
+
+        self._active_feat_hw = self._sam3_active_feat_hw(sam3_out)
+        try:
+            return self.detector.forward_grounding(
+                backbone_out=bb,
+                find_input=find_stage,
+                geometric_prompt=geo_prompt,
+                find_target=None,
+            )
+        finally:
+            self._active_feat_hw = None
+
+    @staticmethod
+    def _postprocess_filtered_chunk(
+        outputs: dict[str, Any],
+        *,
+        n_prompts: int,
+        H: int,
+        W: int,
+        threshold: float | None,
+        max_instances: int | None,
+    ) -> list[dict[str, Any]]:
+        """先按阈值与上限筛选保留索引，再在 GPU 上仅对保留掩码执行双线性上采样与 `> 0.0` 二值化回传 CPU。"""
         from sam3.model import box_ops
         from sam3.model.data_misc import interpolate
 
-        if trihead.get("sam3") is None:
-            raise RuntimeError("trihead_missing_sam3_features")
-        bb = dict(trihead["sam3"])
-        bb.update(self._encode_text_cached(phrase))
-        geo_prompt = self.detector._get_dummy_prompt()
-        outputs = self.detector.forward_grounding(
-            backbone_out=bb,
-            find_input=self._find_stage,
-            geometric_prompt=geo_prompt,
-            find_target=None,
-        )
         out_probs = (outputs["pred_logits"].sigmoid() * outputs["presence_logit_dec"].sigmoid().unsqueeze(1)).squeeze(-1)
-        scores = out_probs.detach().float().cpu().numpy().reshape(-1)
-        boxes_cxcywh = outputs["pred_boxes"].detach().float()
-        boxes_xyxy = box_ops.box_cxcywh_to_xyxy(boxes_cxcywh)
-        scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device)
-        boxes_np = (boxes_xyxy * scale).cpu().numpy().reshape(-1, 4)
+        probs_2d = out_probs.detach().float().reshape(n_prompts, -1)
+        scores_all_np = probs_2d.cpu().numpy()  # 仅 n_prompts * Q * 4B（典型 <10 KB）
 
-        pred_masks = outputs["pred_masks"]  # [1, Q, h, w] or [Q, 1, h, w]
-        if pred_masks.ndim == 4 and pred_masks.shape[0] == 1:
-            pred_masks = pred_masks.squeeze(0).unsqueeze(1)  # [Q, 1, h, w]
-        masks_up = interpolate(pred_masks.float(), (H, W), mode="bilinear", align_corners=False)
-        masks_bool = (masks_up.sigmoid() > 0.5).squeeze(1).cpu().numpy().astype(bool)
-        return dict(scores=scores, boxes_xyxy=boxes_np, masks_bool=masks_bool)
+        pred_boxes = outputs["pred_boxes"].detach().float().reshape(n_prompts, -1, 4)
+        pred_masks = outputs["pred_masks"]  # [B, Q, h, w] 或单短语 [Q, 1, h, w]
+        if pred_masks.ndim == 4 and n_prompts == 1 and pred_masks.shape[1] == 1 and pred_masks.shape[0] == scores_all_np.shape[1]:
+            pred_masks = pred_masks.squeeze(1).unsqueeze(0)  # -> [1, Q, h, w]
+
+        cap = None if max_instances is None else max(0, int(max_instances))
+        per_prompt_keep: list[np.ndarray] = []
+        gather_p: list[int] = []
+        gather_q: list[int] = []
+        for pi in range(n_prompts):
+            sc = scores_all_np[pi]
+            if threshold is None and cap is None:
+                keep_idx = np.arange(len(sc), dtype=np.int64)
+            else:
+                order = np.argsort(-sc, kind="stable")
+                if threshold is not None:
+                    thr_f = float(threshold)
+                    order = order[sc[order] >= thr_f]
+                if cap is not None:
+                    order = order[:cap]
+                keep_idx = order.astype(np.int64, copy=False)
+            per_prompt_keep.append(keep_idx)
+            if len(keep_idx):
+                gather_p.extend([pi] * len(keep_idx))
+                gather_q.extend(keep_idx.tolist())
+
+        if gather_p:
+            dev = pred_masks.device
+            p_idx_t = torch.tensor(gather_p, device=dev, dtype=torch.long)
+            q_idx_t = torch.tensor(gather_q, device=dev, dtype=torch.long)
+            sel_masks = pred_masks[p_idx_t, q_idx_t].unsqueeze(1).float()  # [K_total, 1, h, w]
+            masks_up = interpolate(sel_masks, (H, W), mode="bilinear", align_corners=False)
+            # GPU 侧直接按 logit > 0.0 二值化为 bool（等价 sigmoid > 0.5），单次紧凑 D2H 回传且免冗余 astype 拷贝
+            all_masks_bool = (masks_up.squeeze(1) > 0.0).cpu().numpy()
+
+            sel_boxes_cxcywh = pred_boxes[p_idx_t, q_idx_t]
+            sel_boxes_xyxy = box_ops.box_cxcywh_to_xyxy(sel_boxes_cxcywh)
+            scale = torch.tensor([W, H, W, H], dtype=sel_boxes_xyxy.dtype, device=sel_boxes_xyxy.device)
+            all_boxes_np = (sel_boxes_xyxy * scale).cpu().numpy()
+        else:
+            all_masks_bool = np.zeros((0, H, W), dtype=bool)
+            all_boxes_np = np.zeros((0, 4), dtype=np.float32)
+
+        results: list[dict[str, Any]] = []
+        offset = 0
+        for pi in range(n_prompts):
+            sc_full = scores_all_np[pi]
+            keep_idx = per_prompt_keep[pi]
+            k = len(keep_idx)
+            n_scored = int(len(sc_full))
+            n_above_0_3 = int((sc_full >= 0.3).sum()) if n_scored else 0
+            max_sc = round(float(np.max(sc_full)), 4) if n_scored else None
+            results.append(
+                dict(
+                    scores=sc_full[keep_idx] if k else np.zeros((0,), dtype=np.float32),
+                    boxes_xyxy=all_boxes_np[offset : offset + k] if k else np.zeros((0, 4), dtype=np.float32),
+                    masks_bool=all_masks_bool[offset : offset + k] if k else np.zeros((0, H, W), dtype=bool),
+                    n_scored=n_scored,
+                    n_above_0_3=n_above_0_3,
+                    max_score=max_sc,
+                )
+            )
+            offset += k
+        return results
+
+    def detect_phrase(
+        self,
+        trihead: dict[str, Any],
+        phrase: str,
+        *,
+        H: int,
+        W: int,
+        threshold: float | None = None,
+        max_instances: int | None = None,
+    ) -> dict[str, Any]:
+        """在共享 TriHead `sam3` 特征上执行单短语文本接地；传入 `threshold`/`max_instances` 时在 GPU 侧先过滤再上采样回传。"""
+        sam3_out = trihead.get("sam3")
+        if sam3_out is None:
+            raise RuntimeError("trihead_missing_sam3_features")
+        outputs = self._run_grounding_chunk(sam3_out, [phrase])
+        return self._postprocess_filtered_chunk(
+            outputs,
+            n_prompts=1,
+            H=H,
+            W=W,
+            threshold=threshold,
+            max_instances=max_instances,
+        )[0]
+
+    def detect_phrases_batch(
+        self,
+        trihead: dict[str, Any],
+        phrases: list[str],
+        *,
+        H: int,
+        W: int,
+        threshold: float | None = None,
+        max_instances: int | None = None,
+        chunk_size: int = 8,
+    ) -> list[dict[str, Any]]:
+        """在共享 TriHead `sam3` 特征上分块批处理多个短语文本接地，分摊主机调度开销并在 GPU 侧先过滤再上采样回传。"""
+        if not phrases:
+            return []
+        sam3_out = trihead.get("sam3")
+        if sam3_out is None:
+            raise RuntimeError("trihead_missing_sam3_features")
+        if len(phrases) == 1:
+            return [
+                self.detect_phrase(
+                    trihead,
+                    phrases[0],
+                    H=H,
+                    W=W,
+                    threshold=threshold,
+                    max_instances=max_instances,
+                )
+            ]
+        c_size = max(1, int(chunk_size))
+        out: list[dict[str, Any]] = []
+        for st in range(0, len(phrases), c_size):
+            chunk = phrases[st : st + c_size]
+            outputs = self._run_grounding_chunk(sam3_out, chunk)
+            out.extend(
+                self._postprocess_filtered_chunk(
+                    outputs,
+                    n_prompts=len(chunk),
+                    H=H,
+                    W=W,
+                    threshold=threshold,
+                    max_instances=max_instances,
+                )
+            )
+        return out
 
     def predict_points_interactive(
         self,
@@ -1301,6 +1516,16 @@ def _sigmoid_scalar(logit: float) -> float:
     return z / (1.0 + z)
 
 
+def _mask_bbox_and_area(mask: np.ndarray) -> tuple[int, int, int, int, int]:
+    """快速提取掩码面积与像素包围盒 `(area, x0, y0, x1, y1)`，用于 IoU 零交集快速剪枝。"""
+    m = np.asarray(mask, dtype=bool)
+    cols = np.flatnonzero(m.any(axis=0))
+    if cols.size == 0:
+        return 0, 0, 0, -1, -1
+    rows = np.flatnonzero(m.any(axis=1))
+    return int(m.sum()), int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])
+
+
 def _dedup_detections(
     raw_dets: list[dict[str, Any]],
     *,
@@ -1309,10 +1534,23 @@ def _dedup_detections(
     """合并同帧跨短语重复检测（具名短语优先，保留全部匹配标签）。"""
     ordered = sorted(raw_dets, key=lambda d: (bool(d.get("is_generic")), -float(d.get("score", 0.0))))
     merged: list[dict[str, Any]] = []
+    merged_geom: list[tuple[int, int, int, int, int]] = []
     for d in ordered:
+        d_mask = np.asarray(d["mask"], dtype=bool)
+        d_geom = _mask_bbox_and_area(d_mask)
+        d_area, dx0, dy0, dx1, dy1 = d_geom
         dup_idx, best_j = None, 0.0
         for idx_m, mc in enumerate(merged):
-            j = mask_iou(d["mask"], mc["mask"])
+            m_area, mx0, my0, mx1, my1 = merged_geom[idx_m]
+            if d_area == 0 or m_area == 0 or dx1 < mx0 or mx1 < dx0 or dy1 < my0 or my1 < dy0:
+                continue
+            # 仅对两掩码交集包围盒切片做与运算，利用 |A|+|B|-|A∩B| 免去全图并集分配
+            ix0, iy0 = max(dx0, mx0), max(dy0, my0)
+            ix1, iy1 = min(dx1, mx1) + 1, min(dy1, my1) + 1
+            inter = int(np.count_nonzero(d_mask[iy0:iy1, ix0:ix1] & mc["mask"][iy0:iy1, ix0:ix1]))
+            if inter == 0:
+                continue
+            j = float(inter) / float(d_area + m_area - inter)
             if j >= dedup_iou and j > best_j:
                 dup_idx, best_j = idx_m, j
         if dup_idx is not None:
@@ -1327,12 +1565,13 @@ def _dedup_detections(
             continue
         merged.append(
             dict(
-                mask=d["mask"],
+                mask=d_mask,
                 score=float(d["score"]),
                 labels=[] if d.get("is_generic") else [[d["phrase"], round(float(d["score"]), 3)]],
                 reanchor_match=bool(d.get("is_reanchor", False)),
             )
         )
+        merged_geom.append(d_geom)
     return merged
 
 
@@ -1375,18 +1614,31 @@ class MultiplexTrackerManager:
         phrase_summaries: list[dict[str, Any]] = []
         raw_dets: list[dict[str, Any]] = []
         max_area = int(max_area_frac * H * W)
-        for p in all_phrases:
-            det = self.engine.detect_phrase(trihead, p, H=H, W=W)
+        if hasattr(self.engine, "detect_phrases_batch"):
+            dets = self.engine.detect_phrases_batch(
+                trihead,
+                all_phrases,
+                H=H,
+                W=W,
+                threshold=threshold,
+                max_instances=max_per_phrase,
+            )
+        else:
+            dets = [self.engine.detect_phrase(trihead, p, H=H, W=W) for p in all_phrases]
+
+        for p, det in zip(all_phrases, dets):
             sc = np.asarray(det["scores"], dtype=np.float32).reshape(-1)
             masks = np.asarray(det["masks_bool"], dtype=bool)
-            order = [int(i) for i in np.argsort(-sc) if sc[i] >= threshold][:max_per_phrase]
+            order = [int(i) for i in np.argsort(-sc, kind="stable") if sc[i] >= threshold][:max_per_phrase]
+            n_scored = int(det.get("n_scored", len(sc)))
+            max_sc = det["max_score"] if "max_score" in det else (round(float(np.max(sc)), 4) if len(sc) else None)
             if p in phrases:
                 phrase_summaries.append(
                     dict(
                         phrase=p,
                         n_instances=len(order),
-                        n_scored=int(len(sc)),
-                        max_score=round(float(np.max(sc)), 4) if len(sc) else None,
+                        n_scored=n_scored,
+                        max_score=max_sc,
                     )
                 )
             is_generic = (p in generic_set) and (p not in reanchor_phrases)

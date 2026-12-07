@@ -722,6 +722,69 @@ class TestTier3NoiseAdaptiveAndFixtureGatedSubmasks(unittest.TestCase):
         self.assertTrue(dec_unsuppress_cfg.keep)
         self.assertFalse(dec_unsuppress_cfg.suppressed_until_queried)
 
+    def test_suppressed_submask_populates_suppressed_parts_without_bottom_z_keyerror(self) -> None:
+        """端到端回归（classify_objects__g0__l0）：非夹具容器上的齐平高对比子掩码进入 suppressed_parts 时严禁触发 KeyError('bottom_z_m')。"""
+        H, W = 96, 128
+        # cam_z=1.76 -> 距桌面 1.0m，fx=140 -> 1px≈7.1mm，26x30px 盒体约 0.18m×0.21m（>=0.12m 且面积 6.3% < 8%，保持 manipuland）
+        img, K, T, support_z, depth, conf = _top_down_table_scene(H, W, support_z=0.76, cam_z=1.76, noise_m=0.0)
+        parent = np.zeros((H, W), dtype=bool)
+        parent[34:60, 48:78] = True
+        # 盒体顶面带轻微平滑二次凸起（中心高 4.5cm、边缘高 4.0cm）：子掩码满足 relief >= 2mm 通过初筛，但二次曲面项拟合后 collar_step ≈ 0 < 1.5mm
+        yy, xx = np.mgrid[0:H, 0:W]
+        dome_m = 0.045 - 0.00008 * ((yy - 47.0) ** 2 + (xx - 63.0) ** 2)
+        depth[parent] -= np.clip(dome_m[parent], 0.035, 0.045).astype(np.float32)
+        img[parent] = [200, 195, 185]
+
+        # 盒体中心齐平高对比度色块（Delta E >= 10 -> 命中 suppressed_until_queried=True）
+        sub = np.zeros((H, W), dtype=bool)
+        sub[44:50, 59:67] = True
+        img[sub] = [20, 25, 35]
+
+        saved_cache = dict(vggt_height_service.CACHE)
+        saved_mv = dict(vggt_height_service.MULTIVIEW_CACHE)
+        vggt_height_service.CACHE.clear()
+        vggt_height_service.MULTIVIEW_CACHE.clear()
+        try:
+            with (
+                mock.patch.object(
+                    vggt_height_service,
+                    "VGGT",
+                    lambda ims: {
+                        "depth": np.repeat(depth[None, ...], np.asarray(ims).shape[0], axis=0)[None, ..., None],
+                        "depth_conf": np.repeat(conf[None, ...], np.asarray(ims).shape[0], axis=0)[None, ...],
+                    },
+                ),
+                mock.patch.object(
+                    vggt_height_service,
+                    "sam31_segment",
+                    lambda *_a, **_kw: ([(parent, 0, 0.94), (sub, 0, 0.88)], [2], {"total_s": 0.001}, None, [0.94]),
+                ),
+                mock.patch.object(vggt_height_service, "sam31_points", lambda *_a, **_kw: []),
+            ):
+                ans = vggt_height_service.object_table(
+                    {
+                        "image_b64": _encode_rgb_b64(img),
+                        "K": K.tolist(),
+                        "T_world_camera": T.tolist(),
+                        "support_z_m": support_z,
+                    }
+                )
+        finally:
+            vggt_height_service.CACHE.clear()
+            vggt_height_service.CACHE.update(saved_cache)
+            vggt_height_service.MULTIVIEW_CACHE.clear()
+            vggt_height_service.MULTIVIEW_CACHE.update(saved_mv)
+
+        self.assertEqual(ans["status"], "ok")
+        self.assertEqual(len(ans["objects"]), 1)
+        self.assertEqual(len(ans["suppressed_parts"]), 1)
+        sp = ans["suppressed_parts"][0]
+        self.assertTrue(sp["suppressed_until_queried"])
+        self.assertEqual(sp["parent_entity_id"], ans["objects"][0]["track_id"])
+        self.assertLessEqual(sp["bottom_z_m"], sp["top_z_m"])
+        self.assertAlmostEqual(sp["centre_m"][2], (sp["top_z_m"] + sp["bottom_z_m"]) / 2.0, places=6)
+        self.assertAlmostEqual(sp["top_z_m"], support_z + 0.045, delta=0.004)
+
 
 if __name__ == "__main__":
     unittest.main()

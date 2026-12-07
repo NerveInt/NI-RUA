@@ -206,21 +206,34 @@ def compute_cavity_depth(
     用外圈边缘区域高度 `p90` 减去内腔区域高度 `p5`；有效点不足时返回 `0.0`。
     """
     m_bool = np.asarray(mask, dtype=bool)
-    if int(m_bool.sum()) < min_valid_pts:
+    cols = np.flatnonzero(m_bool.any(axis=0))
+    if cols.size == 0:
+        return 0.0
+    rows = np.flatnonzero(m_bool.any(axis=1))
+    H, W = m_bool.shape
+    # 裁剪至掩码包围盒（各边扩 2px 对齐 2 次 3x3 腐蚀半径），等价全图计算且避免全图 isfinite/distanceTransform
+    r0 = max(0, int(rows[0]) - 2)
+    r1 = min(H, int(rows[-1]) + 3)
+    c0 = max(0, int(cols[0]) - 2)
+    c1 = min(W, int(cols[-1]) + 3)
+    m_crop = m_bool[r0:r1, c0:c1]
+    if int(m_crop.sum()) < min_valid_pts:
         return 0.0
 
-    m_u8 = m_bool.astype(np.uint8)
+    m_u8 = m_crop.astype(np.uint8)
     m_in = cv2.erode(m_u8, _K3, iterations=2).astype(bool)
     if int(m_in.sum()) < min_valid_pts:
         m_in = cv2.erode(m_u8, _K3, iterations=1).astype(bool)
     if int(m_in.sum()) < min_valid_pts:
-        m_in = m_bool
+        m_in = m_crop
 
-    valid = m_in & np.isfinite(X).all(axis=-1) & (conf > float(conf_p10))
+    X_crop = X[r0:r1, c0:c1]
+    conf_crop = conf[r0:r1, c0:c1]
+    valid = m_in & np.isfinite(X_crop).all(axis=-1) & (conf_crop > float(conf_p10))
     if int(valid.sum()) < min_valid_pts:
         return 0.0
 
-    z_raw = X[..., 2][valid].astype(np.float64)
+    z_raw = X_crop[..., 2][valid].astype(np.float64)
     if cam_origin is not None and abs(float(depth_scale) - 1.0) > 1e-9:
         cz = float(cam_origin[2])
         z_vals = cz + float(depth_scale) * (z_raw - cz)

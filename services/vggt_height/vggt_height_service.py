@@ -315,7 +315,7 @@ def load_runtime_model(parsed_args):
 
 
 # ------------------------------------------------------------------ geometry (analyze.py, generalized to any T)
-def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
+def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400, *, conf_p10=None, max_sub=20000, _plane_out=None):
     """RANSAC near-horizontal plane on unit-scale world-oriented points X1 (origin at the camera centre).
 
     Only rays pointing into the half-space of ``z = support_z`` relative to ``cam_z`` (``(support_z - cam_z) * dz > 0``)
@@ -326,41 +326,67 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
     dz_support = float(support_z - cam_z)
     if not math.isfinite(dz_support) or abs(dz_support) <= 1e-6:
         raise ValueError("invalid_support_scale")
-    p10 = float(np.percentile(conf, 10))
+    p10 = float(np.percentile(conf, 10)) if conf_p10 is None else float(conf_p10)
     conf_ok = ((conf >= p10) & (conf > 0)) if float(np.max(conf)) <= p10 + 1e-6 else (conf > p10)
-    valid = conf_ok & ((X1[..., 2] * dz_support) > 0)
-    idx = np.flatnonzero(valid.reshape(-1))
+    valid_flat = (conf_ok & ((X1[..., 2] * dz_support) > 0)).reshape(-1)
+    idx = np.flatnonzero(valid_flat)
     if len(idx) < 3:
         raise ValueError("no_horizontal_support_plane")
     pts = X1.reshape(-1, 3)
-    thr = thr_rel * np.median(np.linalg.norm(pts[idx], axis=1))
-    sub = rng.choice(idx, size=min(len(idx), 20000), replace=False)
-    pts_sub = np.ascontiguousarray(pts[sub], dtype=np.float64)
+    is_f32 = pts.dtype == np.float32
+    pts_valid = np.ascontiguousarray(pts[idx], dtype=np.float32 if is_f32 else np.float64)
+    n_sub = min(len(idx), int(max_sub))
+    sub_local = rng.choice(len(idx), size=n_sub, replace=False)
+    pts_sub = np.ascontiguousarray(pts_valid[sub_local])
+    if is_f32 and len(pts_valid) > 32768:
+        norms_sq = pts_sub[:, 0] ** 2 + pts_sub[:, 1] ** 2 + pts_sub[:, 2] ** 2
+    else:
+        norms_sq = pts_valid[:, 0] ** 2 + pts_valid[:, 1] ** 2 + pts_valid[:, 2] ** 2
+    thr = thr_rel * float(np.sqrt(np.median(norms_sq)))
     cos_lim = math.cos(math.radians(25))
-    cand_n = []
-    cand_d = []
-    for _ in range(iters):
-        a, b, c = pts[rng.choice(sub, 3, replace=False)]
-        n = np.cross(b - a, c - a)
-        nn = np.linalg.norm(n)
-        if nn < 1e-12:
-            continue
-        n = n / nn
-        if n[2] < 0:
-            n = -n
-        if n[2] < cos_lim:
-            continue
-        cand_n.append(n)
-        cand_d.append(float(-n @ a))
-    if not cand_n:
+    if is_f32:
+        tri_local = rng.integers(0, n_sub, size=(iters, 3))
+        tri_local = tri_local[
+            (tri_local[:, 0] != tri_local[:, 1])
+            & (tri_local[:, 1] != tri_local[:, 2])
+            & (tri_local[:, 0] != tri_local[:, 2])
+        ]
+        if len(tri_local) == 0:
+            raise ValueError("no_horizontal_support_plane")
+    else:
+        # float64 路径保持与历史 rng.choice(sub, 3, replace=False) 完全同序的随机数消费
+        tri_local = np.empty((iters, 3), dtype=np.int64)
+        for k in range(iters):
+            tri_local[k] = rng.choice(n_sub, 3, replace=False)
+    a = pts_sub[tri_local[:, 0]].astype(np.float64, copy=False)
+    b = pts_sub[tri_local[:, 1]].astype(np.float64, copy=False)
+    c = pts_sub[tri_local[:, 2]].astype(np.float64, copy=False)
+    raw_n = np.cross(b - a, c - a)
+    nn = np.sqrt(raw_n[:, 0] ** 2 + raw_n[:, 1] ** 2 + raw_n[:, 2] ** 2)
+    ok_n = nn >= 1e-12
+    if not ok_n.any():
         raise ValueError("no_horizontal_support_plane")
-    n_mat = np.asarray(cand_n, dtype=np.float64)
-    d_vec = np.asarray(cand_d, dtype=np.float64)
+    n_mat = raw_n[ok_n] / nn[ok_n, None]
+    a_ok = a[ok_n]
+    flip = n_mat[:, 2] < 0.0
+    n_mat[flip] = -n_mat[flip]
+    tilt_ok = n_mat[:, 2] >= cos_lim
+    if not tilt_ok.any():
+        raise ValueError("no_horizontal_support_plane")
+    n_mat = np.ascontiguousarray(n_mat[tilt_ok], dtype=np.float64)
+    d_vec = -np.einsum("ij,ij->i", n_mat, a_ok[tilt_ok])
+
+    # float32 向量化评分（与 AVX-512 SGEMM 对齐），再在完整内点上以 float64 精炼法向与尺度
+    pts_sub_s = pts_sub if is_f32 else pts_sub.astype(np.float32)
+    n_mat_s = n_mat.astype(np.float32)
+    d_vec_s = d_vec.astype(np.float32)
+    thr_s = np.float32(thr)
     best_idx, best_n = -1, -1
-    for st in range(0, len(n_mat), 64):
-        n_blk = n_mat[st : st + 64]
-        d_blk = d_vec[st : st + 64]
-        cnts = (np.abs(pts_sub @ n_blk.T + d_blk) < thr).sum(axis=0)
+    for st in range(0, len(n_mat_s), 64):
+        dist = pts_sub_s @ n_mat_s[st : st + 64].T
+        dist += d_vec_s[st : st + 64]
+        np.abs(dist, out=dist)
+        cnts = (dist < thr_s).sum(axis=0)
         loc_i = int(np.argmax(cnts))
         loc_c = int(cnts[loc_i])
         if loc_c > best_n:
@@ -368,29 +394,53 @@ def fit_table(X1, conf, cam_z, support_z, rng, thr_rel=0.004, iters=400):
             best_idx = st + loc_i
     n = n_mat[best_idx]
     d = float(d_vec[best_idx])
-    inl = (np.abs(pts @ n + d) < thr) & valid.reshape(-1)
-    Q = pts[inl]
-    cen = Q.mean(0)
-    qc = np.asarray(Q - cen, dtype=np.float64)
+    dist_v = pts_valid @ n.astype(pts_valid.dtype, copy=False)
+    dist_v += pts_valid.dtype.type(d)
+    np.abs(dist_v, out=dist_v)
+    inl_v = dist_v < thr
+    Q = pts_valid[inl_v]
+    if is_f32 and len(Q) > 16384:
+        Q_pca = Q[:: max(1, len(Q) // 16384)].astype(np.float64)
+    else:
+        Q_pca = Q.astype(np.float64, copy=False)
+    cen = Q_pca.mean(0)
+    qc = Q_pca - cen
     _, vecs = np.linalg.eigh(qc.T @ qc)
     v = vecs[:, 0]
     n = v if v[2] > 0 else -v
-    d = -n @ cen
-    inl = (np.abs(pts @ n + d) < thr) & valid.reshape(-1)
-    zs = pts[inl, 2]
-    s = float(np.median((support_z - cam_z) / zs))
+    d = float(-n @ cen)
+    dist_v2 = pts_valid @ n.astype(pts_valid.dtype, copy=False)
+    dist_v2 += pts_valid.dtype.type(d)
+    np.abs(dist_v2, out=dist_v2)
+    inl_v2 = dist_v2 < thr
+    zs = pts_valid[inl_v2, 2].astype(np.float64, copy=False)
+    if is_f32 and len(zs) > 32768:
+        q_step = max(1, len(zs) // 16384)
+        zs_q = zs[::q_step]
+        plane_d_q = dist_v2[inl_v2][::q_step].astype(np.float64, copy=False)
+    else:
+        zs_q = zs
+        plane_d_q = dist_v2[inl_v2].astype(np.float64, copy=False)
+    s = float(np.median((support_z - cam_z) / zs_q))
     if not (math.isfinite(s) and s > 0):
         raise ValueError("invalid_support_scale")
+    if isinstance(_plane_out, dict):
+        _plane_out["normal"] = n
+        _plane_out["centroid"] = cen
     tilt = math.degrees(math.acos(min(1.0, abs(n[2]))))
-    resid = np.abs(cam_z + s * zs - support_z)
-    plane_resid = s * np.abs(pts[inl] @ n + d)
+    resid = np.abs(cam_z + s * zs_q - support_z)
+    p50_r, p90_r = np.percentile(resid, [50, 90])
+    plane_resid = s * plane_d_q
     return s, dict(
         tilt_deg=tilt,
-        residual_p50_m=float(np.median(resid)),
-        residual_p90_m=float(np.percentile(resid, 90)),
+        residual_p50_m=float(p50_r),
+        residual_p90_m=float(p90_r),
         plane_residual_p50_m=float(np.median(plane_resid)),
-        inlier_frac=float(inl.mean()),
+        inlier_frac=float(inl_v2.sum()) / float(valid_flat.size),
     )
+
+
+_DEFAULT_FIT_TABLE = fit_table
 
 
 def _vggt_preprocess_tag(H0: int, W0: int, *, s_views: int = 1) -> str:
@@ -517,10 +567,14 @@ def _reconstruct_from_depth(
     cached_scale_hint=None,
 ):
     H, W = depth.shape[:2]
-    uu, vv = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
     if metric_depth_m is not None:
+        u_ray = (np.arange(W, dtype=np.float64) + 0.5 - K[0, 2]) / K[0, 0]
+        v_ray = (np.arange(H, dtype=np.float64) + 0.5 - K[1, 2]) / K[1, 1]
         d_m = np.asarray(metric_depth_m, dtype=np.float64).reshape(H, W)
-        Pc_m = np.stack([(uu - K[0, 2]) / K[0, 0] * d_m, (vv - K[1, 2]) / K[1, 1] * d_m, d_m], -1)
+        Pc_m = np.empty((H, W, 3), dtype=np.float64)
+        Pc_m[..., 0] = u_ray[None, :] * d_m
+        Pc_m[..., 1] = v_ray[:, None] * d_m
+        Pc_m[..., 2] = d_m
         X = T[:3, 3] + (Pc_m @ T[:3, :3].T)
         valid_m = np.isfinite(d_m) & (d_m > 1e-4)
         min_inl_rgbd = max(20, min(80, int(0.01 * H * W)))
@@ -564,14 +618,24 @@ def _reconstruct_from_depth(
             hw=(H, W),
         )
 
-    Pc = np.stack([(uu - K[0, 2]) / K[0, 0] * depth, (vv - K[1, 2]) / K[1, 1] * depth, depth], -1)
-    X1 = Pc @ T[:3, :3].T
+    # VGGT 深度本身为 float32，采用 1D 射线广播 + float32 反投影减少 50% 内存流量并免去 meshgrid 分配
+    u_r32 = ((np.arange(W, dtype=np.float32) + np.float32(0.5) - np.float32(K[0, 2])) / np.float32(K[0, 0]))
+    v_r32 = ((np.arange(H, dtype=np.float32) + np.float32(0.5) - np.float32(K[1, 2])) / np.float32(K[1, 1]))
+    d32 = np.asarray(depth, dtype=np.float32)
+    Pc = np.empty((H, W, 3), dtype=np.float32)
+    Pc[..., 0] = u_r32[None, :] * d32
+    Pc[..., 1] = v_r32[:, None] * d32
+    Pc[..., 2] = d32
+    X1 = (Pc.reshape(-1, 3) @ np.ascontiguousarray(T[:3, :3].T, dtype=np.float32)).reshape(H, W, 3)
+    p10_raw = float(np.percentile(conf, 10))
+    conf_max = float(np.max(conf))
     rng = np.random.default_rng(0)
     surfaces: list[DetectedSupportPlane] = []
     scale_source = "multi_surface_ransac"
     scale_unc_rel = 0.0
     sigma_fit_m = 0.005
     raw_sigma_fit_m = 0.0
+    X_f32 = None
 
     has_multi_priors = bool(prior_support_surfaces)
     if has_multi_priors:
@@ -613,23 +677,37 @@ def _reconstruct_from_depth(
             raise ValueError(str(ms.get("reason") or "no_horizontal_support_plane"))
     else:
         try:
-            s, table = fit_table(X1, conf, T[2, 3], support_z, rng)
-            Xw_tmp = T[:3, 3] + s * X1
-            p10_c = float(np.percentile(conf, 10))
-            conf_ok_c = ((conf >= p10_c) & (conf > 0)) if float(np.max(conf)) <= p10_c + 1e-6 else (conf > p10_c)
-            valid_c = conf_ok_c & np.isfinite(Xw_tmp).all(axis=-1)
+            tbl_plane: dict = {}
+            if fit_table is _DEFAULT_FIT_TABLE:
+                s, table = fit_table(
+                    X1, conf, T[2, 3], support_z, rng,
+                    conf_p10=p10_raw, max_sub=6000, _plane_out=tbl_plane,
+                )
+            else:
+                s, table = fit_table(X1, conf, T[2, 3], support_z, rng)
+            # 原地缩放到世界坐标 float32，避免重复计算 Xw_tmp 与 X 的双份 7.4MB 分配
+            X_f32 = X1 * np.float32(s)
+            X_f32 += T[:3, 3].astype(np.float32)
+            conf_ok_c = ((conf >= p10_raw) & (conf > 0)) if conf_max <= p10_raw + 1e-6 else (conf > p10_raw)
+            valid_c = conf_ok_c & np.isfinite(d32)
             min_inl_mono = max(20, min(80, int(0.01 * H * W)))
+            seed_planes = None
+            if "normal" in tbl_plane and "centroid" in tbl_plane:
+                n_tbl = tbl_plane["normal"]
+                cen_w = T[:3, 3] + s * tbl_plane["centroid"]
+                seed_planes = [(n_tbl, float(-n_tbl @ cen_w))]
             planes = extract_sequential_planes_ransac(
-                Xw_tmp,
+                X_f32,
                 valid_c,
                 max_planes=4,
                 max_tilt_deg=60.0,
                 abs_thr_m=0.010,
                 min_inliers=min_inl_mono,
+                seed_planes=seed_planes,
             )
             surfaces = build_detected_surfaces_from_metric_planes(
                 planes,
-                Xw_tmp,
+                X_f32,
                 prior_surfaces=[{"surface_id": "table", "kind": "horizontal", "origin_m": [T[0, 3], T[1, 3], support_z], "normal_world": [0.0, 0.0, 1.0]}],
                 min_inliers=min_inl_mono,
                 support_z_m=support_z,
@@ -639,6 +717,7 @@ def _reconstruct_from_depth(
             sigma_fit_m = max(0.002, raw_sigma_fit_m)
             scale_unc_rel = p50 / max(abs(float(support_z - T[2, 3])), 0.1)
         except ValueError as ex:
+            X_f32 = None
             if cached_scale_hint is not None and math.isfinite(float(cached_scale_hint)) and float(cached_scale_hint) > 0:
                 s = float(cached_scale_hint)
                 scale_source = "cached_episode_scale"
@@ -650,11 +729,12 @@ def _reconstruct_from_depth(
                 scale_unc_rel = 1.0
             else:
                 raise
-    X = T[:3, 3] + s * X1
-    p10_raw = float(np.percentile(conf, 10))
-    eff_p10 = min(p10_raw, float(np.max(conf)) - 1e-6) if float(np.max(conf)) > 0.0 else p10_raw
+    if X_f32 is None:
+        X_f32 = X1 * np.float32(s)
+        X_f32 += T[:3, 3].astype(np.float32)
+    eff_p10 = min(p10_raw, conf_max - 1e-6) if conf_max > 0.0 else p10_raw
     return dict(
-        X=X.astype(np.float32),
+        X=X_f32,
         conf=conf.astype(np.float32),
         conf_p10=eff_p10,
         s=s,
@@ -997,15 +1077,27 @@ def _shape(P):
 
 def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, return_points=False):
     """VGGT points of one mask -> geometry + quality (no names)."""
+    cols = np.flatnonzero(mask.any(axis=0))
+    if cols.size == 0:
+        return None
+    rows = np.flatnonzero(mask.any(axis=1))
+    H, W = mask.shape
     fx_val = float(K[0, 0])
-    m2 = _erode(mask, fx=fx_val)
+    pad = max(2, int(round(0.003 * (fx_val if math.isfinite(fx_val) and fx_val > 0.0 else 300.0))) + 1)
+    r0, r1 = max(0, int(rows[0]) - pad), min(H, int(rows[-1]) + pad + 1)
+    c0, c1 = max(0, int(cols[0]) - pad), min(W, int(cols[-1]) + pad + 1)
+    m_crop = mask[r0:r1, c0:c1]
     conf = rec["conf"]
-    sel = m2 & (conf > rec["conf_p10"])
-    if sel.sum() < 5:
+    conf_crop = conf[r0:r1, c0:c1]
+    X_crop = rec["X"][r0:r1, c0:c1]
+
+    m2 = _erode(m_crop, fx=fx_val)
+    sel = m2 & (conf_crop > rec["conf_p10"])
+    if int(sel.sum()) < 5:
         sel = m2
-    if sel.sum() < 5:
-        sel = mask
-    P = rec["X"][sel].astype(np.float64)
+    if int(sel.sum()) < 5:
+        sel = m_crop
+    P = X_crop[sel].astype(np.float64)
     if len(P) < 5:
         return None
     above = P[:, 2] > support_z + ABOVE
@@ -1029,13 +1121,16 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     _ = floating
     reanchored = None
     # depth confidence of the mask pixels as a rank within this image (0 = least confident pixel of the image)
-    cm = conf[m2]
-    flat = np.sort(conf.reshape(-1))
+    cm = conf_crop[m2]
+    flat = rec.get("_conf_sorted")
+    if flat is None:
+        flat = np.sort(conf.reshape(-1))
+        rec["_conf_sorted"] = flat
     rank = np.searchsorted(flat, cm) / flat.size
-    ys, xs = np.nonzero(mask)
-    vmax = ys.max()
-    bot = xs[ys >= vmax - 2]
-    ub, vb = float(np.median(bot)) + 0.5, float(vmax) + 0.5
+    ys_c, xs_c = np.nonzero(m_crop)
+    vmax_c = ys_c.max()
+    bot_c = xs_c[ys_c >= vmax_c - 2]
+    ub, vb = float(np.median(bot_c)) + float(c0) + 0.5, float(vmax_c + r0) + 0.5
     d = T[:3, :3] @ np.array([(ub - K[0, 2]) / K[0, 0], (vb - K[1, 2]) / K[1, 1], 1.0])
     contact = None
     if d[2] < -1e-6:
@@ -1046,7 +1141,7 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
     gap = (lambda xy: float(fwd @ (np.asarray(xy) - contact)) if contact is not None else None)
     out = dict(shape, contact_gap_m=gap(shape["centre_xy"]), reanchored=reanchored,
                n_points=int(len(P)), cluster_frac=cluster_frac, conf_rank_p50=float(np.median(rank)),
-               conf_rank_p10=float(np.percentile(rank, 10)), conf_p50=float(np.median(cm)), mask_px=int(mask.sum()))
+               conf_rank_p10=float(np.percentile(rank, 10)), conf_p50=float(np.median(cm)), mask_px=int(m_crop.sum()))
     if return_points:
         out["_clean_points"] = P
     return out
@@ -1054,12 +1149,21 @@ def object_stats(rec, mask, support_z, T, K, floating=None, *, explicit=False, r
 
 def relief(rec, mask, support_z, *, fx=None):
     """p75 height of the mask minus the median height of a ring around it (both VGGT, metres)."""
-    m = mask.astype(np.uint8)
-    ring = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=6).astype(bool) & ~cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=2).astype(bool)
-    h = rec["X"][..., 2] - support_z
-    if ring.sum() < 10:
+    cols = np.flatnonzero(mask.any(axis=0))
+    if cols.size == 0:
         return None
-    return float(np.percentile(h[_erode(mask, fx=fx)], 75) - np.median(h[ring]))
+    rows = np.flatnonzero(mask.any(axis=1))
+    H, W = mask.shape
+    # 裁剪至包围盒外扩 6px（对齐 6 次 3x3 膨胀半径），避免每个物体做全图膨胀与高度差
+    r0, r1 = max(0, int(rows[0]) - 6), min(H, int(rows[-1]) + 7)
+    c0, c1 = max(0, int(cols[0]) - 6), min(W, int(cols[-1]) + 7)
+    m_crop = mask[r0:r1, c0:c1]
+    m_u8 = m_crop.astype(np.uint8)
+    ring = (cv2.dilate(m_u8, K3, iterations=6) > 0) & ~(cv2.dilate(m_u8, K3, iterations=2) > 0)
+    if int(ring.sum()) < 10:
+        return None
+    h_crop = rec["X"][r0:r1, c0:c1, 2] - support_z
+    return float(np.percentile(h_crop[_erode(m_crop, fx=fx)], 75) - np.median(h_crop[ring]))
 
 
 def _contour(mask):
@@ -1082,9 +1186,16 @@ def _core(mask):
 
 
 def _label_px(mask):
-    dt = cv2.distanceTransform(np.pad(mask.astype(np.uint8), 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+    cols = np.flatnonzero(mask.any(axis=0))
+    if cols.size == 0:
+        return [0, 0]
+    rows = np.flatnonzero(mask.any(axis=1))
+    r0, r1 = int(rows[0]), int(rows[-1]) + 1
+    c0, c1 = int(cols[0]), int(cols[-1]) + 1
+    crop = mask[r0:r1, c0:c1].astype(np.uint8)
+    dt = cv2.distanceTransform(np.pad(crop, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
     v, u = np.unravel_index(int(dt.argmax()), dt.shape)
-    return [int(u), int(v)]
+    return [int(u + c0), int(v + r0)]
 
 
 def sam31_segment(image_b64, phrases, cfg, H, W, timeout_s=60.0, *, pixel_domain=None, priority=None):
@@ -1736,11 +1847,14 @@ def _object_table_impl(req, *, _gpu_scheduler=None, _inflight_box=None):
             if dec.suppressed_until_queried:
                 sp_mask = cand_a["mask"]
                 sp_cols, sp_rows = np.nonzero(sp_mask.any(0))[0], np.nonzero(sp_mask.any(1))[0]
+                # 被抑制子部件移出 chosen 后不进入下方支撑关系计算，直接采用其自身实测底部高度 low_z_m
+                sp_top_z = float(cand_a["top_z_m"])
+                sp_bottom_z = float(cand_a["low_z_m"])
                 suppressed_parts.append(
                     dict(
-                        centre_m=[*cand_a["centre_xy"], (cand_a["top_z_m"] + cand_a["bottom_z_m"]) / 2],
-                        top_z_m=float(cand_a["top_z_m"]),
-                        bottom_z_m=float(cand_a["bottom_z_m"]),
+                        centre_m=[*cand_a["centre_xy"], (sp_top_z + sp_bottom_z) / 2.0],
+                        top_z_m=sp_top_z,
+                        bottom_z_m=sp_bottom_z,
                         length_m=float(cand_a["length_m"]),
                         width_m=float(cand_a["width_m"]),
                         yaw_deg=float(cand_a["yaw_deg"]),

@@ -532,9 +532,12 @@ def _predict_points_multiplex(points, trihead, H: int, W: int):
         ui, vi = min(max(int(u), 0), W - 1), min(max(int(v), 0), H - 1)
         if len(pious_f) == 0 or float(pious_f.max()) < 0.70:
             if obj_masks is None and trihead.get("sam3") is not None:
-                det = MULTIPLEX_ENGINE.detect_phrase(trihead, "object", H=H, W=W)
+                if hasattr(MULTIPLEX_ENGINE, "detect_phrases_batch"):
+                    det = MULTIPLEX_ENGINE.detect_phrase(trihead, "object", H=H, W=W, threshold=0.4, max_instances=20)
+                else:
+                    det = MULTIPLEX_ENGINE.detect_phrase(trihead, "object", H=H, W=W)
                 osc = np.asarray(det["scores"], dtype=np.float32).reshape(-1)
-                keep = [int(i) for i in np.argsort(-osc) if osc[i] >= 0.4][:20]
+                keep = [int(i) for i in np.argsort(-osc, kind="stable") if osc[i] >= 0.4][:20]
                 obj_masks = det["masks_bool"][keep] if keep else np.zeros((0, H, W), bool)
                 obj_scores = osc[keep] if keep else np.zeros((0,), np.float32)
             for om, osc_val in zip(
@@ -586,10 +589,20 @@ def segment(req):
             W, H = img.size
             out = []
             t = time.time()
-            for p in phrases:
-                det = MULTIPLEX_ENGINE.detect_phrase(trihead, p, H=H, W=W)
+            if hasattr(MULTIPLEX_ENGINE, "detect_phrases_batch"):
+                dets = MULTIPLEX_ENGINE.detect_phrases_batch(
+                    trihead,
+                    phrases,
+                    H=H,
+                    W=W,
+                    threshold=thr,
+                    max_instances=cap,
+                )
+            else:
+                dets = [MULTIPLEX_ENGINE.detect_phrase(trihead, p, H=H, W=W) for p in phrases]
+            for p, det in zip(phrases, dets):
                 sc = np.asarray(det["scores"], dtype=np.float32).reshape(-1)
-                order = [int(i) for i in np.argsort(-sc) if sc[i] >= thr][:cap]
+                order = [int(i) for i in np.argsort(-sc, kind="stable") if sc[i] >= thr][:cap]
                 masks = det["masks_bool"]
                 boxes = det["boxes_xyxy"]
                 inst = [
@@ -605,9 +618,9 @@ def segment(req):
                     dict(
                         phrase=p,
                         instances=inst,
-                        n_scored=int(len(sc)),
-                        n_above_0_3=int((sc >= 0.3).sum()),
-                        max_score=_max_score(sc),
+                        n_scored=int(det.get("n_scored", len(sc))),
+                        n_above_0_3=int(det.get("n_above_0_3", int((sc >= 0.3).sum()))),
+                        max_score=det["max_score"] if "max_score" in det else _max_score(sc),
                     )
                 )
             pts_out = _predict_points_multiplex(points, trihead, H, W) if points else []

@@ -39,7 +39,42 @@ def _tangent_basis_from_normal(normal_world: np.ndarray) -> tuple[np.ndarray, np
 def _simplify_polygon_2d(uv_pts: np.ndarray, max_vertices: int = 16) -> tuple[tuple[float, float], ...] | None:
     if len(uv_pts) < 3:
         return None
-    hull = cv2.convexHull(uv_pts.astype(np.float32)).reshape(-1, 2)
+    pts = np.asarray(uv_pts, dtype=np.float32)
+    if len(pts) > 512:
+        # 精确 Akl-Toussaint 八极值凸包预剪枝（u/v/u+v/u-v）：保留凸八边形外点集，凸包结果数学等价且剔除 ~97% 内点
+        u = pts[:, 0]
+        v = pts[:, 1]
+        uv_sum = u + v
+        uv_diff = u - v
+        ext_idx = np.array(
+            [
+                int(np.argmin(u)),
+                int(np.argmax(u)),
+                int(np.argmin(v)),
+                int(np.argmax(v)),
+                int(np.argmin(uv_sum)),
+                int(np.argmax(uv_sum)),
+                int(np.argmin(uv_diff)),
+                int(np.argmax(uv_diff)),
+            ]
+        )
+        oct_hull = cv2.convexHull(pts[ext_idx]).reshape(-1, 2)
+        if len(oct_hull) >= 3:
+            cen = oct_hull.mean(axis=0)
+            p0 = oct_hull
+            p1 = np.roll(oct_hull, -1, axis=0)
+            edge = p1 - p0
+            normals = np.stack([-edge[:, 1], edge[:, 0]], axis=1)
+            dots_c = np.einsum("ij,ij->i", cen[None, :] - p0, normals)
+            normals[dots_c > 0] *= -1.0
+            rhs = np.einsum("ij,ij->i", p0, normals) - np.float32(1e-5)
+            keep = np.zeros(len(pts), dtype=bool)
+            for k in range(len(oct_hull)):
+                keep |= (u * normals[k, 0] + v * normals[k, 1]) >= rhs[k]
+            cand = pts[keep]
+            if len(cand) >= 3:
+                pts = cand
+    hull = cv2.convexHull(pts).reshape(-1, 2)
     if len(hull) < 3:
         return None
     if len(hull) > max_vertices:
@@ -201,98 +236,151 @@ def extract_sequential_planes_ransac(
     min_inliers: int = 80,
     iters: int = 320,
     seed: int = 0,
+    seed_planes: Sequence[tuple[Any, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract up to ``max_planes`` planar surfaces (``tilt <= max_tilt_deg``) sequentially via RANSAC + PCA polish."""
-    pts = np.asarray(points_3d, dtype=np.float64)
+    pts = np.asarray(points_3d)
     hw_shape = pts.shape[:2] if pts.ndim == 3 else None
-    pts_flat = pts.reshape(-1, 3)
-    rem = np.asarray(valid_mask, dtype=bool).reshape(-1) & np.isfinite(pts_flat).all(axis=1)
-    total_valid = max(int(rem.sum()), 1)
-    if int(rem.sum()) < max(3, min_inliers):
+    n_total = int(pts.size // 3)
+    pts_flat_f32 = np.ascontiguousarray(pts.reshape(-1, 3), dtype=np.float32)
+    valid_flat = np.asarray(valid_mask, dtype=bool).reshape(-1)
+    rem_idx = np.flatnonzero(valid_flat)
+    if len(rem_idx) < max(3, min_inliers):
+        return []
+    pts_rem = np.ascontiguousarray(pts_flat_f32[rem_idx], dtype=np.float32)
+    if not np.isfinite(pts_rem).all():
+        fin_rem = np.isfinite(pts_rem).all(axis=1)
+        rem_idx = rem_idx[fin_rem]
+        pts_rem = np.ascontiguousarray(pts_rem[fin_rem], dtype=np.float32)
+    total_valid = max(len(rem_idx), 1)
+    if len(rem_idx) < max(3, min_inliers):
         return []
 
     rng = np.random.default_rng(seed)
     cos_lim = math.cos(math.radians(float(max_tilt_deg)))
-    med_norm = float(np.median(np.linalg.norm(pts_flat[rem], axis=1)))
-    thr = float(abs_thr_m) if abs_thr_m is not None else max(1e-4, float(thr_rel) * max(med_norm, 0.1))
+    if abs_thr_m is not None:
+        thr = float(abs_thr_m)
+    else:
+        norms_sq = pts_rem[:, 0] ** 2 + pts_rem[:, 1] ** 2 + pts_rem[:, 2] ** 2
+        med_norm = float(np.sqrt(np.median(norms_sq)))
+        thr = max(1e-4, float(thr_rel) * max(med_norm, 0.1))
 
     planes: list[dict[str, Any]] = []
+    seeds_q = list(seed_planes or ())
+
     for p_idx in range(int(max_planes)):
-        idx = np.flatnonzero(rem)
-        if len(idx) < max(3, min_inliers):
-            break
-        sub = rng.choice(idx, size=min(len(idx), 16000), replace=False)
-        pts_sub = np.ascontiguousarray(pts_flat[sub], dtype=np.float64)
-
-        # Vectorized 3-point minimal sample generation
-        tri = rng.integers(0, len(pts_sub), size=(int(iters), 3))
-        valid_tri = (tri[:, 0] != tri[:, 1]) & (tri[:, 1] != tri[:, 2]) & (tri[:, 0] != tri[:, 2])
-        tri = tri[valid_tri]
-        if len(tri) == 0:
-            break
-        a = pts_sub[tri[:, 0]]
-        b = pts_sub[tri[:, 1]]
-        c = pts_sub[tri[:, 2]]
-        raw_n = np.cross(b - a, c - a)
-        nn = np.linalg.norm(raw_n, axis=1)
-        ok_n = nn > 1e-12
-        if not ok_n.any():
-            break
-        n_mat = raw_n[ok_n] / nn[ok_n, None]
-        a_ok = a[ok_n]
-        flip = n_mat[:, 2] < 0.0
-        n_mat[flip] = -n_mat[flip]
-        tilt_ok = n_mat[:, 2] >= cos_lim
-        if not tilt_ok.any():
-            break
-        n_mat = n_mat[tilt_ok]
-        a_ok = a_ok[tilt_ok]
-        d_vec = -np.einsum("ij,ij->i", n_mat, a_ok)
-
-        best_idx = -1
-        best_cnt = -1
-        for st in range(0, len(n_mat), 64):
-            n_blk = n_mat[st : st + 64]
-            d_blk = d_vec[st : st + 64]
-            cnts = (np.abs(pts_sub @ n_blk.T + d_blk[None, :]) < thr).sum(axis=0)
-            loc_i = int(np.argmax(cnts))
-            loc_c = int(cnts[loc_i])
-            if loc_c > best_cnt:
-                best_cnt = loc_c
-                best_idx = st + loc_i
-
-        if best_idx < 0:
-            break
-        n = n_mat[best_idx]
-        d = float(d_vec[best_idx])
-        inl = rem & (np.abs(pts_flat @ n + d) < thr)
-        if int(inl.sum()) < min_inliers:
+        m_rem = len(rem_idx)
+        if m_rem < max(3, min_inliers):
             break
 
-        # Total-least-squares PCA refinement on inliers
-        q_pts = pts_flat[inl]
-        cen = q_pts.mean(axis=0)
-        qc = q_pts - cen[None, :]
+        used_seed = False
+        while seeds_q:
+            n_seed, d_seed = seeds_q.pop(0)
+            n_s = _unit_vec3(n_seed)
+            d_s = float(d_seed)
+            if n_s[2] < 0.0:
+                n_s = -n_s
+                d_s = -d_s
+            if n_s[2] < cos_lim:
+                continue
+            dist = pts_rem @ n_s.astype(np.float32) + np.float32(d_s)
+            np.abs(dist, out=dist)
+            inl_local = dist < thr
+            if int(inl_local.sum()) >= min_inliers:
+                used_seed = True
+                break
+
+        if not used_seed:
+            # 紧缩剩余点集并按 float32 2048 点子采样做 RANSAC 评分，显著降低 L2 带宽与单核 GEMM 开销
+            sub_k = min(m_rem, 2048)
+            sub_loc = rng.choice(m_rem, size=sub_k, replace=False) if m_rem > sub_k else np.arange(m_rem)
+            pts_sub = np.ascontiguousarray(pts_rem[sub_loc], dtype=np.float32)
+
+            tri = rng.integers(0, sub_k, size=(int(iters), 3))
+            valid_tri = (tri[:, 0] != tri[:, 1]) & (tri[:, 1] != tri[:, 2]) & (tri[:, 0] != tri[:, 2])
+            tri = tri[valid_tri]
+            if len(tri) == 0:
+                break
+            a = pts_sub[tri[:, 0]]
+            b = pts_sub[tri[:, 1]]
+            c = pts_sub[tri[:, 2]]
+            raw_n = np.cross(b - a, c - a)
+            nn = np.sqrt(raw_n[:, 0] ** 2 + raw_n[:, 1] ** 2 + raw_n[:, 2] ** 2)
+            ok_n = nn > 1e-6
+            if not ok_n.any():
+                break
+            n_mat = raw_n[ok_n] / nn[ok_n, None]
+            a_ok = a[ok_n]
+            flip = n_mat[:, 2] < 0.0
+            n_mat[flip] = -n_mat[flip]
+            tilt_ok = n_mat[:, 2] >= cos_lim
+            if not tilt_ok.any():
+                break
+            n_mat = np.ascontiguousarray(n_mat[tilt_ok], dtype=np.float32)
+            a_ok = a_ok[tilt_ok]
+            d_vec = -np.einsum("ij,ij->i", n_mat, a_ok)
+
+            best_idx = -1
+            best_cnt = -1
+            for st in range(0, len(n_mat), 64):
+                n_blk = n_mat[st : st + 64]
+                d_blk = d_vec[st : st + 64]
+                dist_blk = pts_sub @ n_blk.T
+                dist_blk += d_blk[None, :]
+                np.abs(dist_blk, out=dist_blk)
+                cnts = (dist_blk < thr).sum(axis=0)
+                loc_i = int(np.argmax(cnts))
+                loc_c = int(cnts[loc_i])
+                if loc_c > best_cnt:
+                    best_cnt = loc_c
+                    best_idx = st + loc_i
+
+            if best_idx < 0:
+                break
+            n_f32 = n_mat[best_idx]
+            d_f32 = d_vec[best_idx]
+            dist = pts_rem @ n_f32 + d_f32
+            np.abs(dist, out=dist)
+            inl_local = dist < thr
+            if int(inl_local.sum()) < min_inliers:
+                break
+
+        # Total-least-squares PCA refinement on inliers (float64 3x3 协方差，超 16384 点时均匀步进采样)
+        q_raw = pts_rem[inl_local]
+        if len(q_raw) > 16384:
+            step = max(1, len(q_raw) // 16384)
+            q_pca = q_raw[::step].astype(np.float64)
+        else:
+            q_pca = q_raw.astype(np.float64)
+        cen = q_pca.mean(axis=0)
+        qc = q_pca - cen[None, :]
         _, vecs = np.linalg.eigh(qc.T @ qc)
         n = vecs[:, 0]
         if n[2] < 0.0:
             n = -n
         if n[2] < cos_lim:
-            # Remove degenerate cluster and continue
-            rem[inl] = False
+            keep_rem = ~inl_local
+            rem_idx = rem_idx[keep_rem]
+            pts_rem = np.ascontiguousarray(pts_rem[keep_rem], dtype=np.float32)
             continue
         d = float(-n @ cen)
-        inl = rem & (np.abs(pts_flat @ n + d) < thr)
-        n_inl = int(inl.sum())
+        n_f32 = n.astype(np.float32)
+        dist2 = pts_rem @ n_f32 + np.float32(d)
+        inl_local = np.abs(dist2) < thr
+        n_inl = int(inl_local.sum())
         if n_inl < min_inliers:
             break
 
-        q_pts = pts_flat[inl]
-        cen = q_pts.mean(axis=0)
-        resid = (q_pts - cen[None, :]) @ n
+        q_final = pts_rem[inl_local]
+        cen = q_final.mean(axis=0, dtype=np.float64)
+        # (q - cen) @ n == (q @ n + d) - (cen @ n + d)，避免分配 (N, 3) 临时减法数组
+        resid = dist2[inl_local].astype(np.float64) - float(cen @ n + d)
         rms = float(np.sqrt(np.mean(resid * resid)))
         tilt_deg = float(math.degrees(math.acos(min(1.0, max(-1.0, abs(float(n[2])))))))
-        inl_mask_hw = inl.reshape(hw_shape) if hw_shape is not None else None
+
+        inl_full = np.zeros(n_total, dtype=bool)
+        inl_full[rem_idx[inl_local]] = True
+        inl_mask_hw = inl_full.reshape(hw_shape) if hw_shape is not None else None
 
         planes.append(
             {
@@ -304,11 +392,14 @@ def extract_sequential_planes_ransac(
                 "tilt_deg": tilt_deg,
                 "inlier_count": n_inl,
                 "inlier_frac": float(n_inl) / float(total_valid),
-                "inliers_flat": inl,
+                "inliers_flat": inl_full,
                 "inlier_mask_hw": inl_mask_hw,
             }
         )
-        rem = rem & ~inl
+        if p_idx + 1 < int(max_planes):
+            keep_rem = ~inl_local
+            rem_idx = rem_idx[keep_rem]
+            pts_rem = np.ascontiguousarray(pts_rem[keep_rem], dtype=np.float32)
 
     return planes
 
@@ -411,7 +502,7 @@ def build_detected_surfaces_from_metric_planes(
     support_z_m: float | None = None,
 ) -> list[DetectedSupportPlane]:
     """Convert metric world-frame RANSAC plane dicts into anonymized ``DetectedSupportPlane`` instances."""
-    pts_flat = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
+    pts_flat = np.asarray(points_world, dtype=np.float32).reshape(-1, 3)
     priors = [
         p for idx, raw in enumerate(prior_surfaces or ())
         if (p := _coerce_prior_surface_dict(raw, idx)) is not None
@@ -429,13 +520,15 @@ def build_detected_surfaces_from_metric_planes(
         n = _unit_vec3(pl["normal"])
         if n[2] < 0.0:
             n = -n
-        cen = q_pts.mean(axis=0)
-        resid = (q_pts - cen[None, :]) @ n
+        cen = q_pts.mean(axis=0, dtype=np.float64)
+        n_f32 = n.astype(np.float32)
+        resid = (q_pts @ n_f32).astype(np.float64) - float(cen @ n)
         rms = float(np.sqrt(np.mean(resid * resid)))
         tilt_deg = float(math.degrees(math.acos(min(1.0, abs(float(n[2]))))))
         u_ax, v_ax = _tangent_basis_from_normal(n)
-        rel = q_pts - cen[None, :]
-        uv = np.column_stack([rel @ u_ax, rel @ v_ax])
+        uv_basis = np.column_stack([u_ax, v_ax]).astype(np.float32)
+        cen_uv = cen.astype(np.float32) @ uv_basis
+        uv = q_pts @ uv_basis - cen_uv[None, :]
         poly = _simplify_polygon_2d(uv, max_vertices=16)
         kind = "horizontal" if tilt_deg <= 10.0 else "sloped"
 
@@ -715,8 +808,15 @@ def compute_local_support_snap(
 
         # Condition 2b: Lower mask boundary touches plane inliers (>= 50% within 3 px -> 7x7 kernel dilation)
         if surf.inlier_mask_hw is not None and surf.inlier_mask_hw.shape == (H, W):
-            dilated_plane = cv2.dilate(surf.inlier_mask_hw.astype(np.uint8), _K7, iterations=1).astype(bool)
-            touch_frac = float(dilated_plane[lower_ys, lower_xs].mean()) if len(lower_xs) > 0 else 0.0
+            if len(lower_xs) == 0:
+                continue
+            y0 = max(0, int(lower_ys.min()) - 3)
+            y1 = min(H, int(lower_ys.max()) + 4)
+            x0 = max(0, int(lower_xs.min()) - 3)
+            x1 = min(W, int(lower_xs.max()) + 4)
+            crop_u8 = surf.inlier_mask_hw[y0:y1, x0:x1].astype(np.uint8)
+            dilated_crop = cv2.dilate(crop_u8, _K7, iterations=1) > 0
+            touch_frac = float(dilated_crop[lower_ys - y0, lower_xs - x0].mean())
             if touch_frac < 0.50:
                 continue
 
