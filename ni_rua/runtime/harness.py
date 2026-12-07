@@ -992,8 +992,12 @@ class Harness:
 
         acknowledged_receipt = None
         progress_stats = None
+        robot_lock_held = False
+        pending_late = None
         try:
-            with self.robot_lock:
+            try:
+                self.robot_lock.acquire()
+                robot_lock_held = True
                 try:
                     raw_receipt = self.robot.execute(action, progress_callback=progress, cancel_flag=self.cancel)
                 finally:
@@ -1032,208 +1036,234 @@ class Harness:
                         self.home_check.update_current(terminal)
                 else:
                     receipt.update(result_observation_id=None, observation_unavailable_reason="backend_terminal_capture_unavailable")
-                    if receipt.get('status') != 'rejected' and receipt.get('physics_advanced') is not False:
-                        self.latest = None
-                    if self.home_check is not None:
-                        self.home_check.invalidate_current("backend_terminal_capture_unavailable")
+                    with self.lock:
+                        if receipt.get('status') != 'rejected' and receipt.get('physics_advanced') is not False:
+                            self.latest = None
+                            self.program_loop_gate.invalidate_terminal_observation()
+                        if self.home_check is not None:
+                            self.home_check.invalidate_current("backend_terminal_capture_unavailable")
 
-            # robot_lock 内已冻结回执、终态观测与序号；以下纯计算、光流汇总与证据归档全部移出物理锁外，
-            # 并以确定性终态屏障在回执落库与返回前汇合，避免阻塞并发只读/预演调用且零数据竞争。
-            if terminal is not None and getattr(self, "_terminal_fanout_depth", 0) > 0:
-                from .terminal_fanout import start_terminal_obs3d_fanout
-                start_terminal_obs3d_fanout(self, terminal, action, dict(receipt), correlation)
+                # 仅在已发布正式终态观测且停稳确认时提前释放 robot_lock，防止缺终态/未确认态下并发 observe
+                # 与后续 action_settled(continuous=False) 产生脑裂；正常路径下光流/归档全在物理锁外收敛。
+                if terminal is not None and not execution_unconfirmed(receipt):
+                    self.robot_lock.release()
+                    robot_lock_held = False
 
-            if details.get("before_state"):
-                details["before_state"] = actor_robot_state(details["before_state"], self.observation_profile,
-                                                             arms=self.embodiment.arms)
-            for sample in details.get("actual_trace") or []:
-                if "state" in sample:
-                    sample["state"] = actor_robot_state(sample["state"], self.observation_profile,
-                                                        arms=self.embodiment.arms)
+                if terminal is not None and getattr(self, "_terminal_fanout_depth", 0) > 0:
+                    from .terminal_fanout import start_terminal_obs3d_fanout
+                    start_terminal_obs3d_fanout(self, terminal, action, dict(receipt), correlation)
 
-            finalize_done = threading.Event()
-            finalize_box: dict = {}
-            finalize_thread = None
-            if rollout_tracker is not None:
-                receipt_snapshot = dict(receipt)
+                if details.get("before_state"):
+                    details["before_state"] = actor_robot_state(details["before_state"], self.observation_profile,
+                                                                 arms=self.embodiment.arms)
+                for sample in details.get("actual_trace") or []:
+                    if "state" in sample:
+                        sample["state"] = actor_robot_state(sample["state"], self.observation_profile,
+                                                            arms=self.embodiment.arms)
 
-                def _run_rollout_finalize():
-                    try:
-                        process_traj = rollout_tracker.finalize(
-                            before_state=details.get("before_state"),
-                            actual_trace=details.get("actual_trace"),
-                            planned_trace=details.get("planned_trace"),
-                            receipt=receipt_snapshot,
-                            start_observation=start_bundle,
-                            terminal_observation=terminal,
-                            store=self.store,
-                        )
-                        if process_traj is not None:
-                            canonical(process_traj)
-                            finalize_box["process_trajectory"] = process_traj
-                    except Exception as err:
-                        finalize_box["process_trajectory"] = dict(
-                            available=False,
-                            reason="diagnostic_unavailable",
-                            error_type=type(err).__name__,
-                        )
-                    finally:
-                        finalize_done.set()
+                finalize_done = threading.Event()
+                finalize_box: dict = {}
+                finalize_thread = None
+                if rollout_tracker is not None:
+                    receipt_snapshot = dict(receipt)
 
-                finalize_thread = threading.Thread(
-                    target=_run_rollout_finalize,
-                    name=f"ni-rua-rollout-finalize-{action_id}",
-                    daemon=True,
-                )
-                finalize_thread.start()
-            else:
-                finalize_done.set()
-
-            try:
-                for name in ["planned_trace", "dispatched_trace", "actual_trace", "before_state"]:
-                    value = details[name]
-                    receipt[name + "_ref"] = self.store.put_artifact(canonical(value).encode(), name, "application/json") if value is not None else None
-                if terminal_raw:
-                    has_grasp_pose = bool(action.get("input_grasp_pose")) or (
-                        action.get("type") == "BatchAction"
-                        and any(
-                            isinstance(st, dict)
-                            and isinstance(st.get("action"), dict)
-                            and bool(st["action"].get("input_grasp_pose"))
-                            for st in (action.get("stages") or ())
-                        )
-                    )
-                    if has_grasp_pose:
+                    def _run_rollout_finalize():
                         try:
-                            from .actions.contract_builders import compute_grasp_contact_feedback
-
-                            feedback = compute_grasp_contact_feedback(
-                                getattr(self, "resolved_contract", None),
-                                action,
-                                actor_robot_state(terminal_raw["robot_state"], self.observation_profile,
-                                                  arms=self.embodiment.arms),
-                                contact_target_feedback_fn=contact_target_feedback,
+                            process_traj = rollout_tracker.finalize(
+                                before_state=details.get("before_state"),
+                                actual_trace=details.get("actual_trace"),
+                                planned_trace=details.get("planned_trace"),
+                                receipt=receipt_snapshot,
+                                start_observation=start_bundle,
+                                terminal_observation=terminal,
+                                store=self.store,
                             )
-                            # Keep a diagnostic serialization failure from changing an executed action's status.
-                            canonical(feedback)
-                            if feedback:
-                                receipt["grasp_contact_feedback"] = feedback
-                        except Exception as error:
-                            receipt["grasp_contact_feedback"] = dict(available=False,
-                                reason="diagnostic_unavailable", error_type=type(error).__name__)
-            finally:
-                # 确定性终态完成屏障：确保 rollout_tracker.finalize 在回执写盘与返回前完全收敛
-                finalize_done.wait()
-                if finalize_thread is not None:
-                    finalize_thread.join()
+                            if process_traj is not None:
+                                canonical(process_traj)
+                                finalize_box["process_trajectory"] = process_traj
+                        except Exception as err:
+                            finalize_box["process_trajectory"] = dict(
+                                available=False,
+                                reason="diagnostic_unavailable",
+                                error_type=type(err).__name__,
+                            )
+                        except BaseException as fatal:
+                            finalize_box["fatal"] = fatal
+                        finally:
+                            finalize_done.set()
 
-            if "process_trajectory" in finalize_box:
-                receipt["process_trajectory"] = finalize_box["process_trajectory"]
-        except Exception as error:
-            from .terminal_fanout import drain_terminal_obs3d_fanout
-            drain_terminal_obs3d_fanout(self, timeout_s=2.0)
-            self.latest = None
-            self.program_loop_gate.invalidate_terminal_observation()
-            if self.home_check is not None:
-                self.home_check.invalidate_current("post_execution_publication_failed"
-                    if acknowledged_receipt is not None else "worker_acknowledgement_or_capture_failed")
-            if acknowledged_receipt is not None:
-                receipt = acknowledged_receipt
-                receipt.update(result_observation_id=None,
-                    observation_unavailable_reason="post_execution_observation_or_evidence_publication_failed",
-                    post_execution_error=dict(phase="after_execution_acknowledgement",
-                        error_type=type(error).__name__, message=str(error), action_replay_permitted=False))
-                try:
-                    self.store.event("action.evidence_publication_failed", receipt["post_execution_error"], correlation)
-                except Exception:
-                    pass
-                # Missing current observation closes new-action admission until
-                # fresh observe succeeds. It does not erase confirmed movement
-                # or reopen a stop/unknown gate which was already closed.
-            else:
-                receipt = dict(status="unknown", reason=str(error), result_observation_id=None,
-                               observation_unavailable_reason="worker_acknowledgement_or_capture_failed")
-                self.accepting = False
-        pending_late = None
-        with self.lock:
-            try:
-                receipt["action_budget"] = self.action_budget()
-                self.states[action_id] = receipt
-                status = receipt.get("status", "unknown")
-                if execution_unconfirmed(receipt):
-                    self.accepting = False
-                settled_continuous = (
-                    not execution_unconfirmed(receipt)
-                    and (
-                        receipt.get("result_observation_id") is not None
-                        or status == "rejected"
-                        or receipt.get("physics_advanced") is False
+                    finalize_thread = threading.Thread(
+                        target=_run_rollout_finalize,
+                        name=f"ni-rua-rollout-finalize-{action_id}",
+                        daemon=True,
                     )
-                )
-                settled_obs_id = (
-                    self.latest.get("observation_id")
-                    if settled_continuous and isinstance(self.latest, dict) and self.latest.get("observation_id")
-                    else receipt.get("result_observation_id")
-                )
-                self.episode_state.action_settled(
-                    continuous=settled_continuous,
-                    terminal_observation_id=settled_obs_id,
-                )
-                if program_id:
-                    cp_reason = receipt.get("checkpoint_reason")
-                    if cp_reason is None and isinstance(receipt.get("checkpoint_reasons"), dict) and receipt["checkpoint_reasons"]:
-                        cp_reason = next(iter(receipt["checkpoint_reasons"].values()))
-                    self.program_loop_gate.record_action_outcome(
-                        program_id,
-                        action_id=action_id,
-                        status=status,
-                        reason=receipt.get("reason"),
-                        physics_advanced=receipt.get("physics_advanced"),
-                        checkpoint_reason=cp_reason,
-                        checkpoint_reason_code=(
-                            receipt.get("checkpoint_reason_code")
-                            or (cp_reason if isinstance(cp_reason, str) else None)
-                        ),
-                        failed_stage_id=receipt.get("failed_stage_id"),
-                        pending_stage_ids=list(receipt.get("pending_stage_ids") or []),
-                        tool=correlation.get("tool"),
-                        call_id=correlation.get("tool_call_id"),
-                        admitted=True,
-                        receipt=receipt,
-                        result_observation_id=receipt.get("result_observation_id"),
-                        harness_accepting=self.accepting,
-                        require_terminal_observation=True,
-                        correlation=correlation,
-                    )
-                event_type = "action.status_unknown" if status in ("unknown", "status_unknown") else "action." + status
+                    finalize_thread.start()
+                else:
+                    finalize_done.set()
+
                 try:
-                    self.store.save("action_receipt", action_id, receipt)
-                    self.store.event(event_type, receipt, correlation)
-                    if progress_stats and progress_stats.get("dropped_intermediate", 0) > 0:
-                        self.store.event(
-                            "action.progress_archiver_stats",
-                            {"action_id": action_id, **progress_stats},
-                            correlation,
-                            world_kind="internal",
+                    for name in ["planned_trace", "dispatched_trace", "actual_trace", "before_state"]:
+                        value = details[name]
+                        receipt[name + "_ref"] = self.store.put_artifact(canonical(value).encode(), name, "application/json") if value is not None else None
+                    if terminal_raw:
+                        has_grasp_pose = bool(action.get("input_grasp_pose")) or (
+                            action.get("type") == "BatchAction"
+                            and any(
+                                isinstance(st, dict)
+                                and isinstance(st.get("action"), dict)
+                                and bool(st["action"].get("input_grasp_pose"))
+                                for st in (action.get("stages") or ())
+                            )
                         )
-                except Exception as persist_error:
-                    self.accepting = False
-                    receipt["storage_persist_error"] = dict(
-                        error_type=type(persist_error).__name__,
-                        action_replay_permitted=False,
-                    )
+                        if has_grasp_pose:
+                            try:
+                                from .actions.contract_builders import compute_grasp_contact_feedback
+
+                                feedback = compute_grasp_contact_feedback(
+                                    getattr(self, "resolved_contract", None),
+                                    action,
+                                    actor_robot_state(terminal_raw["robot_state"], self.observation_profile,
+                                                      arms=self.embodiment.arms),
+                                    contact_target_feedback_fn=contact_target_feedback,
+                                )
+                                # Keep a diagnostic serialization failure from changing an executed action's status.
+                                canonical(feedback)
+                                if feedback:
+                                    receipt["grasp_contact_feedback"] = feedback
+                            except Exception as error:
+                                receipt["grasp_contact_feedback"] = dict(available=False,
+                                    reason="diagnostic_unavailable", error_type=type(error).__name__)
+                finally:
+                    # 确定性终态完成屏障：确保 rollout_tracker.finalize 在回执写盘与返回前完全收敛
+                    finalize_done.wait()
+                    if finalize_thread is not None:
+                        finalize_thread.join()
+
+                if "fatal" in finalize_box:
+                    raise finalize_box["fatal"]
+                if "process_trajectory" in finalize_box:
+                    receipt["process_trajectory"] = finalize_box["process_trajectory"]
+            except Exception as error:
+                from .terminal_fanout import drain_terminal_obs3d_fanout
+                drain_terminal_obs3d_fanout(self, timeout_s=2.0)
+                # 若已在锁外阶段失败，重新持 robot_lock 并按 robot_lock -> lock 序同步失效，杜绝与并发 observe 脑裂
+                if not robot_lock_held:
+                    self.robot_lock.acquire()
+                    robot_lock_held = True
+                with self.lock:
+                    self.latest = None
+                    self.program_loop_gate.invalidate_terminal_observation()
+                    if self.home_check is not None:
+                        self.home_check.invalidate_current("post_execution_publication_failed"
+                            if acknowledged_receipt is not None else "worker_acknowledgement_or_capture_failed")
+                    if acknowledged_receipt is None:
+                        self.accepting = False
+                if acknowledged_receipt is not None:
+                    receipt = acknowledged_receipt
+                    receipt.update(result_observation_id=None,
+                        observation_unavailable_reason="post_execution_observation_or_evidence_publication_failed",
+                        post_execution_error=dict(phase="after_execution_acknowledgement",
+                            error_type=type(error).__name__, message=str(error), action_replay_permitted=False))
+                    try:
+                        self.store.event("action.evidence_publication_failed", receipt["post_execution_error"], correlation)
+                    except Exception:
+                        pass
+                    # Missing current observation closes new-action admission until
+                    # fresh observe succeeds. It does not erase confirmed movement
+                    # or reopen a stop/unknown gate which was already closed.
+                else:
+                    receipt = dict(status="unknown", reason=str(error), result_observation_id=None,
+                                   observation_unavailable_reason="worker_acknowledgement_or_capture_failed")
+            with self.lock:
+                try:
+                    receipt["action_budget"] = self.action_budget()
                     self.states[action_id] = receipt
-                if action.get("path"):
-                    if receipt.get("reason") == "path_infeasible":
-                        self.failed_paths.add(digest(action["path"]))
-                    elif receipt.get("status") == "completed":
-                        self.failed_paths.clear()
-            finally:
-                self.active_action = None
-                self._active_rollout_tracker = None
-                self.active_context = None
-                self._in_flight_actions.discard(action_id)
-                pending_late = self._pending_late_replies.pop(action_id, None)
+                    status = receipt.get("status", "unknown")
+                    if execution_unconfirmed(receipt):
+                        self.accepting = False
+                    settled_continuous = (
+                        not execution_unconfirmed(receipt)
+                        and (
+                            receipt.get("result_observation_id") is not None
+                            or status == "rejected"
+                            or receipt.get("physics_advanced") is False
+                        )
+                    )
+                    settled_obs_id = (
+                        self.latest.get("observation_id")
+                        if settled_continuous and isinstance(self.latest, dict) and self.latest.get("observation_id")
+                        else receipt.get("result_observation_id")
+                    )
+                    self.episode_state.action_settled(
+                        continuous=settled_continuous,
+                        terminal_observation_id=settled_obs_id,
+                    )
+                    if program_id:
+                        cp_reason = receipt.get("checkpoint_reason")
+                        if cp_reason is None and isinstance(receipt.get("checkpoint_reasons"), dict) and receipt["checkpoint_reasons"]:
+                            cp_reason = next(iter(receipt["checkpoint_reasons"].values()))
+                        self.program_loop_gate.record_action_outcome(
+                            program_id,
+                            action_id=action_id,
+                            status=status,
+                            reason=receipt.get("reason"),
+                            physics_advanced=receipt.get("physics_advanced"),
+                            checkpoint_reason=cp_reason,
+                            checkpoint_reason_code=(
+                                receipt.get("checkpoint_reason_code")
+                                or (cp_reason if isinstance(cp_reason, str) else None)
+                            ),
+                            failed_stage_id=receipt.get("failed_stage_id"),
+                            pending_stage_ids=list(receipt.get("pending_stage_ids") or []),
+                            tool=correlation.get("tool"),
+                            call_id=correlation.get("tool_call_id"),
+                            admitted=True,
+                            receipt=receipt,
+                            result_observation_id=receipt.get("result_observation_id"),
+                            harness_accepting=self.accepting,
+                            require_terminal_observation=True,
+                            correlation=correlation,
+                        )
+                    event_type = "action.status_unknown" if status in ("unknown", "status_unknown") else "action." + status
+                    try:
+                        self.store.save("action_receipt", action_id, receipt)
+                        self.store.event(event_type, receipt, correlation)
+                        if progress_stats and progress_stats.get("dropped_intermediate", 0) > 0:
+                            self.store.event(
+                                "action.progress_archiver_stats",
+                                {"action_id": action_id, **progress_stats},
+                                correlation,
+                                world_kind="internal",
+                            )
+                    except Exception as persist_error:
+                        self.accepting = False
+                        receipt["storage_persist_error"] = dict(
+                            error_type=type(persist_error).__name__,
+                            action_replay_permitted=False,
+                        )
+                        self.states[action_id] = receipt
+                    if action.get("path"):
+                        if receipt.get("reason") == "path_infeasible":
+                            self.failed_paths.add(digest(action["path"]))
+                        elif receipt.get("status") == "completed":
+                            self.failed_paths.clear()
+                finally:
+                    self.active_action = None
+                    self._active_rollout_tracker = None
+                    self.active_context = None
+                    self._in_flight_actions.discard(action_id)
+                    pending_late = self._pending_late_replies.pop(action_id, None)
+        finally:
+            if robot_lock_held:
+                self.robot_lock.release()
+            # BaseException 越过上方 with self.lock 时仍须清理活跃动作占用，防止状态悬挂
+            if self.active_action == action_id:
+                with self.lock:
+                    if self.active_action == action_id:
+                        self.active_action = None
+                        self._active_rollout_tracker = None
+                        self.active_context = None
+                    self._in_flight_actions.discard(action_id)
         if pending_late is not None:
             try:
                 self._reconcile_late_execute_reply(pending_late[0], pending_late[1])

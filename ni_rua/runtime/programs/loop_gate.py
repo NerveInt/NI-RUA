@@ -308,6 +308,15 @@ class ProgramLoopGate:
             state = self._programs.get(program_id)
             if state is None or state.hard_locked or not state.recovery_latched:
                 return False
+            if observation_id in self._non_terminal_observation_ids:
+                return False
+            if self._store is not None and hasattr(self._store, "read"):
+                try:
+                    stored_obs = self._store.read("observation", observation_id)
+                    if isinstance(stored_obs, dict) and stored_obs.get("world_kind") not in (None, "observed"):
+                        return False
+                except KeyError:
+                    pass
             if (
                 self._latest_terminal_observation_id is not None
                 and observation_id != self._latest_terminal_observation_id
@@ -580,7 +589,14 @@ class ProgramLoopGate:
             return False
         outcome_status = status if isinstance(status, str) and status else "unknown"
         receipt_doc = dict(receipt) if isinstance(receipt, dict) else {}
-        receipt_doc.setdefault("status", outcome_status)
+        raw_rcpt_status = receipt_doc.get("status")
+        if (
+            not isinstance(raw_rcpt_status, str)
+            or not raw_rcpt_status.strip()
+            or outcome_status in ("unknown", "status_unknown")
+        ):
+            if raw_rcpt_status not in ("unknown", "status_unknown"):
+                receipt_doc["status"] = outcome_status
         if stop_confirmed is not None:
             receipt_doc["stop_confirmed"] = stop_confirmed
         if execution_uncertain is not None:

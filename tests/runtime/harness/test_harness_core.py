@@ -2256,6 +2256,67 @@ class ProgressArchiverNonBlockingTests(unittest.TestCase):
             res2["receipt"]["process_trajectory"],
         )
 
+        # 4) 缺终态观测时不得提前释放 robot_lock，确保并发 observe 排在 action_settled(continuous=False) 之后零脑裂
+        miss_entered = threading.Event()
+        miss_release = threading.Event()
+        orig_exec = robot.execute
+
+        def exec_without_terminal(act, progress_callback=None, cancel_flag=None):
+            res = orig_exec(act, progress_callback=progress_callback, cancel_flag=cancel_flag)
+            res.pop("terminal_observation", None)
+            return res
+
+        def gated_finalize_missing(self_tracker, **kwargs):
+            miss_entered.set()
+            self.assertTrue(miss_release.wait(timeout=3.0))
+            return None
+
+        action3 = dict(action, action_id="act-s0-missing-term", based_on_observation_id=harness.latest["observation_id"])
+        obs_holder = {}
+        exec3_holder = {}
+
+        def _run_exec3():
+            exec3_holder["result"] = harness.execute(action3, {"tool_call_id": "call-s0-missing"})
+
+        def _run_concurrent_obs():
+            obs_holder["obs"] = harness.observe({"tool_call_id": "call-s0-after-missing"})
+
+        with patch.object(robot, "execute", side_effect=exec_without_terminal), \
+             patch.object(ProcessRolloutTracker, "finalize", autospec=True, side_effect=gated_finalize_missing):
+            t_exec = threading.Thread(target=_run_exec3, daemon=True)
+            t_exec.start()
+            self.assertTrue(miss_entered.wait(timeout=3.0))
+            # 缺终态时 robot_lock 仍应保持持有且 program_loop_gate 终态锚点已撤销
+            self.assertFalse(harness.robot_lock.acquire(blocking=False))
+            self.assertIsNone(harness.program_loop_gate.latest_terminal_observation_id)
+            t_obs = threading.Thread(target=_run_concurrent_obs, daemon=True)
+            t_obs.start()
+            miss_release.set()
+            t_exec.join(timeout=3.0)
+            t_obs.join(timeout=3.0)
+            self.assertFalse(t_exec.is_alive())
+            self.assertFalse(t_obs.is_alive())
+
+        obs_after = obs_holder["obs"]["observation_id"]
+        self.assertIsNone(exec3_holder["result"]["receipt"]["result_observation_id"])
+        self.assertEqual(harness.latest["observation_id"], obs_after)
+        self.assertEqual(harness.episode_state.current_observation_id, obs_after)
+        self.assertTrue(harness.episode_state.is_basis(obs_after))
+
+        # 5) finalize 线程抛出 BaseException 时不得静默吞没，须向主线程重抛并干净释放 robot_lock 与 active_action
+        class _FatalFinalizeSignal(BaseException):
+            pass
+
+        action4 = dict(action, action_id="act-s0-fatal-base", based_on_observation_id=harness.latest["observation_id"])
+        with patch.object(ProcessRolloutTracker, "finalize", autospec=True, side_effect=_FatalFinalizeSignal("fatal_boom")):
+            with self.assertRaisesRegex(_FatalFinalizeSignal, "fatal_boom"):
+                harness.execute(action4, {"tool_call_id": "call-s0-fatal"})
+        lock_ok = harness.robot_lock.acquire(blocking=False)
+        self.assertTrue(lock_ok, "BaseException 后 robot_lock 未释放")
+        if lock_ok:
+            harness.robot_lock.release()
+        self.assertIsNone(harness.active_action)
+
 
 if __name__ == "__main__":
     unittest.main()

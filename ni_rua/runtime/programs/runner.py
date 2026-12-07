@@ -70,7 +70,11 @@ def _ensure_program_python_bin(bin_dir: Path, executable: Path | None = None) ->
         elif link.exists():
             raise ValueError('program_runtime_link_conflict')
         else:
-            link.symlink_to(target)
+            try:
+                link.symlink_to(target)
+            except FileExistsError:
+                if not link.is_symlink() or link.resolve() != target:
+                    raise ValueError('program_runtime_link_conflict')
     return bin_dir
 
 

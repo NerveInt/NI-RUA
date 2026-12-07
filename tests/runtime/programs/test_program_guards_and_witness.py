@@ -1265,6 +1265,75 @@ class ExplicitResumeAndProgramGuardTests(unittest.TestCase):
             self.assertEqual(out['py_resolved'], expected_exe)
             self.assertEqual(out['py3_resolved'], expected_exe)
 
+        # 3) 模拟共享运行时多进程并发建链触发 FileExistsError：同目标幂等放行，异目标/普通文件冲突照旧报错
+        race_dir = self.store.root / 'private' / 'test-py-bin-race'
+        race_dir.mkdir(parents=True, exist_ok=True)
+        orig_symlink_to = Path.symlink_to
+
+        def racing_symlink_ok(path_obj, target_path, *args, **kwargs):
+            orig_symlink_to(path_obj, target_path, *args, **kwargs)
+            raise FileExistsError(str(path_obj))
+
+        with patch.object(Path, 'symlink_to', autospec=True, side_effect=racing_symlink_ok):
+            self.assertEqual(_ensure_program_python_bin(race_dir), race_dir)
+        self.assertEqual(str((race_dir / 'python').resolve()), expected_exe)
+
+        bad_dir = self.store.root / 'private' / 'test-py-bin-conflict'
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        decoy = bad_dir / 'decoy'
+        decoy.write_text('not-python')
+
+        def racing_symlink_conflict(path_obj, target_path, *args, **kwargs):
+            orig_symlink_to(path_obj, decoy, *args, **kwargs)
+            raise FileExistsError(str(path_obj))
+
+        with patch.object(Path, 'symlink_to', autospec=True, side_effect=racing_symlink_conflict):
+            with self.assertRaisesRegex(ValueError, 'program_runtime_link_conflict'):
+                _ensure_program_python_bin(bad_dir)
+
+    def test_program_loop_gate_edge_cases_null_status_override_and_non_terminal_observe_unlock(self):
+        """边界回归：receipt 含 None/空串 status 或显式 unknown 须硬锁死；5Hz/非终态帧即使无最新终态锚点亦不得解锁。"""
+        from ni_rua.runtime.programs.loop_gate import ProgramLoopGate
+
+        # 1) receipt 含 status=None/'' 或调用方传 unknown / receipt 含 unknown 均必须进入 hard_locked
+        for idx, (status_arg, rcpt_arg) in enumerate([
+            (None, {'status': None, 'result_observation_id': 'obs-1'}),
+            ('', {'status': '', 'result_observation_id': 'obs-1'}),
+            ('unknown', {'status': 'stopped', 'result_observation_id': 'obs-1'}),
+            ('stopped', {'status': 'unknown', 'result_observation_id': 'obs-1'}),
+        ]):
+            gate = ProgramLoopGate(store=self.store)
+            pid = f'p-edge-{idx}'
+            gate.record_action_outcome(
+                pid,
+                action_id=f'a-{idx}',
+                status=status_arg,
+                receipt=rcpt_arg,
+                result_observation_id='obs-1',
+            )
+            self.assertTrue(gate.is_hard_locked(pid), (status_arg, rcpt_arg))
+            self.assertFalse(gate.is_recovery_latched(pid), (status_arg, rcpt_arg))
+
+        # 2) _latest_terminal_observation_id 为 None 时，5Hz 中间帧与 predicted 帧绝不可解锁 recovery_latched
+        gate2 = ProgramLoopGate(store=self.store)
+        gate2.register_observation('obs-5hz', make_current=False)
+        self.store.save('observation', 'obs-pred-edge', {'observation_id': 'obs-pred-edge', 'world_kind': 'predicted'})
+        gate2.record_action_outcome(
+            'p-obs',
+            action_id='a-stop',
+            status='stopped',
+            receipt={'status': 'stopped', 'stop_confirmed': True, 'result_observation_id': 'obs-term'},
+            result_observation_id='obs-term',
+        )
+        self.assertTrue(gate2.is_recovery_latched('p-obs'))
+        self.assertIsNone(gate2.latest_terminal_observation_id)
+        self.assertFalse(gate2.acknowledge_grounded_observation('p-obs', 'obs-5hz'))
+        self.assertFalse(gate2.acknowledge_grounded_observation('p-obs', 'obs-pred-edge'))
+        self.assertTrue(gate2.is_recovery_latched('p-obs'))
+        gate2.register_observation('obs-term', make_current=True)
+        self.assertTrue(gate2.acknowledge_grounded_observation('p-obs', 'obs-term'))
+        self.assertFalse(gate2.is_recovery_latched('p-obs'))
+
     def test_program_loop_gate_enforces_idempotency_and_terminal_observation_anchor(self):
         """门禁 2 回归测试：拒绝重复 action_id、缺失 action_id、过期锚点、5Hz 中间帧及预测帧锚点。"""
         from ni_rua.runtime.programs.loop_gate import ProgramGateError
