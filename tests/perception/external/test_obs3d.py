@@ -699,6 +699,8 @@ class Obs3dCheck(unittest.TestCase):
         # 2) 验证全部目标通用函数、关键参数、默认值、物理单位 (m, deg, rad) 与返回字段均已完整曝光，且移除重型死代码条目
         required_api_tokens = (
             "check_reachability(arm,position_m,angles_deg,contact_region='pad_center')",
+            "check_reachability_batch(arm,positions_m,angles_deg=None)",
+            "reachability_grid(arm,positions_m,pitch_deg=None,roll_deg=None,yaw_deg=None)",
             "reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad",
             "yaw+-180 deg",
             "prefilter_stages(stages)",

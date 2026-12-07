@@ -102,19 +102,54 @@ def rotation_log(matrix: np.ndarray) -> np.ndarray:
 
 
 def rotation_log_batch(rot_cur: np.ndarray, rot_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Batched rotation error ``log(rot_target @ rot_cur^T)`` for ``rot_cur`` ``(B, 3, 3)`` and ``rot_target`` ``(3, 3)``.
+    """批量计算 ``SO(3)`` 对数映射误差 ``log(rot_target @ rot_cur^T)``（纯 NumPy 向量化，机器精度）。
 
-    Returns ``(err_vec_rad, angle_rad)`` with shapes ``(B, 3)`` and ``(B,)`` in ``rad``.
+    支持 ``rot_cur`` 形状 ``(B, 3, 3)`` 与 ``rot_target`` 形状 ``(3, 3)``（单目标广播）或 ``(B, 3, 3)``（逐样本独立目标）。
+    返回 ``(err_vec_rad, angle_rad)``，形状分别为 ``(B, 3)`` 与 ``(B,)``，单位 ``rad``。
     """
-    from scipy.spatial.transform import Rotation
-
     cur = np.asarray(rot_cur, dtype=np.float64)
-    tgt = np.asarray(rot_target, dtype=np.float64).reshape(3, 3)
-    if cur.shape[0] == 0:
+    tgt = np.asarray(rot_target, dtype=np.float64)
+    if cur.ndim != 3 or cur.shape[1:] != (3, 3):
+        raise ValueError(f"rotation_log_batch_invalid_rot_cur_shape:{cur.shape}")
+    bsz = cur.shape[0]
+    if bsz == 0:
         return np.empty((0, 3), dtype=np.float64), np.empty((0,), dtype=np.float64)
-    rot_err = tgt[None, :, :] @ cur.swapaxes(1, 2)
-    err_vec = np.asarray(Rotation.from_matrix(rot_err).as_rotvec(), dtype=np.float64).reshape(cur.shape[0], 3)
-    theta = np.linalg.norm(err_vec, axis=1)
+    if tgt.ndim == 2 and tgt.shape == (3, 3):
+        rot_err = tgt[None, :, :] @ cur.swapaxes(1, 2)
+    elif tgt.ndim == 3 and tgt.shape == (bsz, 3, 3):
+        rot_err = tgt @ cur.swapaxes(1, 2)
+    else:
+        raise ValueError(f"rotation_log_batch_invalid_rot_target_shape:{tgt.shape}_for_batch_{bsz}")
+
+    tr = rot_err[:, 0, 0] + rot_err[:, 1, 1] + rot_err[:, 2, 2]
+    w_skew = np.stack(
+        (
+            rot_err[:, 2, 1] - rot_err[:, 1, 2],
+            rot_err[:, 0, 2] - rot_err[:, 2, 0],
+            rot_err[:, 1, 0] - rot_err[:, 0, 1],
+        ),
+        axis=-1,
+    )
+    sin_norm = 0.5 * np.linalg.norm(w_skew, axis=1)
+    cos_t = 0.5 * (tr - 1.0)
+    theta = np.arctan2(sin_norm, cos_t)
+    small = theta < 1e-4
+    scale = np.where(small, 0.5 + (theta * theta) / 12.0, theta / np.maximum(2.0 * sin_norm, 1e-12))
+    err_vec = w_skew * scale[:, None]
+
+    near_pi = theta > (math.pi - 1e-3)
+    if np.any(near_pi):
+        idx = np.flatnonzero(near_pi)
+        # 对称矩阵 S = 0.5*(R + R^T) - cos(theta)*I = (1 - cos(theta))*u*u^T，精确提取单位旋转轴
+        r_sub = rot_err[idx]
+        sym_mat = 0.5 * (r_sub + r_sub.swapaxes(1, 2)) - cos_t[idx, None, None] * np.eye(3, dtype=np.float64)[None, :, :]
+        best_c = np.argmax(np.linalg.norm(sym_mat, axis=1), axis=1)
+        axes = sym_mat[np.arange(idx.size), :, best_c]
+        axes = axes / np.maximum(np.linalg.norm(axes, axis=1, keepdims=True), 1e-12)
+        dots = np.sum(axes * w_skew[idx], axis=1)
+        axes = np.where((dots < 0.0)[:, None], -axes, axes)
+        err_vec[idx] = axes * theta[idx, None]
+
     return err_vec, theta
 
 
@@ -875,19 +910,18 @@ def fk_jacobian(
 def fk_batch(
     chain: KinematicChainSpec,
     q_batch_rad: np.ndarray,
+    *,
+    prefer_numpy: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Batched N-DoF forward kinematics and analytical geometric Jacobian in ``base_link`` frame via ``Pinocchio`` (with pure-NumPy fallback).
+    """在 ``base_link`` 系下批量计算 N 自由度正运动学与解析几何雅可比。
 
-    Parameters:
-        chain: ``KinematicChainSpec`` with ``N = chain.dof`` active joints.
-        q_batch_rad: Joint array of shape ``(B, N)`` or ``(N,)`` in ``rad`` (or ``m`` for prismatic).
+    参数:
+        chain: 含 ``N = chain.dof`` 个活跃关节的 ``KinematicChainSpec``。
+        q_batch_rad: 形状 ``(B, N)`` 或 ``(N,)`` 的关节角矩阵，单位 ``rad``（移动关节单位 ``m``）。
+        prefer_numpy: 为 ``True`` 时直接走纯 NumPy 向量化路径（与 Pinocchio 误差 ``< 1e-15``，零 Python 循环），默认 ``False`` 兼容既有 Pinocchio 调用方。
 
-    Returns:
-        Tuple ``(pos_tip_m, rot_tip, jac_base, link_origins_m)``:
-        - ``pos_tip_m``: ``(B, 3)`` tip position in ``base_link`` (``m``).
-        - ``rot_tip``: ``(B, 3, 3)`` tip rotation in ``base_link``.
-        - ``jac_base``: ``(B, 6, N)`` analytical geometric Jacobian in ``base_link``.
-        - ``link_origins_m``: ``(B, N + 1, 3)`` origins ``[base_link, joint_1..joint_N/tip]`` in ``m``.
+    返回:
+        四元组 ``(pos_tip_m, rot_tip, jac_base, link_origins_m)``（位置单位 ``m``，雅可比线速度偏导单位 ``m/rad``）。
     """
     q = np.asarray(q_batch_rad, dtype=np.float64)
     if q.ndim == 1:
@@ -896,6 +930,8 @@ def fk_batch(
         raise ValueError(f"fk_batch_shape_mismatch:expected_(*,{chain.dof}),got_{q.shape}")
     if not np.isfinite(q).all():
         raise ValueError("invalid_joint_vector")
+    if prefer_numpy:
+        return _fk_batch_numpy(chain, q)
     bsz, dof = q.shape
     has_tip_offset = bool(chain._has_tip_offset)  # type: ignore[attr-defined]
     try:
@@ -1955,12 +1991,228 @@ def solve_ik_batch(
     )
 
 
+def chain_max_reach_m(chain: KinematicChainSpec) -> tuple[np.ndarray, float]:
+    """基于三角不等式计算运动学链的严格几何最大臂展球 ``(anchor_base_m, max_radius_m)``（数学零假阴性）。
+
+    对首关节为旋转关节的串联链，首关节在 ``base_link`` 系中位置恒定为 ``parent_pos_m[0]``，
+    任意合法关节位形下末端到该锚点的距离严格不超过后续连杆长度和（含移动关节最大行程与末端固定偏置）。
+    """
+    rotary_mask = np.asarray(chain._rotary_mask, dtype=bool)  # type: ignore[attr-defined]
+    lims = np.asarray(chain.joint_limits_rad, dtype=np.float64)
+    tip_len = float(np.linalg.norm(chain.tip_transform[:3, 3]))
+    if chain.dof == 0:
+        return np.zeros(3, dtype=np.float64), tip_len
+    if bool(rotary_mask[0]):
+        anchor = np.asarray(chain.parent_pos_m[0], dtype=np.float64).copy()
+        link_sum = float(np.sum(np.linalg.norm(chain.parent_pos_m[1:], axis=1))) if chain.dof > 1 else 0.0
+        prismatic_idx = np.flatnonzero(~rotary_mask[1:]) + 1
+    else:
+        anchor = np.zeros(3, dtype=np.float64)
+        link_sum = float(np.sum(np.linalg.norm(chain.parent_pos_m, axis=1)))
+        prismatic_idx = np.flatnonzero(~rotary_mask)
+    prismatic_bound = 0.0
+    for j in prismatic_idx:
+        lo_j, hi_j = float(lims[j, 0]), float(lims[j, 1])
+        if not (math.isfinite(lo_j) and math.isfinite(hi_j)):
+            return anchor, math.inf
+        prismatic_bound += max(abs(lo_j), abs(hi_j))
+    return anchor, link_sum + prismatic_bound + tip_len
+
+
+def solve_ik_multi_pose_numpy(
+    chain: KinematicChainSpec,
+    target_pos_base_m: np.ndarray,
+    target_rot_base: np.ndarray,
+    seeds_rad: np.ndarray,
+    *,
+    wrap_ref_rad: np.ndarray | None = None,
+    pos_tol_m: float = 0.002,
+    rot_tol_rad: float = 0.02,
+    position_weight: float = 1.0,
+    orientation_weight: float = 0.5,
+    damping: float = 1e-3,
+    max_iters: int = 30,
+    max_step_rad: float = 0.6,
+    early_stop_per_pose: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """纯 NumPy 向量化多目标多初值解析雅可比阻尼最小二乘逆运动学（含主动集限位投影与自适应阻尼）。
+
+    参数:
+        chain: 任意 N 自由度 ``KinematicChainSpec``。
+        target_pos_base_m: 形状 ``(M, 3)`` 或 ``(3,)`` 的 ``base_link`` 系末端目标位置，单位 ``m``。
+        target_rot_base: 形状 ``(M, 3, 3)`` 或 ``(3, 3)`` 的 ``base_link`` 系末端目标旋转矩阵。
+        seeds_rad: 形状 ``(M, K, N)`` 或 ``(K, N)``（广播至 ``M`` 个目标）的初始关节角，单位 ``rad``。
+        wrap_ref_rad: 可选旋转关节回绕参考角，形状 ``(N,)``、``(M, N)`` 或 ``(M, K, N)``，单位 ``rad``。
+        pos_tol_m / rot_tol_rad: 位置（``m``）与姿态测地角（``rad``）收敛阈值。
+        position_weight / orientation_weight: 位置与姿态任务权重（默认 ``1.0`` / ``0.5``）。
+        damping: 基础 Levenberg-Marquardt 阻尼系数 ``lambda``（无量纲），默认 ``1e-3``。
+        max_iters: 最大迭代步数，默认 ``30``。
+        max_step_rad: 单步关节增量 L2 范数上限，单位 ``rad``，默认 ``0.6``。
+        early_stop_per_pose: 为 ``True`` 时，某目标任一初值收敛即提前停止该目标其余初值。
+
+    返回:
+        三元组 ``(q_out_rad, pos_err_m, rot_err_rad)``，形状分别为 ``(M, K, N)``、``(M, K)``、``(M, K)``。
+    """
+    dof = chain.dof
+    t_pos_in = np.asarray(target_pos_base_m, dtype=np.float64)
+    if t_pos_in.ndim == 1:
+        t_pos_in = t_pos_in.reshape(1, 3)
+    if t_pos_in.ndim != 2 or t_pos_in.shape[1] != 3:
+        raise ValueError(f"invalid_target_pos_base_m_shape:{t_pos_in.shape}")
+    n_poses = t_pos_in.shape[0]
+
+    t_rot_in = np.asarray(target_rot_base, dtype=np.float64)
+    if t_rot_in.ndim == 2:
+        t_rot_in = t_rot_in.reshape(1, 3, 3)
+    if t_rot_in.ndim != 3 or t_rot_in.shape != (n_poses, 3, 3):
+        raise ValueError(f"invalid_target_rot_base_shape:{t_rot_in.shape}_expected_({n_poses},3,3)")
+
+    seeds_arr = np.asarray(seeds_rad, dtype=np.float64)
+    if seeds_arr.ndim == 2:
+        if seeds_arr.shape[1] != dof:
+            raise ValueError(f"invalid_seeds_shape:{seeds_arr.shape}_expected_(*,{dof})")
+        n_seeds = seeds_arr.shape[0]
+        q_flat = np.tile(seeds_arr, (n_poses, 1))
+    elif seeds_arr.ndim == 3:
+        if seeds_arr.shape[0] != n_poses or seeds_arr.shape[2] != dof:
+            raise ValueError(f"invalid_seeds_shape:{seeds_arr.shape}_expected_({n_poses},*,{dof})")
+        n_seeds = seeds_arr.shape[1]
+        q_flat = seeds_arr.reshape(n_poses * n_seeds, dof).copy()
+    else:
+        raise ValueError(f"invalid_seeds_ndim:{seeds_arr.ndim}")
+
+    bsz = n_poses * n_seeds
+    if bsz == 0:
+        return (
+            np.empty((n_poses, n_seeds, dof), dtype=np.float64),
+            np.empty((n_poses, n_seeds), dtype=np.float64),
+            np.empty((n_poses, n_seeds), dtype=np.float64),
+        )
+
+    lim_lo = np.asarray(chain.joint_limits_rad[:, 0], dtype=np.float64)
+    lim_hi = np.asarray(chain.joint_limits_rad[:, 1], dtype=np.float64)
+    rotary_mask = np.asarray(chain._rotary_mask, dtype=bool)  # type: ignore[attr-defined]
+    np.clip(q_flat, lim_lo, lim_hi, out=q_flat)
+
+    t_pos = np.repeat(t_pos_in, n_seeds, axis=0)
+    t_rot = np.repeat(t_rot_in, n_seeds, axis=0)
+
+    active = np.ones(bsz, dtype=bool)
+    pos_err = np.full(bsz, np.inf, dtype=np.float64)
+    rot_err = np.full(bsz, np.inf, dtype=np.float64)
+    prev_cost = np.full(bsz, np.inf, dtype=np.float64)
+    lam = np.full(bsz, max(float(damping), 1e-6), dtype=np.float64)
+    lam_min = max(float(damping), 1e-6)
+    diag6 = np.arange(6)
+    task_w = np.array(
+        [
+            float(position_weight),
+            float(position_weight),
+            float(position_weight),
+            float(orientation_weight),
+            float(orientation_weight),
+            float(orientation_weight),
+        ],
+        dtype=np.float64,
+    )
+    eff_iters = max(1, int(max_iters))
+    step_cap = max(float(max_step_rad), 1e-4)
+
+    for _ in range(eff_iters):
+        idx = np.flatnonzero(active)
+        if idx.size == 0:
+            break
+        p_cur, r_cur, jac, _ = _fk_batch_numpy(chain, q_flat[idx])
+        dp = t_pos[idx] - p_cur
+        dw, ang = rotation_log_batch(r_cur, t_rot[idx])
+        pe = np.linalg.norm(dp, axis=-1)
+        pos_err[idx] = pe
+        rot_err[idx] = ang
+
+        conv = (pe <= pos_tol_m) & (ang <= rot_tol_rad)
+        if np.any(conv):
+            conv_idx = idx[conv]
+            active[conv_idx] = False
+            if early_stop_per_pose and n_seeds > 1:
+                done_poses = np.unique(conv_idx // n_seeds)
+                active_view = active.reshape(n_poses, n_seeds)
+                active_view[done_poses, :] = False
+
+        still = ~conv
+        if early_stop_per_pose and n_seeds > 1:
+            still = still & active[idx]
+        if not np.any(still):
+            break
+
+        s_idx = idx[still]
+        err = np.concatenate((dp[still], dw[still]), axis=-1) * task_w[None, :]
+        cost = np.sum(err * err, axis=-1)
+        # 无额外 FK 开销的自适应阻尼：残差上升时加大阻尼抑制震荡，下降时回落加速二阶收敛
+        worsened = cost > prev_cost[s_idx] * 1.02
+        lam[s_idx] = np.where(worsened, np.minimum(lam[s_idx] * 4.0, 0.5), np.maximum(lam[s_idx] * 0.5, lam_min))
+        prev_cost[s_idx] = cost
+
+        jac_w = jac[still] * task_w[None, :, None]
+        lam_sq = lam[s_idx] * lam[s_idx]
+        jjt = np.einsum("bik,bjk->bij", jac_w, jac_w)
+        jjt[:, diag6, diag6] += lam_sq[:, None]
+        y = np.linalg.solve(jjt, err[..., None])[..., 0]
+        dq = np.einsum("bji,bj->bi", jac_w, y)
+
+        # 主动集限位投影：对顶到关节硬限位且继续外推的关节置零对应雅可比列并重解该子集
+        q_cur = q_flat[s_idx]
+        blocked = ((q_cur <= lim_lo + 1e-6) & (dq < 0.0)) | ((q_cur >= lim_hi - 1e-6) & (dq > 0.0))
+        if np.any(blocked):
+            b_rows = np.flatnonzero(np.any(blocked, axis=-1))
+            jac_b = jac_w[b_rows] * (~blocked[b_rows])[:, None, :]
+            jjt_b = np.einsum("bik,bjk->bij", jac_b, jac_b)
+            jjt_b[:, diag6, diag6] += lam_sq[b_rows, None]
+            y_b = np.linalg.solve(jjt_b, err[b_rows, ..., None])[..., 0]
+            dq[b_rows] = np.einsum("bji,bj->bi", jac_b, y_b)
+
+        step_norm = np.linalg.norm(dq, axis=-1, keepdims=True)
+        scale = np.minimum(1.0, step_cap / np.maximum(step_norm, 1e-12))
+        q_next = np.clip(q_cur + dq * scale, lim_lo, lim_hi)
+        # 步长已完全停滞且处于极小改动时提前退出，节省无效迭代
+        stalled = np.max(np.abs(q_next - q_cur), axis=-1) < 1e-9
+        q_flat[s_idx] = q_next
+        if np.any(stalled):
+            active[s_idx[stalled]] = False
+
+    rem = np.flatnonzero(active)
+    if rem.size > 0:
+        p_rem, r_rem, _, _ = _fk_batch_numpy(chain, q_flat[rem])
+        pos_err[rem] = np.linalg.norm(t_pos[rem] - p_rem, axis=-1)
+        _, rot_err[rem] = rotation_log_batch(r_rem, t_rot[rem])
+
+    if wrap_ref_rad is not None and np.any(rotary_mask):
+        ref_arr = np.asarray(wrap_ref_rad, dtype=np.float64)
+        if ref_arr.ndim == 1:
+            ref_flat = np.broadcast_to(ref_arr.reshape(1, dof), (bsz, dof))
+        elif ref_arr.ndim == 2 and ref_arr.shape == (n_poses, dof):
+            ref_flat = np.repeat(ref_arr, n_seeds, axis=0)
+        elif ref_arr.ndim == 3 and ref_arr.shape == (n_poses, n_seeds, dof):
+            ref_flat = ref_arr.reshape(bsz, dof)
+        else:
+            raise ValueError(f"invalid_wrap_ref_shape:{ref_arr.shape}")
+        wrapped = ref_flat + (((q_flat - ref_flat) + math.pi) % math.tau - math.pi)
+        wrap_ok = rotary_mask[None, :] & (wrapped >= lim_lo[None, :]) & (wrapped <= lim_hi[None, :])
+        q_flat = np.clip(np.where(wrap_ok, wrapped, q_flat), lim_lo, lim_hi)
+
+    return (
+        q_flat.reshape(n_poses, n_seeds, dof),
+        pos_err.reshape(n_poses, n_seeds),
+        rot_err.reshape(n_poses, n_seeds),
+    )
+
+
 __all__ = [
     "IKOptions",
     "IKResult",
     "IKTarget",
     "KinematicChainSpec",
     "chain_from_manifest",
+    "chain_max_reach_m",
     "fk_batch",
     "fk_jacobian",
     "fk_links",
@@ -1978,4 +2230,5 @@ __all__ = [
     "rpy_xyz_to_matrix",
     "solve_ik",
     "solve_ik_batch",
+    "solve_ik_multi_pose_numpy",
 ]

@@ -22,21 +22,25 @@ if __package__:
     from ..model.kinematics import (
         KinematicChainSpec,
         chain_from_manifest,
+        chain_max_reach_m,
         fk_batch,
         quat_wxyz_to_matrix,
         rotation_log_batch,
         rpy_xyz_to_matrix,
         solve_ik_batch,
+        solve_ik_multi_pose_numpy,
     )
 else:
     from kinematics import (  # type: ignore[no-redef, import-not-found]
         KinematicChainSpec,
         chain_from_manifest,
+        chain_max_reach_m,
         fk_batch,
         quat_wxyz_to_matrix,
         rotation_log_batch,
         rpy_xyz_to_matrix,
         solve_ik_batch,
+        solve_ik_multi_pose_numpy,
     )
 
     X5_CAPSULE_RADII_M = (0.035, 0.032, 0.034, 0.029, 0.036, 0.020)
@@ -265,12 +269,15 @@ def resolve_6r_chain_spec(
 def fk_batch_base(
     q_batch_rad: np.ndarray,
     chain_spec: Serial6RChainSpec | KinematicChainSpec | None = None,
+    *,
+    prefer_numpy: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """在单臂基座系 (`base_link`) 下经 `kinematics.fk_batch` 批量计算正运动学与解析雅可比。
 
     参数:
         q_batch_rad: 形状 `(B, 6)` 或 `(6,)` 的关节角矩阵，单位 `rad`。
         chain_spec: 可选 `Serial6RChainSpec` 或 `KinematicChainSpec`；默认采用 ARX X5 硬件链。
+        prefer_numpy: 为 `True` 时直接走纯 NumPy 向量化路径，避免 Pinocchio Python 循环。
 
     返回:
         四元组 `(pos_link6_m, rot_link6, jac_base, link_origins_m)`（位置单位 `m`，雅可比线速度偏导单位 `m/rad`）。
@@ -284,7 +291,7 @@ def fk_batch_base(
         k_chain = chain_spec
     else:
         k_chain = chain_spec.to_kinematic_chain()
-    return fk_batch(k_chain, q_batch_rad)
+    return fk_batch(k_chain, q_batch_rad, prefer_numpy=prefer_numpy)
 
 
 def _finite_vec_checked(values: Any, size: int, name: str) -> np.ndarray:
@@ -442,7 +449,7 @@ def arm_capsules_world(
     chain_spec: Serial6RChainSpec | KinematicChainSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute world-frame 6-capsule endpoints ``(p0_m, p1_m)`` of shape ``(B, 6, 3)`` in ``m``."""
-    _, rot_l6, _, origins_b = fk_batch_base(q_batch_rad, chain_spec=chain_spec)
+    _, rot_l6, _, origins_b = fk_batch_base(q_batch_rad, chain_spec=chain_spec, prefer_numpy=True)
     return capsules_from_fk_base(rot_l6, origins_b, t_world_base)
 
 
@@ -507,6 +514,7 @@ __all__ = [
     "arm_capsules_world",
     "build_manifold_perturbation_seeds",
     "capsules_from_fk_base",
+    "chain_max_reach_m",
     "default_arx_x5_chain_spec",
     "fk_batch_base",
     "resolve_6r_chain_spec",
@@ -516,4 +524,5 @@ __all__ = [
     "segment_pair_distances",
     "self_and_table_clearances",
     "solve_dls_branches",
+    "solve_ik_multi_pose_numpy",
 ]

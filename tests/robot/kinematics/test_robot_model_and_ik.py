@@ -897,6 +897,90 @@ class KinematicsPinkAndDlsFallbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             kin.solve_ik_batch(x5, T_goal[:3, 3], T_goal[:3, :3], q_ref[None, :], max_step_rad=-0.1)
 
+    def test_vectorized_numpy_multi_pose_ik_rotation_log_and_max_reach(self) -> None:
+        from scipy.spatial.transform import Rotation as SciRot
+
+        kin = self.kin
+        x5 = self.x5
+        rng = np.random.default_rng(123)
+
+        # 1) 纯 NumPy rotation_log_batch 兼顾 (3,3) 广播与 (B,3,3) 逐样本目标，含极小角与 pi 奇点机器精度对齐
+        rv_rand = rng.normal(size=(80, 3))
+        rv_rand = rv_rand / np.linalg.norm(rv_rand, axis=1, keepdims=True) * rng.uniform(0.0, np.pi, size=(80, 1))
+        rv_small = rng.normal(size=(15, 3)) * 1e-6
+        ax_pi = rng.normal(size=(15, 3))
+        ax_pi = ax_pi / np.linalg.norm(ax_pi, axis=1, keepdims=True) * (np.pi - rng.uniform(0.0, 4e-4, size=(15, 1)))
+        rv_all = np.vstack([rv_rand, rv_small, ax_pi])
+        r_tgt = SciRot.from_rotvec(rv_all).as_matrix()
+        r_cur = np.broadcast_to(np.eye(3, dtype=np.float64), r_tgt.shape).copy()
+
+        w_np, th_np = kin.rotation_log_batch(r_cur, r_tgt)
+        w_sp = SciRot.from_matrix(r_tgt).as_rotvec()
+        np.testing.assert_allclose(SciRot.from_rotvec(w_np).as_matrix(), r_tgt, atol=1e-12)
+        np.testing.assert_allclose(th_np, np.linalg.norm(w_sp, axis=1), atol=1e-12)
+        w_bcast, th_bcast = kin.rotation_log_batch(r_tgt, r_tgt[0])
+        self.assertEqual(w_bcast.shape, (len(rv_all), 3))
+        self.assertLess(float(th_bcast[0]), 1e-12)
+
+        # 2) fk_batch(..., prefer_numpy=True) 与 Pinocchio 逐元素误差 < 1e-13
+        q_lo, q_hi = x5.joint_limits_rad[:, 0], x5.joint_limits_rad[:, 1]
+        q_samples = rng.uniform(q_lo + 0.05, q_hi - 0.05, size=(32, x5.dof))
+        p_pin, r_pin, j_pin, o_pin = kin.fk_batch(x5, q_samples, prefer_numpy=False)
+        p_np, r_np, j_np, o_np = kin.fk_batch(x5, q_samples, prefer_numpy=True)
+        np.testing.assert_allclose(p_np, p_pin, atol=1e-13)
+        np.testing.assert_allclose(r_np, r_pin, atol=1e-13)
+        np.testing.assert_allclose(j_np, j_pin, atol=1e-13)
+        np.testing.assert_allclose(o_np, o_pin, atol=1e-13)
+
+        # 3) chain_max_reach_m 三角不等式上界：全空间随机合法位形零假阴性（旋转链 + 含移动关节链）
+        anchor_x5, max_r_x5 = kin.chain_max_reach_m(x5)
+        q_rand_500 = rng.uniform(q_lo, q_hi, size=(500, x5.dof))
+        p_500, _, _, _ = kin.fk_batch(x5, q_rand_500, prefer_numpy=True)
+        self.assertTrue(np.all(np.linalg.norm(p_500 - anchor_x5[None, :], axis=1) <= max_r_x5 + 1e-12))
+
+        prismatic_chain = kin.KinematicChainSpec(
+            joint_names=("r1", "p2", "r3"),
+            joint_types=("revolute", "prismatic", "revolute"),
+            parent_transforms=np.stack(
+                [
+                    kin.rpy_xyz_to_matrix((0.0, 0.0, 0.1), (0.0, 0.0, 0.0)),
+                    kin.rpy_xyz_to_matrix((0.1, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                    kin.rpy_xyz_to_matrix((0.15, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                ],
+                axis=0,
+            ),
+            joint_axes=np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+            joint_limits_rad=np.array([[-2.0, 2.0], [0.0, 0.3], [-2.0, 2.0]], dtype=np.float64),
+            tip_transform=kin.rpy_xyz_to_matrix((0.05, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        )
+        anc_p, max_r_p = kin.chain_max_reach_m(prismatic_chain)
+        q_pr = rng.uniform(prismatic_chain.joint_limits_rad[:, 0], prismatic_chain.joint_limits_rad[:, 1], size=(120, 3))
+        p_pr, _, _, _ = kin.fk_batch(prismatic_chain, q_pr, prefer_numpy=True)
+        self.assertTrue(np.all(np.linalg.norm(p_pr - anc_p[None, :], axis=1) <= max_r_p + 1e-12))
+
+        # 4) solve_ik_multi_pose_numpy 批量多目标求解（含贴近限位主动集投影与 early_stop_per_pose）
+        q_targets = q_samples[:16].copy()
+        q_targets[0, 0] = q_lo[0] + 1e-3  # 紧贴关节下限测试主动集投影
+        q_targets[1, 2] = q_hi[2] - 1e-3  # 紧贴关节上限测试主动集投影
+        t_pos, t_rot, _, _ = kin.fk_batch(x5, q_targets, prefer_numpy=True)
+        seeds = np.stack([q_targets + rng.uniform(-0.25, 0.25, size=q_targets.shape), np.broadcast_to(0.5 * (q_lo + q_hi), q_targets.shape)], axis=1)
+        q_sol, pe, re = kin.solve_ik_multi_pose_numpy(
+            x5,
+            t_pos,
+            t_rot,
+            seeds,
+            wrap_ref_rad=0.5 * (q_lo + q_hi),
+            pos_tol_m=1e-3,
+            rot_tol_rad=1e-2,
+            early_stop_per_pose=True,
+        )
+        self.assertEqual(q_sol.shape, (16, 2, 6))
+        self.assertTrue(np.all(np.any((pe <= 1e-3) & (re <= 1e-2), axis=1)))
+        self.assertTrue(np.all(q_sol >= q_lo[None, None, :] - 1e-9))
+        self.assertTrue(np.all(q_sol <= q_hi[None, None, :] + 1e-9))
+        # 既有 Pink/DAQP 契约未被破坏
+        self.assertEqual(kin.ik_backend(), "pink_daqp")
+
 
 if __name__ == "__main__":
     unittest.main()

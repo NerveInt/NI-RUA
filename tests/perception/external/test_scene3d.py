@@ -1267,6 +1267,67 @@ class CameraHandleTests(unittest.TestCase):
                 s3.camera(obs_id, "cam_missing", client=_Client())
         s3._CAMERA_QUERY_CACHE.clear()
 
+    def test_sandbox_isolated_batch_reachability_and_grid(self):
+        """验证隔离沙盒（零包路径 sys.executable -P）下 check_reachability_batch 与 reachability_grid 可跨本体直接运行。"""
+        import os
+        import subprocess
+        from ni_rua.robot.backends.so101.deployment import embodiment_profile
+        from ni_rua.robot.model import embodiments
+        from robot.so101.test_so101_backend import deployment
+
+        cases = [
+            (
+                embodiments.ARX_X5_PROFILE,
+                (
+                    "import json, scene3d_helpers as s3\n"
+                    "b = s3.check_reachability_batch('right', [[0.22, -0.18, 0.85], [1.80, -0.18, 0.85]], [0.0, 0.0, 0.0])\n"
+                    "g = s3.reachability_grid('right', [0.22, -0.18, 0.85], pitch_deg=[0.0], yaw_deg=[-90.0, 0.0, 90.0])\n"
+                    "print(json.dumps({'b_ok': b[0]['reachable'], 'b_out': b[1]['reason'], 'g_tot': g['n_total'], 'g_ok': g['n_reachable']}))\n"
+                ),
+            ),
+            (
+                embodiments.LIBERO_FRANKA_PANDA_PROFILE,
+                (
+                    "import json, scene3d_helpers as s3\n"
+                    "b = s3.check_reachability_batch('arm0', [[0.35, 0.0, 0.45], [2.50, 0.0, 0.45]], [0.0, 0.0, 0.0])\n"
+                    "g = s3.reachability_grid('arm0', [0.35, 0.0, 0.45], pitch_deg=[0.0], yaw_deg=[0.0, 90.0])\n"
+                    "print(json.dumps({'b_ok': b[0]['reachable'], 'b_out': b[1]['reason'], 'g_tot': g['n_total'], 'g_ok': g['n_reachable']}))\n"
+                ),
+            ),
+            (
+                embodiment_profile(deployment()),
+                (
+                    "import json, scene3d_helpers as s3\n"
+                    "b = s3.check_reachability_batch('right', [[0.22, 0.0, 0.14], [1.50, 0.0, 0.14]], [0.0, 0.0, 0.0], approach_tol_rad=0.6, roll_tol_rad=3.15)\n"
+                    "g = s3.reachability_grid('right', [0.22, 0.0, 0.14], pitch_deg=[0.0], yaw_deg=[0.0], approach_tol_rad=0.6, roll_tol_rad=3.15)\n"
+                    "print(json.dumps({'b_ok': not b[0]['is_jaw_symmetric_twin'], 'b_out': not b[1]['reachable'], 'g_tot': g['n_total'], 'g_ok': g['n_reachable']}))\n"
+                ),
+            ),
+        ]
+        for profile, code in cases:
+            with self.subTest(robot=profile.robot_model_id):
+                workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                self.assertTrue(scene3d.copy_workspace_modules((scene3d.WORKSPACE_MODULE,), workspace, profile=profile))
+                done = subprocess.run(
+                    [sys.executable, "-P", "-c", code],
+                    cwd=str(workspace),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env={**os.environ, "PYTHONPATH": str(workspace), "PYTHONDONTWRITEBYTECODE": "1"},
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                out = json.loads(done.stdout)
+                self.assertTrue(out["b_ok"], out)
+                self.assertGreater(out["g_tot"], 0)
+                if profile.robot_model_id == "arx-x5":
+                    self.assertEqual(out["b_out"], "workspace_out_of_reach")
+                    self.assertGreater(out["g_ok"], 0)
+                elif profile.robot_model_id == "libero-franka-panda":
+                    self.assertGreater(out["g_ok"], 0)
+                else:
+                    self.assertTrue(out["b_out"], out)
+
 
 if __name__ == "__main__":
     unittest.main()

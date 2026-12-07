@@ -23,6 +23,7 @@ import numpy as np
 # grasp_angles and has packaged kinematics). The only place that says which entries those are.
 IK_API = (
     "check_reachability(arm,position_m,angles_deg,contact_region='pad_center') -> reachable,joint_q_rad,pos_err_m,rot_err_rad,min_joint_margin_rad (<1ms N-DoF IK; yaw+-180 deg)",
+    "check_reachability_batch(arm,positions_m,angles_deg=None)->list; reachability_grid(arm,positions_m,pitch_deg=None,roll_deg=None,yaw_deg=None)->reachable_poses,reason_counts (m,deg)",
     "prefilter_stages(stages) -> valid,blocking_stage_ids,reasons,min_bimanual_clearance_m (<3ms N-DoF IK, travel rad, clearance m)",
     "solve_reachable_pose(arm,position_m,angles_deg)->selected_angles_deg; check_source_to_dest(source_pos_m,source_angles_deg,dest_pos_m,dest_angles_deg=None)->recommended_arm,requires_handoff; plan_joint_safe_return(target_robot_state)->valid,stages",
 )
@@ -1082,6 +1083,7 @@ if __package__:
     )
     from .ik_prefilter import (
         check_pose_reachability as _ik_check_pose,
+        check_poses_reachability_batch as _ik_check_poses_batch,
         check_source_to_dest as _ik_check_source_to_dest,
         jaw_symmetric_angles_deg as _ik_jaw_symmetric,
         plan_joint_safe_return as _ik_plan_return,
@@ -1111,6 +1113,7 @@ else:
     try:
         from ik_prefilter import (  # type: ignore[no-redef]
             check_pose_reachability as _ik_check_pose,
+            check_poses_reachability_batch as _ik_check_poses_batch,
             check_source_to_dest as _ik_check_source_to_dest,
             jaw_symmetric_angles_deg as _ik_jaw_symmetric,
             plan_joint_safe_return as _ik_plan_return,
@@ -1122,6 +1125,7 @@ else:
             raise RuntimeError("6R grasp_angles IK prefilter is not staged for this embodiment profile")
 
         _ik_check_pose = _missing_ik
+        _ik_check_poses_batch = _missing_ik
         _ik_check_source_to_dest = _missing_ik
         _ik_jaw_symmetric = _missing_ik
         _ik_plan_return = _missing_ik
@@ -1756,22 +1760,54 @@ def se3_screw(
                 )
             )
     if arm is not None:
-        for waypoint in out:
-            waypoint["reachability"] = _pose_reachability(arm, waypoint)
+        verdicts = _poses_reachability_batch(arm, out)
+        for waypoint, verdict in zip(out, verdicts):
+            waypoint["reachability"] = verdict
     return out
 
 
+_REACH_VERDICT_KEYS = ("reachable", "reason", "pos_err_m", "rot_err_rad", "approach_err_rad", "roll_err_rad")
+
+
 def _pose_reachability(arm: str, pose: dict, contact_region: str = "pad_center", contact_depth_m: float | None = None) -> dict:
-    """``check_reachability`` (default tolerances) of one pose in grasp (``grasp_position_m`` + ``angles_deg``) or TCP
-    (``position_m`` + ``quaternion_xyzw``) form, cut to the verdict and its residuals (m, rad)."""
+    """单点默认容差可达性摘要（裁剪为判定与残差字段，单位 `m`/`rad`）。"""
     if "grasp_position_m" in pose:
         res = _ik_check_pose(arm=arm, position_m=pose["grasp_position_m"], angles_deg=pose["angles_deg"],
                              contact_region=contact_region, contact_depth_m=contact_depth_m)
     else:
         res = _ik_check_pose(arm=arm, position_m=pose["position_m"], quaternion_xyzw=pose["quaternion_xyzw"],
                              pose_kind="flange")
-    return {key: res[key] for key in ("reachable", "reason", "pos_err_m", "rot_err_rad", "approach_err_rad", "roll_err_rad")
-            if key in res}
+    return {key: res[key] for key in _REACH_VERDICT_KEYS if key in res}
+
+
+def _poses_reachability_batch(
+    arm: str,
+    poses: list[dict],
+    contact_region: str = "pad_center",
+    contact_depth_m: float | None = None,
+) -> list[dict]:
+    """批量默认容差可达性摘要，供 `se3_screw` 与 `align_feature_to_target` 单次向量化求逆解。"""
+    if not poses:
+        return []
+    if "grasp_position_m" in poses[0]:
+        batch_res = _ik_check_poses_batch(
+            arm=arm,
+            positions_m=[p["grasp_position_m"] for p in poses],
+            angles_deg=[p["angles_deg"] for p in poses],
+            pose_kind="grasp",
+            contact_region=contact_region,
+            contact_depth_m=contact_depth_m,
+            check_jaw_symmetry=False,
+        )
+    else:
+        batch_res = _ik_check_poses_batch(
+            arm=arm,
+            positions_m=[p["position_m"] for p in poses],
+            quaternions_xyzw=[p["quaternion_xyzw"] for p in poses],
+            pose_kind="flange",
+            check_jaw_symmetry=False,
+        )
+    return [{key: res[key] for key in _REACH_VERDICT_KEYS if key in res} for res in batch_res]
 
 
 def align_feature_to_target(
@@ -1846,7 +1882,14 @@ def align_feature_to_target(
         if not (math.isfinite(step) and 0.0 < step <= 180.0):
             raise ValueError("roll_scan_step_deg must be in (0, 180] degrees")
         rolls = [round(wrap180(float(roll_about_target_axis_deg) + k * step), 3) for k in range(int(math.floor(360.0 / step + 1e-9)))]
-        scanned = [(roll, _reach(_solve(roll))) for roll in rolls]
+        roll_items = [_solve(roll) for roll in rolls]
+        roll_verdicts = _poses_reachability_batch(
+            arm,
+            [dict(grasp_position_m=it["target_grasp_position_m"], angles_deg=it["target_angles_deg"]) for it in roll_items],
+            contact_region,
+            contact_depth_m,
+        )
+        scanned = list(zip(rolls, roll_verdicts))
         reg["reachable_roll_about_target_axis_deg"] = [roll for roll, verdict in scanned if verdict["reachable"]]
         if not reg["reachable_roll_about_target_axis_deg"]:
             roll, verdict = min(scanned, key=lambda item: (item[1]["pos_err_m"] is None, item[1]["pos_err_m"] or 0.0,
@@ -1922,6 +1965,195 @@ def check_reachability(
 
 
 check_pose_reachability = check_reachability
+
+
+def check_reachability_batch(
+    arm: str,
+    positions_m,
+    angles_deg=None,
+    contact_region: str = "pad_center",
+    check_jaw_symmetry: bool = True,
+    *,
+    quaternions_xyzw=None,
+    pose_kind: str = "grasp",
+    contact_depth_m: float | None = None,
+    q_seed=None,
+    robot_model=None,
+    robot_state: dict | None = None,
+    table_z_m: float | None = None,
+    pos_tol_m: float = 0.002,
+    rot_tol_rad: float = 0.02,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
+) -> list[dict]:
+    """在沙盒内纯 NumPy 批量向量化预筛一组三维目标位姿的逆运动学可达性（典型 `< 0.5 ms/位姿`，零 IPC 往返）。
+
+    参数:
+        arm: 机械臂名称（本机器人的臂名，如 `'left'` | `'right'`）。
+        positions_m: 目标三维位置数组 `[[x, y, z], ...]`（形状 `(N, 3)`）或单个 `[x, y, z]`（自动广播至 `N` 个姿态），单位 `m`（`env_origin` 世界系）。
+        angles_deg: 夹爪姿态角数组 `[[pitch, roll, yaw], ...]`（形状 `(N, 3)`）或单个 `[pitch, roll, yaw]`（自动广播），单位 `deg`（规范域 `[-180,180] x [-90,90] x [-180,180]`；`pose_kind='grasp'` 时必填）。
+        contact_region: 接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
+        check_jaw_symmetry: 是否同时评估绕接近轴 `180 deg` 翻转的平行夹爪对称等价姿态，默认 `True`（不对称夹爪如 SO-101 自动忽略翻转）。
+        quaternions_xyzw: 可选法兰四元数数组 `(N, 4)` 或单个 `[qx, qy, qz, qw]`（`pose_kind='flange'` 时必填）。
+        pose_kind: 位姿模式 `'grasp'`（默认）或 `'flange'`。
+        contact_depth_m: 可选自定义接触截面深度偏移，单位 `m`（ARX X5 范围 `[-0.0075, 0.0625]`），默认 `None`。
+        q_seed: 可选逆解初值关节角，单位 `rad`；省略时从 `robot_state` 或工作区 `_spatial_snapshot.json` 自动预载。
+        robot_model: 可选运行时机器人运动学模型对象/字典，默认 `None`。
+        robot_state: 可选实测机器人状态字典，默认 `None`。
+        table_z_m: 可选显式支撑台面高度，单位 `m`；默认 `None`（仅显式提供时检测台面穿透）。
+        pos_tol_m: 可达判定位置残差上限，单位 `m`（`> 0`），默认 `0.002 m`。
+        rot_tol_rad: 可达判定姿态测地角残差上限，单位 `rad`（`> 0`），默认 `0.02 rad`。
+        approach_tol_rad / roll_tol_rad: 可选分量姿态上限，单位 `rad`（仅非 ARX X5 N 自由度链）。
+
+    返回:
+        与输入一一对应的字典列表，每项同 `check_reachability`（含 `reachable, joint_q_rad, pos_err_m, rot_err_rad, min_joint_margin_rad, self_clearance_m, table_clearance_m, reason`；`check_jaw_symmetry=True` 时另含 `selected_angles_deg` `deg` 与 `is_jaw_symmetric_twin`）。
+
+    示例:
+        `res = s3.check_reachability_batch('right', [[0.18, -0.15, 0.82], [0.24, -0.15, 0.84]], [0.0, 0.0, -30.0])`
+    """
+    return _ik_check_poses_batch(
+        arm=arm,
+        positions_m=positions_m,
+        angles_deg=angles_deg,
+        quaternions_xyzw=quaternions_xyzw,
+        pose_kind=pose_kind,
+        contact_region=contact_region,
+        contact_depth_m=contact_depth_m,
+        check_jaw_symmetry=check_jaw_symmetry,
+        q_seed=q_seed,
+        robot_model=robot_model,
+        robot_state=robot_state,
+        table_z_m=table_z_m,
+        pos_tol_m=pos_tol_m,
+        rot_tol_rad=rot_tol_rad,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
+    )
+
+
+_DEFAULT_GRID_PITCH_DEG = (0.0,)
+_DEFAULT_GRID_ROLL_DEG = (0.0,)
+_DEFAULT_GRID_YAW_DEG = (-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0)
+
+
+def reachability_grid(
+    arm: str,
+    positions_m,
+    pitch_deg=None,
+    roll_deg=None,
+    yaw_deg=None,
+    contact_region: str = "pad_center",
+    check_jaw_symmetry: bool = True,
+    *,
+    contact_depth_m: float | None = None,
+    q_seed=None,
+    robot_model=None,
+    robot_state: dict | None = None,
+    table_z_m: float | None = None,
+    pos_tol_m: float = 0.002,
+    rot_tol_rad: float = 0.02,
+    approach_tol_rad: float | None = None,
+    roll_tol_rad: float | None = None,
+) -> dict:
+    """在指定空间位置与欧拉角笛卡尔积网格上单次批量向量化求逆运动学可达性（典型 `100–300` 点 `< 100 ms`）。
+
+    参数:
+        arm: 机械臂名称（本机器人的臂名，如 `'left'` | `'right'`）。
+        positions_m: 单个世界系三维点 `[x, y, z]` 或多点列表 `[[x, y, z], ...]`，单位 `m`。
+        pitch_deg: 可选俯仰角候选序列（或单个标量），单位 `deg`（规范域 `[-180, 180]`），默认 `None` 表示 `(0.0,)`。
+        roll_deg: 可选滚转角候选序列（或单个标量），单位 `deg`（规范域 `[-90, 90]`），默认 `None` 表示 `(0.0,)`。
+        yaw_deg: 可选偏航角候选序列（或单个标量），单位 `deg`（规范域 `[-180, 180]`），默认 `None` 表示 `(-180, -135, -90, -45, 0, 45, 90, 135)`。
+        contact_region: 接触截面名称（`'pad_center'` | `'finger_middle'` | `'fingertip'`），默认 `'pad_center'`。
+        check_jaw_symmetry: 是否对每个网格位姿自动同时检验 `yaw ± 180 deg` 平行夹爪对称解，默认 `True`。
+        contact_depth_m: 可选自定义接触截面深度偏移，单位 `m`，默认 `None`。
+        q_seed: 可选逆解初值关节角，单位 `rad`，默认 `None`。
+        robot_model / robot_state / table_z_m / pos_tol_m / rot_tol_rad / approach_tol_rad / roll_tol_rad: 语义与默认值同 `check_reachability_batch`。
+
+    返回:
+        字典 `{n_total, n_reachable, reachable_poses, reason_counts}`：
+        - `n_total` / `n_reachable`: 网格总点数与可达点数；
+        - `reachable_poses`: 所有可达点列表，每项含 `{position_m, angles_deg, selected_angles_deg, min_joint_margin_rad, self_clearance_m, joint_q_rad}`（单位 `m`/`deg`/`rad`）；
+        - `reason_counts`: 各类 `reason`（`ok` / `self_collision` / `workspace_out_of_reach` / `ik_unconverged` 等）计数汇总。
+
+    示例:
+        `grid = s3.reachability_grid('right', [0.22, -0.16, 0.85], pitch_deg=[-30, 0, 30], yaw_deg=[-90, 0, 90])`
+    """
+    pos_arr = np.asarray(positions_m, dtype=np.float64)
+    if pos_arr.size == 0:
+        return dict(n_total=0, n_reachable=0, reachable_poses=[], reason_counts={})
+    if pos_arr.ndim == 1:
+        if pos_arr.shape != (3,):
+            raise ValueError(f"invalid_positions_m: expected (3,) or (N, 3), got {pos_arr.shape}")
+        pos_list = [pos_arr]
+    elif pos_arr.ndim == 2 and pos_arr.shape[1] == 3:
+        pos_list = list(pos_arr)
+    else:
+        raise ValueError(f"invalid_positions_m: expected (3,) or (N, 3), got {pos_arr.shape}")
+
+    def _to_deg_tuple(val, default: tuple[float, ...]) -> tuple[float, ...]:
+        if val is None:
+            return default
+        if np.ndim(val) == 0:
+            return (float(val),)
+        return tuple(float(v) for v in val)
+
+    pitches = _to_deg_tuple(pitch_deg, _DEFAULT_GRID_PITCH_DEG)
+    rolls = _to_deg_tuple(roll_deg, _DEFAULT_GRID_ROLL_DEG)
+    yaws = _to_deg_tuple(yaw_deg, _DEFAULT_GRID_YAW_DEG)
+
+    grid_pos: list[np.ndarray] = []
+    grid_ang: list[list[float]] = []
+    for p_xyz in pos_list:
+        for p_d in pitches:
+            for r_d in rolls:
+                for y_d in yaws:
+                    grid_pos.append(p_xyz)
+                    grid_ang.append([p_d, r_d, y_d])
+
+    if not grid_pos:
+        return dict(n_total=0, n_reachable=0, reachable_poses=[], reason_counts={})
+
+    batch_res = _ik_check_poses_batch(
+        arm=arm,
+        positions_m=np.asarray(grid_pos, dtype=np.float64),
+        angles_deg=np.asarray(grid_ang, dtype=np.float64),
+        pose_kind="grasp",
+        contact_region=contact_region,
+        contact_depth_m=contact_depth_m,
+        check_jaw_symmetry=check_jaw_symmetry,
+        q_seed=q_seed,
+        robot_model=robot_model,
+        robot_state=robot_state,
+        table_z_m=table_z_m,
+        pos_tol_m=pos_tol_m,
+        rot_tol_rad=rot_tol_rad,
+        approach_tol_rad=approach_tol_rad,
+        roll_tol_rad=roll_tol_rad,
+    )
+
+    reachable_poses: list[dict] = []
+    reason_counts: dict[str, int] = {}
+    for p_xyz, ang_req, res in zip(grid_pos, grid_ang, batch_res):
+        rsn = str(res["reason"])
+        reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
+        if res["reachable"]:
+            reachable_poses.append(
+                dict(
+                    position_m=_r(p_xyz, 4),
+                    angles_deg=_r(ang_req, 4),
+                    selected_angles_deg=res.get("selected_angles_deg", _r(ang_req, 4)),
+                    min_joint_margin_rad=res["min_joint_margin_rad"],
+                    self_clearance_m=res["self_clearance_m"],
+                    joint_q_rad=res["joint_q_rad"],
+                )
+            )
+
+    return dict(
+        n_total=len(batch_res),
+        n_reachable=len(reachable_poses),
+        reachable_poses=reachable_poses,
+        reason_counts=reason_counts,
+    )
 
 
 def prefilter_stages(

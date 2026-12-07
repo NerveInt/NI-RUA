@@ -2188,6 +2188,184 @@ print(json.dumps({{
         }
         self.assertEqual(_action_focus_roi(metadata, {"camera_id": "cam_head", "width": 640, "height": 480}, {"stages": [{"arm": "right"}]}, patch_px=200), [220, 140, 200, 200])
 
+    def test_vectorized_batch_reachability_pink_parity_zero_fp_and_cross_embodiment(self) -> None:
+        """验证纯 NumPy 批量可达性与 Pink/DAQP 的 200 点一致率 (>=99%)、零假阳性 (FP=0)、性能门禁、边界行为及多本体兼容。"""
+        import time
+        from ni_rua.perception.external import ik_prefilter as ikp
+        from ni_rua.perception.external import scene3d_helpers as s3
+        from ni_rua.robot.embodiments.arx_x5 import arx_x5_default_mounts
+        from ni_rua.robot.model.kinematics import fk_batch, quat_wxyz_to_matrix, rotation_log_batch, solve_ik_batch
+        from ni_rua.robot.motion.reachability import (
+            build_manifold_perturbation_seeds,
+            capsules_from_fk_base,
+            resolve_6r_chain_spec,
+            self_and_table_clearances,
+        )
+
+        chain_spec = resolve_6r_chain_spec("right")
+        k_chain = chain_spec.to_kinematic_chain()
+        mount = arx_x5_default_mounts()["right"]
+        r_bw = mount[:3, :3].T
+        p_wb = mount[:3, 3]
+        lim_lo, lim_hi = k_chain.joint_limits_rad[:, 0], k_chain.joint_limits_rad[:, 1]
+        q_anchor = 0.5 * (lim_lo + lim_hi)
+        seeds = build_manifold_perturbation_seeds(q_anchor, lim_lo, lim_hi)
+        offset_m = ikp._resolve_contact_offset_m("pad_center", None)
+
+        # 1) 200 点多样化位姿：对比现行 Pink/DAQP 与批量纯 NumPy 内核
+        rng = np.random.default_rng(42)
+        n_poses = 200
+        pos_list: list[list[float]] = []
+        ang_list: list[list[float]] = []
+        for i in range(n_poses):
+            if i < 100:
+                pos_list.append([float(rng.uniform(0.08, 0.52)), float(rng.uniform(-0.38, 0.05)), float(rng.uniform(0.76, 1.15))])
+                ang_list.append([float(rng.uniform(-45.0, 75.0)), float(rng.uniform(-45.0, 45.0)), float(rng.uniform(-180.0, 180.0))])
+            else:
+                pos_list.append([float(rng.uniform(-0.05, 0.72)), float(rng.uniform(-0.55, 0.25)), float(rng.uniform(0.68, 1.35))])
+                ang_list.append([float(rng.uniform(-90.0, 90.0)), float(rng.uniform(-90.0, 90.0)), float(rng.uniform(-180.0, 180.0))])
+
+        pink_reach: list[bool] = []
+        for i in range(n_poses):
+            rw = quat_wxyz_to_matrix(ikp.angles_deg_to_quat_wxyz(*ang_list[i]))
+            fw = np.asarray(pos_list[i], dtype=np.float64) - offset_m * rw[:, 0]
+            pb = r_bw @ (fw - p_wb)
+            rb = r_bw @ rw
+
+            def _run_pink(cand_seeds: np.ndarray) -> bool:
+                qb = solve_ik_batch(k_chain, pb, rb, cand_seeds, wrap_ref=q_anchor[None, :], pos_tol_m=0.002, rot_tol_rad=0.02, max_iters=20)
+                pc, rc, _, orig = fk_batch(k_chain, qb, prefer_numpy=True)
+                pe = np.linalg.norm(pb[None, :] - pc, axis=1)
+                _, re = rotation_log_batch(rc, rb)
+                mm = np.minimum(np.min(qb - lim_lo[None, :], axis=1), np.min(lim_hi[None, :] - qb, axis=1))
+                p0, p1 = capsules_from_fk_base(rc, orig, mount)
+                sc, _ = self_and_table_clearances(p0, p1, None, chain_spec.capsule_radii_m)
+                return bool(np.any((pe <= 0.002) & (re <= 0.02) & (mm >= -1e-6) & (sc >= 0.0)))
+
+            pink_reach.append(_run_pink(seeds[:2]) or _run_pink(seeds[2:]))
+
+        t0 = time.perf_counter()
+        batch_res = ikp.check_poses_reachability_batch("right", pos_list, ang_list)
+        batch_s = time.perf_counter() - t0
+        self.assertEqual(len(batch_res), n_poses)
+        self.assertLess(batch_s, 1.0, f"200-pose vectorized batch took {batch_s:.3f}s >= 1.0s")
+
+        agree = sum(pink_reach[i] == bool(batch_res[i]["reachable"]) for i in range(n_poses))
+        fp_vs_pink = sum((not pink_reach[i]) and bool(batch_res[i]["reachable"]) for i in range(n_poses))
+        self.assertGreaterEqual(agree, 198, f"agreement {agree}/{n_poses} < 99%")
+        self.assertEqual(fp_vs_pink, 0, f"expected FP=0 vs Pink, got {fp_vs_pink}")
+
+        # 逐条 Pinocchio FK 核验：所有标记 reachable=True 的解必须 100% 满足残差、限位与自碰净空
+        for i, rec in enumerate(batch_res):
+            if rec["reachable"]:
+                q = np.asarray(rec["joint_q_rad"], dtype=np.float64)[None, :]
+                pc, rc, _, orig = fk_batch(k_chain, q, prefer_numpy=False)
+                rw = quat_wxyz_to_matrix(ikp.angles_deg_to_quat_wxyz(*ang_list[i]))
+                fw = np.asarray(pos_list[i], dtype=np.float64) - offset_m * rw[:, 0]
+                pb = r_bw @ (fw - p_wb)
+                rb = r_bw @ rw
+                self.assertLessEqual(float(np.linalg.norm(pb - pc[0])), 0.002 + 1e-5)
+                self.assertLessEqual(float(rotation_log_batch(rc, rb)[1][0]), 0.02 + 1e-5)
+                p0, p1 = capsules_from_fk_base(rc, orig, mount)
+                sc, _ = self_and_table_clearances(p0, p1, None, chain_spec.capsule_radii_m)
+                self.assertGreaterEqual(float(sc[0]), -1e-5)
+
+        # 单点与批处理结果逐项一致
+        for idx in (0, 15, 75, 130, 199):
+            single = ikp.check_pose_reachability("right", pos_list[idx], ang_list[idx])
+            self.assertEqual(single["reachable"], batch_res[idx]["reachable"])
+            self.assertEqual(single["reason"], batch_res[idx]["reason"])
+
+        # 2) 广播、空批量、超规范角混入、几何臂展剪枝、夹爪对称与 flange 模式
+        self.assertEqual(s3.check_reachability_batch("right", [], []), [])
+        bcast = s3.check_reachability_batch(
+            "right",
+            [[0.22, -0.18, 0.85], [1.80, -0.18, 0.85]],
+            [0.0, 0.0, 0.0],
+        )
+        self.assertEqual(len(bcast), 2)
+        self.assertTrue(bcast[0]["reachable"])
+        self.assertIn("selected_angles_deg", bcast[0])
+        self.assertFalse(bcast[1]["reachable"])
+        self.assertEqual(bcast[1]["reason"], "workspace_out_of_reach")
+
+        mixed = ikp.check_poses_reachability_batch(
+            "right",
+            [0.22, -0.18, 0.85],
+            [[0.0, 0.0, 0.0], [0.0, 120.0, 0.0]],
+        )
+        self.assertTrue(mixed[0]["reachable"])
+        self.assertEqual(mixed[1]["reason"], "angles_out_of_canonical_bounds")
+
+        qw0 = ikp.angles_deg_to_quat_wxyz(0.0, 0.0, 0.0)
+        q_xyzw0 = [float(qw0[1]), float(qw0[2]), float(qw0[3]), float(qw0[0])]
+        flange_batch = s3.check_reachability_batch(
+            "right",
+            [[0.22, -0.18, 0.99], [1.90, -0.18, 0.99]],
+            quaternions_xyzw=q_xyzw0,
+            pose_kind="flange",
+            check_jaw_symmetry=False,
+        )
+        self.assertEqual(len(flange_batch), 2)
+        self.assertTrue(flange_batch[0]["reachable"])
+        self.assertFalse(flange_batch[1]["reachable"])
+
+        # 3) reachability_grid 返回契约校验
+        grid = s3.reachability_grid(
+            "right",
+            [[0.22, -0.18, 0.85], [1.80, -0.18, 0.85]],
+            pitch_deg=[-15.0, 0.0],
+            yaw_deg=[-90.0, 0.0, 90.0],
+        )
+        self.assertEqual(grid["n_total"], 12)
+        self.assertEqual(grid["n_reachable"], len(grid["reachable_poses"]))
+        self.assertGreater(grid["n_reachable"], 0)
+        self.assertEqual(sum(grid["reason_counts"].values()), 12)
+        self.assertGreaterEqual(grid["reason_counts"].get("workspace_out_of_reach", 0), 6)
+        sample_pose = grid["reachable_poses"][0]
+        for key in ("position_m", "angles_deg", "selected_angles_deg", "min_joint_margin_rad", "self_clearance_m", "joint_q_rad"):
+            self.assertIn(key, sample_pose)
+
+        # 4) se3_screw 与 align_feature_to_target 批量可达性路径与单点结果一致
+        wps = s3.se3_screw(([0.22, -0.18, 0.86], [0.0, 0.0, 0.0]), axis=[0.0, 0.0, 1.0], angle_rad=0.4, n_steps=4, arm="right")
+        for wp in wps:
+            ref_r = s3.check_reachability("right", wp["grasp_position_m"], wp["angles_deg"])
+            self.assertEqual(wp["reachability"]["reachable"], ref_r["reachable"])
+            self.assertEqual(wp["reachability"]["reason"], ref_r["reason"])
+
+        reg = s3.align_feature_to_target(
+            [0.20, -0.18, 0.86], [0.0, 0.0, 0.0],
+            [0.24, -0.18, 0.84], [1.0, 0.0, 0.0],
+            [0.24, -0.16, 0.88], [0.0, 0.0, -1.0],
+            arm="right",
+            roll_scan_step_deg=45.0,
+        )
+        self.assertIn("reachability", reg)
+        self.assertIn("reachable_roll_about_target_axis_deg", reg)
+
+        # 5) 跨本体验证：Franka Panda (7-DoF) 与 SO-101 (5-DoF 不对称夹爪不翻转)
+        panda_res = s3.check_reachability_batch(
+            "arm0",
+            [[0.35, 0.0, 0.45], [2.50, 0.0, 0.45]],
+            [0.0, 0.0, 0.0],
+            robot_model="libero-franka-panda",
+        )
+        self.assertEqual(len(panda_res), 2)
+        self.assertTrue(panda_res[0]["reachable"])
+        self.assertFalse(panda_res[1]["reachable"])
+
+        so101_res = s3.check_reachability_batch(
+            "right",
+            [[0.22, 0.0, 0.14], [1.50, 0.0, 0.14]],
+            [0.0, 0.0, 0.0],
+            robot_model="so101",
+            check_jaw_symmetry=True,
+            approach_tol_rad=0.6,
+            roll_tol_rad=3.15,
+        )
+        self.assertEqual(len(so101_res), 2)
+        self.assertFalse(so101_res[0]["is_jaw_symmetric_twin"])
+        self.assertFalse(so101_res[1]["reachable"])
 
 
 if __name__ == "__main__":
