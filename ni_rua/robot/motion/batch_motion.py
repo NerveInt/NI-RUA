@@ -117,7 +117,7 @@ class AsyncFKEvidenceTask:
                     out['artifact_ref'] = ref
             out['elapsed_s'] = round(time.monotonic() - started, 5)
             self._result = out
-        except Exception as error:
+        except BaseException as error:
             self._error = error
         finally:
             self._snapshot = None
@@ -128,7 +128,7 @@ class AsyncFKEvidenceTask:
         return self._done.is_set() and not self._thread.is_alive()
 
     def join(self, timeout_s=10.0, *, raise_on_error=False):
-        """阻塞等待后台全帧 FK 证据落盘完成并返回确定性状态字典。"""
+        """阻塞等待后台全帧 FK 证据落盘完成并返回确定性状态字典（绝不伪报 persisted）。"""
         self._thread.join(timeout=timeout_s)
         if self._thread.is_alive():
             if raise_on_error:
@@ -141,8 +141,17 @@ class AsyncFKEvidenceTask:
                 'status': 'failed',
                 'error_type': type(self._error).__name__,
                 'message': str(self._error),
+                **({'fatal': True} if not isinstance(self._error, Exception) else {}),
             }
-        return dict(self._result or {'status': 'persisted'})
+        if self._result is None:
+            if raise_on_error:
+                raise RuntimeError('fk_evidence_persist_incomplete')
+            return {
+                'status': 'failed',
+                'error_type': 'RuntimeError',
+                'message': 'fk_evidence_persist_incomplete',
+            }
+        return dict(self._result)
 
 
 def submit_fk_evidence_persist(trajectory, *, writer=None, target_path=None):
@@ -1471,6 +1480,21 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
             results[identifier]['completion_quality'] = 'within_1cm_tolerance'
         return True
 
+    def _merge_peer_guards(peer_guards):
+        """将并发完成对端阶段的 grip_guard / continue_if 停机事实并入主停机回执，绝不静默吞掉。"""
+        for pid, p_eval in peer_guards:
+            results[pid]['status'] = 'paused_at_checkpoint'
+            results[pid]['checkpoint_reason'] = p_eval['reason']
+            results[pid]['checkpoint_reason_code'] = p_eval['reason']
+            if 'continue_if_gate' in p_eval:
+                results[pid]['stop_reason'] = p_eval['reason']
+                results[pid]['stop_confirmed'] = True
+                receipt.setdefault('continue_if_gate', deepcopy(p_eval['continue_if_gate']))
+            if 'checkpoint_stage_ids' in receipt and pid not in receipt['checkpoint_stage_ids']:
+                receipt['checkpoint_stage_ids'].append(pid)
+            if 'checkpoint_reasons' in receipt:
+                receipt['checkpoint_reasons'][pid] = p_eval['message']
+
     def _complete_finished_stages(finished, post_step_state=None, *, pause_on_guard=True):
         if not finished:
             return True, []
@@ -1650,17 +1674,53 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                 )
                 if gate_report['decision'] != 'proceed':
                     continue_if_stops.append((identifier, gate_report, stop_conf))
+        # 未确认停稳的 continue_if 事件具有最高优先级（即使 pause_on_guard=False 或并发触发 grip_guard），绝不降级为 stopped
+        unconfirmed_ci = [
+            item for item in continue_if_stops
+            if not (bool(item[1].get('stop_confirmed')) and is_stop_confirmed(item[2]))
+        ]
+        if unconfirmed_ci:
+            for sid, _, _ in unconfirmed_ci:
+                cache['completed'].discard(sid)
+            first_id, first_report, first_stop_conf = unconfirmed_ci[0]
+            BatchScheduler.record_continue_if_stop(
+                cache,
+                receipt,
+                results,
+                first_id,
+                first_report,
+                first_stop_conf,
+                stages=action['stages'],
+            )
+            for extra_id, extra_report, extra_stop_conf in continue_if_stops:
+                if extra_id == first_id:
+                    continue
+                BatchScheduler.record_continue_if_stop(
+                    cache,
+                    {},
+                    results,
+                    extra_id,
+                    extra_report,
+                    extra_stop_conf,
+                    stages=action['stages'],
+                )
+            for gid, g_eval in guard_triggered:
+                results[gid]['status'] = 'paused_at_checkpoint'
+                results[gid]['checkpoint_reason'] = g_eval['reason']
+                results[gid]['checkpoint_reason_code'] = g_eval['reason']
+            return False, []
         if guard_triggered and pause_on_guard:
             for identifier, guard_eval in guard_triggered:
                 results[identifier]['status'] = 'paused_at_checkpoint'
                 results[identifier]['checkpoint_reason'] = guard_eval['reason']
                 results[identifier]['checkpoint_reason_code'] = guard_eval['reason']
+            ci_stop_ids = {sid for sid, _, _ in continue_if_stops}
             if cache['checkpoint_index'] < len(cache['checkpoints']) and cache['checkpoints'][cache['checkpoint_index']]['cursor'] == cache['cursor']:
                 marker = cache['checkpoints'][cache['checkpoint_index']]
                 cache['checkpoint_index'] += 1
                 for obs_id in marker['stage_ids']:
                     cache['completed'].add(obs_id)
-                    if obs_id not in dict(guard_triggered):
+                    if obs_id not in dict(guard_triggered) and obs_id not in ci_stop_ids:
                         results[obs_id]['status'] = 'completed'
             cache['status'] = 'awaiting_observation'
             stop_conf = scheduler.hold()
@@ -1674,18 +1734,23 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                     checkpoint_reason_code=first_reason,
                 )
             )
+            if continue_if_stops:
+                _merge_peer_guards([
+                    (
+                        sid,
+                        {
+                            'reason': str(rep.get('stop_reason') or 'continue_if_stopped'),
+                            'message': format_continue_if_stop_message(sid, rep),
+                            'continue_if_gate': rep,
+                        },
+                    )
+                    for sid, rep, _ in continue_if_stops
+                ])
             _save_paused_cache_state(stop_conf)
             return False, guard_triggered
         if continue_if_stops and pause_on_guard:
-            # 优先以未确认停稳事件为准，绝不将 unknown 降级为 stopped
-            continue_if_stops.sort(key=lambda item: bool(item[1].get('stop_confirmed')) and is_stop_confirmed(item[2]))
             first_id, first_report, first_stop_conf = continue_if_stops[0]
-            first_confirmed = bool(first_report.get('stop_confirmed')) and is_stop_confirmed(first_stop_conf)
-            if not first_confirmed:
-                for sid, rep, sc in continue_if_stops:
-                    if not (bool(rep.get('stop_confirmed')) and is_stop_confirmed(sc)):
-                        cache['completed'].discard(sid)
-            elif cache['checkpoint_index'] < len(cache['checkpoints']) and cache['checkpoints'][cache['checkpoint_index']]['cursor'] == cache['cursor']:
+            if cache['checkpoint_index'] < len(cache['checkpoints']) and cache['checkpoints'][cache['checkpoint_index']]['cursor'] == cache['cursor']:
                 marker = cache['checkpoints'][cache['checkpoint_index']]
                 cache['checkpoint_index'] += 1
                 stop_ids = {sid for sid, _, _ in continue_if_stops}
@@ -1712,14 +1777,23 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                     extra_stop_conf,
                     stages=action['stages'],
                 )
-                if first_confirmed and 'checkpoint_stage_ids' in receipt:
+                if 'checkpoint_stage_ids' in receipt:
                     if extra_id not in receipt['checkpoint_stage_ids']:
                         receipt['checkpoint_stage_ids'].append(extra_id)
                     receipt['checkpoint_reasons'][extra_id] = format_continue_if_stop_message(extra_id, extra_report)
-            if first_confirmed:
-                _save_paused_cache_state(first_stop_conf)
+            _save_paused_cache_state(first_stop_conf)
             return False, continue_if_stops
-        return True, guard_triggered
+        combined_peer_stops = list(guard_triggered)
+        for sid, rep, _ in continue_if_stops:
+            combined_peer_stops.append((
+                sid,
+                {
+                    'reason': str(rep.get('stop_reason') or 'continue_if_stopped'),
+                    'message': format_continue_if_stop_message(sid, rep),
+                    'continue_if_gate': rep,
+                },
+            ))
+        return True, combined_peer_stops
 
     try:
         remaining = scheduler.step_budget_remaining()
@@ -1983,13 +2057,7 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                     if extra_sid not in receipt['checkpoint_stage_ids']:
                         receipt['checkpoint_stage_ids'].append(extra_sid)
                     receipt['checkpoint_reasons'][extra_sid] = str(extra_slip['message'])
-                for pid, p_eval in peer_guards:
-                    results[pid]['status'] = 'paused_at_checkpoint'
-                    results[pid]['checkpoint_reason'] = p_eval['reason']
-                    results[pid]['checkpoint_reason_code'] = p_eval['reason']
-                    if pid not in receipt['checkpoint_stage_ids']:
-                        receipt['checkpoint_stage_ids'].append(pid)
-                    receipt['checkpoint_reasons'][pid] = p_eval['message']
+                _merge_peer_guards(peer_guards)
                 _save_paused_cache_state(stop_conf)
                 return
             if vg_monitor is not None and vg_monitor.spec.is_active:
@@ -2013,7 +2081,7 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                         and oid != active_vg_stage_id
                         and oid not in cache['completed']
                     ]
-                    ok_peers, _ = _complete_finished_stages(
+                    ok_peers, peer_guards = _complete_finished_stages(
                         peer_finished, post_step_state=post_step_state, pause_on_guard=False
                     )
                     if not ok_peers:
@@ -2037,6 +2105,7 @@ def execute_batch(adapter, action, cache, receipt, segments, progress, interrupt
                         stop_conf,
                         stages=action['stages'],
                     )
+                    _merge_peer_guards(peer_guards)
                     _save_paused_cache_state(stop_conf)
                     return
             for arm in arms_tuple:

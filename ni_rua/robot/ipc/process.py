@@ -389,9 +389,10 @@ class WorkerProcess:
         expected_process: Any = None,
         expected_generation: int | None = None,
     ) -> bool:
-        """向存活子进程 stdin 尽力发送下行控制帧（不因写锁争用或关闭竞态污染 self.failure）。"""
+        """向存活子进程 stdin 尽力发送下行控制帧（0 字节未写出时静默返回 False，半帧写出必故障隔离）。"""
         data = memoryview((json.dumps(message, allow_nan=False) + "\n").encode())
         acquired = False
+        written = 0
         try:
             acquired = self.write_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
             if not acquired:
@@ -405,15 +406,22 @@ class WorkerProcess:
             os.set_blocking(descriptor, False)
             while data:
                 try:
-                    data = data[os.write(descriptor, data):]
+                    chunk = os.write(descriptor, data)
+                    written += chunk
+                    data = data[chunk:]
                 except BlockingIOError:
                     pass
                 if data:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not select.select([], [descriptor], [], remaining)[1]:
+                        if written > 0:
+                            # 已写入不完整 JSON 字节，必须标记信道故障防止后续命令拼在半帧之后
+                            self._fail("robot status unknown: partial worker stdin frame write deadline; do not replay action")
                         return False
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            if written > 0:
+                self._fail(f"robot status unknown: partial worker stdin frame write error: {error}")
             return False
         finally:
             if acquired:
@@ -478,7 +486,7 @@ class WorkerProcess:
             if log is not None:
                 try:
                     log.write(f"stage boundary handler failed: {type(error).__name__}: {error}\n")
-                except OSError:
+                except (OSError, ValueError):
                     pass
             if req is not None:
                 resp_dict = StageBoundaryResponse(

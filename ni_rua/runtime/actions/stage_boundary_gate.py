@@ -127,7 +127,7 @@ def continue_if_json_schema(*, description: str | None = None, compact: bool = F
             "max_ee_ori_err_rad": {
                 "type": "number",
                 "exclusiveMinimum": EE_ORI_ERR_RAD_BOUNDS[0],
-                "maximum": round(EE_ORI_ERR_RAD_BOUNDS[1], 4),
+                "maximum": EE_ORI_ERR_RAD_BOUNDS[1],
                 "description": (
                     "Max EE orientation error in rad vs stage target (omitted=off, typical 0.05..0.2, range (0,pi])."
                 ),

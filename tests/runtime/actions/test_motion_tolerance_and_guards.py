@@ -3308,6 +3308,223 @@ class StageBoundaryGateAndAsyncFKEvidenceTests(unittest.TestCase):
         self.assertEqual(rcpt_err["fk_evidence_persist"]["status"], "failed")
         self.assertEqual(rcpt_err["fk_evidence_persist"]["error_type"], "OSError")
 
+    def test_verifier_edge_cases_rollout_visibility_partial_ipc_dual_arm_base_exception_and_ori_bound(self):
+        import io
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ni_rua.robot.ipc.process import WorkerProcess
+        from ni_rua.robot.motion.batch_motion import AsyncFKEvidenceTask
+        from ni_rua.robot.motion.stage_boundary_gate import (
+            HostStageBoundaryEvaluator,
+            StageBoundaryRequest,
+            VisualBoundaryMeasurement,
+            build_rollout_visual_boundary_provider,
+            validate_continue_if,
+        )
+        from ni_rua.runtime.actions.stage_boundary_gate import continue_if_json_schema
+
+        # 1) 真实 VisualRolloutTracker visibility ("visible" / "out_of_view_or_missing") + 按 arm 索引 held_co_motion + executed_step
+        m_vis = VisualBoundaryMeasurement.from_mapping({"target_id": "o3", "visibility": "visible", "executed_step": 14})
+        self.assertIs(m_vis.tracked, True)
+        self.assertEqual(m_vis.sample_control_step, 14)
+        m_miss = VisualBoundaryMeasurement.from_mapping({"target_id": "o3", "visibility": "out_of_view_or_missing"})
+        self.assertIs(m_miss.tracked, False)
+
+        class _RealL1ShapeTracker:
+            def _compute_l1_snapshot(self):
+                return (
+                    [object()],
+                    {
+                        "per_track_timeline": {
+                            "o3": [
+                                {
+                                    "visibility": "visible",
+                                    "object_score_logit": 3.0,
+                                    "pad_drift_m": 0.005,
+                                    "arm_overlap_frac": 0.05,
+                                    "measurement_uncertainty_m": 0.003,
+                                    "clock_sync": "matched",
+                                    "executed_step": 22,
+                                    "observation_id": "obs-22",
+                                }
+                            ]
+                        },
+                        # 与 rollout_tracker.py:533 一致：以 arm 为键、内含 track_id
+                        "held_co_motion": {
+                            "left": {"track_id": "o3", "co_moved_frac": 0.92},
+                        },
+                    },
+                )
+
+        host_eval = HostStageBoundaryEvaluator(build_rollout_visual_boundary_provider(_RealL1ShapeTracker()))
+        req_real = StageBoundaryRequest(
+            action_id="act-real-l1",
+            stage_id="lift",
+            epoch=2,
+            seq=1,
+            control_step=22,
+            settle_confirmed=True,
+            stop_confirmed=True,
+            arm="left",
+            continue_if={"target_id": "o3", "require_tracked": True, "min_co_moved_frac": 0.85, "max_pad_drift_m": 0.01},
+            robot_state={},
+            proprio_measured={},
+        )
+        resp_real = host_eval.evaluate_stage_boundary(req_real)
+        self.assertEqual(resp_real.decision, "proceed")
+        self.assertEqual(resp_real.visual_measurement["sample_control_step"], 22)
+        self.assertIs(resp_real.visual_measurement["tracked"], True)
+        self.assertEqual(resp_real.visual_measurement["co_moved_frac"], 0.92)
+
+        # 2) IPC _send_best_effort：0 字节不污染 self.failure；半帧写出 (>0B) 必调 self._fail 防流损坏；关机已关闭 log 不抛 ValueError
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wp = WorkerProcess(tmp_dir / "wp")
+        fake_stdin = SimpleNamespace(fileno=lambda: 999)
+        wp.process = SimpleNamespace(stdin=fake_stdin)
+
+        with patch("ni_rua.robot.ipc.process.os.set_blocking"), \
+             patch("ni_rua.robot.ipc.process.os.write", side_effect=BlockingIOError), \
+             patch("ni_rua.robot.ipc.process.select.select", return_value=([], [], [])):
+            ok_zero = wp._send_best_effort({"op": "visual_guard_snapshot"}, deadline=0.0)
+        self.assertFalse(ok_zero)
+        self.assertIsNone(wp.failure)
+
+        partial_calls = {"n": 0}
+
+        def _partial_write(_fd, _buf):
+            partial_calls["n"] += 1
+            if partial_calls["n"] == 1:
+                return 4  # 写出半截 JSON，无换行
+            raise BlockingIOError
+
+        with patch("ni_rua.robot.ipc.process.os.set_blocking"), \
+             patch("ni_rua.robot.ipc.process.os.write", side_effect=_partial_write), \
+             patch("ni_rua.robot.ipc.process.select.select", return_value=([], [], [])):
+            ok_partial = wp._send_best_effort({"op": "visual_guard_snapshot"}, deadline=0.0)
+        self.assertFalse(ok_partial)
+        self.assertIsNotNone(wp.failure)
+        self.assertIn("partial worker stdin frame", wp.failure)
+
+        # 关闭状态的 log 在 handler 抛异常时不崩溃
+        closed_log = io.StringIO()
+        closed_log.close()
+        wp.failure = None
+        wp.set_stage_boundary_handler(lambda _req: (_ for _ in ()).throw(RuntimeError("boom")))
+        with patch.object(wp, "_send_best_effort", return_value=False) as mock_send:
+            wp._dispatch_boundary_gate_request(
+                "gid-1",
+                req_real.to_dict(),
+                wp.process,
+                closed_log,
+                wp._process_generation,
+            )
+        mock_send.assert_called_once()
+        sent_msg = mock_send.call_args[0][0]
+        self.assertEqual(sent_msg["response"]["stop_reason"], "continue_if_visual_evaluator_error")
+
+        # 3) 双臂并发完成：grip_guard + continue_if 同时触发，以及 carry_slip + peer continue_if (confirmed & unconfirmed)
+        # 3a) 左臂 grip_guard 触发 + 右臂 continue_if 确认停机 -> 两者并存，不吞右臂 continue_if
+        ad_dual, _, _ = preview_adapter()
+        jaws(ad_dual)
+        ad_dual.last_dispatched_goals["left"] = 1.0
+        ad_dual.last_dispatched_goals["right"] = 1.0
+        act_dual = batch([
+            jaw("l_close", arm="left", goal=0.0, grip_guard_preset="rigid_object"),
+            jaw("r_close", arm="right", goal=0.0, continue_if={"min_aperture_m": 0.02}),
+            move("l_lift", arm="left", angle=-0.125),
+            move("r_lift", arm="right", angle=-0.125),
+        ])
+        res_dual = self.execute_batch(ad_dual, act_dual, ad_dual.preview_batch(act_dual))
+        self.assertEqual(res_dual["status"], "stopped")
+        self.assertEqual(res_dual["checkpoint_reason_code"], "aperture_below_min_m")
+        self.assertIn("l_close", res_dual["checkpoint_stage_ids"])
+        self.assertIn("r_close", res_dual["checkpoint_stage_ids"])
+        self.assertEqual(res_dual["stage_results"]["r_close"]["status"], "paused_at_checkpoint")
+        self.assertEqual(res_dual["stage_results"]["r_close"]["stop_reason"], "continue_if_aperture_below_min_m")
+        self.assertEqual(res_dual["continue_if_gate"]["stop_reason"], "continue_if_aperture_below_min_m")
+
+        # 3b) 左臂 grip_guard 触发 + 右臂 continue_if 未确认停稳 -> 必须升级为 status="unknown"，绝不降级为 stopped
+        ad_dual_unk, _, _ = preview_adapter()
+        jaws(ad_dual_unk)
+        ad_dual_unk.last_dispatched_goals["left"] = 1.0
+        ad_dual_unk.last_dispatched_goals["right"] = 1.0
+        ad_dual_unk.hold = lambda: {"confirmed": False, "status": "unknown"}
+        res_dual_unk = self.execute_batch(ad_dual_unk, act_dual, ad_dual_unk.preview_batch(act_dual))
+        self.assertEqual(res_dual_unk["status"], "unknown")
+        self.assertTrue(res_dual_unk["execution_uncertain"])
+        self.assertIs(res_dual_unk["stop_confirmed"], False)
+        self.assertEqual(res_dual_unk["stop_reason"], "continue_if_stop_unconfirmed")
+
+        # 3c) carry_slip 触发当步，右臂 peer 阶段同一步结束且 continue_if 失败（pause_on_guard=False 路径）：
+        #     已确认停稳须并入回执；未确认停稳须升级为 unknown
+        for hold_ret, expect_st in (
+            ({"confirmed": True, "settling_steps": 0}, "stopped"),
+            ({"confirmed": False, "status": "unknown"}, "unknown"),
+        ):
+            with self.subTest(hold_ret=hold_ret):
+                ad_peer, _, _ = preview_adapter()
+                jaws(ad_peer)
+                ad_peer.last_dispatched_goals["left"] = 1.0
+                ad_peer.last_dispatched_goals["right"] = 1.0
+                ad_peer.hold = lambda ret=hold_ret: dict(ret)
+                # 先让左臂闭爪装弹 carry_slip，再同步执行左臂长 move（中途滑脱）与右臂短 move（在滑脱同一步结束并触发 continue_if）
+                act_peer = batch([
+                    jaw("l_close", arm="left", goal=0.0, grip_guard_preset="rigid_object", carry_slip_guard=True),
+                    move("l_lift", arm="left", angle=-0.25, depends_on=["l_close"]),
+                    move("r_short", arm="right", angle=-0.05, depends_on=["l_close"], continue_if={"min_aperture_m": 0.20}),
+                    move("r_next", arm="right", angle=-0.10, depends_on=["r_short"]),
+                ])
+                pl_peer = ad_peer.preview_batch(act_peer)
+                r_end = pl_peer["stage_costs"]["r_short"]["end_native_step"]
+                self.assertLess(r_end, pl_peer["stage_costs"]["l_lift"]["end_native_step"])
+                orig_st = ad_peer.state
+
+                def _slip_at_r_end(orig=orig_st, target_step=r_end, ad_ref=ad_peer):
+                    st = orig()
+                    step = ad_ref.env.take_action_cnt[0]
+                    if 1 <= step < target_step:
+                        st["arms"]["left"]["gripper"]["position_m"] = [0.30]
+                    elif step >= target_step:
+                        st["arms"]["left"]["gripper"]["position_m"] = [0.0]
+                    return st
+
+                ad_peer.state = _slip_at_r_end
+                res_peer = self.execute_batch(ad_peer, act_peer, pl_peer)
+                self.assertEqual(res_peer["status"], expect_st)
+                if expect_st == "unknown":
+                    self.assertTrue(res_peer["execution_uncertain"])
+                    self.assertEqual(res_peer["stop_reason"], "continue_if_stop_unconfirmed")
+                    self.assertEqual(res_peer["stage_results"]["r_short"]["status"], "unknown")
+                else:
+                    self.assertEqual(res_peer["checkpoint_reason_code"], "carry_slip_aperture_below_min_m")
+                    self.assertIn("r_short", res_peer["checkpoint_stage_ids"])
+                    self.assertEqual(res_peer["stage_results"]["r_short"]["status"], "paused_at_checkpoint")
+                    self.assertEqual(res_peer["stage_results"]["r_short"]["stop_reason"], "continue_if_aperture_below_min_m")
+                    self.assertEqual(res_peer["continue_if_gate"]["stop_reason"], "continue_if_aperture_below_min_m")
+                self.assertEqual(res_peer["stage_results"]["r_next"]["completed_steps"], 0)
+
+        # 4) AsyncFKEvidenceTask 遇 BaseException 绝不伪报 persisted，且 raise_on_error=True 忠实重抛
+        class _FatalWriterAbort(BaseException):
+            pass
+
+        def _fatal_writer(_payload: bytes):
+            raise _FatalWriterAbort("worker aborted")
+
+        fk_task = AsyncFKEvidenceTask({"samples": []}, writer=_fatal_writer)
+        join_res = fk_task.join(timeout_s=5.0)
+        self.assertEqual(join_res["status"], "failed")
+        self.assertEqual(join_res["error_type"], "_FatalWriterAbort")
+        self.assertIs(join_res["fatal"], True)
+        with self.assertRaises(_FatalWriterAbort):
+            fk_task.join(timeout_s=5.0, raise_on_error=True)
+
+        # 5) Schema max_ee_ori_err_rad 上界与运行时 ContinueIfSpec 100% 对齐（均等于 math.pi）
+        ori_max = continue_if_json_schema()["properties"]["max_ee_ori_err_rad"]["maximum"]
+        self.assertEqual(ori_max, math.pi)
+        self.assertEqual(validate_continue_if({"max_ee_ori_err_rad": ori_max})["max_ee_ori_err_rad"], math.pi)
+
 
 if __name__ == "__main__":
     unittest.main()

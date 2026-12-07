@@ -109,6 +109,15 @@ def _check_threshold(
         failed.append(_fail_item(predicate, limit, round(measured, digits), unit, violated_reason))
 
 
+def _tracked_from_visibility(visibility: str | None) -> bool | None:
+    """将 SAM 3.1 / rollout_tracker 三态可见度映射为布尔追踪态（未知态保持 ``None``）。"""
+    if visibility in ("visible", "tracked"):
+        return True
+    if visibility in ("lost", "occluded_by_arm", "occluded", "out_of_view_or_missing"):
+        return False
+    return None
+
+
 def is_stop_confirmed(stop_confirmation: Any) -> bool:
     """判定后端停机回执是否明确确认已停稳（仿真暂停时钟或硬件显式 confirmed=True）。"""
     if not isinstance(stop_confirmation, Mapping):
@@ -436,9 +445,9 @@ class VisualBoundaryMeasurement:
         raw_vis = raw.get("visibility", raw.get("status"))
         visibility = str(raw_vis) if isinstance(raw_vis, str) and raw_vis else None
         if tracked is None and visibility is not None:
-            tracked = True if visibility == "tracked" else (False if visibility in ("lost", "occluded_by_arm", "occluded") else None)
+            tracked = _tracked_from_visibility(visibility)
         raw_clock = raw.get("clock_sync", raw.get("clock_sync_status", "unknown"))
-        raw_step = raw.get("sample_control_step", raw.get("control_step"))
+        raw_step = raw.get("sample_control_step", raw.get("control_step", raw.get("executed_step")))
         raw_obs = raw.get("observation_id", raw.get("keyframe_obs_id"))
         raw_geo = raw.get("geometry_source")
         return cls(
@@ -830,16 +839,30 @@ def build_rollout_visual_boundary_provider(
             if logit is not None:
                 conf = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
         vis = last_row.get("visibility")
-        tracked = True if vis == "tracked" else (False if vis in ("lost", "occluded_by_arm", "occluded") else None)
-        co_summary = (l1.get("held_co_motion") or {}).get(tid) if isinstance(l1.get("held_co_motion"), Mapping) else None
+        vis_str = str(vis) if isinstance(vis, str) and vis else None
+        tracked = _tracked_from_visibility(vis_str)
+        held_map = l1.get("held_co_motion") if isinstance(l1.get("held_co_motion"), Mapping) else {}
+        co_summary: Mapping[str, Any] | None = None
+        if req.arm and isinstance(held_map.get(req.arm), Mapping):
+            arm_entry = held_map[req.arm]
+            if arm_entry.get("track_id") in (None, tid):
+                co_summary = arm_entry
+        if co_summary is None and isinstance(held_map.get(tid), Mapping):
+            co_summary = held_map[tid]
+        if co_summary is None:
+            for entry in held_map.values():
+                if isinstance(entry, Mapping) and entry.get("track_id") == tid:
+                    co_summary = entry
+                    break
         co_moved = _optional_finite(last_row.get("co_moved_frac"))
         if co_moved is None and isinstance(co_summary, Mapping):
             co_moved = _optional_finite(co_summary.get("co_moved_frac"))
 
+        raw_step = last_row.get("sim_step") if type(last_row.get("sim_step")) is int else last_row.get("executed_step")
         return VisualBoundaryMeasurement(
             target_id=tid,
             tracked=tracked,
-            visibility=str(vis) if isinstance(vis, str) and vis else None,
+            visibility=vis_str,
             track_confidence=conf,
             co_moved_frac=co_moved,
             pad_drift_m=_optional_finite(last_row.get("pad_drift_m")),
@@ -847,7 +870,7 @@ def build_rollout_visual_boundary_provider(
             arm_overlap_frac=_optional_finite(last_row.get("arm_overlap_frac")),
             measurement_uncertainty_m=_optional_finite(last_row.get("measurement_uncertainty_m")),
             clock_sync=str(last_row.get("clock_sync") or "unknown"),
-            sample_control_step=last_row.get("sim_step") if type(last_row.get("sim_step")) is int else None,
+            sample_control_step=int(raw_step) if type(raw_step) is int else None,
             observation_id=str(last_row["observation_id"]) if isinstance(last_row.get("observation_id"), str) else None,
             geometry_source=str(last_row["geometry_source"]) if isinstance(last_row.get("geometry_source"), str) else None,
         )
