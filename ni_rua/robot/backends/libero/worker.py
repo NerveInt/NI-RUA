@@ -675,6 +675,7 @@ class LiberoAdapter:
         self._pristine_light_diffuse = np.array(m.light_diffuse, copy=True) if m.nlight > 0 else None
         self._pristine_headlight_ambient = np.array(m.vis.headlight.ambient, copy=True)
         self._pristine_headlight_diffuse = np.array(m.vis.headlight.diffuse, copy=True)
+        self._pristine_site_rgba = np.array(m.site_rgba, copy=True)
 
     def _restore_pristine_scene(self) -> None:
         m = self.env.sim.model
@@ -687,6 +688,11 @@ class LiberoAdapter:
                 m.light_diffuse[:] = self._pristine_light_diffuse
             m.vis.headlight.ambient[:] = self._pristine_headlight_ambient
             m.vis.headlight.diffuse[:] = self._pristine_headlight_diffuse
+            # LIBERO's stove burner visualisation flips the site alpha (1 - alpha) on each reset and a soft reset never
+            # restores it, so without this it drifted by 1 per reuse.
+            site_rgba = getattr(self, "_pristine_site_rgba", None)
+            if site_rgba is not None and site_rgba.shape == m.site_rgba.shape:
+                m.site_rgba[:] = site_rgba
 
     def _apply_perturbation(self, pert: dict[str, Any] | None) -> None:
         if not isinstance(pert, dict) or not pert:

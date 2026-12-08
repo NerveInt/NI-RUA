@@ -138,6 +138,45 @@ class LiberoPristineResetUnitTests(unittest.TestCase):
     def test_adapter_declares_pristine_reset(self) -> None:
         self.assertIs(LiberoAdapter.PRISTINE_RESET, True)
 
+    def test_site_rgba_is_snapshotted_and_restored(self) -> None:
+        """LIBERO's stove burner toggles its site alpha (``1 - alpha``) on every reset; a soft reset must undo it."""
+        site_rgba = np.array([[0.9, 0.05, 0.05, 1.0], [0.2, 0.3, 0.4, 0.5]])
+        model = SimpleNamespace(
+            cam_pos=np.zeros((1, 3)), cam_quat=np.array([[1.0, 0.0, 0.0, 0.0]]), nlight=1,
+            light_pos=np.ones((1, 3)), light_diffuse=np.full((1, 3), 0.7), site_rgba=site_rgba.copy(),
+            vis=SimpleNamespace(headlight=SimpleNamespace(ambient=np.full(3, 0.1), diffuse=np.full(3, 0.4))),
+        )
+        adapter = object.__new__(LiberoAdapter)
+        adapter.env = SimpleNamespace(sim=SimpleNamespace(model=model))
+        adapter._snapshot_pristine_scene()
+        model.site_rgba[0, 3] = -2.0  # the burner alpha after a few flips on reused episodes
+        model.site_rgba[1] = 0.0
+        view = model.site_rgba
+        adapter._restore_pristine_scene()
+        self.assertIs(model.site_rgba, view)  # restored in place: robosuite/mujoco hold views of the model arrays
+        self.assertEqual(model.site_rgba.tobytes(), site_rgba.tobytes())
+        # the snapshot is a copy, not a view that the drift would have changed with it
+        model.site_rgba[0, 3] = -5.0
+        adapter._restore_pristine_scene()
+        self.assertEqual(model.site_rgba.tobytes(), site_rgba.tobytes())
+
+    def test_site_rgba_restore_tolerates_missing_or_mismatched_snapshot(self) -> None:
+        model = SimpleNamespace(
+            cam_pos=np.zeros((1, 3)), cam_quat=np.array([[1.0, 0.0, 0.0, 0.0]]), nlight=0,
+            light_pos=np.zeros((0, 3)), light_diffuse=np.zeros((0, 3)), site_rgba=np.full((2, 4), 0.5),
+            vis=SimpleNamespace(headlight=SimpleNamespace(ambient=np.full(3, 0.1), diffuse=np.full(3, 0.4))),
+        )
+        adapter = object.__new__(LiberoAdapter)
+        adapter.env = SimpleNamespace(sim=SimpleNamespace(model=model))
+        adapter._snapshot_pristine_scene()
+        del adapter._pristine_site_rgba  # an adapter whose snapshot predates the attribute
+        model.site_rgba[0, 3] = 2.0
+        adapter._restore_pristine_scene()
+        self.assertEqual(model.site_rgba[0, 3], 2.0)
+        adapter._pristine_site_rgba = np.zeros((3, 4))  # snapshot of another model's sites: left alone
+        adapter._restore_pristine_scene()
+        self.assertEqual(model.site_rgba[0, 3], 2.0)
+
 
 class PristineResetHelloTests(unittest.TestCase):
     def _hello(self, **kwargs) -> dict:
