@@ -795,6 +795,82 @@ class ModelProxyTest(unittest.TestCase):
             self.assertEqual(proxy.blocked_error['error_type'], 'ClientDisconnected')
             self.assertTrue(pending['cancel'].is_set())
 
+    def test_client_eof_after_final_write_before_delivered_flag_is_not_a_disconnect(self):
+        # OpenCode reads the complete answer and closes its socket at once. The
+        # disconnect watcher can observe that EOF after the handler's final
+        # write/flush but before the handler thread runs
+        # ``state["delivered"] = True``. Force exactly that interleaving: after
+        # the real flush of the final response, let the client read the whole
+        # body and close, wait until the server side sees EOF, and run the
+        # watcher's cancel before control returns to the handler.
+        import select
+        import socket
+        client_closed = threading.Event()
+        raced = []
+        with ModelRequestProxy(self.upstream) as proxy:
+            handler_class = proxy.server.RequestHandlerClass
+            original_setup = handler_class.setup
+
+            class RacingWriter:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                def write(self, data):
+                    return self._inner.write(data)
+
+                def flush(self):
+                    self._inner.flush()
+                    with proxy.lock:
+                        states = [s for s in proxy.active.values()
+                                  if s.get('delivering') and not s.get('delivered')]
+                    if raced or not states:
+                        return
+                    state = states[0]
+                    raced.append(state)
+                    self_test.assertTrue(client_closed.wait(5), 'client did not read and close')
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        readable, _, _ = select.select([state['client']], [], [], .05)
+                        if readable and not state['client'].recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                            break
+                    else:
+                        self_test.fail('relay never observed the client EOF')
+                    self_test.assertFalse(state.get('delivered'))
+                    proxy._cancel(state, 'client_disconnected')
+
+            self_test = self
+
+            def racing_setup(handler):
+                original_setup(handler)
+                handler.wfile = RacingWriter(handler.wfile)
+
+            with mock.patch.object(handler_class, 'setup', racing_setup):
+                connection = http.client.HTTPConnection('127.0.0.1', proxy.server.server_port, timeout=5)
+                try:
+                    connection.request('POST', '/responses', b'{"model":"fixture","input":[]}',
+                                       {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), complete_payload(1))
+                finally:
+                    connection.close()
+                    client_closed.set()
+                self.assert_completed_calls(proxy, 1)
+            self.assertEqual(len(raced), 1, 'the delivery window was not exercised')
+            kinds = [event['kind'] for event in proxy.events]
+            self.assertIn('model_call_completed', kinds)
+            self.assertNotIn('model_call_cancelled', kinds)
+            finished = next(e for e in proxy.events if e['kind'] == 'model_call_finished')
+            self.assertTrue(finished['delivered'])
+            self.assertFalse(finished['cancelled'])
+            self.assertFalse(proxy.transport_blocked)
+            self.assertIsNone(proxy.blocked_error)
+            self.assertEqual(self.request(proxy), complete_payload(2))
+            self.assertEqual(proxy.request_count, 2)
+
     def test_terminal_sse_finishes_without_waiting_for_http_eof(self):
         self.behavior = 'terminal_open'
         with ModelRequestProxy(self.upstream) as proxy:

@@ -854,7 +854,11 @@ class ModelRequestProxy(GuardMixin, PayloadMixin):
         with self.lock:
             if state["cancel"].is_set() or state["finished"].is_set():
                 return
-            if reason == "client_disconnected" and state.get("delivered"):
+            # Once the handler has started writing the final response, client EOF is the normal end of the
+            # exchange (the client read the answer and closed). The write itself decides delivery: a failed
+            # write raises in the handler and is recorded by its own failure path. A disconnect before
+            # ``delivering`` is set is still a real abort.
+            if reason == "client_disconnected" and (state.get("delivered") or state.get("delivering")):
                 return
             state["cancel_reason"] = reason
             state["cancel"].set()
