@@ -533,6 +533,10 @@ def _save_depth_capture(path: Path, depth_m: np.ndarray, width: int, height: int
 class LiberoAdapter:
     """MuJoCo LIBERO environment owner implementing NI-RUA's worker adapter contract."""
 
+    # A reused environment resets to exactly the state of a freshly built one (``_restore_fresh_gripper_command``);
+    # advertised to harnesses as ``pristine_reset`` in the pooled daemon's ``hello``.
+    PRISTINE_RESET = True
+
     def __init__(self, arguments: Any) -> None:
         self.env = None
         self._loaded_bddl_file: str | None = None
@@ -747,10 +751,28 @@ class LiberoAdapter:
                     m.light_pos[:] = m.light_pos + p_delta
             self.sim.forward()
 
+    def _restore_fresh_gripper_command(self) -> None:
+        """Clear robosuite gripper command state that a soft reset (``hard_reset=False``) keeps.
+
+        ``env.reset()`` restores ``mjData`` via ``mj_resetData`` (``ctrl``/``act``/``qacc_warmstart`` included) and
+        ``robot.reset()`` rebuilds the arm controller, but ``GripperModel.current_action`` is only initialised to
+        ``zeros(dof)`` in the gripper model's constructor (run by ``_load_model`` on a hard reset only). The panda
+        gripper integrates every command onto it, and ``_apply_gripper_goal`` overwrites it, so without this the
+        settle steps below would keep driving the previous episode's jaw command and a reused worker would start
+        from a different state than a freshly built environment.
+        """
+        for robot in getattr(self.env.env, "robots", ()) or ():
+            grippers = getattr(robot, "gripper", None)
+            for gripper in grippers.values() if isinstance(grippers, dict) else (grippers,):
+                if gripper is not None and hasattr(gripper, "current_action"):
+                    dof = getattr(gripper, "dof", None)
+                    gripper.current_action = np.zeros(int(dof if dof is not None else np.size(gripper.current_action)))
+
     def _reset_sim_state(self, *, seed: int, layout_id: int) -> int | None:
         self._restore_pristine_scene()
         self.env.seed(int(seed))
         self.env.reset()
+        self._restore_fresh_gripper_command()
         chosen_idx: int | None = None
         if self._init_states is not None and len(self._init_states) > 0:
             raw_idx = self.explicit_init_state_id if self.explicit_init_state_id is not None else int(layout_id)
@@ -4118,6 +4140,7 @@ def _serve_socket_daemon(socket_path: Path, default_args: argparse.Namespace) ->
         default_args,
         backend_name="libero_mujoco",
         simulation_only=True,
+        hello_capabilities={"pristine_reset": True} if getattr(LiberoAdapter, "PRISTINE_RESET", False) else None,
     )
 
 

@@ -183,8 +183,14 @@ def serve_socket_pool(
     backend_name: str = "socket_worker",
     simulation_only: bool = True,
     exit_process_on_shutdown: bool = True,
+    hello_capabilities: dict[str, Any] | None = None,
 ) -> None:
-    """Serve pooled episodes over a persistent Unix domain socket for any backend adapter."""
+    """Serve pooled episodes over a persistent Unix domain socket for any backend adapter.
+
+    ``hello_capabilities`` are static backend capability flags (e.g. ``{"pristine_reset": True}``) merged into
+    every ``hello`` response; backends that do not pass any advertise none.
+    """
+    hello_extra = dict(hello_capabilities or {})
     resolved_socket = Path(socket_path).expanduser().resolve()
     resolved_socket.parent.mkdir(parents=True, exist_ok=True)
     if resolved_socket.exists():
@@ -247,6 +253,7 @@ def serve_socket_pool(
                             {
                                 "id": req_id,
                                 "result": {
+                                    **hello_extra,
                                     "ok": True,
                                     "status": "ok",
                                     "pid": os.getpid(),
